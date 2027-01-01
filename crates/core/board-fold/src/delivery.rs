@@ -1,7 +1,8 @@
-use crate::mirror::Action;
-use crate::sim::{Mutation, mutated};
 use nanocode_machine::{Illegal, Machine, machine};
 use serde::{Deserialize, Serialize};
+
+use crate::mirror::Action;
+use crate::sim::{Mutation, mutated};
 
 machine! {
     pub enum Stage {
@@ -138,14 +139,14 @@ impl Slot {
         }
         let to = next.stage();
         let stays = STAYS.contains(&(from, signal))
-            || (from, signal) == (Stage::Removed, Signal::Receipt)
-                && mutated(Mutation::DeliveryRemovedEdits)
-            || (from, signal) == (Stage::GivenUp, Signal::GiveUp)
-                && mutated(Mutation::DeliveryDeadRepeats);
-        match to == from {
-            true if stays => Ok(next),
-            false if from.may(to) => Ok(next),
-            _ => Err(Illegal { from, to }),
+            || ((from, signal) == (Stage::Removed, Signal::Receipt)
+                && mutated(Mutation::DeliveryRemovedEdits))
+            || ((from, signal) == (Stage::GivenUp, Signal::GiveUp)
+                && mutated(Mutation::DeliveryDeadRepeats));
+        if (to == from && stays) || (to != from && from.may(to)) {
+            Ok(next)
+        } else {
+            Err(Illegal { from, to })
         }
     }
 

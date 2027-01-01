@@ -1,38 +1,30 @@
 use std::{cmp::Ordering, collections::HashMap, error::Error, fmt::Display};
 
-use crate::ecma::Regex;
 use nanocode_url::Url;
 use serde_json::{Map, Value};
 
-use crate::{content::*, draft::*, ecma, formats::*, root::*, roots::*, util::*, *};
+use crate::{draft::*, formats::*, loader::*, regex::Regex, util::*, *};
 
 #[non_exhaustive]
 #[derive(Debug, Copy, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
 pub enum Draft {
     V4,
-
     V6,
-
     V7,
-
     V2019_09,
-
     #[default]
     V2020_12,
 }
 
 impl Draft {
     pub fn from_url(url: &str) -> Option<Self> {
-        match crate::draft::Draft::from_url(url) {
-            Some(draft) => match draft.version {
-                4 => Some(Self::V4),
-                6 => Some(Self::V6),
-                7 => Some(Self::V7),
-                2019 => Some(Self::V2019_09),
-                2020 => Some(Self::V2020_12),
-                _ => None,
-            },
-            None => None,
+        match crate::draft::Draft::from_url(url)?.version {
+            4 => Some(Self::V4),
+            6 => Some(Self::V6),
+            7 => Some(Self::V7),
+            2019 => Some(Self::V2019_09),
+            2020 => Some(Self::V2020_12),
+            _ => None,
         }
     }
 
@@ -63,7 +55,7 @@ impl Compiler {
     }
 
     pub fn set_default_draft(&mut self, d: Draft) {
-        self.roots.default_draft = d.internal()
+        self.roots.default_draft = d.internal();
     }
 
     pub const fn enable_format_assertions(&mut self) {
@@ -104,9 +96,7 @@ impl Compiler {
         target: &mut Schemas,
     ) -> Result<SchemaIndex, CompileError> {
         let uf = UrlFrag::absolute(loc)?;
-
         let up = self.roots.resolve_fragment(uf)?;
-
         let result = self.do_compile(up, target);
         if let Err(bug @ CompileError::Bug(_)) = &result {
             debug_assert!(false, "{bug}");
@@ -119,27 +109,25 @@ impl Compiler {
         up: UrlPtr,
         target: &mut Schemas,
     ) -> Result<SchemaIndex, CompileError> {
-        let mut queue = Queue::new();
+        let mut queue = Queue::default();
         let mut compiled = Vec::new();
-
         let index = queue.enqueue_schema(target, up);
         if queue.schemas.is_empty() {
             return Ok(index);
         }
-
         while queue.schemas.len() > compiled.len() {
-            let up = &queue.schemas[compiled.len()];
-            self.roots.ensure_subschema(up)?;
-            let Some(root) = self.roots.get(&up.url) else {
-                return Err(CompileError::Bug("or_load didn't add".into()));
-            };
+            let up = queue.schemas[compiled.len()].clone();
+            self.roots.ensure_subschema(&up)?;
+            let root = self
+                .roots
+                .get(&up.url)
+                .ok_or_else(|| CompileError::Bug("or_load didn't add".into()))?;
             let doc = self.roots.loader.load(&root.url)?;
             let v = up.lookup(doc)?;
-            let sch = self.compile_value(target, v, &up.clone(), root, &mut queue)?;
+            let sch = self.compile_value(target, v, &up, root, &mut queue)?;
             compiled.push(sch);
             self.roots.insert(&mut queue.roots);
         }
-
         target.insert(queue.schemas, compiled);
         Ok(index)
     }
@@ -152,67 +140,60 @@ impl Compiler {
         root: &Root,
         queue: &mut Queue,
     ) -> Result<Schema, CompileError> {
-        let mut s = Schema::new(up.to_string());
-        s.draft_version = root.draft.version;
-
+        let mut s = Schema {
+            loc: up.to_string(),
+            draft_version: root.draft.version,
+            ..Default::default()
+        };
         let len = queue.schemas.len();
         s.idx = queue.enqueue_schema(schemas, up.to_owned());
         debug_assert_eq!(queue.schemas.len(), len, "{up} should already be in queue");
-
-        s.resource = {
-            let base = UrlPtr {
+        s.resource = queue.enqueue_schema(
+            schemas,
+            UrlPtr {
                 url: up.url.clone(),
                 ptr: root.resource(&up.ptr).ptr.clone(),
-            };
-            queue.enqueue_schema(schemas, base)
-        };
-
+            },
+        );
         if s.idx == s.resource && root.draft.version >= 2020 {
             let res = root.resource(&up.ptr);
             for (anchor, anchor_ptr) in &res.anchors {
                 if res.dynamic_anchors.contains(anchor) {
-                    let up = UrlPtr {
-                        url: up.url.clone(),
-                        ptr: anchor_ptr.clone(),
-                    };
-                    let danchor_sch = queue.enqueue_schema(schemas, up);
-                    s.dynamic_anchors.insert(anchor.to_string(), danchor_sch);
+                    let d_idx = queue.enqueue_schema(
+                        schemas,
+                        UrlPtr {
+                            url: up.url.clone(),
+                            ptr: anchor_ptr.clone(),
+                        },
+                    );
+                    s.dynamic_anchors.insert(anchor.to_string(), d_idx);
                 }
             }
         }
-
         match v {
-            Value::Object(obj) => {
-                if obj.is_empty() {
-                    s.boolean = Some(true);
-                } else {
-                    ObjCompiler {
-                        c: self,
-                        obj,
-                        up,
-                        schemas,
-                        root,
-                        queue,
-                    }
-                    .compile_obj(&mut s)?;
-                }
+            Value::Object(obj) if obj.is_empty() => s.boolean = Some(true),
+            Value::Object(obj) => ObjCompiler {
+                c: self,
+                obj,
+                up,
+                schemas,
+                root,
+                queue,
             }
+            .compile_obj(&mut s)?,
             Value::Bool(b) => s.boolean = Some(*b),
             _ => {}
         }
-
         s.all_props_evaluated = s.additional_properties.is_some();
         s.all_items_evaluated = if s.draft_version < 2020 {
             s.additional_items.is_some() || matches!(s.items, Some(Items::SchemaRef(_)))
         } else {
             s.items2020.is_some()
         };
-        s.num_items_evaluated = if let Some(Items::SchemaRefs(list)) = &s.items {
-            list.len()
-        } else {
-            s.prefix_items.len()
+        s.num_items_evaluated = match &s.items {
+            Some(Items::SchemaRefs(list)) => list.len(),
+            _ => s.prefix_items.len(),
         };
-
         Ok(s)
     }
 }
@@ -226,29 +207,120 @@ struct ObjCompiler<'c, 'v, 'l, 's, 'r, 'q> {
     queue: &'q mut Queue,
 }
 
-impl ObjCompiler<'_, '_, '_, '_, '_, '_> {
-    fn compile_obj(&mut self, s: &mut Schema) -> Result<(), CompileError> {
-        self.compile_draft4(s)?;
-        if self.draft_version() >= 6 {
-            self.compile_draft6(s)?;
-        }
-        if self.draft_version() >= 7 {
-            self.compile_draft7(s)?;
-        }
-        if self.draft_version() >= 2019 {
-            self.compile_draft2019(s)?;
-        }
-        if self.draft_version() >= 2020 {
-            self.compile_draft2020(s)?;
-        }
-        Ok(())
+impl<'v> ObjCompiler<'_, 'v, '_, '_, '_, '_> {
+    const fn version(&self) -> usize {
+        self.root.draft.version
     }
 
-    fn compile_draft4(&mut self, s: &mut Schema) -> Result<(), CompileError> {
+    fn has_vocab(&self, name: &str) -> bool {
+        self.root.has_vocab(name)
+    }
+
+    fn value(&self, k: &str) -> Option<&'v Value> {
+        self.obj.get(k)
+    }
+
+    fn bool(&self, k: &str) -> bool {
+        matches!(self.obj.get(k), Some(Value::Bool(true)))
+    }
+
+    fn num(&self, k: &str) -> Option<Number> {
+        match self.obj.get(k) {
+            Some(Value::Number(n)) => Some(n.clone()),
+            _ => None,
+        }
+    }
+
+    fn enqueue_schema(&mut self, ptr: JsonPointer) -> SchemaIndex {
+        self.queue.enqueue_schema(
+            self.schemas,
+            UrlPtr {
+                url: self.up.url.clone(),
+                ptr,
+            },
+        )
+    }
+
+    fn enqueue_prop(&mut self, k: &'static str) -> Option<SchemaIndex> {
+        self.obj
+            .contains_key(k)
+            .then(|| self.enqueue_schema(self.up.ptr.append(k)))
+    }
+
+    fn enqueue_arr(&mut self, k: &'static str) -> Vec<SchemaIndex> {
+        match self.obj.get(k) {
+            Some(Value::Array(arr)) => (0..arr.len())
+                .map(|i| self.enqueue_schema(self.up.ptr.append2(k, &i.to_string())))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    fn enqueue_map<T: Default + FromIterator<(String, SchemaIndex)>>(
+        &mut self,
+        k: &'static str,
+    ) -> T {
+        match self.obj.get(k) {
+            Some(Value::Object(obj)) => obj
+                .keys()
+                .map(|pname| {
+                    (
+                        pname.clone(),
+                        self.enqueue_schema(self.up.ptr.append2(k, pname)),
+                    )
+                })
+                .collect(),
+            _ => T::default(),
+        }
+    }
+
+    fn enqueue_ref(&mut self, k: &str) -> Result<Option<SchemaIndex>, CompileError> {
+        let Some(Value::String(ref_)) = self.obj.get(k) else {
+            return Ok(None);
+        };
+        let abs_ref = UrlFrag::join(self.root.base_url(&self.up.ptr), ref_)?;
+        if let Some(resolved) = self.root.resolve(&abs_ref)? {
+            return Ok(Some(self.enqueue_schema(resolved.ptr)));
+        }
+        let up = self.queue.resolve_anchor(abs_ref, &self.c.roots)?;
+        Ok(Some(self.queue.enqueue_schema(self.schemas, up)))
+    }
+
+    fn enqueue_additional(&mut self, k: &'static str) -> Option<Additional> {
+        match self.obj.get(k) {
+            Some(Value::Bool(b)) => Some(Additional::Bool(*b)),
+            _ => self.enqueue_prop(k).map(Additional::SchemaRef),
+        }
+    }
+
+    fn compile_obj(&mut self, s: &mut Schema) -> Result<(), CompileError> {
         if self.has_vocab("core") {
             s.ref_ = self.enqueue_ref("$ref")?;
-            if s.ref_.is_some() && self.draft_version() < 2019 {
+            if s.ref_.is_some() && self.version() < 2019 {
                 return Ok(());
+            }
+            if self.version() >= 2019 {
+                s.recursive_ref = self.enqueue_ref("$recursiveRef")?;
+                s.recursive_anchor = self.bool("$recursiveAnchor");
+            }
+            if self.version() >= 2020 {
+                if let Some(sch) = self.enqueue_ref("$dynamicRef")?
+                    && let Some(Value::String(dref)) = self.value("$dynamicRef")
+                {
+                    let Ok((_, frag)) = Fragment::split(dref) else {
+                        return Err(CompileError::ParseAnchorError {
+                            loc: self.up.format("$dynamicRef"),
+                        });
+                    };
+                    let anchor = match frag {
+                        Fragment::Anchor(Anchor(a)) => Some(a),
+                        Fragment::JsonPointer(_) => None,
+                    };
+                    s.dynamic_ref = Some(DynamicRef { sch, anchor });
+                }
+                if let Some(Value::String(anchor)) = self.value("$dynamicAnchor") {
+                    s.dynamic_anchor = Some(anchor.to_owned());
+                }
             }
         }
 
@@ -257,66 +329,81 @@ impl ObjCompiler<'_, '_, '_, '_, '_, '_> {
             s.any_of = self.enqueue_arr("anyOf");
             s.one_of = self.enqueue_arr("oneOf");
             s.not = self.enqueue_prop("not");
-
-            if self.draft_version() < 2020 {
+            if self.version() < 2020 {
                 match self.value("items") {
                     Some(Value::Array(_)) => {
                         s.items = Some(Items::SchemaRefs(self.enqueue_arr("items")));
-                        s.additional_items = self.enquue_additional("additionalItems");
+                        s.additional_items = self.enqueue_additional("additionalItems");
                     }
                     _ => s.items = self.enqueue_prop("items").map(Items::SchemaRef),
                 }
+            } else {
+                s.prefix_items = self.enqueue_arr("prefixItems");
+                s.items2020 = self.enqueue_prop("items");
             }
-
             s.properties = self.enqueue_map("properties");
-            s.pattern_properties = {
-                let mut v = vec![];
-                if let Some(Value::Object(obj)) = self.value("patternProperties") {
-                    for pname in obj.keys() {
-                        let ecma =
-                            ecma::convert(pname).map_err(|src| CompileError::InvalidRegex {
-                                url: self.up.format("patternProperties"),
-                                regex: pname.to_owned(),
-                                src,
-                            })?;
-                        let regex =
-                            Regex::new(ecma.as_ref()).map_err(|e| CompileError::InvalidRegex {
-                                url: self.up.format("patternProperties"),
-                                regex: ecma.into_owned(),
-                                src: e.into(),
-                            })?;
-                        let ptr = self.up.ptr.append2("patternProperties", pname);
-                        let sch = self.enqueue_schema(ptr);
-                        v.push((regex, sch));
-                    }
+            if let Some(Value::Object(obj)) = self.value("patternProperties") {
+                for pname in obj.keys() {
+                    let regex = Regex::new(pname).map_err(|e| CompileError::InvalidRegex {
+                        url: self.up.format("patternProperties"),
+                        regex: pname.to_owned(),
+                        src: e.into(),
+                    })?;
+                    let sch = self.enqueue_schema(self.up.ptr.append2("patternProperties", pname));
+                    s.pattern_properties.push((regex, sch));
                 }
-                v
-            };
-
-            s.additional_properties = self.enquue_additional("additionalProperties");
-
+            }
+            s.additional_properties = self.enqueue_additional("additionalProperties");
             if let Some(Value::Object(deps)) = self.value("dependencies") {
                 s.dependencies = deps
                     .iter()
-                    .filter_map(|(k, v)| {
-                        let v = match v {
-                            Value::Array(_) => Some(Dependency::Props(to_strings(v))),
-                            _ => {
-                                let ptr = self.up.ptr.append2("dependencies", k);
-                                Some(Dependency::SchemaRef(self.enqueue_schema(ptr)))
-                            }
+                    .map(|(k, v)| {
+                        let dep = match v {
+                            Value::Array(_) => Dependency::Props(to_strings(v)),
+                            _ => Dependency::SchemaRef(
+                                self.enqueue_schema(self.up.ptr.append2("dependencies", k)),
+                            ),
                         };
-                        v.map(|v| (k.clone(), v))
+                        (k.clone(), dep)
                     })
                     .collect();
             }
+            if self.version() >= 6 {
+                s.contains = self.enqueue_prop("contains");
+                s.property_names = self.enqueue_prop("propertyNames");
+            }
+            if self.version() >= 7 {
+                s.if_ = self.enqueue_prop("if");
+                if s.if_.is_some() {
+                    if !matches!(self.value("if"), Some(Value::Bool(false))) {
+                        s.then = self.enqueue_prop("then");
+                    }
+                    if !matches!(self.value("if"), Some(Value::Bool(true))) {
+                        s.else_ = self.enqueue_prop("else");
+                    }
+                }
+            }
+            if self.version() >= 2019 {
+                s.dependent_schemas = self.enqueue_map("dependentSchemas");
+            }
+        }
+
+        if self.version() >= 2019
+            && self.has_vocab(if self.version() == 2019 {
+                "applicator"
+            } else {
+                "unevaluated"
+            })
+        {
+            s.unevaluated_items = self.enqueue_prop("unevaluatedItems");
+            s.unevaluated_properties = self.enqueue_prop("unevaluatedProperties");
         }
 
         if self.has_vocab("validation") {
             match self.value("type") {
                 Some(Value::String(t)) => {
                     if let Some(t) = Type::from_str(t) {
-                        s.types.add(t)
+                        s.types.add(t);
                     }
                 }
                 Some(Value::Array(arr)) => {
@@ -324,313 +411,107 @@ impl ObjCompiler<'_, '_, '_, '_, '_, '_> {
                         if let Value::String(t) = t
                             && let Some(t) = Type::from_str(t)
                         {
-                            s.types.add(t)
+                            s.types.add(t);
                         }
                     }
                 }
                 _ => {}
             }
-
             if let Some(Value::Array(e)) = self.value("enum") {
-                let mut types = Types::default();
-                for item in e {
-                    types.add(Type::of(item));
-                }
                 s.enum_ = Some(Enum {
-                    types,
+                    types: e.iter().map(Type::of).collect(),
                     values: e.clone(),
                 });
             }
-
             s.multiple_of = self.num("multipleOf");
-
             s.maximum = self.num("maximum");
-            if let Some(Value::Bool(exclusive)) = self.value("exclusiveMaximum") {
-                if *exclusive {
-                    s.exclusive_maximum = s.maximum.take();
-                }
-            } else {
-                s.exclusive_maximum = self.num("exclusiveMaximum");
-            }
-
+            s.exclusive_maximum = match self.value("exclusiveMaximum") {
+                Some(Value::Bool(true)) => s.maximum.take(),
+                Some(Value::Bool(false)) => None,
+                _ => self.num("exclusiveMaximum"),
+            };
             s.minimum = self.num("minimum");
-            if let Some(Value::Bool(exclusive)) = self.value("exclusiveMinimum") {
-                if *exclusive {
-                    s.exclusive_minimum = s.minimum.take();
-                }
-            } else {
-                s.exclusive_minimum = self.num("exclusiveMinimum");
-            }
-
+            s.exclusive_minimum = match self.value("exclusiveMinimum") {
+                Some(Value::Bool(true)) => s.minimum.take(),
+                Some(Value::Bool(false)) => None,
+                _ => self.num("exclusiveMinimum"),
+            };
             s.max_length = self.num("maxLength");
             s.min_length = self.num("minLength");
-
             if let Some(Value::String(p)) = self.value("pattern") {
-                let p = ecma::convert(p).map_err(CompileError::Bug)?;
-                s.pattern = Some(Regex::new(p.as_ref()).map_err(|e| CompileError::Bug(e.into()))?);
+                s.pattern = Some(Regex::new(p).map_err(|e| CompileError::Bug(e.into()))?);
             }
-
             s.max_items = self.num("maxItems");
             s.min_items = self.num("minItems");
             s.unique_items = self.bool("uniqueItems");
-
             s.max_properties = self.num("maxProperties");
             s.min_properties = self.num("minProperties");
-
             if let Some(req) = self.value("required") {
                 s.required = to_strings(req);
             }
+            if self.version() >= 6 {
+                s.constant = self.value("const").cloned();
+            }
+            if self.version() >= 2019 {
+                if s.contains.is_some() {
+                    s.max_contains = self.num("maxContains");
+                    s.min_contains = self.num("minContains");
+                }
+                if let Some(Value::Object(dep_req)) = self.value("dependentRequired") {
+                    for (k, v) in dep_req {
+                        s.dependent_required.push((k.clone(), to_strings(v)));
+                    }
+                }
+            }
         }
 
-        if (self.c.assert_format
-            || self.has_vocab(match self.draft_version().cmp(&2019) {
-                Ordering::Less => "core",
-                Ordering::Equal => "format",
-                Ordering::Greater => "format-assertion",
-            }))
+        let fmt_vocab = match self.version().cmp(&2019) {
+            Ordering::Less => "core",
+            Ordering::Equal => "format",
+            Ordering::Greater => "format-assertion",
+        };
+        if (self.c.assert_format || self.has_vocab(fmt_vocab))
             && let Some(Value::String(format)) = self.value("format")
         {
-            if format == "hostname" && self.draft_version() < 7 {
-                s.format = Some(Format {
+            s.format = if format == "hostname" && self.version() < 7 {
+                Some(Format {
                     name: "hostname",
-                    func: formats::validate_legacy_hostname,
-                });
-                return Ok(());
-            }
-            s.format = self
-                .c
-                .formats
-                .get(format.as_str())
-                .or_else(|| FORMATS.get(format.as_str()))
-                .cloned();
+                    func: validate_legacy_hostname,
+                })
+            } else {
+                self.c
+                    .formats
+                    .get(format.as_str())
+                    .copied()
+                    .or_else(|| get_format(format.as_str()))
+            };
         }
 
-        Ok(())
-    }
-
-    fn compile_draft6(&mut self, s: &mut Schema) -> Result<(), CompileError> {
-        if self.has_vocab("applicator") {
-            s.contains = self.enqueue_prop("contains");
-            s.property_names = self.enqueue_prop("propertyNames");
-        }
-
-        if self.has_vocab("validation") {
-            s.constant = self.value("const").cloned();
-        }
-
-        Ok(())
-    }
-
-    fn compile_draft7(&mut self, s: &mut Schema) -> Result<(), CompileError> {
-        if self.has_vocab("applicator") {
-            s.if_ = self.enqueue_prop("if");
-            if s.if_.is_some() {
-                if !self.bool_schema("if", false) {
-                    s.then = self.enqueue_prop("then");
-                }
-                if !self.bool_schema("if", true) {
-                    s.else_ = self.enqueue_prop("else");
-                }
-            }
-        }
-
-        if self.c.assert_content || self.draft_version() < 2019 {
-            if let Some(Value::String(encoding)) = self.value("contentEncoding") {
+        if self.version() >= 7 && (self.c.assert_content || self.version() < 2019) {
+            if let Some(Value::String(enc)) = self.value("contentEncoding") {
                 s.content_encoding = self
                     .c
                     .decoders
-                    .get(encoding.as_str())
-                    .or_else(|| DECODERS.get(encoding.as_str()))
-                    .cloned();
+                    .get(enc.as_str())
+                    .copied()
+                    .or_else(|| default_decoder(enc.as_str()));
             }
-
-            if let Some(Value::String(media_type)) = self.value("contentMediaType") {
+            if let Some(Value::String(mt)) = self.value("contentMediaType") {
                 s.content_media_type = self
                     .c
                     .media_types
-                    .get(media_type.as_str())
-                    .or_else(|| MEDIA_TYPES.get(media_type.as_str()))
-                    .cloned();
+                    .get(mt.as_str())
+                    .copied()
+                    .or_else(|| default_media_type(mt.as_str()));
             }
         }
-
-        Ok(())
-    }
-
-    fn compile_draft2019(&mut self, s: &mut Schema) -> Result<(), CompileError> {
-        if self.has_vocab("core") {
-            s.recursive_ref = self.enqueue_ref("$recursiveRef")?;
-            s.recursive_anchor = self.bool("$recursiveAnchor");
-        }
-
-        if self.has_vocab("validation") {
-            if s.contains.is_some() {
-                s.max_contains = self.num("maxContains");
-                s.min_contains = self.num("minContains");
-            }
-
-            if let Some(Value::Object(dep_req)) = self.value("dependentRequired") {
-                for (pname, pvalue) in dep_req {
-                    s.dependent_required
-                        .push((pname.clone(), to_strings(pvalue)));
-                }
-            }
-        }
-
-        if self.has_vocab("applicator") {
-            s.dependent_schemas = self.enqueue_map("dependentSchemas");
-        }
-
-        if self.has_vocab(match self.draft_version() {
-            2019 => "applicator",
-            _ => "unevaluated",
-        }) {
-            s.unevaluated_items = self.enqueue_prop("unevaluatedItems");
-            s.unevaluated_properties = self.enqueue_prop("unevaluatedProperties");
-        }
-
-        if self.c.assert_content
-            && s.content_media_type
-                .map(|mt| mt.json_compatible)
-                .unwrap_or(false)
+        if self.version() >= 2019
+            && self.c.assert_content
+            && s.content_media_type.is_some_and(|mt| mt.json_compatible)
         {
             s.content_schema = self.enqueue_prop("contentSchema");
         }
-
         Ok(())
-    }
-
-    fn compile_draft2020(&mut self, s: &mut Schema) -> Result<(), CompileError> {
-        if self.has_vocab("core") {
-            if let Some(sch) = self.enqueue_ref("$dynamicRef")?
-                && let Some(Value::String(dref)) = self.value("$dynamicRef")
-            {
-                let Ok((_, frag)) = Fragment::split(dref) else {
-                    let loc = self.up.format("$dynamicRef");
-                    return Err(CompileError::ParseAnchorError { loc });
-                };
-                let anchor = match frag {
-                    Fragment::Anchor(Anchor(s)) => Some(s),
-                    Fragment::JsonPointer(_) => None,
-                };
-                s.dynamic_ref = Some(DynamicRef { sch, anchor });
-            };
-
-            if let Some(Value::String(anchor)) = self.value("$dynamicAnchor") {
-                s.dynamic_anchor = Some(anchor.to_owned());
-            }
-        }
-
-        if self.has_vocab("applicator") {
-            s.prefix_items = self.enqueue_arr("prefixItems");
-            s.items2020 = self.enqueue_prop("items");
-        }
-
-        Ok(())
-    }
-}
-
-impl ObjCompiler<'_, '_, '_, '_, '_, '_> {
-    fn enqueue_schema(&mut self, ptr: JsonPointer) -> SchemaIndex {
-        let up = UrlPtr {
-            url: self.up.url.clone(),
-            ptr,
-        };
-        self.queue.enqueue_schema(self.schemas, up)
-    }
-
-    fn enqueue_prop(&mut self, pname: &'static str) -> Option<SchemaIndex> {
-        if self.obj.contains_key(pname) {
-            let ptr = self.up.ptr.append(pname);
-            Some(self.enqueue_schema(ptr))
-        } else {
-            None
-        }
-    }
-
-    fn enqueue_arr(&mut self, pname: &'static str) -> Vec<SchemaIndex> {
-        if let Some(Value::Array(arr)) = self.obj.get(pname) {
-            (0..arr.len())
-                .map(|i| {
-                    let ptr = self.up.ptr.append2(pname, &i.to_string());
-                    self.enqueue_schema(ptr)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn enqueue_map<T>(&mut self, pname: &'static str) -> T
-    where
-        T: Default,
-        T: FromIterator<(String, SchemaIndex)>,
-    {
-        if let Some(Value::Object(obj)) = self.obj.get(pname) {
-            obj.keys()
-                .map(|k| {
-                    let ptr = self.up.ptr.append2(pname, k);
-                    (k.clone(), self.enqueue_schema(ptr))
-                })
-                .collect()
-        } else {
-            T::default()
-        }
-    }
-
-    fn enqueue_ref(&mut self, pname: &str) -> Result<Option<SchemaIndex>, CompileError> {
-        let Some(Value::String(ref_)) = self.obj.get(pname) else {
-            return Ok(None);
-        };
-        let base_url = self.root.base_url(&self.up.ptr);
-        let abs_ref = UrlFrag::join(base_url, ref_)?;
-        if let Some(resolved_ref) = self.root.resolve(&abs_ref)? {
-            return Ok(Some(self.enqueue_schema(resolved_ref.ptr)));
-        }
-
-        let up = self.queue.resolve_anchor(abs_ref, &self.c.roots)?;
-        Ok(Some(self.queue.enqueue_schema(self.schemas, up)))
-    }
-
-    fn enquue_additional(&mut self, pname: &'static str) -> Option<Additional> {
-        if let Some(Value::Bool(b)) = self.obj.get(pname) {
-            Some(Additional::Bool(*b))
-        } else {
-            self.enqueue_prop(pname).map(Additional::SchemaRef)
-        }
-    }
-}
-
-impl<'v> ObjCompiler<'_, 'v, '_, '_, '_, '_> {
-    const fn draft_version(&self) -> usize {
-        self.root.draft.version
-    }
-
-    fn has_vocab(&self, name: &str) -> bool {
-        self.root.has_vocab(name)
-    }
-
-    fn value(&self, pname: &str) -> Option<&'v Value> {
-        self.obj.get(pname)
-    }
-
-    fn bool(&self, pname: &str) -> bool {
-        matches!(self.obj.get(pname), Some(Value::Bool(true)))
-    }
-
-    fn num(&self, pname: &str) -> Option<Number> {
-        if let Some(Value::Number(n)) = self.obj.get(pname) {
-            Some(n.clone())
-        } else {
-            None
-        }
-    }
-
-    fn bool_schema(&self, pname: &str, b: bool) -> bool {
-        if let Some(Value::Bool(v)) = self.obj.get(pname) {
-            return *v == b;
-        }
-        false
     }
 }
 
@@ -640,87 +521,71 @@ pub enum CompileError {
         url: String,
         src: Box<dyn Error>,
     },
-
     LoadUrlError {
         url: String,
         src: Box<dyn Error>,
     },
-
     UnsupportedUrlScheme {
         url: String,
     },
-
     InvalidMetaSchemaUrl {
         url: String,
         src: Box<dyn Error>,
     },
-
     UnsupportedDraft {
         url: String,
     },
-
     MetaSchemaCycle {
         url: String,
     },
-
     ValidationError {
         url: String,
         src: ValidationError<'static, 'static>,
     },
-
     ParseIdError {
         loc: String,
     },
-
     ParseAnchorError {
         loc: String,
     },
-
     DuplicateId {
         url: String,
         id: String,
         ptr1: String,
         ptr2: String,
     },
-
     DuplicateAnchor {
         anchor: String,
         url: String,
         ptr1: String,
         ptr2: String,
     },
-
     InvalidJsonPointer(String),
-
     JsonPointerNotFound(String),
-
     AnchorNotFound {
         url: String,
         reference: String,
     },
-
     UnsupportedVocabulary {
         url: String,
         vocabulary: String,
     },
-
     InvalidRegex {
         url: String,
         regex: String,
         src: Box<dyn Error>,
     },
-
     Bug(Box<dyn Error>),
 }
 
 impl Error for CompileError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
-            Self::ParseUrlError { src, .. } => Some(src.as_ref()),
-            Self::LoadUrlError { src, .. } => Some(src.as_ref()),
-            Self::InvalidMetaSchemaUrl { src, .. } => Some(src.as_ref()),
+            Self::ParseUrlError { src, .. }
+            | Self::LoadUrlError { src, .. }
+            | Self::InvalidMetaSchemaUrl { src, .. }
+            | Self::Bug(src) => Some(src.as_ref()),
             Self::ValidationError { src, .. } => Some(src),
-            Self::Bug(src) => Some(src.as_ref()),
             _ => None,
         }
     }
@@ -737,30 +602,28 @@ impl Display for CompileError {
                 }
             }
             Self::LoadUrlError { url, src } => {
+                write!(f, "error loading {url}")?;
                 if f.alternate() {
-                    write!(f, "error loading {url}: {src}")
-                } else {
-                    write!(f, "error loading {url}")
+                    write!(f, ": {src}")?;
                 }
+                Ok(())
             }
             Self::UnsupportedUrlScheme { url } => write!(f, "unsupported scheme in {url}"),
             Self::InvalidMetaSchemaUrl { url, src } => {
+                write!(f, "invalid $schema in {url}")?;
                 if f.alternate() {
-                    write!(f, "invalid $schema in {url}: {src}")
-                } else {
-                    write!(f, "invalid $schema in {url}")
+                    write!(f, ": {src}")?;
                 }
+                Ok(())
             }
             Self::UnsupportedDraft { url } => write!(f, "draft {url} is not supported"),
-            Self::MetaSchemaCycle { url } => {
-                write!(f, "cycle in resolving $schema in {url}")
-            }
+            Self::MetaSchemaCycle { url } => write!(f, "cycle in resolving $schema in {url}"),
             Self::ValidationError { url, src } => {
+                write!(f, "{url} is not valid against metaschema")?;
                 if f.alternate() {
-                    write!(f, "{url} is not valid against metaschema: {src}")
-                } else {
-                    write!(f, "{url} is not valid against metaschema")
+                    write!(f, ": {src}")?;
                 }
+                Ok(())
             }
             Self::ParseIdError { loc } => write!(f, "error in parsing id at {loc}"),
             Self::ParseAnchorError { loc } => write!(f, "error in parsing anchor at {loc}"),
@@ -769,7 +632,9 @@ impl Display for CompileError {
                 id,
                 ptr1,
                 ptr2,
-            } => write!(f, "duplicate $id {id} in {url} at {ptr1:?} and {ptr2:?}"),
+            } => {
+                write!(f, "duplicate $id {id} in {url} at {ptr1:?} and {ptr2:?}")
+            }
             Self::DuplicateAnchor {
                 anchor,
                 url,
@@ -793,56 +658,38 @@ impl Display for CompileError {
                 write!(f, "unsupported vocabulary {vocabulary} in {url}")
             }
             Self::InvalidRegex { url, regex, src } => {
+                write!(f, "invalid regex {} at {url}", quote(regex))?;
                 if f.alternate() {
-                    write!(f, "invalid regex {} at {url}: {src}", quote(regex))
-                } else {
-                    write!(f, "invalid regex {} at {url}", quote(regex))
+                    write!(f, ": {src}")?;
                 }
+                Ok(())
             }
-            Self::Bug(src) => {
-                write!(
-                    f,
-                    "encountered bug in jsonschema compiler. please report: {src}"
-                )
-            }
+            Self::Bug(src) => write!(
+                f,
+                "encountered bug in jsonschema compiler. please report: {src}"
+            ),
         }
     }
 }
 
 fn to_strings(v: &Value) -> Vec<String> {
-    if let Value::Array(a) = v {
-        a.iter()
-            .filter_map(|t| {
-                if let Value::String(t) = t {
-                    Some(t.clone())
-                } else {
-                    None
-                }
-            })
-            .collect()
-    } else {
-        vec![]
+    match v {
+        Value::Array(a) => a
+            .iter()
+            .filter_map(|t| t.as_str().map(str::to_owned))
+            .collect(),
+        _ => Vec::new(),
     }
 }
 
-pub(crate) struct Queue {
-    pub(crate) schemas: Vec<UrlPtr>,
-    pub(crate) roots: HashMap<Url, Root>,
+#[derive(Default)]
+struct Queue {
+    schemas: Vec<UrlPtr>,
+    roots: HashMap<Url, Root>,
 }
 
 impl Queue {
-    fn new() -> Self {
-        Self {
-            schemas: vec![],
-            roots: HashMap::new(),
-        }
-    }
-
-    pub(crate) fn resolve_anchor(
-        &mut self,
-        uf: UrlFrag,
-        roots: &Roots,
-    ) -> Result<UrlPtr, CompileError> {
+    fn resolve_anchor(&mut self, uf: UrlFrag, roots: &Roots) -> Result<UrlPtr, CompileError> {
         match uf.frag {
             Fragment::JsonPointer(ptr) => Ok(UrlPtr { url: uf.url, ptr }),
             Fragment::Anchor(_) => {
@@ -859,14 +706,13 @@ impl Queue {
         }
     }
 
-    pub(crate) fn enqueue_schema(&mut self, schemas: &Schemas, up: UrlPtr) -> SchemaIndex {
+    fn enqueue_schema(&mut self, schemas: &Schemas, up: UrlPtr) -> SchemaIndex {
         if let Some(sch) = schemas.get_by_loc(&up) {
             return sch.idx;
         }
         if let Some(qindex) = self.schemas.iter().position(|e| *e == up) {
             return SchemaIndex(schemas.size() + qindex);
         }
-
         self.schemas.push(up);
         SchemaIndex(schemas.size() + self.schemas.len() - 1)
     }

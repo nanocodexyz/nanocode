@@ -115,7 +115,7 @@ impl ServerCapabilities {
     pub fn from_negotiated(info: &Value) -> Self {
         info.get("capabilities")
             .cloned()
-            .and_then(|value| serde_json::from_value(value).ok())
+            .and_then(|v| serde_json::from_value(v).ok())
             .unwrap_or_default()
     }
 
@@ -133,7 +133,7 @@ impl ServerCapabilities {
     pub fn supports_extension(&self, identifier: &str) -> bool {
         self.extensions
             .as_ref()
-            .is_some_and(|extensions| extensions.contains_key(identifier))
+            .is_some_and(|ext| ext.contains_key(identifier))
     }
 
     #[must_use]
@@ -150,10 +150,7 @@ impl ServerCapabilities {
     pub fn events_list_changed(&self) -> bool {
         self.extensions
             .as_ref()
-            .and_then(|extensions| extensions.get(EVENTS_EXTENSION))
-            .and_then(Value::as_object)
-            .and_then(|settings| settings.get("listChanged"))
-            .and_then(Value::as_bool)
+            .and_then(|ext| ext.get(EVENTS_EXTENSION)?.get("listChanged")?.as_bool())
             == Some(true)
     }
 }
@@ -239,8 +236,7 @@ impl Tool {
     pub fn resumable(&self) -> bool {
         self.meta
             .as_ref()
-            .and_then(|meta| meta.get(RESUME_META_KEY))
-            .and_then(Value::as_bool)
+            .and_then(|m| m.get(RESUME_META_KEY)?.as_bool())
             == Some(true)
     }
 
@@ -248,7 +244,7 @@ impl Tool {
     pub fn is_read_only(&self) -> bool {
         self.annotations
             .as_ref()
-            .is_some_and(|annotations| annotations.read_only_hint == Some(true))
+            .is_some_and(|a| a.read_only_hint == Some(true))
     }
 }
 
@@ -351,7 +347,7 @@ pub enum ContentKind<'a> {
 impl ContentBlock {
     #[must_use]
     pub fn content_type(&self) -> Option<&str> {
-        self.0.get("type").and_then(Value::as_str)
+        self.string("type")
     }
 
     #[must_use]
@@ -370,19 +366,22 @@ impl ContentBlock {
             Some("text") => self
                 .string("text")
                 .map_or(ContentKind::Other, |text| ContentKind::Text { text, meta }),
-            Some(kind @ ("image" | "audio")) => {
-                match (self.string("data"), self.string("mimeType")) {
-                    (Some(data), Some(mime_type)) if kind == "image" => ContentKind::Image {
+            Some(kind @ ("image" | "audio"))
+                if let (Some(data), Some(mime_type)) =
+                    (self.string("data"), self.string("mimeType")) =>
+            {
+                if kind == "image" {
+                    ContentKind::Image {
                         data,
                         mime_type,
                         meta,
-                    },
-                    (Some(data), Some(mime_type)) => ContentKind::Audio {
+                    }
+                } else {
+                    ContentKind::Audio {
                         data,
                         mime_type,
                         meta,
-                    },
-                    _ => ContentKind::Other,
+                    }
                 }
             }
             _ => ContentKind::Other,
@@ -421,8 +420,7 @@ impl CallToolResult {
         match self
             .meta
             .as_ref()
-            .and_then(|meta| meta.get(RESUME_META_KEY))
-            .and_then(Value::as_str)
+            .and_then(|m| m.get(RESUME_META_KEY)?.as_str())
         {
             Some("not_seen") => Resumption::NotSeen,
             Some("unknown") => Resumption::Unknown,

@@ -1,6 +1,9 @@
 use crate::sim;
-use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use serde::{
+    Deserialize, Serialize,
+    de::{self, DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor},
+};
+use std::{borrow::Cow, collections::BTreeMap, fmt};
 
 pub const MAX_TEXT_BYTES: usize = 65_536;
 pub const MAX_PAYLOAD_BYTES: usize = 65_536;
@@ -75,12 +78,10 @@ impl PrefixClassifier {
 
 impl ScopeClassifier for PrefixClassifier {
     fn classify(&self, scope: &str) -> ScopeMeta {
-        for (prefix, meta) in &self.rules {
-            if scope.starts_with(prefix.as_str()) {
-                return meta.clone();
-            }
-        }
-        self.default_meta.clone()
+        self.rules
+            .iter()
+            .find(|(prefix, _)| scope.starts_with(prefix.as_str()))
+            .map_or_else(|| self.default_meta.clone(), |(_, meta)| meta.clone())
     }
 }
 
@@ -161,6 +162,18 @@ pub struct ProjectedBatch {
     pub events: Vec<EventRow>,
 }
 
+fn fill_empty(dst: &mut String, src: String) {
+    if dst.is_empty() && !src.is_empty() {
+        *dst = src;
+    }
+}
+
+const fn min_positive(dst: &mut i64, val: i64) {
+    if val > 0 && (*dst == 0 || val < *dst) {
+        *dst = val;
+    }
+}
+
 impl ProjectedBatch {
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -171,75 +184,50 @@ impl ProjectedBatch {
     }
 
     pub fn record_scope(&mut self, scope: &str, meta: ScopeMeta, at_ms: i64) {
-        let excluded = if sim::mutated(sim::Mutation::SkipExclusion) {
-            false
-        } else {
-            meta.excluded
-        };
+        let excluded = !sim::mutated(sim::Mutation::SkipExclusion) && meta.excluded;
         let entry = self
             .scopes
             .entry(scope.to_owned())
             .or_insert_with(|| ScopeRow {
                 scope: scope.to_owned(),
-                tenant: meta.tenant.clone(),
-                kind: meta.kind.clone(),
+                tenant: meta.tenant,
+                kind: meta.kind,
                 excluded,
                 updated_at_ms: at_ms,
             });
-        if at_ms > entry.updated_at_ms {
-            entry.updated_at_ms = at_ms;
-        }
+        entry.updated_at_ms = entry.updated_at_ms.max(at_ms);
         let (tenant, kind, excl) = (entry.tenant.clone(), entry.kind.clone(), entry.excluded);
         if let Some(session) = self.sessions.get_mut(scope) {
-            if session.tenant.is_empty() {
-                session.tenant = tenant;
-            }
-            if session.kind.is_empty() {
-                session.kind = kind;
-            }
+            fill_empty(&mut session.tenant, tenant);
+            fill_empty(&mut session.kind, kind);
             session.excluded = excl;
         }
     }
 
-    fn scope_fields(&self, scope: &str) -> (String, String, bool) {
+    fn scope_meta(&self, scope: &str) -> Option<(String, String, bool)> {
         self.scopes
             .get(scope)
             .map(|row| (row.tenant.clone(), row.kind.clone(), row.excluded))
-            .unwrap_or_default()
     }
 
     pub fn touch_session(&mut self, scope: &str, at_ms: i64) -> &mut SessionDelta {
-        let meta = self
-            .scopes
-            .get(scope)
-            .map(|row| (row.tenant.clone(), row.kind.clone(), row.excluded));
-        let session = self.sessions.entry(scope.to_owned()).or_insert_with(|| {
-            let (tenant, kind, excluded) = meta.clone().unwrap_or_default();
-            SessionDelta {
+        let meta = self.scope_meta(scope);
+        let session = self
+            .sessions
+            .entry(scope.to_owned())
+            .or_insert_with(|| SessionDelta {
                 scope: scope.to_owned(),
-                tenant,
-                kind,
-                excluded,
                 first_at_ms: at_ms,
                 updated_at_ms: at_ms,
                 ..SessionDelta::default()
-            }
-        });
+            });
         if let Some((tenant, kind, excluded)) = meta {
-            if session.tenant.is_empty() {
-                session.tenant = tenant;
-            }
-            if session.kind.is_empty() {
-                session.kind = kind;
-            }
+            fill_empty(&mut session.tenant, tenant);
+            fill_empty(&mut session.kind, kind);
             session.excluded = excluded;
         }
-        if at_ms > 0 && (session.first_at_ms == 0 || at_ms < session.first_at_ms) {
-            session.first_at_ms = at_ms;
-        }
-        if at_ms > session.updated_at_ms {
-            session.updated_at_ms = at_ms;
-        }
+        min_positive(&mut session.first_at_ms, at_ms);
+        session.updated_at_ms = session.updated_at_ms.max(at_ms);
         session
     }
 
@@ -251,35 +239,22 @@ impl ProjectedBatch {
         at_ms: i64,
     ) -> &mut TurnDelta {
         let key = (scope.to_owned(), turn_id.to_owned());
-        let (tenant, scope_kind, excluded) = self.scope_fields(scope);
-        let is_new = !self.turns.contains_key(&key);
-        if is_new {
-            let session = self.touch_session(scope, at_ms);
-            session.turn_count += 1;
+        let (tenant, scope_kind, excluded) = self.scope_meta(scope).unwrap_or_default();
+        if !self.turns.contains_key(&key) {
+            self.touch_session(scope, at_ms).turn_count += 1;
         }
         let turn = self.turns.entry(key).or_insert_with(|| TurnDelta {
             scope: scope.to_owned(),
             turn_id: turn_id.to_owned(),
-            tenant: tenant.clone(),
-            scope_kind: scope_kind.clone(),
-            excluded,
             seq,
             started_at_ms: at_ms,
             ..TurnDelta::default()
         });
-        if turn.tenant.is_empty() && !tenant.is_empty() {
-            turn.tenant = tenant;
-        }
-        if turn.scope_kind.is_empty() && !scope_kind.is_empty() {
-            turn.scope_kind = scope_kind;
-        }
-        turn.excluded = turn.excluded || excluded;
-        if seq > 0 && (turn.seq == 0 || seq < turn.seq) {
-            turn.seq = seq;
-        }
-        if at_ms > 0 && (turn.started_at_ms == 0 || at_ms < turn.started_at_ms) {
-            turn.started_at_ms = at_ms;
-        }
+        fill_empty(&mut turn.tenant, tenant);
+        fill_empty(&mut turn.scope_kind, scope_kind);
+        turn.excluded |= excluded;
+        min_positive(&mut turn.seq, seq);
+        min_positive(&mut turn.started_at_ms, at_ms);
         turn
     }
 
@@ -287,29 +262,16 @@ impl ProjectedBatch {
         if sim::mutated(sim::Mutation::DropEvent) && self.events.len() % 5 == 4 {
             return;
         }
-        let (tenant, scope_kind, excluded) = self.scope_fields(&event.scope);
-        if event.tenant.is_empty() {
-            event.tenant = tenant;
-        }
-        if event.scope_kind.is_empty() {
-            event.scope_kind = scope_kind;
-        }
-        event.excluded = event.excluded || excluded;
-        let session = self.touch_session(&event.scope, event.at_ms);
-        session.event_count += 1;
+        let (tenant, scope_kind, excluded) = self.scope_meta(&event.scope).unwrap_or_default();
+        fill_empty(&mut event.tenant, tenant);
+        fill_empty(&mut event.scope_kind, scope_kind);
+        event.excluded |= excluded;
+        self.touch_session(&event.scope, event.at_ms).event_count += 1;
         self.events.push(event);
     }
 }
 
-const TEXT_KEYS: [&str; 7] = [
-    "text",
-    "content",
-    "prompt",
-    "instruction",
-    "message",
-    "output",
-    "result",
-];
+const TEXT_KEYS: &str = "text content prompt instruction message output result";
 
 fn push_text_piece(out: &mut String, text: &str) {
     if text.is_empty() || out.len() >= MAX_TEXT_BYTES {
@@ -321,81 +283,101 @@ fn push_text_piece(out: &mut String, text: &str) {
     append_bounded(out, text, MAX_TEXT_BYTES);
 }
 
-struct TextSeed<'a> {
-    out: &'a mut String,
+enum Extract<'a> {
+    Text(&'a mut String),
+    Field(&'a str, &'a mut String),
+    StringValue(&'a mut String),
 }
 
-impl<'de> serde::de::DeserializeSeed<'de> for TextSeed<'_> {
+struct JsonExtract<'a>(Extract<'a>);
+
+impl<'de> DeserializeSeed<'de> for JsonExtract<'_> {
     type Value = ();
 
-    fn deserialize<D: serde::de::Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
-        deserializer.deserialize_any(TextVisitor { out: self.out })
+    fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
+        deserializer.deserialize_any(self)
     }
 }
 
-struct TextVisitor<'a> {
-    out: &'a mut String,
-}
-
-impl<'de> serde::de::Visitor<'de> for TextVisitor<'_> {
+impl<'de> Visitor<'de> for JsonExtract<'_> {
     type Value = ();
 
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("any json value")
+    fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("any json value")
     }
 
-    fn visit_bool<E: serde::de::Error>(self, _value: bool) -> Result<(), E> {
+    fn visit_bool<E: de::Error>(self, _: bool) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_i64<E: de::Error>(self, _: i64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_u64<E: de::Error>(self, _: u64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_f64<E: de::Error>(self, _: f64) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_unit<E: de::Error>(self) -> Result<(), E> {
+        Ok(())
+    }
+    fn visit_none<E: de::Error>(self) -> Result<(), E> {
         Ok(())
     }
 
-    fn visit_i64<E: serde::de::Error>(self, _value: i64) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_u64<E: serde::de::Error>(self, _value: u64) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_f64<E: serde::de::Error>(self, _value: f64) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
-        Ok(())
-    }
-
-    fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
-        push_text_piece(self.out, value);
-        Ok(())
-    }
-
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
-        while let Some(()) = seq.next_element_seed(TextSeed { out: self.out })? {}
-        Ok(())
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
-        let mut slots: [Option<String>; 7] = Default::default();
-        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-            if let Some(pos) = TEXT_KEYS
-                .iter()
-                .position(|candidate| *candidate == key.as_ref())
-            {
-                let mut piece = String::new();
-                map.next_value_seed(TextSeed { out: &mut piece })?;
-                slots[pos] = Some(piece);
-            } else {
-                let _ = map.next_value::<serde::de::IgnoredAny>()?;
-            }
+    fn visit_str<E: de::Error>(self, value: &str) -> Result<(), E> {
+        match self.0 {
+            Extract::Text(out) => push_text_piece(out, value),
+            Extract::StringValue(out) => *out = bounded(value, 256),
+            Extract::Field(..) => {}
         }
-        for piece in slots.into_iter().rev().flatten() {
-            push_text_piece(self.out, &piece);
-            if self.out.len() >= MAX_TEXT_BYTES {
-                break;
+        Ok(())
+    }
+
+    fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<(), A::Error> {
+        match self.0 {
+            Extract::Text(out) => {
+                while seq
+                    .next_element_seed(JsonExtract(Extract::Text(out)))?
+                    .is_some()
+                {}
+            }
+            _ => while seq.next_element::<IgnoredAny>()?.is_some() {},
+        }
+        Ok(())
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<(), A::Error> {
+        match self.0 {
+            Extract::Text(out) => {
+                let mut slots: [Option<String>; 7] = Default::default();
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if let Some(pos) = TEXT_KEYS.split(' ').position(|k| k == key.as_ref()) {
+                        let mut piece = String::new();
+                        map.next_value_seed(JsonExtract(Extract::Text(&mut piece)))?;
+                        slots[pos] = Some(piece);
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+                for piece in slots.into_iter().rev().flatten() {
+                    push_text_piece(out, &piece);
+                    if out.len() >= MAX_TEXT_BYTES {
+                        break;
+                    }
+                }
+            }
+            Extract::Field(target, out) => {
+                while let Some(key) = map.next_key::<Cow<'de, str>>()? {
+                    if key.as_ref() == target {
+                        map.next_value_seed(JsonExtract(Extract::StringValue(out)))?;
+                    } else {
+                        let _ = map.next_value::<IgnoredAny>()?;
+                    }
+                }
+            }
+            Extract::StringValue(_) => {
+                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
             }
         }
         Ok(())
@@ -409,156 +391,45 @@ pub fn text_of(json: &str) -> String {
         return String::new();
     }
     let mut out = String::new();
-    let mut deserializer = serde_json::Deserializer::from_str(trimmed);
-    if serde::de::DeserializeSeed::deserialize(TextSeed { out: &mut out }, &mut deserializer)
+    let mut de = serde_json::Deserializer::from_str(trimmed);
+    if JsonExtract(Extract::Text(&mut out))
+        .deserialize(&mut de)
         .is_ok()
-        && deserializer.end().is_ok()
+        && de.end().is_ok()
     {
         return out;
     }
     bounded(json, MAX_TEXT_BYTES)
 }
 
-struct FieldVisitor<'a> {
-    field: &'a str,
-}
-
-impl<'de> serde::de::Visitor<'de> for FieldVisitor<'_> {
-    type Value = String;
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("a json object")
-    }
-
-    fn visit_map<A: serde::de::MapAccess<'de>>(self, mut map: A) -> Result<String, A::Error> {
-        let mut found = String::new();
-        while let Some(key) = map.next_key::<std::borrow::Cow<'de, str>>()? {
-            if key.as_ref() == self.field {
-                struct StrOrIgnore;
-                impl<'de> serde::de::Visitor<'de> for StrOrIgnore {
-                    type Value = Option<String>;
-
-                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                        f.write_str("string or ignored")
-                    }
-
-                    fn visit_str<E: serde::de::Error>(
-                        self,
-                        value: &str,
-                    ) -> Result<Option<String>, E> {
-                        Ok(Some(bounded(value, 256)))
-                    }
-
-                    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Option<String>, E> {
-                        Ok(None)
-                    }
-
-                    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Option<String>, E> {
-                        Ok(None)
-                    }
-
-                    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Option<String>, E> {
-                        Ok(None)
-                    }
-
-                    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Option<String>, E> {
-                        Ok(None)
-                    }
-
-                    fn visit_unit<E: serde::de::Error>(self) -> Result<Option<String>, E> {
-                        Ok(None)
-                    }
-
-                    fn visit_none<E: serde::de::Error>(self) -> Result<Option<String>, E> {
-                        Ok(None)
-                    }
-
-                    fn visit_seq<S: serde::de::SeqAccess<'de>>(
-                        self,
-                        mut seq: S,
-                    ) -> Result<Option<String>, S::Error> {
-                        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-                        Ok(None)
-                    }
-
-                    fn visit_map<M: serde::de::MapAccess<'de>>(
-                        self,
-                        mut m: M,
-                    ) -> Result<Option<String>, M::Error> {
-                        while m
-                            .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
-                            .is_some()
-                        {}
-                        Ok(None)
-                    }
-                }
-                struct Seed;
-                impl<'de> serde::de::DeserializeSeed<'de> for Seed {
-                    type Value = Option<String>;
-                    fn deserialize<D: serde::de::Deserializer<'de>>(
-                        self,
-                        d: D,
-                    ) -> Result<Option<String>, D::Error> {
-                        d.deserialize_any(StrOrIgnore)
-                    }
-                }
-                if let Some(val) = map.next_value_seed(Seed)? {
-                    found = val;
-                }
-            } else {
-                let _ = map.next_value::<serde::de::IgnoredAny>()?;
-            }
-        }
-        Ok(found)
-    }
-
-    fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<String, E> {
-        Ok(String::new())
-    }
-    fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<String, E> {
-        Ok(String::new())
-    }
-    fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<String, E> {
-        Ok(String::new())
-    }
-    fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<String, E> {
-        Ok(String::new())
-    }
-    fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<String, E> {
-        Ok(String::new())
-    }
-    fn visit_unit<E: serde::de::Error>(self) -> Result<String, E> {
-        Ok(String::new())
-    }
-    fn visit_none<E: serde::de::Error>(self) -> Result<String, E> {
-        Ok(String::new())
-    }
-    fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut seq: A) -> Result<String, A::Error> {
-        while seq.next_element::<serde::de::IgnoredAny>()?.is_some() {}
-        Ok(String::new())
-    }
-}
-
 #[must_use]
 pub fn field_of(json: &str, field: &str) -> String {
     let trimmed = json.trim();
-    if trimmed.is_empty() || trimmed == "{}" || trimmed == "null" || !trimmed.starts_with('{') {
+    if trimmed.is_empty()
+        || trimmed == "{}"
+        || trimmed == "null"
+        || !trimmed.starts_with('{')
+        || !trimmed.contains(field)
+    {
         return String::new();
     }
-    if !trimmed.contains(field) {
-        return String::new();
+    let mut out = String::new();
+    let mut de = serde_json::Deserializer::from_str(trimmed);
+    if JsonExtract(Extract::Field(field, &mut out))
+        .deserialize(&mut de)
+        .is_ok()
+    {
+        out
+    } else {
+        String::new()
     }
-    let mut deserializer = serde_json::Deserializer::from_str(trimmed);
-    serde::Deserializer::deserialize_any(&mut deserializer, FieldVisitor { field })
-        .unwrap_or_default()
 }
 
 pub fn append_bounded(target: &mut String, extra: &str, max_bytes: usize) {
     if target.len() >= max_bytes {
         return;
     }
-    let remaining = max_bytes - target.len();
-    let end = floor_boundary(extra, remaining);
+    let end = floor_boundary(extra, max_bytes - target.len());
     if let Some(slice) = extra.get(..end) {
         target.push_str(slice);
     }

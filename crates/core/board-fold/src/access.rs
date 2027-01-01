@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::steer::SteerOp;
 use crate::tasks::{TaskOp, resolve};
 use crate::{
-    Entry, EventId, Fold, Op, Phase, Rejection, Task, TaskId,
+    Entry, EventId, Fold, NewTask, Op, Phase, Rejection, Task, TaskId, ensure, ensure_with,
     sim::{Mutation, mutated},
 };
 
@@ -86,31 +86,30 @@ const fn profile_char(c: char) -> bool {
 }
 
 fn principal(id: &str) -> Result<&str, Denied> {
-    match id.split_once(':') {
-        Some((kind, rest))
-            if !kind.is_empty()
-                && !rest.is_empty()
-                && kind
-                    .chars()
-                    .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
-                && id.chars().all(principal_char) =>
-        {
-            Ok(id)
-        }
-        _ => Err(Denied::Malformed(format!("{id} is not a principal"))),
+    let ok = id.split_once(':').is_some_and(|(k, r)| {
+        !k.is_empty()
+            && !r.is_empty()
+            && k.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && id.chars().all(principal_char)
+    });
+    if ok {
+        Ok(id)
+    } else {
+        Err(Denied::Malformed(format!("{id} is not a principal")))
     }
 }
 
 impl Actor {
     pub fn parse(id: &str) -> Result<Self, Denied> {
         let (who, profile) = match id.split_once('+') {
-            Some((who, profile)) => (who, Some(profile)),
+            Some((w, p)) => (w, Some(p)),
             None => (id, None),
         };
-        if let Some(profile) = profile
-            && (profile.is_empty() || !profile.chars().all(profile_char))
-        {
-            return Err(Denied::Malformed(format!("{profile} is not a profile")));
+        if let Some(p) = profile {
+            ensure_with(!p.is_empty() && p.chars().all(profile_char), || {
+                Denied::Malformed(format!("{p} is not a profile"))
+            })?;
         }
         Ok(Self {
             principal: principal(who)?.to_owned(),
@@ -121,20 +120,18 @@ impl Actor {
     pub fn principal(&self) -> &str {
         &self.principal
     }
-
     pub fn profile(&self) -> Option<&str> {
         self.profile.as_deref()
     }
-
     pub fn kind(&self) -> &str {
-        self.principal.split_once(':').map_or("", |(kind, _)| kind)
+        self.principal.split_once(':').map_or("", |(k, _)| k)
     }
 
     pub fn covers(&self, other: &Self) -> bool {
         self.principal == other.principal
             && match (&self.profile, &other.profile) {
                 (None, _) => true,
-                (Some(mine), Some(theirs)) => mine.eq_ignore_ascii_case(theirs),
+                (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
                 (Some(_), None) => false,
             }
     }
@@ -143,7 +140,7 @@ impl Actor {
         event
             .0
             .strip_prefix(&self.to_string())
-            .is_some_and(|rest| rest.len() > 1 && (rest.starts_with('.') || rest.starts_with('#')))
+            .is_some_and(|r| r.len() > 1 && matches!(r.as_bytes()[0], b'.' | b'#'))
     }
 
     fn source(&self) -> Option<&str> {
@@ -152,10 +149,10 @@ impl Actor {
 }
 
 impl std::fmt::Display for Actor {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.principal)?;
-        if let Some(profile) = &self.profile {
-            write!(formatter, "+{profile}")?;
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.principal)?;
+        if let Some(p) = &self.profile {
+            write!(f, "+{p}")?;
         }
         Ok(())
     }
@@ -182,8 +179,9 @@ impl Identity {
     }
 
     pub fn profile(&self, name: &str) -> Result<Self, Denied> {
-        let actor = Actor::parse(&format!("{}+{name}", self.actor.principal))?;
-        Ok(Self { actor })
+        Ok(Self {
+            actor: Actor::parse(&format!("{}+{name}", self.actor.principal))?,
+        })
     }
 
     pub const fn actor(&self) -> &Actor {
@@ -193,15 +191,11 @@ impl Identity {
 
 pub fn pattern(text: &str) -> Result<(), Denied> {
     let base = text.strip_suffix('/').unwrap_or(text);
-    if text == "*"
-        || (!base.is_empty() && !base.split('/').any(str::is_empty) && !text.contains('*'))
-    {
-        Ok(())
-    } else {
-        Err(Denied::Malformed(format!(
-            "{text} is not a channel pattern"
-        )))
-    }
+    let ok = text == "*"
+        || (!base.is_empty() && !base.split('/').any(str::is_empty) && !text.contains('*'));
+    ensure_with(ok, || {
+        Denied::Malformed(format!("{text} is not a channel pattern"))
+    })
 }
 
 pub fn reach(pattern: &str, target: &str) -> Option<(u8, usize)> {
@@ -223,7 +217,7 @@ pub fn reach(pattern: &str, target: &str) -> Option<(u8, usize)> {
 
 fn closeness(who: &[Who], actor: &Actor) -> Option<u8> {
     who.iter()
-        .filter_map(|who| match who {
+        .filter_map(|w| match w {
             Who::Principal(id) if *id == actor.principal => Some(2),
             Who::Kind(kind) if kind == actor.kind() => Some(1),
             Who::Everyone => Some(0),
@@ -264,55 +258,47 @@ impl Access {
     pub fn epoch(&self, partition: u32) -> u64 {
         self.epochs.get(&partition).copied().unwrap_or(0)
     }
-
     pub fn owner(&self) -> Option<&str> {
         self.owner.as_deref()
     }
-
     pub const fn grants(&self) -> &BTreeMap<EventId, Grant> {
         &self.grants
     }
-
     pub fn poster(&self, task: &TaskId) -> Option<&Actor> {
         self.posters.get(task)
     }
 
-    fn found<'a>(
-        &'a self,
-        actor: &'a Actor,
-        target: &'a str,
-        everyone: bool,
-    ) -> impl Iterator<Item = (((u8, usize), u8), &'a [Can])> + 'a {
-        self.grants
-            .values()
-            .filter_map(move |grant| {
-                closeness(&grant.who, actor)
-                    .filter(|close| *close != 0 || everyone)
-                    .map(|close| (grant, close))
-            })
-            .flat_map(move |(grant, close)| {
-                grant.can.iter().filter_map(move |(pattern, cans)| {
-                    reach(pattern, target).map(|rank| ((rank, close), cans.as_slice()))
-                })
-            })
-    }
-
     fn decide(&self, actor: &Actor, target: &str, everyone: bool, can: Can) -> bool {
-        let gives = |cans: &[Can]| cans.iter().any(|held| held.implies(can));
-        if mutated(Mutation::SpecificityIgnored) {
-            return self
-                .found(actor, target, everyone)
-                .any(|(_, cans)| gives(cans));
+        let ignore = mutated(Mutation::SpecificityIgnored);
+        let mut best: Option<((u8, usize), u8)> = None;
+        let mut allowed = false;
+        for grant in self.grants.values() {
+            let Some(close) = closeness(&grant.who, actor).filter(|&c| c != 0 || everyone) else {
+                continue;
+            };
+            for (pat, cans) in &grant.can {
+                let Some(rank) = reach(pat, target) else {
+                    continue;
+                };
+                let gives = cans.iter().any(|h| h.implies(can));
+                if ignore {
+                    if gives {
+                        return true;
+                    }
+                    continue;
+                }
+                let spot = (rank, close);
+                match best {
+                    Some(b) if spot < b => {}
+                    Some(b) if spot == b => allowed |= gives,
+                    _ => {
+                        best = Some(spot);
+                        allowed = gives;
+                    }
+                }
+            }
         }
-        let Some(best) = self
-            .found(actor, target, everyone)
-            .map(|(spot, _)| spot)
-            .max()
-        else {
-            return false;
-        };
-        self.found(actor, target, everyone)
-            .any(|(spot, cans)| spot == best && gives(cans))
+        allowed
     }
 
     fn holds(&self, actor: &Actor, target: &str, can: Can, everyone: bool) -> bool {
@@ -337,55 +323,54 @@ impl Access {
     }
 
     pub fn reaches(&self, actor: &Actor, pattern: &str) -> bool {
-        if mutated(Mutation::ManageUnchecked) {
-            return true;
-        }
-        self.holds(actor, pattern, Can::Manage, true)
-            && self
-                .grants
-                .values()
-                .flat_map(|grant| grant.can.keys())
-                .filter(|under| *under != pattern && reach(pattern, under).is_some())
-                .all(|under| self.holds(actor, under, Can::Manage, false))
+        mutated(Mutation::ManageUnchecked)
+            || (self.holds(actor, pattern, Can::Manage, true)
+                && self
+                    .grants
+                    .values()
+                    .flat_map(|g| g.can.keys())
+                    .filter(|u| *u != pattern && reach(pattern, u).is_some())
+                    .all(|u| self.holds(actor, u, Can::Manage, false)))
     }
 
     fn chain(&self, fold: &Fold, actor: &Actor, task: &TaskId) -> bool {
-        crate::watch::ancestors(fold.tasks(), task).any(|id| {
-            self.posters
-                .get(id)
-                .is_some_and(|poster| actor.covers(poster))
-        })
+        crate::watch::ancestors(fold.tasks(), task)
+            .any(|id| self.posters.get(id).is_some_and(|p| actor.covers(p)))
     }
 
     pub(crate) fn need(&self, actor: &Actor, channel: &str, can: Can) -> Result<(), Rejection> {
-        if self.may(actor, channel, can) {
-            Ok(())
-        } else {
-            Err(Rejection::Access(Denied::Missing(can)))
-        }
+        ensure(
+            self.may(actor, channel, can),
+            Rejection::Access(Denied::Missing(can)),
+        )
     }
 
     pub(crate) fn see(&self, actor: &Actor, task: &TaskId) -> Result<(), Rejection> {
-        if self.reads(actor, &task.0) {
-            Ok(())
-        } else {
-            Err(Rejection::UnknownTask)
+        ensure(self.reads(actor, &task.0), Rejection::UnknownTask)
+    }
+
+    fn authorize_post(&self, actor: &Actor, task: &NewTask) -> Result<(), Rejection> {
+        if let Some(p) = &task.parent {
+            ensure_with(self.reads(actor, &p.0), || {
+                Rejection::UnknownParent(p.clone())
+            })?;
         }
+        if let Some(n) = task.needs.iter().find(|n| !self.reads(actor, &n.0)) {
+            return Err(Rejection::UnknownNeed(n.clone()));
+        }
+        self.need(actor, &task.id.0, Can::Read)?;
+        self.need(actor, &task.id.0, Can::Post)
     }
 
     pub(crate) fn record(&mut self, by: &str, event: &EventId, op: &Op) {
-        let Ok(actor) = Actor::parse(by) else {
-            return;
-        };
+        let Ok(actor) = Actor::parse(by) else { return };
         match op {
             Op::Charter {} => self.owner = Some(actor.principal),
             Op::Grant { grant } => {
                 self.grants.insert(event.clone(), grant.clone());
             }
-            Op::Revoke { grant } => {
-                if !mutated(Mutation::RevokeIgnored) {
-                    self.grants.remove(grant);
-                }
+            Op::Revoke { grant } if !mutated(Mutation::RevokeIgnored) => {
+                self.grants.remove(grant);
             }
             Op::Post { task } => {
                 self.posters.insert(task.id.clone(), actor);
@@ -407,7 +392,7 @@ impl Access {
 }
 
 pub fn owns(by: &str, event: &EventId) -> bool {
-    mutated(Mutation::KeySquatting) || Actor::parse(by).is_ok_and(|actor| actor.owns(event))
+    mutated(Mutation::KeySquatting) || Actor::parse(by).is_ok_and(|a| a.owns(event))
 }
 
 impl Fold {
@@ -423,10 +408,10 @@ impl Fold {
     }
 
     pub fn authorize(&self, by: &str, op: &Op) -> Result<(), Rejection> {
-        let access = &self.access;
+        let a = &self.access;
         let actor = Actor::parse(by).map_err(Rejection::Access)?;
         if let Op::Charter {} = op {
-            return match (&access.owner, &actor.profile) {
+            return match (&a.owner, &actor.profile) {
                 (Some(_), _) => Err(Rejection::Exists),
                 (None, Some(_)) => Err(Rejection::Access(Denied::Malformed(
                     "a profile cannot charter a board".to_owned(),
@@ -434,9 +419,7 @@ impl Fold {
                 (None, None) => Ok(()),
             };
         }
-        if access.owner.is_none() {
-            return Err(Rejection::Access(Denied::Unchartered));
-        }
+        ensure(a.owner.is_some(), Rejection::Access(Denied::Unchartered))?;
         if mutated(Mutation::GrantsIgnored)
             || (matches!(op, Op::Tasks(_)) && mutated(Mutation::TasksUnchecked))
         {
@@ -444,28 +427,16 @@ impl Fold {
         }
         match op {
             Op::Charter {} => Ok(()),
-            Op::Epoch { .. } => access.need(&actor, "*", Can::Manage),
+            Op::Epoch { .. } => a.need(&actor, "*", Can::Manage),
             Op::TextLimit { .. } if mutated(Mutation::TextLimitUnmanaged) => Ok(()),
-            Op::TextLimit { .. } => access.need(&actor, "*", Can::Manage),
-            Op::Post { task } => {
-                if let Some(parent) = &task.parent
-                    && !access.reads(&actor, &parent.0)
-                {
-                    return Err(Rejection::UnknownParent(parent.clone()));
-                }
-                if let Some(need) = task
-                    .needs
-                    .iter()
-                    .find(|need| !access.reads(&actor, &need.0))
-                {
-                    return Err(Rejection::UnknownNeed(need.clone()));
-                }
-                access.need(&actor, &task.id.0, Can::Read)?;
-                access.need(&actor, &task.id.0, Can::Post)
-            }
+            Op::TextLimit { .. } => a.need(&actor, "*", Can::Manage),
+            Op::Post { task } => a.authorize_post(&actor, task),
+            Op::Tasks(TaskOp::Batch { name, tasks }) => resolve(name, tasks)
+                .iter()
+                .try_for_each(|t| a.authorize_post(&actor, t)),
             Op::Claim { task, .. } => {
-                access.see(&actor, task)?;
-                access.need(&actor, &task.0, Can::Label)
+                a.see(&actor, task)?;
+                a.need(&actor, &task.0, Can::Label)
             }
             Op::Renew { task, claim, .. }
             | Op::Release { task, claim, .. }
@@ -476,21 +447,14 @@ impl Fold {
                 claim: Some(claim),
                 ..
             }) => {
-                access.see(&actor, task)?;
-                access.need(&actor, &task.0, Can::Label)?;
-                match (
-                    self.task(task).map(|task| &task.phase),
-                    access.holders.get(task),
-                ) {
+                a.see(&actor, task)?;
+                a.need(&actor, &task.0, Can::Label)?;
+                let foreign = matches!(
+                    (self.task(task).map(|t| &t.phase), a.holders.get(task)),
                     (Some(Phase::Claimed { claim: held, .. }), Some(holder))
-                        if held == claim
-                            && !actor.covers(holder)
-                            && !mutated(Mutation::ForeignFinish) =>
-                    {
-                        Err(Rejection::Access(Denied::NotHolder))
-                    }
-                    _ => Ok(()),
-                }
+                        if held == claim && !actor.covers(holder) && !mutated(Mutation::ForeignFinish)
+                );
+                ensure(!foreign, Rejection::Access(Denied::NotHolder))
             }
             Op::Cancel { task, .. }
             | Op::Tasks(
@@ -501,86 +465,61 @@ impl Fold {
                 | TaskOp::Reopen { task }
                 | TaskOp::Assign { task, .. },
             ) => {
-                access.see(&actor, task)?;
-                if access.may(&actor, &task.0, Can::Manage)
-                    || access.chain(self, &actor, task)
-                    || mutated(Mutation::CancelByAnyone)
-                {
-                    Ok(())
-                } else {
-                    Err(Rejection::Access(Denied::NotPoster))
-                }
-            }
-            Op::Tasks(TaskOp::Batch { name, tasks }) => {
-                for task in resolve(name, tasks) {
-                    if let Some(parent) = &task.parent
-                        && !access.reads(&actor, &parent.0)
-                    {
-                        return Err(Rejection::UnknownParent(parent.clone()));
-                    }
-                    if let Some(need) = task
-                        .needs
-                        .iter()
-                        .find(|need| !access.reads(&actor, &need.0))
-                    {
-                        return Err(Rejection::UnknownNeed(need.clone()));
-                    }
-                    access.need(&actor, &task.id.0, Can::Read)?;
-                    access.need(&actor, &task.id.0, Can::Post)?;
-                }
-                Ok(())
+                a.see(&actor, task)?;
+                ensure(
+                    a.may(&actor, &task.0, Can::Manage)
+                        || a.chain(self, &actor, task)
+                        || mutated(Mutation::CancelByAnyone),
+                    Rejection::Access(Denied::NotPoster),
+                )
             }
             Op::Reply { task, .. } | Op::Steer(SteerOp::Send { task, .. }) => {
-                access.see(&actor, task)?;
-                access.need(&actor, &task.0, Can::Post)
+                a.see(&actor, task)?;
+                a.need(&actor, &task.0, Can::Post)
             }
             Op::Relabel { task, .. } => {
-                access.see(&actor, task)?;
-                if access.chain(self, &actor, task)
-                    || access.may(&actor, &task.0, Can::Label)
-                    || mutated(Mutation::RelabelUnchecked)
-                {
-                    Ok(())
-                } else {
-                    Err(Rejection::Access(Denied::Missing(Can::Label)))
-                }
+                a.see(&actor, task)?;
+                ensure(
+                    a.chain(self, &actor, task)
+                        || a.may(&actor, &task.0, Can::Label)
+                        || mutated(Mutation::RelabelUnchecked),
+                    Rejection::Access(Denied::Missing(Can::Label)),
+                )
             }
             Op::Rank { task, .. } => {
-                access.see(&actor, task)?;
+                a.see(&actor, task)?;
                 if mutated(Mutation::RankUnchecked) {
-                    return Ok(());
+                    Ok(())
+                } else {
+                    a.need(&actor, &task.0, Can::Rank)
                 }
-                access.need(&actor, &task.0, Can::Rank)
             }
             Op::Move { task, parent } => {
-                access.see(&actor, task)?;
-                if let Some(parent) = parent
-                    && !access.reads(&actor, &parent.0)
-                {
-                    return Err(Rejection::UnknownParent(parent.clone()));
+                a.see(&actor, task)?;
+                if let Some(p) = parent {
+                    ensure_with(a.reads(&actor, &p.0), || {
+                        Rejection::UnknownParent(p.clone())
+                    })?;
                 }
                 if mutated(Mutation::MoveUnchecked) {
                     return Ok(());
                 }
-                access.need(&actor, &parent.as_ref().unwrap_or(task).0, Can::Post)?;
-                if access.may(&actor, &task.0, Can::Manage) || access.chain(self, &actor, task) {
-                    Ok(())
-                } else {
-                    Err(Rejection::Access(Denied::NotPoster))
-                }
+                a.need(&actor, &parent.as_ref().unwrap_or(task).0, Can::Post)?;
+                ensure(
+                    a.may(&actor, &task.0, Can::Manage) || a.chain(self, &actor, task),
+                    Rejection::Access(Denied::NotPoster),
+                )
             }
             Op::Grant { grant } => {
-                if grant.who.is_empty() || grant.can.is_empty() {
-                    return Err(Rejection::Access(Denied::Malformed(
-                        "an empty grant".to_owned(),
-                    )));
-                }
+                ensure_with(!grant.who.is_empty() && !grant.can.is_empty(), || {
+                    Rejection::Access(Denied::Malformed("an empty grant".to_owned()))
+                })?;
                 for who in &grant.who {
                     match who {
                         Who::Principal(id) => {
                             principal(id).map_err(Rejection::Access)?;
                         }
-                        Who::Kind(kind) if kind.is_empty() => {
+                        Who::Kind(k) if k.is_empty() => {
                             return Err(Rejection::Access(Denied::Malformed(
                                 "an empty kind".to_owned(),
                             )));
@@ -590,26 +529,27 @@ impl Fold {
                 }
                 for text in grant.can.keys() {
                     pattern(text).map_err(Rejection::Access)?;
-                    if !access.reaches(&actor, text) {
-                        return Err(Rejection::Access(Denied::Missing(Can::Manage)));
-                    }
+                    ensure(
+                        a.reaches(&actor, text),
+                        Rejection::Access(Denied::Missing(Can::Manage)),
+                    )?;
                 }
                 Ok(())
             }
             Op::Sync { sync } => match sync.task() {
                 Some(task) => {
-                    access.see(&actor, task)?;
-                    access.need(&actor, &task.0, sync.needs())
+                    a.see(&actor, task)?;
+                    a.need(&actor, &task.0, sync.needs())
                 }
-                None => access.need(&actor, "*", Can::Sync),
+                None => a.need(&actor, "*", Can::Sync),
             },
             Op::Say { say } => self.say_allowed(&actor, say),
-            Op::Revoke { grant } => match access.grants.get(grant) {
-                Some(stored) if stored.can.keys().all(|text| access.reaches(&actor, text)) => {
-                    Ok(())
-                }
-                _ => Err(Rejection::Access(Denied::Missing(Can::Manage))),
-            },
+            Op::Revoke { grant } => ensure(
+                a.grants
+                    .get(grant)
+                    .is_some_and(|g| g.can.keys().all(|t| a.reaches(&actor, t))),
+                Rejection::Access(Denied::Missing(Can::Manage)),
+            ),
             Op::Watch(step) => self.authorize_step(&actor, by, step),
         }
     }
@@ -620,13 +560,13 @@ impl Fold {
     ) -> impl Iterator<Item = (&'a TaskId, &'a Task)> + 'a {
         self.tasks()
             .iter()
-            .map(|(id, task)| (id, &**task))
+            .map(|(id, t)| (id, &**t))
             .filter(move |(id, _)| self.access.reads(actor, &id.0))
     }
 
     pub fn seen_by<'a>(&'a self, actor: &'a Actor) -> impl Iterator<Item = &'a Entry> + 'a {
         self.entries()
             .iter()
-            .filter(move |entry| self.access.reads(actor, &entry.task.0))
+            .filter(move |e| self.access.reads(actor, &e.task.0))
     }
 }

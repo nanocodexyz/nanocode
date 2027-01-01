@@ -1,21 +1,15 @@
-use crate::mpsc;
-use crate::stream::Stream;
+use crate::{mpsc, stream::Stream};
 use std::{
     pin::Pin,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
-enum Envelope<T> {
-    Message(T),
-    Close,
-}
-
 pub struct Sender<T> {
-    letters: mpsc::UnboundedSender<Envelope<T>>,
+    letters: mpsc::UnboundedSender<Option<T>>,
     closed: Arc<AtomicBool>,
 }
 
@@ -29,7 +23,7 @@ impl<T> Clone for Sender<T> {
 }
 
 pub struct Receiver<T> {
-    letters: mpsc::UnboundedReceiver<Envelope<T>>,
+    letters: mpsc::UnboundedReceiver<Option<T>>,
     ended: bool,
 }
 
@@ -54,16 +48,13 @@ impl<T> Sender<T> {
             return Err(message);
         }
         self.letters
-            .send(Envelope::Message(message))
-            .map_err(|mpsc::error::SendError(envelope)| match envelope {
-                Envelope::Message(message) => message,
-                Envelope::Close => unreachable!("a send only carries the message it was given"),
-            })
+            .send(Some(message))
+            .map_err(|mpsc::error::SendError(item)| item.expect("send carries message"))
     }
 
     pub fn close(&self) {
         if !self.closed.swap(true, Ordering::AcqRel) {
-            drop(self.letters.send(Envelope::Close));
+            drop(self.letters.send(None));
         }
     }
 
@@ -80,14 +71,13 @@ impl<T> Stream for Receiver<T> {
         if self.ended {
             return Poll::Ready(None);
         }
-        match self.letters.poll_recv(context) {
-            Poll::Ready(Some(Envelope::Message(message))) => Poll::Ready(Some(message)),
-            Poll::Ready(Some(Envelope::Close) | None) => {
+        match ready!(self.letters.poll_recv(context)) {
+            Some(Some(message)) => Poll::Ready(Some(message)),
+            Some(None) | None => {
                 self.ended = true;
                 self.letters.close();
                 Poll::Ready(None)
             }
-            Poll::Pending => Poll::Pending,
         }
     }
 }

@@ -1,7 +1,11 @@
+use std::borrow::Cow;
+use std::collections::BTreeSet;
+use std::future::ready;
+use std::sync::Arc;
+
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_platform::{MaybeSend, MaybeSync};
 use nanocode_sync::Atom;
-use std::collections::BTreeSet;
 
 pub use crate::delta::PlainGate;
 use crate::wire::{CHECK_BYTES, Encoded, Hash, Kind, session_key};
@@ -84,14 +88,12 @@ impl Head {
     pub fn after_log(self, kind: Kind, seq: u64) -> Self {
         if kind == Kind::Compaction {
             Self {
-                epoch: self.epoch,
                 last: seq,
-                root: self.root,
                 deferred_base: seq,
+                ..self
             }
         } else {
             Self {
-                epoch: self.epoch,
                 last: seq,
                 root: if self.deferred_base > 0 {
                     self.deferred_base
@@ -99,6 +101,7 @@ impl Head {
                     self.root
                 },
                 deferred_base: 0,
+                ..self
             }
         }
     }
@@ -140,9 +143,7 @@ pub enum Resolution {
 #[must_use]
 pub fn check(record: &[u8]) -> Option<u64> {
     let at = record.len().checked_sub(CHECK_BYTES)?;
-    let mut bytes = [0; CHECK_BYTES];
-    bytes.copy_from_slice(&record[at..]);
-    Some(u64::from_le_bytes(bytes))
+    Some(u64::from_le_bytes(record[at..].try_into().ok()?))
 }
 
 #[must_use]
@@ -160,9 +161,10 @@ pub fn resolve(sent: &Encoded, before: Head, tip: Tip) -> Resolution {
         });
     }
     if tip.head.last == before.last && before.next() == seq {
-        return Resolution::Retry;
+        Resolution::Retry
+    } else {
+        Resolution::Fenced(tip.head)
     }
-    Resolution::Fenced(tip.head)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -174,7 +176,6 @@ pub struct ChunkKey {
 
 pub trait LiveSink: MaybeSend {
     fn head(&mut self, head: Head) -> Result<(), StoreError>;
-
     fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError>;
 
     fn template(&mut self, _digest: Hash, _body: &[u8]) -> Result<(), StoreError> {
@@ -208,12 +209,11 @@ pub trait ChunkSink: MaybeSend {
 
 pub trait SnapshotSink: MaybeSend {
     fn row(&mut self, key: &[u8], body: &[u8]) -> Result<(), StoreError>;
-
-    fn rows(&mut self, _rows: &std::sync::Arc<nanocode_sync::Rows>, _prefix: &[u8]) {}
+    fn rows(&mut self, _rows: &Arc<nanocode_sync::Rows>, _prefix: &[u8]) {}
 
     fn lazy_rows(
         &mut self,
-        _rows: &std::sync::Arc<nanocode_sync::Rows>,
+        _rows: &Arc<nanocode_sync::Rows>,
         _prefix: &[u8],
     ) -> Option<Vec<Vec<u8>>> {
         None
@@ -251,11 +251,11 @@ impl SnapshotBytes {
     }
 
     #[must_use]
-    pub fn read(&self) -> std::borrow::Cow<'_, [u8]> {
+    pub fn read(&self) -> Cow<'_, [u8]> {
         match self {
-            Self::Inline(bytes) => std::borrow::Cow::Borrowed(bytes),
+            Self::Inline(bytes) => Cow::Borrowed(bytes),
             Self::Spilled(spilled) => {
-                std::borrow::Cow::Owned(spilled.read().expect("spilled snapshot row is readable"))
+                Cow::Owned(spilled.read().expect("spilled snapshot row is readable"))
             }
         }
     }
@@ -275,25 +275,19 @@ impl SnapshotRows<'_> {
         let Some(limit) = limit else {
             return true;
         };
-        std::iter::once(self.head.len())
-            .chain(self.rows.iter().map(|(_, body)| body.len()))
-            .zip(std::iter::once(0).chain(self.rows.iter().map(|(suffix, _)| suffix.len())))
-            .all(|(body_len, suffix)| {
+        std::iter::once((0, self.head.len()))
+            .chain(self.rows.iter().map(|(s, b)| (s.len(), b.len())))
+            .all(|(suffix, body_len)| {
                 per_byte * (key.len() + suffix + body_len) as u64 + 64 < limit
             })
     }
 }
 
 pub const RECORD_PREFIX: &[u8] = b"\0nanocode-session\0";
-
 pub(crate) const RECORD_END: &[u8] = b"\0nanocode-session\x01";
-
 pub const SNAPSHOT_PREFIX: &[u8] = b"\0nanocode-snapshot\0";
-
 pub const CELLS_PREFIX: &[u8] = b"\0nanocode-cells\0";
-
 pub const STORED_CELLS_SESSION_PREFIX: &str = "\0stored\0";
-
 pub const JOURNAL_CELLS_SESSION_PREFIX: &str = "\0journal\0";
 
 #[must_use]
@@ -337,13 +331,96 @@ fn unkept() -> StoreError {
     StoreError::Backend("this gate store keeps no session records".to_owned())
 }
 
+struct TrackSnapshot<'a> {
+    inner: &'a mut dyn SnapshotSink,
+    saw_head: bool,
+}
+
+impl SnapshotSink for TrackSnapshot<'_> {
+    fn row(&mut self, key: &[u8], body: &[u8]) -> Result<(), StoreError> {
+        self.saw_head |= key.is_empty();
+        self.inner.row(key, body)
+    }
+
+    fn rows(&mut self, source: &Arc<nanocode_sync::Rows>, prefix: &[u8]) {
+        self.inner.rows(source, prefix);
+    }
+
+    fn lazy_rows(
+        &mut self,
+        source: &Arc<nanocode_sync::Rows>,
+        prefix: &[u8],
+    ) -> Option<Vec<Vec<u8>>> {
+        self.inner.lazy_rows(source, prefix)
+    }
+}
+
+struct RangeSink<'s> {
+    after: u64,
+    until: Option<u64>,
+    sink: &'s mut dyn LiveSink,
+    head: Option<Head>,
+    past: bool,
+}
+
+const PAST_RANGE: &str = "the live read passed the end of its range";
+
+impl LiveSink for RangeSink<'_> {
+    fn head(&mut self, head: Head) -> Result<(), StoreError> {
+        self.head = Some(head);
+        self.sink.head(head)
+    }
+
+    fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError> {
+        if self.until.is_some_and(|u| seq > u) {
+            self.past = true;
+            return Err(StoreError::Backend(PAST_RANGE.to_owned()));
+        }
+        if seq > self.after {
+            self.sink.gate(seq, record)?;
+        }
+        Ok(())
+    }
+
+    fn gate_plain(&mut self, seq: u64, gate: &PlainGate) -> Result<(), StoreError> {
+        if self.until.is_some_and(|u| seq > u) {
+            self.past = true;
+            return Err(StoreError::Backend(PAST_RANGE.to_owned()));
+        }
+        if seq > self.after {
+            self.sink.gate_plain(seq, gate)?;
+        }
+        Ok(())
+    }
+
+    fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {
+        self.sink.template(digest, body)
+    }
+
+    fn wants_chunks(&self) -> bool {
+        self.sink.wants_chunks()
+    }
+
+    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
+        if key.seq > self.after && self.until.is_none_or(|u| key.seq <= u) {
+            self.sink.chunk(key, body)?;
+        }
+        Ok(())
+    }
+
+    fn chunk_owned(&mut self, key: ChunkKey, body: Vec<u8>) -> Result<(), StoreError> {
+        if key.seq > self.after && self.until.is_none_or(|u| key.seq <= u) {
+            self.sink.chunk_owned(key, body)?;
+        }
+        Ok(())
+    }
+}
+
 pub trait GateStore: MaybeSend + MaybeSync {
-    fn forget<'a>(&'a self, _session: &'a Session) -> StoreFuture<'a, Result<bool, StoreError>> {
-        Box::pin(async {
-            Err(StoreError::Backend(
-                "this gate store cannot delete sessions".to_owned(),
-            ))
-        })
+    fn forget<'a>(&'a self, _s: &'a Session) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(ready(Err(StoreError::Backend(
+            "this gate store cannot delete sessions".to_owned(),
+        ))))
     }
 
     fn keeps_records(&self) -> bool {
@@ -352,18 +429,12 @@ pub trait GateStore: MaybeSend + MaybeSync {
 
     fn put_record<'a>(
         &'a self,
-        _session: &'a Session,
-        _body: &'a [u8],
+        _s: &'a Session,
+        _b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async { Err(unkept()) })
+        Box::pin(ready(Err(unkept())))
     }
 
-    /// Write a session record, rejecting the write if the session's epoch
-    /// has advanced past .  Backends that fence gate writes (Postgres
-    /// via mws_log_fence, SQLite/DO via sole-writer) override this to verify
-    /// the epoch in the same transaction.  The default falls back to the
-    /// unfenced put_record for stores whose sole-writer discipline already
-    /// prevents cross-process races.
     fn put_record_fenced<'a>(
         &'a self,
         session: &'a Session,
@@ -374,7 +445,7 @@ pub trait GateStore: MaybeSend + MaybeSync {
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
-        Box::pin(async { Err(unkept()) })
+        Box::pin(ready(Err(unkept())))
     }
 
     fn keeps_snapshots(&self) -> bool {
@@ -423,29 +494,7 @@ pub trait GateStore: MaybeSend + MaybeSync {
     ) -> StoreFuture<'a, Result<OpenedLive, StoreError>> {
         Box::pin(async move {
             if self.reads_snapshots() {
-                struct Track<'a> {
-                    inner: &'a mut dyn SnapshotSink,
-                    saw_head: bool,
-                }
-                impl SnapshotSink for Track<'_> {
-                    fn row(&mut self, key: &[u8], body: &[u8]) -> Result<(), StoreError> {
-                        if key.is_empty() {
-                            self.saw_head = true;
-                        }
-                        self.inner.row(key, body)
-                    }
-                    fn rows(&mut self, source: &std::sync::Arc<nanocode_sync::Rows>, prefix: &[u8]) {
-                        self.inner.rows(source, prefix);
-                    }
-                    fn lazy_rows(
-                        &mut self,
-                        source: &std::sync::Arc<nanocode_sync::Rows>,
-                        prefix: &[u8],
-                    ) -> Option<Vec<Vec<u8>>> {
-                        self.inner.lazy_rows(source, prefix)
-                    }
-                }
-                let mut track = Track {
+                let mut track = TrackSnapshot {
                     inner: snapshot,
                     saw_head: false,
                 };
@@ -461,8 +510,7 @@ pub trait GateStore: MaybeSend + MaybeSync {
                 if tip.head.last == 0 {
                     return Ok(OpenedLive::Live(tip.head, tip.check));
                 }
-                let head = self.live(session, live).await?;
-                return Ok(OpenedLive::Live(head, tip.check));
+                return Ok(OpenedLive::Live(self.live(session, live).await?, tip.check));
             }
             match self.live(session, live).await {
                 Ok(head) => Ok(OpenedLive::Live(head, None)),
@@ -476,17 +524,17 @@ pub trait GateStore: MaybeSend + MaybeSync {
 
     fn put_snapshot<'a>(
         &'a self,
-        _session: &'a Session,
-        _body: &'a [u8],
+        _s: &'a Session,
+        _b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async { Ok(()) })
+        Box::pin(ready(Ok(())))
     }
 
     fn snapshot<'a>(
         &'a self,
-        _session: &'a Session,
+        _s: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(ready(Ok(None)))
     }
 
     fn put_snapshot_rows<'a>(
@@ -532,14 +580,12 @@ pub trait GateStore: MaybeSend + MaybeSync {
 
     fn put_cells<'a>(
         &'a self,
-        _session: &'a Session,
-        _body: &'a [u8],
+        _s: &'a Session,
+        _b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async {
-            Err(StoreError::Backend(
-                "this gate store keeps no Code Mode cell journals".to_owned(),
-            ))
-        })
+        Box::pin(ready(Err(StoreError::Backend(
+            "this gate store keeps no Code Mode cell journals".to_owned(),
+        ))))
     }
 
     fn put_cells_many<'a>(
@@ -556,9 +602,9 @@ pub trait GateStore: MaybeSend + MaybeSync {
 
     fn cells<'a>(
         &'a self,
-        _session: &'a Session,
+        _s: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(ready(Ok(None)))
     }
 
     fn cells_many<'a>(
@@ -575,7 +621,6 @@ pub trait GateStore: MaybeSend + MaybeSync {
     }
 
     fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>>;
-
     fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>>;
 
     fn open<'a>(
@@ -607,8 +652,12 @@ pub trait GateStore: MaybeSend + MaybeSync {
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
             for (digest, body) in uploads {
-                let stored = self.template(digest).await.map_err(GateError::Backend)?;
-                if stored.is_none() {
+                if self
+                    .template(digest)
+                    .await
+                    .map_err(GateError::Backend)?
+                    .is_none()
+                {
                     self.put_template(digest, body)
                         .await
                         .map_err(GateError::Backend)?;
@@ -634,52 +683,13 @@ pub trait GateStore: MaybeSend + MaybeSync {
             if after == 0 {
                 return self.live(session, sink).await;
             }
-            struct After<'s> {
-                after: u64,
-                sink: &'s mut dyn LiveSink,
-            }
-            impl LiveSink for After<'_> {
-                fn head(&mut self, head: Head) -> Result<(), StoreError> {
-                    self.sink.head(head)
-                }
-
-                fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError> {
-                    if seq > self.after {
-                        self.sink.gate(seq, record)?;
-                    }
-                    Ok(())
-                }
-
-                fn gate_plain(&mut self, seq: u64, gate: &PlainGate) -> Result<(), StoreError> {
-                    if seq > self.after {
-                        self.sink.gate_plain(seq, gate)?;
-                    }
-                    Ok(())
-                }
-
-                fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {
-                    self.sink.template(digest, body)
-                }
-
-                fn wants_chunks(&self) -> bool {
-                    self.sink.wants_chunks()
-                }
-
-                fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
-                    if key.seq > self.after {
-                        self.sink.chunk(key, body)?;
-                    }
-                    Ok(())
-                }
-
-                fn chunk_owned(&mut self, key: ChunkKey, body: Vec<u8>) -> Result<(), StoreError> {
-                    if key.seq > self.after {
-                        self.sink.chunk_owned(key, body)?;
-                    }
-                    Ok(())
-                }
-            }
-            let mut filtered = After { after, sink };
+            let mut filtered = RangeSink {
+                after,
+                until: None,
+                sink,
+                head: None,
+                past: false,
+            };
             self.live(session, &mut filtered).await
         })
     }
@@ -692,8 +702,9 @@ pub trait GateStore: MaybeSend + MaybeSync {
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
-            let mut range = Until {
-                until,
+            let mut range = RangeSink {
+                after: 0,
+                until: Some(until),
                 sink,
                 head: None,
                 past: false,
@@ -706,8 +717,6 @@ pub trait GateStore: MaybeSend + MaybeSync {
         })
     }
 
-    /// Stream up to `limit` gates with `seq > after` in sequence order, from `head.root` when
-    /// `after` is below it: a compaction retires the gates before its root.
     fn gates_after<'a>(
         &'a self,
         session: &'a Session,
@@ -715,14 +724,11 @@ pub trait GateStore: MaybeSend + MaybeSync {
         limit: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        let until = after.saturating_add(limit);
-        self.live_range(session, after, until, sink)
+        self.live_range(session, after, after.saturating_add(limit), sink)
     }
 
-    /// Return `(session_id, last_seq)` for all known sessions in a single store round-trip when
-    /// supported (used for O(1)-query cold startup / crash-recovery catch-up).
     fn session_tips(&self) -> StoreFuture<'_, Result<Option<Vec<(String, u64)>>, StoreError>> {
-        Box::pin(async { Ok(None) })
+        Box::pin(ready(Ok(None)))
     }
 
     fn chunks<'a>(
@@ -744,63 +750,6 @@ pub trait GateStore: MaybeSend + MaybeSync {
     ) -> StoreFuture<'a, Result<(), StoreError>>;
 }
 
-struct Until<'s> {
-    until: u64,
-    sink: &'s mut dyn LiveSink,
-    head: Option<Head>,
-    past: bool,
-}
-
-const PAST_RANGE: &str = "the live read passed the end of its range";
-
-impl LiveSink for Until<'_> {
-    fn head(&mut self, head: Head) -> Result<(), StoreError> {
-        self.head = Some(head);
-        self.sink.head(head)
-    }
-
-    fn gate(&mut self, seq: u64, record: &[u8]) -> Result<(), StoreError> {
-        if seq > self.until {
-            self.past = true;
-            return Err(StoreError::Backend(PAST_RANGE.to_owned()));
-        }
-        self.sink.gate(seq, record)
-    }
-
-    fn gate_plain(&mut self, seq: u64, gate: &PlainGate) -> Result<(), StoreError> {
-        if seq > self.until {
-            self.past = true;
-            return Err(StoreError::Backend(PAST_RANGE.to_owned()));
-        }
-        self.sink.gate_plain(seq, gate)
-    }
-
-    fn template(&mut self, digest: Hash, body: &[u8]) -> Result<(), StoreError> {
-        self.sink.template(digest, body)
-    }
-
-    fn wants_chunks(&self) -> bool {
-        self.sink.wants_chunks()
-    }
-
-    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
-        if key.seq > self.until {
-            return Ok(());
-        }
-        self.sink.chunk(key, body)
-    }
-
-    fn chunk_owned(&mut self, key: ChunkKey, body: Vec<u8>) -> Result<(), StoreError> {
-        if key.seq > self.until {
-            return Ok(());
-        }
-        self.sink.chunk_owned(key, body)
-    }
-}
-
-/// Zero-DB-overhead wrapper around any `GateStore` that records sessions with newly committed
-/// gates in an in-memory dirty set (~50 ns per append, 0 extra SQL/WAL/indexes) so an async
-/// projector tails strictly in `O(dirty_sessions)`.
 pub struct NotifyingGates<S> {
     inner: S,
     dirty: Atom<BTreeSet<String>>,
@@ -834,19 +783,17 @@ impl<S> NotifyingGates<S> {
     #[must_use]
     pub fn take_dirty(&self) -> Vec<String> {
         let mut out = Vec::new();
-        self.dirty.update(|set| {
-            out.extend(std::mem::take(set));
-        });
+        self.dirty.update(|set| out.extend(std::mem::take(set)));
         out
     }
 }
 
 impl<S: GateStore> GateStore for NotifyingGates<S> {
-    fn forget<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<bool, StoreError>> {
+    fn forget<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<bool, StoreError>> {
         Box::pin(async move {
-            let deleted = self.inner.forget(session).await?;
-            self.dirty.update(|dirty| {
-                dirty.remove(session.id());
+            let deleted = self.inner.forget(s).await?;
+            self.dirty.update(|d| {
+                d.remove(s.id());
             });
             Ok(deleted)
         })
@@ -858,10 +805,10 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
 
     fn put_record<'a>(
         &'a self,
-        session: &'a Session,
-        body: &'a [u8],
+        s: &'a Session,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.put_record(session, body)
+        self.inner.put_record(s, b)
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
@@ -878,41 +825,41 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
 
     fn put_snapshot<'a>(
         &'a self,
-        session: &'a Session,
-        body: &'a [u8],
+        s: &'a Session,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.put_snapshot(session, body)
+        self.inner.put_snapshot(s, b)
     }
 
     fn snapshot<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        self.inner.snapshot(session)
+        self.inner.snapshot(s)
     }
 
     fn put_snapshot_rows<'a>(
         &'a self,
-        session: &'a Session,
-        write: SnapshotRows<'a>,
+        s: &'a Session,
+        w: SnapshotRows<'a>,
     ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        self.inner.put_snapshot_rows(session, write)
+        self.inner.put_snapshot_rows(s, w)
     }
 
     fn snapshot_rows<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         sink: &'a mut dyn SnapshotSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.snapshot_rows(session, sink)
+        self.inner.snapshot_rows(s, sink)
     }
 
     fn snapshot_rows_and_tip<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         sink: &'a mut dyn SnapshotSink,
     ) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
-        self.inner.snapshot_rows_and_tip(session, sink)
+        self.inner.snapshot_rows_and_tip(s, sink)
     }
 
     fn keeps_cells(&self) -> bool {
@@ -921,115 +868,109 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
 
     fn put_cells<'a>(
         &'a self,
-        session: &'a Session,
-        body: &'a [u8],
+        s: &'a Session,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.put_cells(session, body)
+        self.inner.put_cells(s, b)
     }
 
     fn put_cells_many<'a>(
         &'a self,
-        entries: &'a [(&'a Session, &'a [u8])],
+        e: &'a [(&'a Session, &'a [u8])],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.put_cells_many(entries)
+        self.inner.put_cells_many(e)
     }
 
-    fn cells<'a>(
-        &'a self,
-        session: &'a Session,
-    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        self.inner.cells(session)
+    fn cells<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.cells(s)
     }
 
     fn cells_many<'a>(
         &'a self,
-        sessions: &'a [Session],
+        s: &'a [Session],
     ) -> StoreFuture<'a, Result<Vec<Option<Vec<u8>>>, StoreError>> {
-        self.inner.cells_many(sessions)
+        self.inner.cells_many(s)
     }
 
-    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
-        self.inner.claim(session)
+    fn claim<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+        self.inner.claim(s)
     }
 
-    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
-        self.inner.tip(session)
+    fn tip<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        self.inner.tip(s)
     }
 
     fn open<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Opened, StoreError>> {
-        self.inner.open(session, sink)
+        self.inner.open(s, sink)
     }
 
     fn append<'a>(
         &'a self,
-        session: &'a Session,
-        head: Head,
-        gate: &'a Encoded,
+        s: &'a Session,
+        h: Head,
+        g: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
-            let next = self.inner.append(session, head, gate).await?;
-            self.mark_dirty(session.id());
+            let next = self.inner.append(s, h, g).await?;
+            self.mark_dirty(s.id());
             Ok(next)
         })
     }
 
     fn append_templated<'a>(
         &'a self,
-        session: &'a Session,
-        head: Head,
-        gate: &'a Encoded,
-        templates: &'a [Hash],
-        uploads: &'a [(Hash, &'a [u8])],
+        s: &'a Session,
+        h: Head,
+        g: &'a Encoded,
+        t: &'a [Hash],
+        u: &'a [(Hash, &'a [u8])],
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
-            let next = self
-                .inner
-                .append_templated(session, head, gate, templates, uploads)
-                .await?;
-            self.mark_dirty(session.id());
+            let next = self.inner.append_templated(s, h, g, t, u).await?;
+            self.mark_dirty(s.id());
             Ok(next)
         })
     }
 
     fn live<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        self.inner.live(session, sink)
+        self.inner.live(s, sink)
     }
 
     fn live_after<'a>(
         &'a self,
-        session: &'a Session,
-        after: u64,
+        s: &'a Session,
+        a: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        self.inner.live_after(session, after, sink)
+        self.inner.live_after(s, a, sink)
     }
 
     fn live_range<'a>(
         &'a self,
-        session: &'a Session,
-        after: u64,
-        until: u64,
+        s: &'a Session,
+        a: u64,
+        u: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        self.inner.live_range(session, after, until, sink)
+        self.inner.live_range(s, a, u, sink)
     }
 
     fn gates_after<'a>(
         &'a self,
-        session: &'a Session,
-        after: u64,
-        limit: u64,
+        s: &'a Session,
+        a: u64,
+        l: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        self.inner.gates_after(session, after, limit, sink)
+        self.inner.gates_after(s, a, l, sink)
     }
 
     fn session_tips(&self) -> StoreFuture<'_, Result<Option<Vec<(String, u64)>>, StoreError>> {
@@ -1038,25 +979,22 @@ impl<S: GateStore> GateStore for NotifyingGates<S> {
 
     fn chunks<'a>(
         &'a self,
-        session: &'a Session,
-        keys: &'a [ChunkKey],
+        s: &'a Session,
+        k: &'a [ChunkKey],
         sink: &'a mut dyn ChunkSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.chunks(session, keys, sink)
+        self.inner.chunks(s, k, sink)
     }
 
-    fn template<'a>(
-        &'a self,
-        digest: &'a Hash,
-    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        self.inner.template(digest)
+    fn template<'a>(&'a self, d: &'a Hash) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        self.inner.template(d)
     }
 
     fn put_template<'a>(
         &'a self,
-        digest: &'a Hash,
-        body: &'a [u8],
+        d: &'a Hash,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        self.inner.put_template(digest, body)
+        self.inner.put_template(d, b)
     }
 }

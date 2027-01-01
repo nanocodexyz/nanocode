@@ -8,7 +8,7 @@ use crate::{
 use nanocode_durability_core::{SqlDialect, StoreFuture};
 use nanocode_sync::Atom;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     sync::Arc,
 };
 
@@ -26,18 +26,6 @@ struct Snapshot {
 }
 
 impl Snapshot {
-    fn sessions(&self) -> impl Iterator<Item = &SessionDelta> {
-        self.data.values().filter_map(|scoped| scoped.session.as_ref())
-    }
-
-    fn turns(&self) -> impl Iterator<Item = &TurnDelta> {
-        self.data.values().flat_map(|scoped| scoped.turns.values())
-    }
-
-    fn events(&self) -> impl Iterator<Item = &EventRow> {
-        self.data.values().flat_map(|scoped| scoped.events.values())
-    }
-
     fn scoped(&mut self, scope: &str) -> &mut Scoped {
         Arc::make_mut(self.data.entry(scope.to_owned()).or_default())
     }
@@ -55,10 +43,9 @@ impl MemoryLogIndex {
     }
 
     pub fn apply(&self, batch: &ProjectedBatch) {
-        if batch.is_empty() {
-            return;
+        if !batch.is_empty() {
+            self.state.update(|snapshot| merge(snapshot, batch));
         }
-        self.state.update(|snapshot| merge(snapshot, batch));
     }
 
     pub fn set_scope_meta(&self, scope: &str, meta: ScopeMeta, updated_at_ms: i64) {
@@ -73,14 +60,9 @@ impl MemoryLogIndex {
             row.tenant.clone_from(&meta.tenant);
             row.kind.clone_from(&meta.kind);
             row.excluded = meta.excluded;
-            if updated_at_ms > row.updated_at_ms {
-                row.updated_at_ms = updated_at_ms;
-            }
-            if let Some(session) = snapshot
-                .data
-                .contains_key(scope)
-                .then(|| snapshot.scoped(scope))
-                .and_then(|scoped| scoped.session.as_mut())
+            row.updated_at_ms = row.updated_at_ms.max(updated_at_ms);
+            if snapshot.data.contains_key(scope)
+                && let Some(session) = snapshot.scoped(scope).session.as_mut()
             {
                 session.tenant.clone_from(&meta.tenant);
                 session.kind.clone_from(&meta.kind);
@@ -102,63 +84,43 @@ impl MemoryLogIndex {
         let snapshot = self.state.get();
         let allowed = visible_scopes(&snapshot, setup);
         let mut scored: Vec<(f32, i64, Vec<Option<String>>)> = Vec::new();
-        for event in snapshot.events() {
-            if !allowed.contains(&event.scope) {
+        for (scope, scoped) in &snapshot.data {
+            if !allowed.contains(scope) || scope_filter.is_some_and(|t| scope != t) {
                 continue;
             }
-            if let Some(target) = scope_filter
-                && event.scope != target
-            {
-                continue;
+            for event in scoped.events.values() {
+                if tool_filter.is_some_and(|t| event.tool != t) {
+                    continue;
+                }
+                let score = score_weighted_parts(
+                    &parsed,
+                    &[event.tool.as_str(), event.kind.as_str()],
+                    &[event.text.as_str()],
+                    &[],
+                );
+                if score > 0.0 {
+                    let row = [
+                        event.scope.clone(),
+                        event.turn_id.clone(),
+                        event.seq.to_string(),
+                        event.kind.clone(),
+                        event.tool.clone(),
+                        event.text.clone(),
+                        event.at_ms.to_string(),
+                    ];
+                    scored.push((score, event.at_ms, row.into_iter().map(Some).collect()));
+                }
             }
-            if let Some(target) = tool_filter
-                && event.tool != target
-            {
-                continue;
-            }
-            let score = score_weighted_parts(
-                &parsed,
-                &[event.tool.as_str(), event.kind.as_str()],
-                &[event.text.as_str()],
-                &[],
-            );
-            if score <= 0.0 {
-                continue;
-            }
-            scored.push((
-                score,
-                event.at_ms,
-                vec![
-                    Some(event.scope.clone()),
-                    Some(event.turn_id.clone()),
-                    Some(event.seq.to_string()),
-                    Some(event.kind.clone()),
-                    Some(event.tool.clone()),
-                    Some(event.text.clone()),
-                    Some(event.at_ms.to_string()),
-                ],
-            ));
         }
-        scored.sort_by(|left, right| {
-            right
-                .0
-                .total_cmp(&left.0)
-                .then_with(|| right.1.cmp(&left.1))
-        });
+        scored.sort_by(|l, r| r.0.total_cmp(&l.0).then_with(|| r.1.cmp(&l.1)));
         let cap = usize::try_from(limit).unwrap_or(usize::MAX);
         let truncated = scored.len() > cap;
-        let rows = scored.into_iter().take(cap).map(|entry| entry.2).collect();
         QueryResult {
-            columns: vec![
-                "scope".to_owned(),
-                "turn_id".to_owned(),
-                "seq".to_owned(),
-                "kind".to_owned(),
-                "tool".to_owned(),
-                "text".to_owned(),
-                "at_ms".to_owned(),
-            ],
-            rows,
+            columns: ["scope", "turn_id", "seq", "kind", "tool", "text", "at_ms"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            rows: scored.into_iter().take(cap).map(|entry| entry.2).collect(),
             truncated,
         }
     }
@@ -196,103 +158,114 @@ impl LogSource for MemoryLogIndex {
     }
 }
 
-fn scanned(snapshot: &Snapshot, allowed: &BTreeSet<String>, scan: &Scan, sink: &mut dyn RowSink) {
-    let table = scan.table;
+const fn bool_str(v: bool) -> &'static str {
+    if v { "true" } else { "false" }
+}
+
+fn scanned<'a>(
+    snapshot: &'a Snapshot,
+    allowed: &BTreeSet<String>,
+    scan: &Scan,
+    sink: &mut dyn RowSink,
+) {
     let scope_ok = |scope: &str| {
         allowed.contains(scope) && scan.scope.as_deref().is_none_or(|wanted| wanted == scope)
     };
     let meta = |scope: &str| snapshot.scopes.get(scope);
-    match table {
-        LogTable::Scopes => {
-            for row in snapshot.scopes.values().filter(|row| scope_ok(&row.scope)) {
-                let excluded = row.excluded.to_string();
-                let updated = row.updated_at_ms.to_string();
-                let cells = [
-                    Some(row.scope.as_str()),
-                    Some(row.tenant.as_str()),
-                    Some(row.kind.as_str()),
-                    Some(excluded.as_str()),
-                    Some(updated.as_str()),
-                ];
-                if !sink.row(&cells) {
-                    return;
-                }
+    let tenant_of = |scope: &str, fallback: &'a str| -> &'a str {
+        meta(scope).map_or(fallback, |s| s.tenant.as_str())
+    };
+    if scan.table == LogTable::Scopes {
+        for r in snapshot.scopes.values().filter(|r| scope_ok(&r.scope)) {
+            let updated = r.updated_at_ms.to_string();
+            let cells = [&r.scope, &r.tenant, &r.kind, bool_str(r.excluded), &updated].map(Some);
+            if !sink.row(&cells) {
+                return;
             }
         }
-        LogTable::Sessions => {
-            for row in snapshot.sessions().filter(|row| scope_ok(&row.scope)) {
-                let scoped = meta(&row.scope);
-                let tenant = scoped.map_or(row.tenant.as_str(), |s| s.tenant.as_str());
-                let kind = scoped.map_or(row.kind.as_str(), |s| s.kind.as_str());
-                let excluded = if scoped.map_or(row.excluded, |s| s.excluded) {
-                    "true"
-                } else {
-                    "false"
-                };
-                let (turns, events) = (row.turn_count.to_string(), row.event_count.to_string());
-                let (first, updated) = (row.first_at_ms.to_string(), row.updated_at_ms.to_string());
-                let cells = [
-                    Some(row.scope.as_str()),
-                    Some(tenant),
-                    Some(kind),
-                    Some(excluded),
-                    row.parent_scope.as_deref(),
-                    Some(row.title.as_str()),
-                    Some(row.harness.as_str()),
-                    Some(row.model.as_str()),
-                    Some(turns.as_str()),
-                    Some(events.as_str()),
-                    Some(first.as_str()),
-                    Some(updated.as_str()),
-                ];
-                if !sink.row(&cells) {
-                    return;
+        return;
+    }
+    for (scope, scoped) in snapshot.data.iter().filter(|(s, _)| scope_ok(s)) {
+        match scan.table {
+            LogTable::Scopes => {}
+            LogTable::Sessions => {
+                if let Some(r) = &scoped.session {
+                    let sm = meta(scope);
+                    let tenant = sm.map_or(r.tenant.as_str(), |s| s.tenant.as_str());
+                    let kind = sm.map_or(r.kind.as_str(), |s| s.kind.as_str());
+                    let excl = bool_str(sm.map_or(r.excluded, |s| s.excluded));
+                    let (t, e) = (r.turn_count.to_string(), r.event_count.to_string());
+                    let (f, u) = (r.first_at_ms.to_string(), r.updated_at_ms.to_string());
+                    let cells = [
+                        Some(r.scope.as_str()),
+                        Some(tenant),
+                        Some(kind),
+                        Some(excl),
+                        r.parent_scope.as_deref(),
+                        Some(&r.title),
+                        Some(&r.harness),
+                        Some(&r.model),
+                        Some(&t),
+                        Some(&e),
+                        Some(&f),
+                        Some(&u),
+                    ];
+                    if !sink.row(&cells) {
+                        return;
+                    }
                 }
             }
-        }
-        LogTable::Turns => {
-            for row in snapshot.turns().filter(|row| scope_ok(&row.scope)) {
-                let tenant = meta(&row.scope).map_or(row.tenant.as_str(), |s| s.tenant.as_str());
-                let seq = row.seq.to_string();
-                let (started, ended) = (row.started_at_ms.to_string(), row.ended_at_ms.to_string());
-                let cells = [
-                    Some(row.scope.as_str()),
-                    Some(row.turn_id.as_str()),
-                    Some(tenant),
-                    Some(seq.as_str()),
-                    Some(row.status.as_str()),
-                    Some(row.outcome.as_str()),
-                    Some(row.actor.as_str()),
-                    Some(row.prompt.as_str()),
-                    Some(row.response.as_str()),
-                    Some(started.as_str()),
-                    Some(ended.as_str()),
-                ];
-                if !sink.row(&cells) {
-                    return;
+            LogTable::Turns => {
+                for r in scoped.turns.values() {
+                    let (seq, s, e) = (
+                        r.seq.to_string(),
+                        r.started_at_ms.to_string(),
+                        r.ended_at_ms.to_string(),
+                    );
+                    let cells = [
+                        r.scope.as_str(),
+                        &r.turn_id,
+                        tenant_of(scope, &r.tenant),
+                        &seq,
+                        &r.status,
+                        &r.outcome,
+                        &r.actor,
+                        &r.prompt,
+                        &r.response,
+                        &s,
+                        &e,
+                    ]
+                    .map(Some);
+                    if !sink.row(&cells) {
+                        return;
+                    }
                 }
             }
-        }
-        LogTable::Events => {
-            for row in snapshot.events().filter(|row| scope_ok(&row.scope)) {
-                let tenant = meta(&row.scope).map_or(row.tenant.as_str(), |s| s.tenant.as_str());
-                let (seq, ordinal, at) = (row.seq.to_string(), row.ordinal.to_string(), row.at_ms.to_string());
-                let cells = [
-                    Some(row.scope.as_str()),
-                    Some(seq.as_str()),
-                    Some(ordinal.as_str()),
-                    Some(tenant),
-                    Some(row.turn_id.as_str()),
-                    Some(row.kind.as_str()),
-                    Some(row.tool.as_str()),
-                    Some(row.call_id.as_str()),
-                    Some(row.status.as_str()),
-                    Some(row.text.as_str()),
-                    Some(row.payload.as_str()),
-                    Some(at.as_str()),
-                ];
-                if !sink.row(&cells) {
-                    return;
+            LogTable::Events => {
+                for r in scoped.events.values() {
+                    let (seq, ord, at) = (
+                        r.seq.to_string(),
+                        r.ordinal.to_string(),
+                        r.at_ms.to_string(),
+                    );
+                    let cells = [
+                        r.scope.as_str(),
+                        &seq,
+                        &ord,
+                        tenant_of(scope, &r.tenant),
+                        &r.turn_id,
+                        &r.kind,
+                        &r.tool,
+                        &r.call_id,
+                        &r.status,
+                        &r.text,
+                        &r.payload,
+                        &at,
+                    ]
+                    .map(Some);
+                    if !sink.row(&cells) {
+                        return;
+                    }
                 }
             }
         }
@@ -304,45 +277,40 @@ fn merge(snapshot: &mut Snapshot, batch: &ProjectedBatch) {
         snapshot
             .scopes
             .entry(scope.clone())
-            .and_modify(|existing| {
-                if row.updated_at_ms > existing.updated_at_ms {
-                    existing.updated_at_ms = row.updated_at_ms;
-                }
-            })
+            .and_modify(|e| e.updated_at_ms = e.updated_at_ms.max(row.updated_at_ms))
             .or_insert_with(|| row.clone());
     }
     let mut new_turns: BTreeMap<&str, i64> = BTreeMap::new();
-    let mut saw_turns: BTreeSet<&str> = BTreeSet::new();
     for ((scope, turn_id), delta) in &batch.turns {
-        saw_turns.insert(scope.as_str());
+        let count = new_turns.entry(scope.as_str()).or_insert(0);
         let turns = &mut snapshot.scoped(scope).turns;
         if let Some(existing) = turns.get_mut(turn_id) {
             merge_turn(existing, delta);
         } else {
             turns.insert(turn_id.clone(), delta.clone());
-            *new_turns.entry(scope.as_str()).or_insert(0) += 1;
+            *count += 1;
         }
     }
     let mut new_events: BTreeMap<&str, i64> = BTreeMap::new();
-    let mut saw_events: BTreeSet<&str> = BTreeSet::new();
     for event in &batch.events {
-        saw_events.insert(event.scope.as_str());
-        let events = &mut snapshot.scoped(&event.scope).events;
-        if let std::collections::btree_map::Entry::Vacant(slot) =
-            events.entry((event.seq, event.ordinal))
+        let count = new_events.entry(event.scope.as_str()).or_insert(0);
+        if let Entry::Vacant(slot) = snapshot
+            .scoped(&event.scope)
+            .events
+            .entry((event.seq, event.ordinal))
         {
             slot.insert(event.clone());
-            *new_events.entry(event.scope.as_str()).or_insert(0) += 1;
+            *count += 1;
         }
     }
     for (scope, delta) in &batch.sessions {
         let mut adjusted = delta.clone();
         if !sim::mutated(sim::Mutation::ReplayNonIdempotent) {
-            if saw_turns.contains(scope.as_str()) {
-                adjusted.turn_count = new_turns.get(scope.as_str()).copied().unwrap_or(0);
+            if let Some(&count) = new_turns.get(scope.as_str()) {
+                adjusted.turn_count = count;
             }
-            if saw_events.contains(scope.as_str()) {
-                adjusted.event_count = new_events.get(scope.as_str()).copied().unwrap_or(0);
+            if let Some(&count) = new_events.get(scope.as_str()) {
+                adjusted.event_count = count;
             }
         }
         let scoped = snapshot.scoped(scope);
@@ -353,27 +321,21 @@ fn merge(snapshot: &mut Snapshot, batch: &ProjectedBatch) {
     }
 }
 
+fn overwrite_non_empty(dst: &mut String, src: &String) {
+    if !src.is_empty() {
+        dst.clone_from(src);
+    }
+}
+
 fn merge_session(existing: &mut SessionDelta, delta: &SessionDelta) {
-    if !delta.tenant.is_empty() {
-        existing.tenant.clone_from(&delta.tenant);
-    }
-    if !delta.kind.is_empty() {
-        existing.kind.clone_from(&delta.kind);
-    }
-    if delta.excluded {
-        existing.excluded = true;
-    }
+    overwrite_non_empty(&mut existing.tenant, &delta.tenant);
+    overwrite_non_empty(&mut existing.kind, &delta.kind);
+    overwrite_non_empty(&mut existing.title, &delta.title);
+    overwrite_non_empty(&mut existing.harness, &delta.harness);
+    overwrite_non_empty(&mut existing.model, &delta.model);
+    existing.excluded |= delta.excluded;
     if delta.parent_scope.is_some() {
         existing.parent_scope.clone_from(&delta.parent_scope);
-    }
-    if !delta.title.is_empty() {
-        existing.title.clone_from(&delta.title);
-    }
-    if !delta.harness.is_empty() {
-        existing.harness.clone_from(&delta.harness);
-    }
-    if !delta.model.is_empty() {
-        existing.model.clone_from(&delta.model);
     }
     existing.turn_count += delta.turn_count;
     existing.event_count += delta.event_count;
@@ -382,36 +344,24 @@ fn merge_session(existing: &mut SessionDelta, delta: &SessionDelta) {
     {
         existing.first_at_ms = delta.first_at_ms;
     }
-    if delta.updated_at_ms > existing.updated_at_ms {
-        existing.updated_at_ms = delta.updated_at_ms;
-    }
+    existing.updated_at_ms = existing.updated_at_ms.max(delta.updated_at_ms);
 }
 
 fn merge_turn(existing: &mut TurnDelta, delta: &TurnDelta) {
     if existing.seq == 0 {
         existing.seq = delta.seq;
     }
-    if !delta.status.is_empty() {
-        existing.status.clone_from(&delta.status);
-    }
-    if !delta.outcome.is_empty() {
-        existing.outcome.clone_from(&delta.outcome);
-    }
-    if !delta.actor.is_empty() {
-        existing.actor.clone_from(&delta.actor);
-    }
-    if !delta.prompt.is_empty() {
-        existing.prompt.clone_from(&delta.prompt);
-    }
+    overwrite_non_empty(&mut existing.status, &delta.status);
+    overwrite_non_empty(&mut existing.outcome, &delta.outcome);
+    overwrite_non_empty(&mut existing.actor, &delta.actor);
+    overwrite_non_empty(&mut existing.prompt, &delta.prompt);
     if !delta.response.is_empty() {
         existing.response.push_str(&delta.response);
     }
     if existing.started_at_ms == 0 {
         existing.started_at_ms = delta.started_at_ms;
     }
-    if delta.ended_at_ms > existing.ended_at_ms {
-        existing.ended_at_ms = delta.ended_at_ms;
-    }
+    existing.ended_at_ms = existing.ended_at_ms.max(delta.ended_at_ms);
 }
 
 fn visible_scopes(snapshot: &Snapshot, setup: &SessionSetup) -> BTreeSet<String> {
@@ -423,4 +373,3 @@ fn visible_scopes(snapshot: &Snapshot, setup: &SessionSetup) -> BTreeSet<String>
         .map(|row| row.scope.clone())
         .collect()
 }
-

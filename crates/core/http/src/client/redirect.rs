@@ -1,9 +1,9 @@
-use std::{error::Error as StdError, fmt};
+use std::fmt;
 
-use crate::types::StatusCode;
+use crate::types::{StatusCode, impl_simple_error};
 use nanocode_url::Url;
 
-use super::body::BoxError;
+use super::BoxError;
 
 const DEFAULT_REDIRECTS_MAX: usize = 10;
 
@@ -33,16 +33,8 @@ pub(crate) enum ActionKind {
     Error(BoxError),
 }
 
-#[derive(Debug)]
 struct TooManyRedirects;
-
-impl fmt::Display for TooManyRedirects {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("too many redirects")
-    }
-}
-
-impl StdError for TooManyRedirects {}
+impl_simple_error!(TooManyRedirects, "too many redirects");
 
 impl Policy {
     #[must_use]
@@ -59,10 +51,7 @@ impl Policy {
         }
     }
 
-    pub fn custom<T>(policy: T) -> Self
-    where
-        T: Fn(Attempt<'_>) -> Action + Send + Sync + 'static,
-    {
+    pub fn custom<T: Fn(Attempt<'_>) -> Action + Send + Sync + 'static>(policy: T) -> Self {
         Self {
             inner: PolicyKind::Custom(Box::new(policy)),
         }
@@ -73,13 +62,15 @@ impl Policy {
     }
 
     pub(crate) fn check(&self, status: StatusCode, next: &Url, previous: &[Url]) -> ActionKind {
-        let attempt = Attempt {
-            status,
-            next,
-            previous,
-        };
         match &self.inner {
-            PolicyKind::Custom(custom) => custom(attempt).inner,
+            PolicyKind::Custom(custom) => {
+                custom(Attempt {
+                    status,
+                    next,
+                    previous,
+                })
+                .inner
+            }
             PolicyKind::Limit(max) if previous.len() > *max => {
                 ActionKind::Error(Box::new(TooManyRedirects))
             }
@@ -96,11 +87,11 @@ impl Default for Policy {
 }
 
 impl fmt::Debug for Policy {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match &self.inner {
-            PolicyKind::Custom(_) => formatter.write_str("Policy(Custom)"),
-            PolicyKind::Limit(max) => write!(formatter, "Policy(Limit({max}))"),
-            PolicyKind::None => formatter.write_str("Policy(None)"),
+            PolicyKind::Custom(_) => f.write_str("Policy(Custom)"),
+            PolicyKind::Limit(max) => write!(f, "Policy(Limit({max}))"),
+            PolicyKind::None => f.write_str("Policy(None)"),
         }
     }
 }

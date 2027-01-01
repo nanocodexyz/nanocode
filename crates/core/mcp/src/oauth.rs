@@ -1,5 +1,6 @@
 use std::{
     collections::{BTreeMap, HashSet},
+    fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
     ops::RangeInclusive,
 };
@@ -18,10 +19,19 @@ pub const STATE_BYTES: usize = 16;
 pub const OFFLINE_ACCESS: &str = "offline_access";
 pub const APPLICATION_TYPE: &str = "native";
 
+const WELL_KNOWN_OAUTH: &str = "/.well-known/oauth-authorization-server";
+const WELL_KNOWN_OIDC: &str = "/.well-known/openid-configuration";
+const WELL_KNOWN_RESOURCE: &str = "/.well-known/oauth-protected-resource";
 const CLOUD_METADATA_HOSTS: &[&str] = &[
     "metadata",
     "metadata.google.internal",
     "metadata.azure.internal",
+];
+const REJECTED_ERRORS: &[&str] = &[
+    "invalid_grant",
+    "invalid_client",
+    "unauthorized_client",
+    "bad_refresh_token",
 ];
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -47,17 +57,10 @@ pub struct AuthorizationMetadata {
 impl AuthorizationMetadata {
     #[must_use]
     pub fn legacy(base_url: &Url) -> Self {
-        let endpoint = |path: &str| {
-            let mut url = base_url.clone();
-            url.set_query(None);
-            url.set_fragment(None);
-            url.set_path(path);
-            url.to_string()
-        };
         Self {
-            authorization_endpoint: endpoint("/authorize"),
-            token_endpoint: endpoint("/token"),
-            registration_endpoint: Some(endpoint("/register")),
+            authorization_endpoint: with_path(base_url, "/authorize").to_string(),
+            token_endpoint: with_path(base_url, "/token").to_string(),
+            registration_endpoint: Some(with_path(base_url, "/register").to_string()),
             ..Self::default()
         }
     }
@@ -77,13 +80,8 @@ impl AuthorizationMetadata {
 
     #[must_use]
     pub fn uses_client_secret_post(&self) -> bool {
-        self.additional_fields
-            .get("token_endpoint_auth_methods_supported")
-            .and_then(Value::as_array)
-            .is_some_and(|methods| {
-                let has = |name: &str| methods.iter().any(|method| method.as_str() == Some(name));
-                has("client_secret_post") && !has("client_secret_basic")
-            })
+        let methods = self.token_endpoint_auth_methods();
+        methods.contains(&"client_secret_post") && !methods.contains(&"client_secret_basic")
     }
 
     #[must_use]
@@ -94,15 +92,15 @@ impl AuthorizationMetadata {
     }
 
     pub fn validate_authorization_code_support(&self) -> Result<(), String> {
-        if let Some(response_types) = &self.response_types_supported
-            && !response_types
-                .iter()
-                .any(|response_type| response_type == "code")
+        if self
+            .response_types_supported
+            .as_ref()
+            .is_some_and(|types| !types.iter().any(|t| t == "code"))
         {
             return Err("Invalid scope: code".to_owned());
         }
         match &self.code_challenge_methods_supported {
-            Some(methods) if !methods.iter().any(|method| method == "S256") => Err(
+            Some(methods) if !methods.iter().any(|m| m == "S256") => Err(
                 "Authorization server does not support the required PKCE code challenge method (S256)"
                     .to_owned(),
             ),
@@ -139,18 +137,14 @@ impl AuthorizationMetadata {
         self.additional_fields
             .get("grant_types_supported")
             .and_then(Value::as_array)
-            .is_none_or(|grants| {
-                grants
-                    .iter()
-                    .any(|grant| grant.as_str() == Some("refresh_token"))
-            })
+            .is_none_or(|grants| grants.iter().any(|g| g.as_str() == Some("refresh_token")))
     }
 
     pub fn add_offline_access(&self, scopes: &mut Vec<String>) {
-        if scopes.is_empty() || scopes.iter().any(|scope| scope == OFFLINE_ACCESS) {
-            return;
-        }
-        if self.supports_offline_access() {
+        if !scopes.is_empty()
+            && !scopes.iter().any(|s| s == OFFLINE_ACCESS)
+            && self.supports_offline_access()
+        {
             scopes.push(OFFLINE_ACCESS.to_owned());
         }
     }
@@ -170,18 +164,13 @@ pub struct ProtectedResourceMetadata {
 
 impl ProtectedResourceMetadata {
     pub fn validate_resource(&self, base_url: &Url) -> Result<(), String> {
-        let Some(resource) = self.resource.as_deref() else {
-            return Err(
-                "Metadata error: Protected resource metadata missing required resource field"
-                    .to_owned(),
-            );
-        };
-        let Ok(resource_url) = Url::parse(resource) else {
-            return Err(
-                "Metadata error: Protected resource metadata resource field is not a valid URL"
-                    .to_owned(),
-            );
-        };
+        let resource = self.resource.as_deref().ok_or_else(|| {
+            "Metadata error: Protected resource metadata missing required resource field".to_owned()
+        })?;
+        let resource_url = Url::parse(resource).map_err(|_| {
+            "Metadata error: Protected resource metadata resource field is not a valid URL"
+                .to_owned()
+        })?;
         if resource_url.fragment().is_some() {
             return Err("Metadata error: Protected resource metadata resource does not permit fragment in URL as specified by RFC 8707".to_owned());
         }
@@ -198,8 +187,8 @@ impl ProtectedResourceMetadata {
         self.authorization_server
             .iter()
             .chain(self.authorization_servers.iter().flatten())
-            .map(|candidate| candidate.trim())
-            .filter(|candidate| !candidate.is_empty())
+            .map(|c| c.trim())
+            .filter(|c| !c.is_empty())
             .map(str::to_owned)
             .collect()
     }
@@ -216,17 +205,17 @@ pub struct WwwAuthenticate {
 impl WwwAuthenticate {
     #[must_use]
     pub fn parse(header: &str, base_url: &Url) -> Self {
-        let mut params = Self::default();
         let lowercase = header.to_ascii_lowercase();
         let resource_key = "resource_metadata=";
+        let mut resource_metadata_url = None;
         let mut offset = 0;
-        while let Some(position) = lowercase[offset..].find(resource_key) {
-            let start = offset + position + resource_key.len();
+        while let Some(pos) = lowercase[offset..].find(resource_key) {
+            let start = offset + pos + resource_key.len();
             let Some((value, consumed)) = parse_header_value(&header[start..]) else {
                 break;
             };
             if let Some(url) = resolve_resource_metadata_url(&value, base_url) {
-                params.resource_metadata_url = Some(url);
+                resource_metadata_url = Some(url);
                 break;
             }
             offset = start + consumed;
@@ -234,20 +223,22 @@ impl WwwAuthenticate {
         let field = |key: &str| {
             lowercase
                 .find(key)
-                .and_then(|position| parse_header_value(&header[position + key.len()..]))
+                .and_then(|pos| parse_header_value(&header[pos + key.len()..]))
                 .map(|(value, _)| value)
         };
-        params.scope = field("scope=");
-        params.error = field("error=");
-        params.error_description = field("error_description=");
-        params
+        Self {
+            resource_metadata_url,
+            scope: field("scope="),
+            error: field("error="),
+            error_description: field("error_description="),
+        }
     }
 
     #[must_use]
     pub fn scopes(&self) -> Vec<String> {
         self.scope
             .as_deref()
-            .map(|scope| scope.split_whitespace().map(str::to_owned).collect())
+            .map(|s| s.split_whitespace().map(str::to_owned).collect())
             .unwrap_or_default()
     }
 }
@@ -258,24 +249,21 @@ fn parse_header_value(fragment: &str) -> Option<(String, usize)> {
     if let Some(quoted) = trimmed.strip_prefix('"') {
         let mut escaped = false;
         let mut value = String::new();
-        for (index, character) in quoted.char_indices() {
-            if escaped {
-                value.push(character);
-                escaped = false;
-                continue;
-            }
-            match character {
-                '\\' => escaped = true,
-                '"' => return Some((value, leading + index + 2)),
-                _ => value.push(character),
+        for (index, ch) in quoted.char_indices() {
+            if std::mem::take(&mut escaped) {
+                value.push(ch);
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                return Some((value, leading + index + 2));
+            } else {
+                value.push(ch);
             }
         }
         None
     } else {
         let end = trimmed
-            .find(|character: char| {
-                character == ',' || character == ';' || character.is_whitespace()
-            })
+            .find(|ch: char| ch == ',' || ch == ';' || ch.is_whitespace())
             .unwrap_or(trimmed.len());
         Some((trimmed[..end].to_owned(), leading + end))
     }
@@ -290,7 +278,7 @@ fn is_same_origin(base: &Url, candidate: &Url) -> bool {
         && base
             .host_str()
             .zip(candidate.host_str())
-            .is_some_and(|(base, candidate)| base.eq_ignore_ascii_case(candidate))
+            .is_some_and(|(a, b)| a.eq_ignore_ascii_case(b))
         && base.port_or_known_default() == candidate.port_or_known_default()
 }
 
@@ -311,29 +299,29 @@ pub fn resolve_resource_metadata_url(value: &str, base_url: &Url) -> Option<Url>
     }
 }
 
-fn is_disallowed_ipv4(address: Ipv4Addr) -> bool {
-    let octets = address.octets();
-    address.is_private()
-        || address.is_loopback()
-        || address.is_link_local()
-        || address.is_broadcast()
-        || address.is_unspecified()
-        || address.is_multicast()
-        || octets[0] == 0
-        || (octets[0] == 100 && (64..=127).contains(&octets[1]))
-        || (octets[0] == 198 && matches!(octets[1], 18 | 19))
+fn is_disallowed_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, ..] = ip.octets();
+    ip.is_private()
+        || ip.is_loopback()
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || a == 0
+        || (a == 100 && (64..=127).contains(&b))
+        || (a == 198 && matches!(b, 18 | 19))
 }
 
-fn is_disallowed_ipv6(address: Ipv6Addr) -> bool {
-    if let Some(mapped) = address.to_ipv4_mapped() {
+fn is_disallowed_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(mapped) = ip.to_ipv4_mapped() {
         return is_disallowed_ipv4(mapped);
     }
-    let segments = address.segments();
-    address.is_loopback()
-        || address.is_unspecified()
-        || address.is_multicast()
-        || (segments[0] & 0xffc0) == 0xfe80
-        || (segments[0] & 0xfe00) == 0xfc00
+    let first = ip.segments()[0];
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.is_multicast()
+        || (first & 0xffc0) == 0xfe80
+        || (first & 0xfe00) == 0xfc00
 }
 
 fn normalized_host(host: &str) -> String {
@@ -343,42 +331,32 @@ fn normalized_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn is_disallowed_host(host: &str) -> bool {
-    let host = normalized_host(host);
-    if host == "localhost"
-        || host.ends_with(".localhost")
-        || CLOUD_METADATA_HOSTS.contains(&host.as_str())
-    {
-        return true;
-    }
-    match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(address)) => is_disallowed_ipv4(address),
-        Ok(IpAddr::V6(address)) => is_disallowed_ipv6(address),
-        Err(_) => false,
-    }
-}
-
 fn is_loopback_host(host: &str) -> bool {
     let host = normalized_host(host);
     host == "localhost"
         || host.ends_with(".localhost")
-        || host
-            .parse::<IpAddr>()
-            .is_ok_and(|address| address.is_loopback())
+        || host.parse::<IpAddr>().is_ok_and(|ip| ip.is_loopback())
+}
+
+fn is_disallowed_host(host: &str) -> bool {
+    let norm = normalized_host(host);
+    if is_loopback_host(&norm) || CLOUD_METADATA_HOSTS.contains(&norm.as_str()) {
+        return true;
+    }
+    match norm.parse::<IpAddr>() {
+        Ok(IpAddr::V4(ip)) => is_disallowed_ipv4(ip),
+        Ok(IpAddr::V6(ip)) => is_disallowed_ipv6(ip),
+        Err(_) => false,
+    }
 }
 
 #[must_use]
 pub fn is_allowed_authorization_server_url(base_url: &Url, url: &Url) -> bool {
-    if !is_http_url(url) {
-        return false;
-    }
-    let Some(host) = url.host_str() else {
+    let Some(host) = url.host_str().filter(|_| is_http_url(url)) else {
         return false;
     };
-    if !is_disallowed_host(host) {
-        return true;
-    }
-    base_url.host_str().is_some_and(is_loopback_host) && is_loopback_host(host)
+    !is_disallowed_host(host)
+        || (base_url.host_str().is_some_and(is_loopback_host) && is_loopback_host(host))
 }
 
 fn with_path(base: &Url, path: &str) -> Url {
@@ -392,19 +370,19 @@ fn with_path(base: &Url, path: &str) -> Url {
 #[must_use]
 pub fn protected_resource_metadata_urls(base_url: &Url) -> Vec<Url> {
     let trimmed = base_url.path().trim_matches('/');
-    let canonical = "/.well-known/oauth-protected-resource".to_owned();
     let mut paths = Vec::new();
-    if trimmed.is_empty() {
-        paths.push(canonical);
+    let candidates = if trimmed.is_empty() {
+        vec![WELL_KNOWN_RESOURCE.to_owned()]
     } else {
-        for path in [
-            format!("{canonical}/{trimmed}"),
-            format!("/{trimmed}/.well-known/oauth-protected-resource"),
-            canonical,
-        ] {
-            if !paths.contains(&path) {
-                paths.push(path);
-            }
+        vec![
+            format!("{WELL_KNOWN_RESOURCE}/{trimmed}"),
+            format!("/{trimmed}{WELL_KNOWN_RESOURCE}"),
+            WELL_KNOWN_RESOURCE.to_owned(),
+        ]
+    };
+    for path in candidates {
+        if !paths.contains(&path) {
+            paths.push(path);
         }
     }
     paths.iter().map(|path| with_path(base_url, path)).collect()
@@ -414,16 +392,13 @@ pub fn protected_resource_metadata_urls(base_url: &Url) -> Vec<Url> {
 pub fn authorization_server_metadata_urls(base_url: &Url) -> Vec<Url> {
     let trimmed = base_url.path().trim_matches('/');
     let paths = if trimmed.is_empty() {
-        vec![
-            "/.well-known/oauth-authorization-server".to_owned(),
-            "/.well-known/openid-configuration".to_owned(),
-        ]
+        vec![WELL_KNOWN_OAUTH.to_owned(), WELL_KNOWN_OIDC.to_owned()]
     } else {
         vec![
-            format!("/.well-known/oauth-authorization-server/{trimmed}"),
-            format!("/.well-known/openid-configuration/{trimmed}"),
-            format!("/{trimmed}/.well-known/openid-configuration"),
-            "/.well-known/oauth-authorization-server".to_owned(),
+            format!("{WELL_KNOWN_OAUTH}/{trimmed}"),
+            format!("{WELL_KNOWN_OIDC}/{trimmed}"),
+            format!("/{trimmed}{WELL_KNOWN_OIDC}"),
+            WELL_KNOWN_OAUTH.to_owned(),
         ]
     };
     paths.iter().map(|path| with_path(base_url, path)).collect()
@@ -432,43 +407,34 @@ pub fn authorization_server_metadata_urls(base_url: &Url) -> Vec<Url> {
 #[must_use]
 pub fn expected_issuer(discovery_url: &Url) -> Option<String> {
     let path = discovery_url.path();
-    let oauth = "/.well-known/oauth-authorization-server";
-    let oidc = "/.well-known/openid-configuration";
-    let issuer_path = if path == oauth || path == oidc {
+    let issuer_path = if path == WELL_KNOWN_OAUTH || path == WELL_KNOWN_OIDC {
         ""
-    } else if let Some(suffix) = path.strip_prefix(&format!("{oauth}/")) {
-        suffix
-    } else if let Some(suffix) = path.strip_prefix(&format!("{oidc}/")) {
+    } else if let Some(suffix) = path
+        .strip_prefix(WELL_KNOWN_OAUTH)
+        .or_else(|| path.strip_prefix(WELL_KNOWN_OIDC))
+        .and_then(|rest| rest.strip_prefix('/'))
+    {
         suffix
     } else {
-        path.strip_suffix(oidc)?.trim_start_matches('/')
+        path.strip_suffix(WELL_KNOWN_OIDC)?.trim_start_matches('/')
     };
-    let mut issuer = discovery_url.clone();
-    issuer.set_query(None);
-    issuer.set_fragment(None);
-    if issuer_path.is_empty() {
-        issuer.set_path("");
+    let path = if issuer_path.is_empty() {
+        String::new()
     } else {
-        issuer.set_path(&format!("/{issuer_path}"));
-    }
-    Some(issuer.to_string())
+        format!("/{issuer_path}")
+    };
+    Some(with_path(discovery_url, &path).to_string())
 }
 
 #[must_use]
 pub fn issuers_match(received: &str, expected: &str) -> bool {
-    if received == expected {
-        return true;
-    }
-    let trim_root_slash = |issuer: &str| {
+    fn trim_root(issuer: &str) -> &str {
         issuer
             .strip_suffix('/')
-            .filter(|without| {
-                Url::parse(without).is_ok_and(|url| url.path().is_empty() || url.path() == "/")
-            })
+            .filter(|s| Url::parse(s).is_ok_and(|u| u.path().is_empty() || u.path() == "/"))
             .unwrap_or(issuer)
-            .to_owned()
-    };
-    trim_root_slash(received) == trim_root_slash(expected)
+    }
+    received == expected || trim_root(received) == trim_root(expected)
 }
 
 pub fn validate_metadata_issuer(
@@ -478,11 +444,9 @@ pub fn validate_metadata_issuer(
     let Some(expected) = expected_issuer(discovery_url) else {
         return Ok(());
     };
-    let Some(received) = metadata.issuer.as_deref() else {
-        return Err(format!(
-            "Authorization server response missing required issuer: expected {expected}"
-        ));
-    };
+    let received = metadata.issuer.as_deref().ok_or_else(|| {
+        format!("Authorization server response missing required issuer: expected {expected}")
+    })?;
     if !issuers_match(received, &expected) {
         return Err(format!(
             "Authorization server issuer mismatch: expected {expected}, received {received}"
@@ -502,16 +466,14 @@ pub fn resource_identifier_matches(expected: &Url, actual: &Url) -> bool {
     {
         return false;
     }
-    let expected_path = expected.path();
-    let actual_path = actual.path();
-    if expected_path == actual_path && expected.query() == actual.query() {
+    let (ep, ap) = (expected.path(), actual.path());
+    if ep == ap && expected.query() == actual.query() {
         return true;
     }
-    expected_path.starts_with(actual_path)
+    ep.starts_with(ap)
         && expected.query().is_none()
         && actual.query().is_none()
-        && (actual_path.ends_with('/')
-            || expected_path.as_bytes().get(actual_path.len()) == Some(&b'/'))
+        && (ap.ends_with('/') || ep.as_bytes().get(ap.len()) == Some(&b'/'))
 }
 
 #[must_use]
@@ -529,13 +491,12 @@ pub fn select_scopes(
     resource_scopes: &[String],
     metadata: &AuthorizationMetadata,
 ) -> Vec<String> {
-    let mut scopes = if !challenge_scopes.is_empty() {
-        dedup_scopes(challenge_scopes.iter().cloned())
-    } else if !resource_scopes.is_empty() {
-        dedup_scopes(resource_scopes.iter().cloned())
+    let source = if !challenge_scopes.is_empty() {
+        challenge_scopes
     } else {
-        Vec::new()
+        resource_scopes
     };
+    let mut scopes = dedup_scopes(source.iter().cloned());
     metadata.add_offline_access(&mut scopes);
     scopes
 }
@@ -562,7 +523,7 @@ impl Pkce {
             && challenge.len() == PKCE_CHALLENGE_LEN
             && URL_SAFE_NO_PAD
                 .decode(challenge)
-                .is_ok_and(|digest| digest.len() == PKCE_VERIFIER_BYTES)
+                .is_ok_and(|d| d.len() == PKCE_VERIFIER_BYTES)
     }
 
     #[must_use]
@@ -570,7 +531,7 @@ impl Pkce {
         PKCE_VERIFIER_LEN.contains(&verifier.len())
             && verifier
                 .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || b"-._~".contains(&byte))
+                .all(|b| b.is_ascii_alphanumeric() || b"-._~".contains(&b))
     }
 
     #[must_use]
@@ -580,14 +541,15 @@ impl Pkce {
     }
 }
 
-fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
+pub(crate) fn constant_time_equal(left: &[u8], right: &[u8]) -> bool {
     if left.len() != right.len() {
         return false;
     }
-    let difference = left.iter().zip(right).fold(0_u8, |difference, (a, b)| {
-        std::hint::black_box(difference | (a ^ b))
-    });
-    std::hint::black_box(difference) == 0
+    let diff = left
+        .iter()
+        .zip(right)
+        .fold(0_u8, |acc, (a, b)| std::hint::black_box(acc | (a ^ b)));
+    std::hint::black_box(diff) == 0
 }
 
 #[must_use]
@@ -618,22 +580,21 @@ impl AuthorizationUrl<'_> {
         let scopes = self.scopes.join(" ");
         {
             let mut query = url.query_pairs_mut();
-            query
-                .append_pair("response_type", "code")
-                .append_pair("client_id", self.client_id)
-                .append_pair("state", self.state)
-                .append_pair("code_challenge", self.code_challenge)
-                .append_pair("code_challenge_method", "S256")
-                .append_pair("redirect_uri", self.redirect_uri);
+            query.extend_pairs([
+                ("response_type", "code"),
+                ("client_id", self.client_id),
+                ("state", self.state),
+                ("code_challenge", self.code_challenge),
+                ("code_challenge_method", "S256"),
+                ("redirect_uri", self.redirect_uri),
+            ]);
             if !scopes.is_empty() {
                 query.append_pair("scope", &scopes);
             }
             if !self.resource.is_empty() {
                 query.append_pair("resource", self.resource);
             }
-            for (name, value) in params {
-                query.append_pair(name, value);
-            }
+            query.extend_pairs(params.iter().copied());
         }
         Ok(url)
     }
@@ -702,42 +663,42 @@ pub struct TokenRequest {
 }
 
 fn token_request(
-    mut params: Vec<(&'static str, String)>,
+    extra: &[(&str, &str)],
     scopes: &[String],
     client: &ClientAuthentication,
     redirect_uri: Option<&str>,
     resource: &str,
 ) -> TokenRequest {
+    let mut ser = form::Serializer::new(String::new());
+    ser.extend_pairs(extra.iter().copied());
     if !scopes.is_empty() {
-        params.push(("scope", scopes.join(" ")));
+        ser.append_pair("scope", &scopes.join(" "));
     }
-    let mut authorization = None;
-    match (&client.client_secret, client.secret_in_body) {
+    let authorization = match (&client.client_secret, client.secret_in_body) {
         (Some(secret), false) => {
             let id = form::byte_serialize(client.client_id.as_bytes());
             let secret = form::byte_serialize(secret.as_bytes());
-            authorization = Some(format!(
+            Some(format!(
                 "Basic {}",
                 STANDARD.encode(format!("{id}:{secret}"))
-            ));
+            ))
         }
         (secret, _) => {
-            params.push(("client_id", client.client_id.clone()));
+            ser.append_pair("client_id", &client.client_id);
             if let Some(secret) = secret {
-                params.push(("client_secret", secret.clone()));
+                ser.append_pair("client_secret", secret);
             }
+            None
         }
-    }
-    if let Some(redirect_uri) = redirect_uri {
-        params.push(("redirect_uri", redirect_uri.to_owned()));
+    };
+    if let Some(uri) = redirect_uri {
+        ser.append_pair("redirect_uri", uri);
     }
     if !resource.is_empty() {
-        params.push(("resource", resource.to_owned()));
+        ser.append_pair("resource", resource);
     }
     TokenRequest {
-        body: form::Serializer::new(String::new())
-            .extend_pairs(params)
-            .finish(),
+        body: ser.finish(),
         authorization,
     }
 }
@@ -751,10 +712,10 @@ pub fn authorization_code_request(
     resource: &str,
 ) -> TokenRequest {
     token_request(
-        vec![
-            ("grant_type", "authorization_code".to_owned()),
-            ("code", code.to_owned()),
-            ("code_verifier", code_verifier.to_owned()),
+        &[
+            ("grant_type", "authorization_code"),
+            ("code", code),
+            ("code_verifier", code_verifier),
         ],
         &[],
         client,
@@ -771,9 +732,9 @@ pub fn refresh_token_request(
     resource: &str,
 ) -> TokenRequest {
     token_request(
-        vec![
-            ("grant_type", "refresh_token".to_owned()),
-            ("refresh_token", refresh_token.to_owned()),
+        &[
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh_token),
         ],
         scopes,
         client,
@@ -788,11 +749,16 @@ pub fn revocation_request(
     token: &str,
     token_type_hint: Option<&str>,
 ) -> TokenRequest {
-    let mut params = vec![("token", token.to_owned())];
-    if let Some(hint) = token_type_hint {
-        params.push(("token_type_hint", hint.to_owned()));
+    match token_type_hint {
+        Some(hint) => token_request(
+            &[("token", token), ("token_type_hint", hint)],
+            &[],
+            client,
+            None,
+            "",
+        ),
+        None => token_request(&[("token", token)], &[], client, None, ""),
     }
-    token_request(params, &[], client, None, "")
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -827,15 +793,13 @@ struct AuthedUser {
 }
 
 impl From<ReceivedTokenResponse> for TokenResponse {
-    fn from(received: ReceivedTokenResponse) -> Self {
+    fn from(r: ReceivedTokenResponse) -> Self {
         Self {
-            access_token: received.access_token,
-            token_type: received.token_type,
-            expires_in: received.expires_in,
-            refresh_token: received.refresh_token,
-            scope: received
-                .scope
-                .or_else(|| received.authed_user.and_then(|user| user.scope)),
+            access_token: r.access_token,
+            token_type: r.token_type,
+            expires_in: r.expires_in,
+            refresh_token: r.refresh_token,
+            scope: r.scope.or_else(|| r.authed_user.and_then(|u| u.scope)),
         }
     }
 }
@@ -849,18 +813,17 @@ fn lifetime<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D
     }
     match Option::<Seconds>::deserialize(deserializer)? {
         None => Ok(None),
-        Some(Seconds::Number(seconds)) => Ok(Some(seconds)),
-        Some(Seconds::Text(seconds)) => seconds.parse().map(Some).map_err(serde::de::Error::custom),
+        Some(Seconds::Number(n)) => Ok(Some(n)),
+        Some(Seconds::Text(s)) => s.parse().map(Some).map_err(serde::de::Error::custom),
     }
 }
 
 impl TokenResponse {
     #[must_use]
     pub fn scopes(&self) -> Option<Vec<String>> {
-        self.scope.as_deref().map(|scope| {
-            scope
-                .split(' ')
-                .filter(|scope| !scope.is_empty())
+        self.scope.as_deref().map(|s| {
+            s.split(' ')
+                .filter(|s| !s.is_empty())
                 .map(str::to_owned)
                 .collect()
         })
@@ -876,8 +839,8 @@ pub struct TokenErrorResponse {
     pub error_uri: Option<String>,
 }
 
-impl std::fmt::Display for TokenErrorResponse {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TokenErrorResponse {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.error)?;
         if let Some(description) = &self.error_description {
             write!(f, ": {description}")?;
@@ -896,8 +859,8 @@ pub enum TokenError {
     Invalid(String),
 }
 
-impl std::fmt::Display for TokenError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for TokenError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Rejected(error) | Self::Server(error) => {
                 write!(f, "Server returned error response: {error}")
@@ -906,13 +869,6 @@ impl std::fmt::Display for TokenError {
         }
     }
 }
-
-const REJECTED_ERRORS: &[&str] = &[
-    "invalid_grant",
-    "invalid_client",
-    "unauthorized_client",
-    "bad_refresh_token",
-];
 
 impl From<TokenErrorResponse> for TokenError {
     fn from(error: TokenErrorResponse) -> Self {
@@ -943,9 +899,10 @@ fn error_response(status: u16, body: &[u8]) -> TokenError {
 
 pub fn parse_revocation_response(status: u16, body: &[u8]) -> Result<(), TokenError> {
     if status == 200 {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(error_response(status, body))
     }
-    Err(error_response(status, body))
 }
 
 pub fn parse_token_response(
@@ -956,13 +913,11 @@ pub fn parse_token_response(
     if status != 200 {
         return Err(error_response(status, body));
     }
-    if let Some(content_type) = content_type
-        && !content_type
-            .to_ascii_lowercase()
-            .starts_with("application/json")
+    if let Some(ct) = content_type
+        && !ct.to_ascii_lowercase().starts_with("application/json")
     {
         return Err(TokenError::Invalid(format!(
-            "Other error: unexpected response Content-Type: {content_type:?}, should be `application/json`"
+            "Other error: unexpected response Content-Type: {ct:?}, should be `application/json`"
         )));
     }
     if body.is_empty() {
@@ -994,13 +949,8 @@ impl ClientRegistrationRequest {
     #[must_use]
     pub fn public_client(client_name: &str, redirect_uri: &str, scopes: &[String]) -> Self {
         Self {
-            client_name: client_name.to_owned(),
-            redirect_uris: vec![redirect_uri.to_owned()],
-            grant_types: vec!["authorization_code".to_owned(), "refresh_token".to_owned()],
-            token_endpoint_auth_method: "none".to_owned(),
-            response_types: vec!["code".to_owned()],
-            scope: (!scopes.is_empty()).then(|| scopes.join(" ")),
             application_type: Some(APPLICATION_TYPE.to_owned()),
+            ..Self::web_client(client_name, redirect_uri, scopes, "none", true)
         }
     }
 
@@ -1046,9 +996,7 @@ pub struct AuthorizationCallback {
 
 impl AuthorizationCallback {
     pub fn from_url(url: &Url) -> Result<Self, String> {
-        let mut code = None;
-        let mut state = None;
-        let mut issuer = None;
+        let (mut code, mut state, mut issuer) = (None, None, None);
         for (key, value) in url.query_pairs() {
             match key.as_ref() {
                 "code" => code = Some(value.into_owned()),
@@ -1073,25 +1021,18 @@ impl AuthorizationCallback {
         expected_issuer: Option<&str>,
         require_issuer: bool,
     ) -> Result<(), String> {
-        let Some(expected) = expected_issuer else {
-            if self.issuer.is_some() || require_issuer {
-                return Err("OAuth authorization failed: Authorization callback issuer cannot be validated because expected issuer was not recorded".to_owned());
-            }
-            return Ok(());
-        };
-        let Some(received) = self.issuer.as_deref() else {
-            if require_issuer {
-                return Err(format!(
-                    "Authorization server response missing required issuer: expected {expected}"
-                ));
-            }
-            return Ok(());
-        };
-        if received != expected {
-            return Err(format!(
+        match (expected_issuer, self.issuer.as_deref()) {
+            (None, Some(_)) | (None, None) if self.issuer.is_some() || require_issuer => Err(
+                "OAuth authorization failed: Authorization callback issuer cannot be validated because expected issuer was not recorded"
+                    .to_owned(),
+            ),
+            (Some(expected), None) if require_issuer => Err(format!(
+                "Authorization server response missing required issuer: expected {expected}"
+            )),
+            (Some(expected), Some(received)) if received != expected => Err(format!(
                 "Authorization server issuer mismatch: expected {expected}, received {received}"
-            ));
+            )),
+            _ => Ok(()),
         }
-        Ok(())
     }
 }

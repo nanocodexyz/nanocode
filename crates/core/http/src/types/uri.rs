@@ -1,54 +1,17 @@
-use std::{error::Error, fmt, hash, str, str::FromStr};
+use std::{borrow::Cow, error::Error, fmt, hash, str};
+
+use super::impl_try_from_bytes;
 
 const LENGTH_MAX: usize = (u16::MAX - 1) as usize;
 const SCHEME_LENGTH_MAX: usize = 64;
-const COLONS_MAX: u32 = 8;
 const NO_QUERY: u16 = u16::MAX;
 
-#[derive(Copy, Clone, Debug, PartialEq, Eq)]
-enum ErrorKind {
-    InvalidUriChar,
-    InvalidAuthority,
-    InvalidPort,
-    InvalidFormat,
-    PathDoesNotStartWithSlash,
-    TooLong,
-    Empty,
-    SchemeTooLong,
-}
-
-pub struct InvalidUri(ErrorKind);
-
-impl InvalidUri {
-    const fn describe(&self) -> &'static str {
-        match self.0 {
-            ErrorKind::InvalidUriChar => "invalid uri character",
-            ErrorKind::InvalidAuthority => "invalid authority",
-            ErrorKind::InvalidPort => "invalid port",
-            ErrorKind::InvalidFormat => "invalid format",
-            ErrorKind::PathDoesNotStartWithSlash => "path does not start with slash",
-            ErrorKind::TooLong => "uri too long",
-            ErrorKind::Empty => "empty string",
-            ErrorKind::SchemeTooLong => "scheme too long",
-        }
-    }
-}
-
-impl From<ErrorKind> for InvalidUri {
-    fn from(kind: ErrorKind) -> Self {
-        Self(kind)
-    }
-}
-
-impl fmt::Debug for InvalidUri {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_tuple("InvalidUri").field(&self.0).finish()
-    }
-}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InvalidUri(&'static str);
 
 impl fmt::Display for InvalidUri {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.describe())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
     }
 }
 
@@ -70,48 +33,38 @@ const fn uri_char(byte: u8) -> u8 {
     }
 }
 
-const fn scheme_char(byte: u8) -> bool {
-    matches!(byte, b'+' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'~')
+fn hash_ignore_ascii_case<H: hash::Hasher>(text: &str, state: &mut H) {
+    hash::Hash::hash(&text.len(), state);
+    for byte in text.bytes() {
+        state.write_u8(byte.to_ascii_lowercase());
+    }
 }
 
-#[derive(Clone, Debug)]
-enum SchemeRepr {
-    Http,
-    Https,
-    Other(Box<str>),
+fn ascii(source: &[u8]) -> Box<str> {
+    Box::from(str::from_utf8(source).expect("a validated URI part is ASCII"))
 }
 
 #[derive(Clone)]
-pub struct Scheme {
-    repr: SchemeRepr,
-}
+pub struct Scheme(Cow<'static, str>);
 
 impl Scheme {
-    pub const HTTP: Self = Self {
-        repr: SchemeRepr::Http,
-    };
-    pub const HTTPS: Self = Self {
-        repr: SchemeRepr::Https,
-    };
+    pub const HTTP: Self = Self(Cow::Borrowed("http"));
+    pub const HTTPS: Self = Self(Cow::Borrowed("https"));
 
     pub fn as_str(&self) -> &str {
-        match &self.repr {
-            SchemeRepr::Http => "http",
-            SchemeRepr::Https => "https",
-            SchemeRepr::Other(scheme) => scheme,
-        }
+        &self.0
     }
 }
 
 impl fmt::Debug for Scheme {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_str(), formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
 impl fmt::Display for Scheme {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -123,14 +76,9 @@ impl AsRef<str> for Scheme {
 
 impl PartialEq for Scheme {
     fn eq(&self, other: &Self) -> bool {
-        match (&self.repr, &other.repr) {
-            (SchemeRepr::Http, SchemeRepr::Http) | (SchemeRepr::Https, SchemeRepr::Https) => true,
-            (SchemeRepr::Other(left), SchemeRepr::Other(right)) => left.eq_ignore_ascii_case(right),
-            _ => false,
-        }
+        self.as_str().eq_ignore_ascii_case(other.as_str())
     }
 }
-
 impl Eq for Scheme {}
 
 impl PartialEq<str> for Scheme {
@@ -141,50 +89,38 @@ impl PartialEq<str> for Scheme {
 
 impl hash::Hash for Scheme {
     fn hash<H: hash::Hasher>(&self, state: &mut H) {
-        match &self.repr {
-            SchemeRepr::Http => state.write_u8(1),
-            SchemeRepr::Https => state.write_u8(2),
-            SchemeRepr::Other(scheme) => {
-                scheme.len().hash(state);
-                for byte in scheme.bytes() {
-                    state.write_u8(byte.to_ascii_lowercase());
-                }
-            }
-        }
+        hash_ignore_ascii_case(self.as_str(), state);
     }
 }
 
-enum Prefix {
-    None,
-    Http,
-    Https,
-    Other(usize),
-}
-
-fn scheme_prefix(source: &[u8]) -> Result<Prefix, InvalidUri> {
+fn scheme_prefix(source: &[u8]) -> Result<(Option<Scheme>, &[u8]), InvalidUri> {
     if source.len() >= 7 && source[..7].eq_ignore_ascii_case(b"http://") {
-        return Ok(Prefix::Http);
+        return Ok((Some(Scheme::HTTP), &source[7..]));
     }
     if source.len() >= 8 && source[..8].eq_ignore_ascii_case(b"https://") {
-        return Ok(Prefix::Https);
+        return Ok((Some(Scheme::HTTPS), &source[8..]));
     }
     if source.len() > 3 {
         for (at, &byte) in source.iter().enumerate() {
             if byte == b':' {
-                if source.len() < at + 3 || &source[at + 1..at + 3] != b"//" {
+                if source.get(at + 1..at + 3) != Some(b"//") {
                     break;
                 }
                 if at > SCHEME_LENGTH_MAX {
-                    return Err(ErrorKind::SchemeTooLong.into());
+                    return Err(InvalidUri("scheme too long"));
                 }
-                return Ok(Prefix::Other(at));
+                return Ok((
+                    Some(Scheme(Cow::Owned(ascii(&source[..at]).into()))),
+                    &source[at + 3..],
+                ));
             }
-            if !scheme_char(byte) {
+            if !matches!(byte, b'+' | b'-' | b'.' | b'0'..=b'9' | b'A'..=b'Z' | b'a'..=b'z' | b'~')
+            {
                 break;
             }
         }
     }
-    Ok(Prefix::None)
+    Ok((None, source))
 }
 
 #[derive(Clone)]
@@ -194,65 +130,48 @@ pub struct Authority {
 
 fn authority_end(source: &[u8]) -> Result<usize, InvalidUri> {
     if source.is_empty() {
-        return Err(ErrorKind::Empty.into());
+        return Err(InvalidUri("empty string"));
     }
-    let mut colons = 0u32;
-    let mut start_bracket = false;
-    let mut end_bracket = false;
-    let mut has_percent = false;
-    let mut end = source.len();
-    let mut at_sign = source.len();
+    let (mut colons, mut open, mut closed, mut percent) = (0u32, false, false, false);
+    let (mut end, mut at_sign) = (source.len(), source.len());
     for (at, &byte) in source.iter().enumerate() {
         match uri_char(byte) {
             b'/' | b'?' | b'#' => {
                 end = at;
                 break;
             }
-            0 if byte == b'%' => has_percent = true,
-            0 => return Err(ErrorKind::InvalidUriChar.into()),
-            b':' => {
-                if colons >= COLONS_MAX {
-                    return Err(ErrorKind::InvalidAuthority.into());
-                }
-                colons += 1;
-            }
-            b'[' => {
-                if has_percent || start_bracket {
-                    return Err(ErrorKind::InvalidAuthority.into());
-                }
-                start_bracket = true;
-            }
-            b']' => {
-                if !start_bracket || end_bracket {
-                    return Err(ErrorKind::InvalidAuthority.into());
-                }
-                end_bracket = true;
+            0 if byte == b'%' => percent = true,
+            0 => return Err(InvalidUri("invalid uri character")),
+            b':' if colons < 8 => colons += 1,
+            b'[' if !percent && !open => open = true,
+            b']' if open && !closed => {
+                closed = true;
                 colons = 0;
-                has_percent = false;
+                percent = false;
             }
             b'@' => {
                 at_sign = at;
                 colons = 0;
-                has_percent = false;
+                percent = false;
             }
+            b':' | b'[' | b']' => return Err(InvalidUri("invalid authority")),
             _ => {}
         }
     }
-    if start_bracket != end_bracket || colons > 1 || end > 0 && at_sign == end - 1 || has_percent {
-        return Err(ErrorKind::InvalidAuthority.into());
+    if open != closed || colons > 1 || (end > 0 && at_sign == end - 1) || percent {
+        return Err(InvalidUri("invalid authority"));
     }
     Ok(end)
 }
 
-fn ascii(source: &[u8]) -> Box<str> {
-    Box::from(str::from_utf8(source).expect("a validated URI part is ASCII"))
-}
-
 impl Authority {
-    fn empty() -> Self {
-        Self {
-            data: Box::default(),
+    fn parse(source: &[u8]) -> Result<Self, InvalidUri> {
+        if authority_end(source)? != source.len() {
+            return Err(InvalidUri("invalid uri character"));
         }
+        Ok(Self {
+            data: ascii(source),
+        })
     }
 
     pub fn from_static(source: &'static str) -> Self {
@@ -266,24 +185,23 @@ impl Authority {
             .next()
             .expect("rsplit yields at least one part");
         if host_port.starts_with('[') {
-            let close = host_port
+            &host_port[..=host_port
                 .find(']')
-                .expect("a parsed authority closes its bracket");
-            return &host_port[..=close];
+                .expect("a parsed authority closes its bracket")]
+        } else {
+            host_port
+                .split(':')
+                .next()
+                .expect("split yields at least one part")
         }
-        host_port
-            .split(':')
-            .next()
-            .expect("split yields at least one part")
     }
 
     pub fn port(&self) -> Option<Port<&str>> {
-        let colon = self.data.rfind(':')?;
-        Port::parse(&self.data[colon + 1..]).ok()
+        Port::parse(&self.data[self.data.rfind(':')? + 1..]).ok()
     }
 
     pub fn port_u16(&self) -> Option<u16> {
-        self.port().map(|port| port.as_u16())
+        self.port().map(|p| p.as_u16())
     }
 
     pub fn as_str(&self) -> &str {
@@ -291,34 +209,10 @@ impl Authority {
     }
 }
 
-impl TryFrom<&[u8]> for Authority {
-    type Error = InvalidUri;
-
-    fn try_from(source: &[u8]) -> Result<Self, InvalidUri> {
-        if authority_end(source)? != source.len() {
-            return Err(ErrorKind::InvalidUriChar.into());
-        }
-        Ok(Self {
-            data: ascii(source),
-        })
-    }
-}
-
-impl TryFrom<&str> for Authority {
-    type Error = InvalidUri;
-
-    fn try_from(source: &str) -> Result<Self, InvalidUri> {
-        Self::try_from(source.as_bytes())
-    }
-}
-
-impl FromStr for Authority {
-    type Err = InvalidUri;
-
-    fn from_str(source: &str) -> Result<Self, InvalidUri> {
-        Self::try_from(source.as_bytes())
-    }
-}
+impl_try_from_bytes!(Authority, InvalidUri, Authority::parse;
+    &[u8] => |s| s,
+    &str => |s| s.as_bytes(),
+);
 
 impl AsRef<str> for Authority {
     fn as_ref(&self) -> &str {
@@ -331,7 +225,6 @@ impl PartialEq for Authority {
         self.data.eq_ignore_ascii_case(&other.data)
     }
 }
-
 impl Eq for Authority {}
 
 impl PartialEq<str> for Authority {
@@ -348,22 +241,19 @@ impl PartialEq<&str> for Authority {
 
 impl hash::Hash for Authority {
     fn hash<H: hash::Hasher>(&self, state: &mut H) {
-        self.data.len().hash(state);
-        for byte in self.data.bytes() {
-            state.write_u8(byte.to_ascii_lowercase());
-        }
+        hash_ignore_ascii_case(&self.data, state);
     }
 }
 
 impl fmt::Debug for Authority {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
 impl fmt::Display for Authority {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -377,7 +267,7 @@ impl<T: AsRef<str>> Port<T> {
         repr.as_ref()
             .parse::<u16>()
             .map(|port| Self { port, repr })
-            .map_err(|_| ErrorKind::InvalidPort.into())
+            .map_err(|_| InvalidUri("invalid port"))
     }
 
     pub fn as_str(&self) -> &str {
@@ -392,14 +282,14 @@ impl<T> Port<T> {
 }
 
 impl<T> fmt::Debug for Port<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_tuple("Port").field(&self.port).finish()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("Port").field(&self.port).finish()
     }
 }
 
 impl<T> fmt::Display for Port<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.port, formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.port, f)
     }
 }
 
@@ -409,90 +299,53 @@ impl<T> PartialEq<u16> for Port<T> {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, Hash)]
 pub struct PathAndQuery {
     data: Box<str>,
     query: u16,
 }
 
-struct Scanned {
-    query: u16,
-    fragment: Option<usize>,
-}
-
-fn scan_path_and_query(source: &[u8]) -> Result<Scanned, InvalidUri> {
+fn scan_path_and_query(source: &[u8]) -> Result<(u16, Option<usize>), InvalidUri> {
     if source.is_empty() {
-        return Err(ErrorKind::Empty.into());
+        return Err(InvalidUri("empty string"));
     }
-    let mut scanned = Scanned {
-        query: NO_QUERY,
-        fragment: None,
-    };
     if source == b"*" {
-        return Ok(scanned);
+        return Ok((NO_QUERY, None));
     }
     if !matches!(source[0], b'/' | b'?' | b'#') {
-        return Err(ErrorKind::PathDoesNotStartWithSlash.into());
+        return Err(InvalidUri("path does not start with slash"));
     }
-    let mut at = 0;
-    while at < source.len() {
-        match source[at] {
-            b'?' => {
-                scanned.query = u16::try_from(at).expect("a URI is shorter than u16::MAX");
-                at += 1;
-                break;
-            }
-            b'#' => {
-                scanned.fragment = Some(at);
-                return Ok(scanned);
-            }
-            0x21
-            | 0x24..=0x3B
-            | 0x3D
-            | 0x40..=0x5F
-            | 0x61..=0x7A
-            | 0x7C
-            | 0x7E
-            | 0x80..=0xFF
-            | b'"'
-            | b'{'
-            | b'}' => {}
-            _ => return Err(ErrorKind::InvalidUriChar.into()),
+    let mut query = NO_QUERY;
+    for (at, &byte) in source.iter().enumerate() {
+        if byte == b'#' {
+            return Ok((query, Some(at)));
         }
-        at += 1;
-    }
-    if scanned.query != NO_QUERY {
-        while at < source.len() {
-            match source[at] {
-                0x21 | 0x24..=0x3B | 0x3D | 0x3F..=0x7E | 0x80..=0xFF => {}
-                b'#' => {
-                    scanned.fragment = Some(at);
-                    break;
-                }
-                _ => return Err(ErrorKind::InvalidUriChar.into()),
+        if query == NO_QUERY {
+            if byte == b'?' {
+                query = u16::try_from(at).expect("a URI is shorter than u16::MAX");
+            } else if !matches!(
+                byte,
+                0x21 | 0x24..=0x3B | 0x3D | 0x40..=0x5F | 0x61..=0x7A | 0x7C | 0x7E
+                | 0x80..=0xFF | b'"' | b'{' | b'}'
+            ) {
+                return Err(InvalidUri("invalid uri character"));
             }
-            at += 1;
+        } else if !matches!(byte, 0x21 | 0x24..=0x3B | 0x3D | 0x3F..=0x7E | 0x80..=0xFF) {
+            return Err(InvalidUri("invalid uri character"));
         }
     }
-    Ok(scanned)
+    Ok((query, None))
 }
 
 impl PathAndQuery {
     fn parse(source: &[u8]) -> Result<Self, InvalidUri> {
-        let scanned = scan_path_and_query(source)?;
-        let kept = &source[..scanned.fragment.unwrap_or(source.len())];
-        let data = str::from_utf8(kept).map_err(|_| ErrorKind::InvalidUriChar)?;
+        let (query, fragment) = scan_path_and_query(source)?;
+        let data = str::from_utf8(&source[..fragment.unwrap_or(source.len())])
+            .map_err(|_| InvalidUri("invalid uri character"))?;
         Ok(Self {
             data: Box::from(data),
-            query: scanned.query,
+            query,
         })
-    }
-
-    fn empty() -> Self {
-        Self {
-            data: Box::default(),
-            query: NO_QUERY,
-        }
     }
 
     fn fixed(path: &str) -> Self {
@@ -516,10 +369,7 @@ impl PathAndQuery {
     }
 
     pub fn query(&self) -> Option<&str> {
-        if self.query == NO_QUERY {
-            return None;
-        }
-        Some(&self.data[usize::from(self.query) + 1..])
+        (self.query != NO_QUERY).then(|| &self.data[usize::from(self.query) + 1..])
     }
 
     pub fn as_str(&self) -> &str {
@@ -531,53 +381,26 @@ impl PathAndQuery {
     }
 }
 
-impl TryFrom<&[u8]> for PathAndQuery {
-    type Error = InvalidUri;
-
-    fn try_from(source: &[u8]) -> Result<Self, InvalidUri> {
-        Self::parse(source)
-    }
-}
-
-impl TryFrom<&str> for PathAndQuery {
-    type Error = InvalidUri;
-
-    fn try_from(source: &str) -> Result<Self, InvalidUri> {
-        Self::parse(source.as_bytes())
-    }
-}
-
-impl FromStr for PathAndQuery {
-    type Err = InvalidUri;
-
-    fn from_str(source: &str) -> Result<Self, InvalidUri> {
-        Self::parse(source.as_bytes())
-    }
-}
+impl_try_from_bytes!(PathAndQuery, InvalidUri, PathAndQuery::parse;
+    &[u8] => |s| s,
+    &str => |s| s.as_bytes(),
+);
 
 impl fmt::Debug for PathAndQuery {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }
 
 impl fmt::Display for PathAndQuery {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self.data.as_bytes().first() {
-            None => formatter.write_str("/"),
-            Some(b'/' | b'*') => formatter.write_str(&self.data),
-            Some(_) => write!(formatter, "/{}", self.data),
+            None => f.write_str("/"),
+            Some(b'/' | b'*') => f.write_str(&self.data),
+            Some(_) => write!(f, "/{}", self.data),
         }
     }
 }
-
-impl PartialEq for PathAndQuery {
-    fn eq(&self, other: &Self) -> bool {
-        self.data == other.data
-    }
-}
-
-impl Eq for PathAndQuery {}
 
 impl PartialEq<str> for PathAndQuery {
     fn eq(&self, other: &str) -> bool {
@@ -591,12 +414,6 @@ impl PartialEq<&str> for PathAndQuery {
     }
 }
 
-impl hash::Hash for PathAndQuery {
-    fn hash<H: hash::Hasher>(&self, state: &mut H) {
-        self.data.hash(state);
-    }
-}
-
 #[derive(Clone)]
 pub struct Uri {
     scheme: Option<Scheme>,
@@ -606,65 +423,30 @@ pub struct Uri {
 
 impl Uri {
     pub fn from_static(source: &'static str) -> Self {
-        match Self::parse(source.as_bytes()) {
-            Ok(uri) => uri,
-            Err(error) => panic!("static str is not valid URI: {error}"),
-        }
+        Self::parse(source.as_bytes())
+            .unwrap_or_else(|e| panic!("static str is not valid URI: {e}"))
     }
 
     fn parse(source: &[u8]) -> Result<Self, InvalidUri> {
         if source.len() > LENGTH_MAX {
-            return Err(ErrorKind::TooLong.into());
+            return Err(InvalidUri("uri too long"));
         }
         match source {
-            [] => return Err(ErrorKind::Empty.into()),
-            [b'/'] | [b'*'] => {
-                return Ok(Self {
-                    scheme: None,
-                    authority: Authority::empty(),
-                    path_and_query: PathAndQuery::fixed(ascii(source).as_ref()),
-                });
-            }
-            [_] => {
-                return Ok(Self {
-                    scheme: None,
-                    authority: Authority::try_from(source)?,
-                    path_and_query: PathAndQuery::empty(),
-                });
-            }
-            [b'/', ..] => {
-                return Ok(Self {
-                    scheme: None,
-                    authority: Authority::empty(),
-                    path_and_query: PathAndQuery::parse(source)?,
-                });
-            }
+            [] => return Err(InvalidUri("empty string")),
+            [b'/', ..] | [b'*'] => return Ok(Self::from(PathAndQuery::parse(source)?)),
+            [_] => return Ok(Self::from(Authority::parse(source)?)),
             _ => {}
         }
-        let (scheme, rest) = match scheme_prefix(source)? {
-            Prefix::None => (None, source),
-            Prefix::Http => (Some(Scheme::HTTP), &source[7..]),
-            Prefix::Https => (Some(Scheme::HTTPS), &source[8..]),
-            Prefix::Other(length) => (
-                Some(Scheme {
-                    repr: SchemeRepr::Other(ascii(&source[..length])),
-                }),
-                &source[length + 3..],
-            ),
-        };
+        let (scheme, rest) = scheme_prefix(source)?;
         let end = authority_end(rest)?;
         if scheme.is_none() {
             if end != rest.len() {
-                return Err(ErrorKind::InvalidFormat.into());
+                return Err(InvalidUri("invalid format"));
             }
-            return Ok(Self {
-                scheme,
-                authority: Authority { data: ascii(rest) },
-                path_and_query: PathAndQuery::empty(),
-            });
+            return Ok(Self::from(Authority { data: ascii(rest) }));
         }
         if end == 0 {
-            return Err(ErrorKind::InvalidFormat.into());
+            return Err(InvalidUri("invalid format"));
         }
         let path_and_query = if end == rest.len() {
             PathAndQuery::fixed("/")
@@ -686,9 +468,10 @@ impl Uri {
 
     pub fn path(&self) -> &str {
         if self.path_and_query.data.is_empty() && self.scheme.is_none() {
-            return "";
+            ""
+        } else {
+            self.path_and_query.path()
         }
-        self.path_and_query.path()
     }
 
     pub const fn scheme(&self) -> Option<&Scheme> {
@@ -712,7 +495,7 @@ impl Uri {
     }
 
     pub fn port_u16(&self) -> Option<u16> {
-        self.port().map(|port| port.as_u16())
+        self.port().map(|p| p.as_u16())
     }
 
     pub fn query(&self) -> Option<&str> {
@@ -722,60 +505,24 @@ impl Uri {
 
 impl Default for Uri {
     fn default() -> Self {
-        Self {
-            scheme: None,
-            authority: Authority::empty(),
-            path_and_query: PathAndQuery::fixed("/"),
-        }
+        Self::from(PathAndQuery::fixed("/"))
     }
 }
 
-impl TryFrom<&[u8]> for Uri {
-    type Error = InvalidUri;
-
-    fn try_from(source: &[u8]) -> Result<Self, InvalidUri> {
-        Self::parse(source)
-    }
-}
-
-impl TryFrom<&str> for Uri {
-    type Error = InvalidUri;
-
-    fn try_from(source: &str) -> Result<Self, InvalidUri> {
-        Self::parse(source.as_bytes())
-    }
-}
-
-impl TryFrom<&String> for Uri {
-    type Error = InvalidUri;
-
-    fn try_from(source: &String) -> Result<Self, InvalidUri> {
-        Self::parse(source.as_bytes())
-    }
-}
-
-impl TryFrom<String> for Uri {
-    type Error = InvalidUri;
-
-    fn try_from(source: String) -> Result<Self, InvalidUri> {
-        Self::parse(source.as_bytes())
-    }
-}
-
-impl TryFrom<Vec<u8>> for Uri {
-    type Error = InvalidUri;
-
-    fn try_from(source: Vec<u8>) -> Result<Self, InvalidUri> {
-        Self::parse(&source)
-    }
-}
+impl_try_from_bytes!(Uri, InvalidUri, Uri::parse;
+    &[u8] => |s| s,
+    &str => |s| s.as_bytes(),
+    &String => |s| s.as_bytes(),
+    String => |s| s.as_bytes(),
+    Vec<u8> => |s| &s,
+);
 
 impl From<Authority> for Uri {
     fn from(authority: Authority) -> Self {
         Self {
             scheme: None,
             authority,
-            path_and_query: PathAndQuery::empty(),
+            path_and_query: PathAndQuery::fixed(""),
         }
     }
 }
@@ -784,17 +531,11 @@ impl From<PathAndQuery> for Uri {
     fn from(path_and_query: PathAndQuery) -> Self {
         Self {
             scheme: None,
-            authority: Authority::empty(),
+            authority: Authority {
+                data: Box::default(),
+            },
             path_and_query,
         }
-    }
-}
-
-impl FromStr for Uri {
-    type Err = InvalidUri;
-
-    fn from_str(source: &str) -> Result<Self, InvalidUri> {
-        Self::parse(source.as_bytes())
     }
 }
 
@@ -806,7 +547,6 @@ impl PartialEq for Uri {
             && self.query() == other.query()
     }
 }
-
 impl Eq for Uri {}
 
 impl hash::Hash for Uri {
@@ -827,23 +567,23 @@ impl hash::Hash for Uri {
 }
 
 impl fmt::Display for Uri {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         if let Some(scheme) = self.scheme() {
-            write!(formatter, "{scheme}://")?;
+            write!(f, "{scheme}://")?;
         }
         if let Some(authority) = self.authority() {
-            write!(formatter, "{authority}")?;
+            write!(f, "{authority}")?;
         }
-        formatter.write_str(self.path())?;
+        f.write_str(self.path())?;
         if let Some(query) = self.query() {
-            write!(formatter, "?{query}")?;
+            write!(f, "?{query}")?;
         }
         Ok(())
     }
 }
 
 impl fmt::Debug for Uri {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self, formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
     }
 }

@@ -1,110 +1,50 @@
+use std::{
+    borrow::Cow,
+    fmt, ptr,
+    sync::{Arc, OnceLock},
+};
+
 use serde::{
     Deserialize, Deserializer, Serialize, Serializer,
     de::{DeserializeSeed, Error as _, MapAccess, SeqAccess, Visitor},
 };
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 
-#[derive(Clone, Debug, PartialEq, Serialize)]
-#[serde(remote = "Self", tag = "type", rename_all = "snake_case")]
+use super::is_false;
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolDefinition {
     Function {
         name: Box<str>,
-
-        description: std::sync::Arc<str>,
-
+        description: Arc<str>,
         strict: bool,
-
         #[serde(default, skip_serializing_if = "Option::is_none")]
         defer_loading: Option<bool>,
-
         #[serde(default, rename = "async", skip_serializing_if = "is_false")]
         asynchronous: bool,
-
         parameters: JsonSchema,
         #[serde(default, skip_serializing)]
         output_schema: Option<JsonSchema>,
     },
-
     Namespace {
         name: Box<str>,
-
-        description: std::sync::Arc<str>,
-
+        description: Arc<str>,
         #[serde(serialize_with = "serialize_namespace_tools")]
         tools: Vec<Self>,
     },
-
     Custom {
         name: Box<str>,
-
-        description: std::sync::Arc<str>,
-
+        description: Arc<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         defer_loading: Option<bool>,
-
         #[serde(default, rename = "async", skip_serializing_if = "is_false")]
         asynchronous: bool,
-
-        format: CustomToolFormat,
-    },
-
-    ToolSearch {
-        execution: Box<str>,
-
-        description: std::sync::Arc<str>,
-
-        parameters: JsonSchema,
-    },
-
-    WebSearch {
-        external_web_access: bool,
-    },
-}
-
-impl Serialize for ToolDefinition {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        Self::serialize(self, serializer)
-    }
-}
-
-impl<'de> Deserialize<'de> for ToolDefinition {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        decode_definition(Value::deserialize(deserializer)?).map_err(serde::de::Error::custom)
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(remote = "ToolDefinition", rename_all = "snake_case")]
-enum TaggedDefinition {
-    Function {
-        name: Box<str>,
-        description: std::sync::Arc<str>,
-        strict: bool,
-        #[serde(default)]
-        defer_loading: Option<bool>,
-        #[serde(default, rename = "async")]
-        asynchronous: bool,
-        parameters: JsonSchema,
-        #[serde(default)]
-        output_schema: Option<JsonSchema>,
-    },
-    Namespace {
-        name: Box<str>,
-        description: std::sync::Arc<str>,
-        tools: Vec<ToolDefinition>,
-    },
-    Custom {
-        name: Box<str>,
-        description: std::sync::Arc<str>,
-        #[serde(default)]
-        defer_loading: Option<bool>,
-        #[serde(default, rename = "async")]
-        asynchronous: bool,
         format: CustomToolFormat,
     },
     ToolSearch {
         execution: Box<str>,
-        description: std::sync::Arc<str>,
+        description: Arc<str>,
         parameters: JsonSchema,
     },
     WebSearch {
@@ -113,29 +53,10 @@ enum TaggedDefinition {
     },
 }
 
-fn decode_definition(value: Value) -> Result<ToolDefinition, serde_json::Error> {
-    let Value::Object(mut fields) = value else {
-        return Err(serde::de::Error::custom(
-            "a tool definition must be an object",
-        ));
-    };
-    let Some(Value::String(kind)) = fields.remove("type") else {
-        return Err(serde::de::Error::missing_field("type"));
-    };
-    TaggedDefinition::deserialize(Value::Object(serde_json::Map::from_iter([(
-        kind,
-        Value::Object(fields),
-    )])))
-}
-
-const fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-fn serialize_namespace_tools<S>(tools: &[ToolDefinition], serializer: S) -> Result<S::Ok, S::Error>
-where
-    S: Serializer,
-{
+fn serialize_namespace_tools<S: Serializer>(
+    tools: &[ToolDefinition],
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
     if tools.iter().any(|tool| {
         !matches!(
             tool,
@@ -153,7 +74,7 @@ impl ToolDefinition {
     #[must_use]
     pub fn function(
         name: impl Into<Box<str>>,
-        description: impl Into<std::sync::Arc<str>>,
+        description: impl Into<Arc<str>>,
         parameters: impl Into<JsonSchema>,
     ) -> Self {
         Self::Function {
@@ -170,7 +91,7 @@ impl ToolDefinition {
     #[must_use]
     pub fn custom(
         name: impl Into<Box<str>>,
-        description: impl Into<std::sync::Arc<str>>,
+        description: impl Into<Arc<str>>,
         format: CustomToolFormat,
     ) -> Self {
         Self::Custom {
@@ -185,7 +106,7 @@ impl ToolDefinition {
     #[must_use]
     pub fn namespace(
         name: impl Into<Box<str>>,
-        description: impl Into<std::sync::Arc<str>>,
+        description: impl Into<Arc<str>>,
         tools: impl IntoIterator<Item = Self>,
     ) -> Self {
         Self::Namespace {
@@ -198,7 +119,7 @@ impl ToolDefinition {
     #[must_use]
     pub fn tool_search(
         execution: impl Into<Box<str>>,
-        description: impl Into<std::sync::Arc<str>>,
+        description: impl Into<Arc<str>>,
         parameters: impl Into<JsonSchema>,
     ) -> Self {
         Self::ToolSearch {
@@ -236,31 +157,20 @@ impl ToolDefinition {
     }
 
     #[must_use]
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "ToolDefinition owns drop types that const evaluation rejects"
-    )]
+    #[allow(clippy::missing_const_for_fn)]
     pub fn with_deferred_loading(mut self) -> Self {
-        match &mut self {
-            Self::Function { defer_loading, .. } | Self::Custom { defer_loading, .. } => {
-                *defer_loading = Some(true);
-            }
-            Self::Namespace { .. } | Self::ToolSearch { .. } | Self::WebSearch { .. } => {}
+        if let Self::Function { defer_loading, .. } | Self::Custom { defer_loading, .. } = &mut self
+        {
+            *defer_loading = Some(true);
         }
         self
     }
 
     #[must_use]
-    #[allow(
-        clippy::missing_const_for_fn,
-        reason = "ToolDefinition owns drop types that const evaluation rejects"
-    )]
+    #[allow(clippy::missing_const_for_fn)]
     pub fn with_async_execution(mut self) -> Self {
-        match &mut self {
-            Self::Function { asynchronous, .. } | Self::Custom { asynchronous, .. } => {
-                *asynchronous = true;
-            }
-            Self::Namespace { .. } | Self::ToolSearch { .. } | Self::WebSearch { .. } => {}
+        if let Self::Function { asynchronous, .. } | Self::Custom { asynchronous, .. } = &mut self {
+            *asynchronous = true;
         }
         self
     }
@@ -271,7 +181,7 @@ impl ToolDefinition {
             Self::Function { asynchronous, .. } | Self::Custom { asynchronous, .. } => {
                 *asynchronous
             }
-            Self::Namespace { .. } | Self::ToolSearch { .. } | Self::WebSearch { .. } => false,
+            _ => false,
         }
     }
 
@@ -291,20 +201,20 @@ impl ToolDefinition {
         match self {
             Self::Function { description, .. }
             | Self::Namespace { description, .. }
-            | Self::Custom { description, .. } => description,
-            Self::ToolSearch { description, .. } => description,
+            | Self::Custom { description, .. }
+            | Self::ToolSearch { description, .. } => description,
             Self::WebSearch { .. } => "",
         }
     }
 
     #[must_use]
-    pub fn with_description(mut self, text: impl Into<std::sync::Arc<str>>) -> Self {
-        match &mut self {
-            Self::Function { description, .. }
-            | Self::Namespace { description, .. }
-            | Self::Custom { description, .. }
-            | Self::ToolSearch { description, .. } => *description = text.into(),
-            Self::WebSearch { .. } => {}
+    pub fn with_description(mut self, text: impl Into<Arc<str>>) -> Self {
+        if let Self::Function { description, .. }
+        | Self::Namespace { description, .. }
+        | Self::Custom { description, .. }
+        | Self::ToolSearch { description, .. } = &mut self
+        {
+            *description = text.into();
         }
         self
     }
@@ -315,7 +225,7 @@ impl ToolDefinition {
             Self::Function { parameters, .. } | Self::ToolSearch { parameters, .. } => {
                 Some(parameters)
             }
-            Self::Namespace { .. } | Self::Custom { .. } | Self::WebSearch { .. } => None,
+            _ => None,
         }
     }
 
@@ -323,10 +233,7 @@ impl ToolDefinition {
     pub const fn output_schema(&self) -> Option<&JsonSchema> {
         match self {
             Self::Function { output_schema, .. } => output_schema.as_ref(),
-            Self::Namespace { .. }
-            | Self::Custom { .. }
-            | Self::ToolSearch { .. }
-            | Self::WebSearch { .. } => None,
+            _ => None,
         }
     }
 }
@@ -335,9 +242,7 @@ impl ToolDefinition {
 pub struct CustomToolFormat {
     #[serde(rename = "type")]
     pub kind: Box<str>,
-
     pub syntax: Box<str>,
-
     pub definition: Box<str>,
 }
 
@@ -352,6 +257,37 @@ impl CustomToolFormat {
     }
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct StrictJsonSchema {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    strict: bool,
+    name: Box<str>,
+    schema: JsonSchema,
+}
+
+impl StrictJsonSchema {
+    #[must_use]
+    pub fn new(name: impl Into<Box<str>>, schema: impl Into<JsonSchema>) -> Self {
+        Self {
+            kind: "json_schema",
+            strict: true,
+            name: name.into(),
+            schema: schema.into(),
+        }
+    }
+
+    #[must_use]
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    #[must_use]
+    pub const fn schema(&self) -> &JsonSchema {
+        &self.schema
+    }
+}
+
 #[derive(Clone)]
 pub struct JsonSchema(Schema);
 
@@ -359,27 +295,24 @@ pub struct JsonSchema(Schema);
 enum Schema {
     Lazy(&'static LazySchema),
     Static(&'static StaticSchema),
-    Value(std::sync::Arc<Value>),
-    Decoded(std::sync::Arc<DecodedSchema>),
+    Value(Arc<Value>),
+    Decoded(Arc<DecodedSchema>),
 }
 
 struct DecodedSchema {
-    json: Box<serde_json::value::RawValue>,
-    value: std::sync::OnceLock<std::sync::Arc<Value>>,
+    json: Box<RawValue>,
+    value: OnceLock<Arc<Value>>,
 }
 
 impl DecodedSchema {
-    fn value(&self) -> &std::sync::Arc<Value> {
+    fn value(&self) -> &Arc<Value> {
         self.value.get_or_init(|| {
-            std::sync::Arc::new(
-                serde_json::from_str(self.json.get()).unwrap_or_else(|error| panic!("{error}")),
-            )
+            Arc::new(serde_json::from_str(self.json.get()).unwrap_or_else(|e| panic!("{e}")))
         })
     }
 }
 
 struct Ordered<'a>(&'a mut Vec<u8>);
-
 struct OrderedKey<'a>(&'a mut Vec<u8>);
 
 fn written<E: serde::de::Error, T: Serialize + ?Sized>(
@@ -391,7 +324,6 @@ fn written<E: serde::de::Error, T: Serialize + ?Sized>(
 
 impl<'de> DeserializeSeed<'de> for Ordered<'_> {
     type Value = ();
-
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         deserializer.deserialize_any(self)
     }
@@ -399,7 +331,6 @@ impl<'de> DeserializeSeed<'de> for Ordered<'_> {
 
 impl<'de> DeserializeSeed<'de> for OrderedKey<'_> {
     type Value = ();
-
     fn deserialize<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         deserializer.deserialize_str(self)
     }
@@ -407,11 +338,9 @@ impl<'de> DeserializeSeed<'de> for OrderedKey<'_> {
 
 impl Visitor<'_> for OrderedKey<'_> {
     type Value = ();
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON object key")
     }
-
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
         written(self.0, value)
     }
@@ -419,43 +348,33 @@ impl Visitor<'_> for OrderedKey<'_> {
 
 impl<'de> Visitor<'de> for Ordered<'_> {
     type Value = ();
-
-    fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str("a JSON value")
     }
-
     fn visit_bool<E: serde::de::Error>(self, value: bool) -> Result<(), E> {
         written(self.0, &value)
     }
-
     fn visit_i64<E: serde::de::Error>(self, value: i64) -> Result<(), E> {
         written(self.0, &value)
     }
-
     fn visit_u64<E: serde::de::Error>(self, value: u64) -> Result<(), E> {
         written(self.0, &value)
     }
-
     fn visit_f64<E: serde::de::Error>(self, value: f64) -> Result<(), E> {
         written(self.0, &Value::from(value))
     }
-
     fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<(), E> {
         written(self.0, value)
     }
-
     fn visit_none<E: serde::de::Error>(self) -> Result<(), E> {
         self.visit_unit()
     }
-
     fn visit_unit<E: serde::de::Error>(self) -> Result<(), E> {
         written(self.0, &Value::Null)
     }
-
     fn visit_some<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         self.deserialize(deserializer)
     }
-
     fn visit_newtype_struct<D: Deserializer<'de>>(self, deserializer: D) -> Result<(), D::Error> {
         self.deserialize(deserializer)
     }
@@ -503,8 +422,8 @@ impl<'de> Visitor<'de> for Ordered<'_> {
 
 pub struct LazySchema {
     build: fn() -> Value,
-    json: std::sync::OnceLock<Box<serde_json::value::RawValue>>,
-    value: std::sync::OnceLock<std::sync::Arc<Value>>,
+    json: OnceLock<Box<RawValue>>,
+    value: OnceLock<Arc<Value>>,
 }
 
 impl LazySchema {
@@ -512,21 +431,19 @@ impl LazySchema {
     pub const fn new(build: fn() -> Value) -> Self {
         Self {
             build,
-            json: std::sync::OnceLock::new(),
-            value: std::sync::OnceLock::new(),
+            json: OnceLock::new(),
+            value: OnceLock::new(),
         }
     }
 
-    fn json(&self) -> &serde_json::value::RawValue {
+    fn json(&self) -> &RawValue {
         self.json.get_or_init(|| {
-            serde_json::value::to_raw_value(&(self.build)())
-                .unwrap_or_else(|error| panic!("{error}"))
+            serde_json::value::to_raw_value(&(self.build)()).unwrap_or_else(|e| panic!("{e}"))
         })
     }
 
-    fn value(&self) -> &std::sync::Arc<Value> {
-        self.value
-            .get_or_init(|| std::sync::Arc::new((self.build)()))
+    fn value(&self) -> &Arc<Value> {
+        self.value.get_or_init(|| Arc::new((self.build)()))
     }
 }
 
@@ -541,7 +458,7 @@ macro_rules! lazy_json_schema {
 
 pub struct StaticSchema {
     json: &'static str,
-    value: std::sync::OnceLock<std::sync::Arc<Value>>,
+    value: OnceLock<Arc<Value>>,
 }
 
 impl StaticSchema {
@@ -552,15 +469,13 @@ impl StaticSchema {
         };
         Self {
             json,
-            value: std::sync::OnceLock::new(),
+            value: OnceLock::new(),
         }
     }
 
-    fn value(&self) -> &std::sync::Arc<Value> {
+    fn value(&self) -> &Arc<Value> {
         self.value.get_or_init(|| {
-            std::sync::Arc::new(
-                serde_json::from_str(self.json).unwrap_or_else(|error| panic!("{error}")),
-            )
+            Arc::new(serde_json::from_str(self.json).unwrap_or_else(|e| panic!("{e}")))
         })
     }
 }
@@ -576,10 +491,7 @@ macro_rules! json_schema {
 }
 
 const fn compact(source: &[u8], json: &mut [u8]) -> usize {
-    let mut index = 0;
-    let mut length = 0;
-    let mut string = false;
-    let mut escaped = false;
+    let (mut index, mut length, mut string, mut escaped) = (0, 0, false, false);
     while index < source.len() {
         let byte = source[index];
         index += 1;
@@ -726,9 +638,9 @@ const fn json_number(json: &[u8], mut index: usize) -> usize {
     if index < json.len() && json[index] == b'.' {
         index = json_digits(json, index + 1);
     }
-    if index < json.len() && (json[index] == b'e' || json[index] == b'E') {
+    if index < json.len() && matches!(json[index], b'e' | b'E') {
         index += 1;
-        if index < json.len() && (json[index] == b'+' || json[index] == b'-') {
+        if index < json.len() && matches!(json[index], b'+' | b'-') {
             index += 1;
         }
         index = json_digits(json, index);
@@ -747,8 +659,7 @@ impl JsonSchema {
         Self(Schema::Static(schema))
     }
 
-    #[must_use]
-    pub fn as_value(&self) -> &Value {
+    fn shared_value(&self) -> &Arc<Value> {
         match &self.0 {
             Schema::Lazy(schema) => schema.value(),
             Schema::Static(schema) => schema.value(),
@@ -757,114 +668,94 @@ impl JsonSchema {
         }
     }
 
+    fn raw_str(&self) -> Option<&str> {
+        match &self.0 {
+            Schema::Lazy(schema) => Some(schema.json().get()),
+            Schema::Static(schema) => Some(schema.json),
+            Schema::Decoded(schema) => Some(schema.json.get()),
+            Schema::Value(_) => None,
+        }
+    }
+
+    #[must_use]
+    pub fn as_value(&self) -> &Value {
+        self.shared_value()
+    }
+
     #[must_use]
     pub fn is_object(&self) -> bool {
-        match &self.0 {
-            Schema::Lazy(schema) => schema.json().get().starts_with('{'),
-            Schema::Static(schema) => schema.json.starts_with('{'),
-            Schema::Value(value) => value.is_object(),
-            Schema::Decoded(schema) => schema.json.get().starts_with('{'),
-        }
+        self.raw_str()
+            .map_or_else(|| self.as_value().is_object(), |s| s.starts_with('{'))
     }
 
-    fn text(&self) -> std::borrow::Cow<'_, str> {
-        match &self.0 {
-            Schema::Lazy(schema) => std::borrow::Cow::Borrowed(schema.json().get()),
-            Schema::Static(schema) => std::borrow::Cow::Borrowed(schema.json),
-            Schema::Value(value) => std::borrow::Cow::Owned(value.to_string()),
-            Schema::Decoded(schema) => std::borrow::Cow::Borrowed(schema.json.get()),
-        }
+    fn text(&self) -> Cow<'_, str> {
+        self.raw_str()
+            .map_or_else(|| Cow::Owned(self.as_value().to_string()), Cow::Borrowed)
     }
 
     #[must_use]
-    pub fn shared(&self) -> std::sync::Arc<Value> {
-        match &self.0 {
-            Schema::Lazy(schema) => std::sync::Arc::clone(schema.value()),
-            Schema::Static(schema) => std::sync::Arc::clone(schema.value()),
-            Schema::Value(value) => std::sync::Arc::clone(value),
-            Schema::Decoded(schema) => std::sync::Arc::clone(schema.value()),
-        }
+    pub fn shared(&self) -> Arc<Value> {
+        Arc::clone(self.shared_value())
     }
 }
 
-impl std::fmt::Debug for JsonSchema {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for JsonSchema {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut tuple = formatter.debug_tuple("JsonSchema");
         match &self.0 {
-            Schema::Lazy(schema) => formatter
-                .debug_tuple("JsonSchema")
-                .field(schema.value())
-                .finish(),
-            Schema::Static(schema) => formatter
-                .debug_tuple("JsonSchema")
-                .field(&schema.json)
-                .finish(),
-            Schema::Value(value) => formatter.debug_tuple("JsonSchema").field(value).finish(),
-            Schema::Decoded(schema) => formatter
-                .debug_tuple("JsonSchema")
-                .field(&schema.json.get())
-                .finish(),
+            Schema::Lazy(schema) => tuple.field(schema.value()),
+            Schema::Static(schema) => tuple.field(&schema.json),
+            Schema::Value(value) => tuple.field(value),
+            Schema::Decoded(schema) => tuple.field(&schema.json.get()),
         }
+        .finish()
     }
 }
 
 impl<'de> Deserialize<'de> for JsonSchema {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let mut json = Vec::new();
         Ordered(&mut json).deserialize(deserializer)?;
         let json = String::from_utf8(json).map_err(D::Error::custom)?;
-        let json = serde_json::value::RawValue::from_string(json).map_err(D::Error::custom)?;
-        Ok(Self(Schema::Decoded(std::sync::Arc::new(DecodedSchema {
+        let json = RawValue::from_string(json).map_err(D::Error::custom)?;
+        Ok(Self(Schema::Decoded(Arc::new(DecodedSchema {
             json,
-            value: std::sync::OnceLock::new(),
+            value: OnceLock::new(),
         }))))
     }
 }
 
-impl From<std::sync::Arc<Value>> for JsonSchema {
-    fn from(value: std::sync::Arc<Value>) -> Self {
+impl From<Arc<Value>> for JsonSchema {
+    fn from(value: Arc<Value>) -> Self {
         Self(Schema::Value(value))
     }
 }
 
 impl From<Value> for JsonSchema {
     fn from(value: Value) -> Self {
-        Self(Schema::Value(std::sync::Arc::new(value)))
+        Self(Schema::Value(Arc::new(value)))
     }
 }
 
 impl PartialEq for JsonSchema {
     fn eq(&self, other: &Self) -> bool {
         match (&self.0, &other.0) {
-            (Schema::Lazy(left), Schema::Lazy(right)) if std::ptr::eq(*left, *right) => true,
-            (Schema::Static(left), Schema::Static(right)) if std::ptr::eq(*left, *right) => true,
-            (Schema::Decoded(left), Schema::Decoded(right))
-                if std::sync::Arc::ptr_eq(left, right) =>
-            {
-                true
-            }
-            (Schema::Value(left), Schema::Value(right)) => {
-                std::sync::Arc::ptr_eq(left, right) || left == right
-            }
+            (Schema::Lazy(l), Schema::Lazy(r)) if ptr::eq(*l, *r) => true,
+            (Schema::Static(l), Schema::Static(r)) if ptr::eq(*l, *r) => true,
+            (Schema::Decoded(l), Schema::Decoded(r)) if Arc::ptr_eq(l, r) => true,
+            (Schema::Value(l), Schema::Value(r)) => Arc::ptr_eq(l, r) || l == r,
             _ => self.text() == other.text(),
         }
     }
 }
 
 impl Serialize for JsonSchema {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match &self.0 {
             Schema::Lazy(schema) => schema.json().serialize(serializer),
-            Schema::Static(schema) => {
-                serde_json::from_str::<&serde_json::value::RawValue>(schema.json)
-                    .map_err(serde::ser::Error::custom)?
-                    .serialize(serializer)
-            }
+            Schema::Static(schema) => serde_json::from_str::<&RawValue>(schema.json)
+                .map_err(serde::ser::Error::custom)?
+                .serialize(serializer),
             Schema::Value(value) => value.serialize(serializer),
             Schema::Decoded(schema) => schema.json.serialize(serializer),
         }
@@ -873,7 +764,7 @@ impl Serialize for JsonSchema {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(transparent)]
-pub struct JsonValue(std::sync::Arc<Value>);
+pub struct JsonValue(Arc<Value>);
 
 impl JsonValue {
     #[must_use]
@@ -884,12 +775,12 @@ impl JsonValue {
 
 impl From<Value> for JsonValue {
     fn from(value: Value) -> Self {
-        Self(std::sync::Arc::new(value))
+        Self(Arc::new(value))
     }
 }
 
 impl PartialEq for JsonValue {
     fn eq(&self, other: &Self) -> bool {
-        std::sync::Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
+        Arc::ptr_eq(&self.0, &other.0) || self.0 == other.0
     }
 }

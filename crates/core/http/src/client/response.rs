@@ -1,18 +1,16 @@
 use std::{collections::VecDeque, fmt, pin::Pin, sync::Arc, time::Duration};
 
-use crate::types::{HeaderMap, StatusCode, Version, header::CONTENT_LENGTH};
+use crate::{
+    types::{HeaderMap, StatusCode, Version, header::CONTENT_LENGTH},
+    wire::{BodyReader, WireError},
+};
 use nanocode_bytes::Bytes;
 use nanocode_platform::{Instant, now};
 use nanocode_sync::{FutureExt, Stream, StreamExt, stream::BoxStream};
 use nanocode_url::Url;
 use serde::de::DeserializeOwned;
 
-use super::{
-    Error, Result,
-    pool::{Key, Pool},
-    timeout_at,
-};
-use crate::wire::{BodyReader, WireError};
+use super::{Error, Key, Pool, Result, TimedOut, timeout_at};
 
 pub type ResponseStream = Pin<Box<dyn Stream<Item = Result<Bytes>> + Send>>;
 
@@ -31,16 +29,8 @@ impl Incoming {
             match self.reader.next().now_or_never() {
                 Some(Ok(Some(chunk))) => self.buffered.push_back(chunk),
                 Some(Ok(None)) | None => return,
-                Some(Err(error)) => self.failed = Some(error),
+                Some(Err(e)) => self.failed = Some(e),
             }
-        }
-    }
-
-    fn read_deadline(&self) -> Option<Instant> {
-        let read = self.read_timeout.map(|timeout| now() + timeout);
-        match (self.deadline, read) {
-            (Some(deadline), Some(read)) => Some(deadline.min(read)),
-            (deadline, read) => deadline.or(read),
         }
     }
 
@@ -48,16 +38,20 @@ impl Incoming {
         if let Some(chunk) = self.buffered.pop_front() {
             return Ok(Some(chunk));
         }
-        if let Some(error) = self.failed.take() {
-            return Err(Error::body(error));
+        if let Some(err) = self.failed.take() {
+            return Err(Error::body(err));
         }
-        let deadline = self.read_deadline();
-        let read = self.reader.next();
+        let read = self.read_timeout.map(|t| now() + t);
+        let deadline = match (self.deadline, read) {
+            (Some(d), Some(r)) => Some(d.min(r)),
+            (d, r) => d.or(r),
+        };
+        let fut = self.reader.next();
         let chunk = match deadline {
-            Some(deadline) => timeout_at(deadline, read)
+            Some(d) => timeout_at(d, fut)
                 .await
-                .map_err(|_| Error::body(super::error::TimedOut))?,
-            None => read.await,
+                .map_err(|_| Error::body(TimedOut))?,
+            None => fut.await,
         }
         .map_err(Error::body)?;
         Ok(chunk)
@@ -182,8 +176,8 @@ impl Response {
             Body::Incoming(_) | Body::Buffered(_) => self
                 .headers
                 .get(CONTENT_LENGTH)
-                .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.parse().ok()),
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.parse().ok()),
         }
     }
 
@@ -191,23 +185,22 @@ impl Response {
         loop {
             let chunk = match &mut self.body {
                 Body::Done => return Ok(None),
-                Body::Incoming(incoming) => incoming.next().await,
-                Body::Buffered(buffered) => Ok(buffered.pop_front()),
+                Body::Incoming(inc) => inc.next().await,
+                Body::Buffered(buf) => Ok(buf.pop_front()),
                 Body::Stream(stream) => stream.next().await.transpose(),
             };
             match chunk {
-                Ok(Some(chunk)) if chunk.is_empty() => {}
-                Ok(Some(chunk)) => return Ok(Some(chunk)),
+                Ok(Some(c)) if c.is_empty() => {}
+                Ok(Some(c)) => return Ok(Some(c)),
                 Ok(None) => {
-                    if let Body::Incoming(incoming) = std::mem::replace(&mut self.body, Body::Done)
-                    {
-                        incoming.finish();
+                    if let Body::Incoming(inc) = std::mem::replace(&mut self.body, Body::Done) {
+                        inc.finish();
                     }
                     return Ok(None);
                 }
-                Err(error) => {
+                Err(e) => {
                     self.body = Body::Done;
-                    return Err(error);
+                    return Err(e);
                 }
             }
         }
@@ -230,33 +223,24 @@ impl Response {
     }
 
     pub async fn text(self) -> Result<String> {
-        let bytes = self.bytes().await?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(String::from_utf8_lossy(&self.bytes().await?).into_owned())
     }
 
     pub async fn json<T: DeserializeOwned>(self) -> Result<T> {
-        let bytes = self.bytes().await?;
-        serde_json::from_slice(&bytes).map_err(Error::decode)
+        serde_json::from_slice(&self.bytes().await?).map_err(Error::decode)
     }
 
     #[must_use]
     pub fn bytes_stream(self) -> BoxStream<'static, Result<Bytes>> {
-        nanocode_sync::stream::unfold(self, |mut response| async move {
-            response
-                .chunk()
-                .await
-                .transpose()
-                .map(|chunk| (chunk, response))
+        nanocode_sync::stream::unfold(self, |mut resp| async move {
+            resp.chunk().await.transpose().map(|c| (c, resp))
         })
         .boxed()
     }
 
     pub fn error_for_status(self) -> Result<Self> {
-        if self.status.is_client_error() || self.status.is_server_error() {
-            Err(Error::for_status(self.status, self.url.clone()))
-        } else {
-            Ok(self)
-        }
+        self.error_for_status_ref()?;
+        Ok(self)
     }
 
     pub fn error_for_status_ref(&self) -> Result<&Self> {
@@ -272,33 +256,27 @@ impl Response {
         self,
         body: impl FnOnce(BoxStream<'static, Result<Bytes>>) -> ResponseStream,
     ) -> Self {
-        let status = self.status;
-        let version = self.version;
-        let headers = self.headers.clone();
-        let url = self.url.clone();
-        let stripped = self;
         Self {
-            status,
-            version,
-            headers,
-            url,
-            body: Body::Stream(body(stripped.bytes_stream())),
+            status: self.status,
+            version: self.version,
+            headers: self.headers.clone(),
+            url: self.url.clone(),
+            body: Body::Stream(body(self.bytes_stream())),
         }
     }
 }
 
 impl Drop for Response {
     fn drop(&mut self) {
-        if let Body::Incoming(incoming) = std::mem::replace(&mut self.body, Body::Done) {
-            incoming.release();
+        if let Body::Incoming(inc) = std::mem::replace(&mut self.body, Body::Done) {
+            inc.release();
         }
     }
 }
 
 impl fmt::Debug for Response {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Response")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Response")
             .field("url", &self.url.as_str())
             .field("status", &self.status)
             .field("headers", &self.headers)

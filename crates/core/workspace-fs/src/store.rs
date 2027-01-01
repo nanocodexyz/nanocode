@@ -19,7 +19,6 @@ impl Blob {
         }
     }
 
-    /// A blob whose digest the caller already computed over `bytes`.
     pub(crate) const fn hashed(digest: Digest, bytes: Bytes) -> Self {
         Self { digest, bytes }
     }
@@ -66,13 +65,14 @@ pub struct Batch {
 
 impl Batch {
     pub fn new(change: Change, supply: impl Fn(&Digest) -> Option<Blob>) -> Result<Self, Digest> {
-        let mut blobs = Vec::with_capacity(change.added.len());
-        for digest in &change.added {
-            match supply(digest) {
-                Some(blob) if blob.digest == *digest => blobs.push(blob),
-                _ => return Err(*digest),
-            }
-        }
+        let blobs = change
+            .added
+            .iter()
+            .map(|digest| match supply(digest) {
+                Some(blob) if blob.digest == *digest => Ok(blob),
+                _ => Err(*digest),
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         Ok(Self { change, blobs })
     }
 

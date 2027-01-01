@@ -23,10 +23,10 @@ impl SecretSource {
 pub fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut message = error.to_string();
     let mut source = error.source();
-    while let Some(error) = source {
+    while let Some(err) = source {
         message.push_str(": ");
-        message.push_str(&error.to_string());
-        source = error.source();
+        message.push_str(&err.to_string());
+        source = err.source();
     }
     message
 }

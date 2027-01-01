@@ -1,39 +1,38 @@
 use std::{
     collections::HashMap,
+    future::Future,
     sync::{Arc, LazyLock, Weak},
     time::Duration,
 };
 
-use nanocode_sync::{SingleFlight, Swap};
-
 use nanocode_mcp::oauth::{TokenError, TokenResponse};
 use nanocode_platform::timeout;
+use nanocode_sync::{SingleFlight, Swap};
 
-use super::{McpOAuthCredentials, OAuthRuntime, now_millis};
+use super::{McpOAuthCredentials, OAuthRuntime, expires_at_from, now_millis};
 
 const REFRESH_SKEW_MILLIS: u64 = 30_000;
 const REFRESH_LOCK_TIMEOUT: Duration = Duration::from_secs(60);
 const REFRESH_REQUEST_TIMEOUT: Duration = Duration::from_secs(45);
 
 type Refresh = SingleFlight<Result<(), String>>;
-
 static REFRESHES: LazyLock<Swap<HashMap<String, Weak<Refresh>>>> = LazyLock::new(Swap::default);
 
 fn refresh_for(key: &str) -> Arc<Refresh> {
     let mut refresh = None;
     REFRESHES.rcu(|refreshes| {
-        let mut refreshes: HashMap<_, _> = refreshes
+        let mut next: HashMap<_, _> = refreshes
             .iter()
-            .filter(|(_, refresh)| refresh.strong_count() > 0)
-            .map(|(key, refresh)| (key.clone(), refresh.clone()))
+            .filter(|(_, r)| r.strong_count() > 0)
+            .map(|(k, r)| (k.clone(), r.clone()))
             .collect();
-        let current = refreshes
+        let current = next
             .get(key)
             .and_then(Weak::upgrade)
             .unwrap_or_else(|| Arc::new(Refresh::default()));
-        refreshes.insert(key.to_owned(), Arc::downgrade(&current));
+        next.insert(key.to_owned(), Arc::downgrade(&current));
         refresh = Some(current);
-        refreshes
+        next
     });
     refresh.unwrap_or_default()
 }
@@ -41,35 +40,26 @@ fn refresh_for(key: &str) -> Arc<Refresh> {
 impl McpOAuthCredentials {
     fn expired(&self) -> bool {
         self.expires_at_millis
-            .is_some_and(|expires_at| now_millis() >= expires_at)
+            .is_some_and(|exp| now_millis() >= exp)
     }
 
     fn needs_refresh(&self) -> bool {
-        self.expires_at_millis.is_some_and(|expires_at| {
-            now_millis().saturating_add(REFRESH_SKEW_MILLIS) >= expires_at
-        })
+        self.expires_at_millis
+            .is_some_and(|exp| now_millis().saturating_add(REFRESH_SKEW_MILLIS) >= exp)
     }
 
     fn from_refresh_response(client_id: String, response: &TokenResponse, previous: &Self) -> Self {
-        let mut credentials =
-            Self::from_token_response(client_id, response, previous.issuer.clone());
-        credentials
-            .client_secret
-            .clone_from(&previous.client_secret);
-        credentials.secret_in_body = previous.secret_in_body;
-        credentials
-            .token_endpoint
-            .clone_from(&previous.token_endpoint);
-        credentials.resource.clone_from(&previous.resource);
-        if response.refresh_token.is_none() {
-            credentials
+        Self {
+            client_id,
+            access_token: response.access_token.clone(),
+            expires_at_millis: expires_at_from(response.expires_in),
+            refresh_token: response
                 .refresh_token
-                .clone_from(&previous.refresh_token);
+                .clone()
+                .or_else(|| previous.refresh_token.clone()),
+            scopes: response.scopes().unwrap_or_else(|| previous.scopes.clone()),
+            ..previous.clone()
         }
-        if response.scope.is_none() {
-            credentials.scopes.clone_from(&previous.scopes);
-        }
-        credentials
     }
 }
 
@@ -78,14 +68,14 @@ impl OAuthRuntime {
         self: &'call Arc<Self>,
     ) -> nanocode_sync::future::BoxFuture<'call, Result<(), String>> {
         Box::pin(async move {
-            let refresh_needed = self.credentials.load().as_ref().is_none_or(|credentials| {
-                credentials.needs_refresh()
-                    && (credentials.expired() || !self.settled_on(&credentials.access_token))
+            let needed = self.credentials.load().as_ref().is_none_or(|c| {
+                c.needs_refresh() && (c.expired() || !self.settled_on(&c.access_token))
             });
-            if !refresh_needed {
-                return Ok(());
+            if needed {
+                self.spawn_refresh("expiry", None).await
+            } else {
+                Ok(())
             }
-            self.spawn_refresh("expiry", None).await
         })
     }
 
@@ -93,7 +83,7 @@ impl OAuthRuntime {
         self.settled
             .load()
             .as_deref()
-            .is_some_and(|settled| settled == access_token)
+            .is_some_and(|s| s == access_token)
     }
 
     pub async fn refresh_after_rejection(
@@ -106,15 +96,13 @@ impl OAuthRuntime {
     }
 
     pub async fn refused_after_refresh(&self, access_token: &str) {
-        let current = self
+        if self
             .credentials
             .load()
             .as_ref()
-            .is_some_and(|credentials| credentials.access_token == access_token);
-        if current {
-            self.store
-                .authorization_required(&self.server_name, &self.server_url)
-                .await;
+            .is_some_and(|c| c.access_token == access_token)
+        {
+            self.require_auth().await;
         }
     }
 
@@ -125,7 +113,7 @@ impl OAuthRuntime {
     ) -> Result<T, String>
     where
         Call: FnMut(String) -> Answer,
-        Answer: std::future::Future<Output = T>,
+        Answer: Future<Output = T>,
     {
         let token = self.access_token().await?;
         let outcome = call(token.clone()).await;
@@ -140,6 +128,19 @@ impl OAuthRuntime {
         Ok(outcome)
     }
 
+    async fn require_auth(&self) {
+        self.store
+            .authorization_required(&self.server_name, &self.server_url)
+            .await;
+    }
+
+    async fn reread_store(&self) -> Result<Option<McpOAuthCredentials>, String> {
+        self.store
+            .load(&self.server_name, &self.server_url)
+            .await
+            .map_err(|error| format!("failed to reread authoritative OAuth credentials: {error}"))
+    }
+
     async fn spawn_refresh(
         self: &Arc<Self>,
         reason: &'static str,
@@ -148,7 +149,7 @@ impl OAuthRuntime {
         let runtime = Arc::clone(self);
         let store = self.store.refresh_key().map_or_else(
             || format!("{:p}", Arc::as_ptr(&self.store)),
-            |key| format!("key:{key}"),
+            |k| format!("key:{k}"),
         );
         let refresh = refresh_for(&format!(
             "{store}\0{}\0{}",
@@ -157,7 +158,7 @@ impl OAuthRuntime {
         refresh
             .run(|| async move {
                 let server_name = runtime.server_name.clone();
-                let task = nanocode_platform::spawn_task(async move {
+                nanocode_platform::spawn_task(async move {
                     let result = runtime
                         .refresh_transaction(rejected_access_token.as_deref())
                         .await;
@@ -170,18 +171,14 @@ impl OAuthRuntime {
                         );
                     }
                     result
-                });
-                task.await.map_err(|error| {
+                })
+                .await
+                .map_err(|error| {
                     format!("OAuth refresh task failed for MCP server `{server_name}`: {error}")
                 })?
             })
             .await?;
-        if let Some(latest) = self
-            .store
-            .load(&self.server_name, &self.server_url)
-            .await
-            .map_err(|error| format!("failed to reread authoritative OAuth credentials: {error}"))?
-        {
+        if let Some(latest) = self.reread_store().await? {
             self.credentials.store(Some(Arc::new(latest)));
         }
         Ok(())
@@ -192,11 +189,10 @@ impl OAuthRuntime {
             .credentials
             .load()
             .as_ref()
-            .map(|credentials| credentials.access_token.clone());
+            .map(|c| c.access_token.clone());
         let _refresh_lock = timeout(
             REFRESH_LOCK_TIMEOUT,
-            self.store
-                .acquire_refresh_lock(&self.server_name, &self.server_url),
+            self.store.acquire_refresh_lock(&self.server_name, &self.server_url),
         )
         .await
         .map_err(|_| {
@@ -206,14 +202,7 @@ impl OAuthRuntime {
             )
         })??;
 
-        let latest = self
-            .store
-            .load(&self.server_name, &self.server_url)
-            .await
-            .map_err(|error| {
-                format!("failed to reread authoritative OAuth credentials: {error}")
-            })?;
-        let Some(latest) = latest else {
+        let Some(latest) = self.reread_store().await? else {
             self.credentials.store(None);
             return Err(format!(
                 "OAuth credentials for `{}` were removed; authorization required",
@@ -221,7 +210,7 @@ impl OAuthRuntime {
             ));
         };
 
-        let rejected = rejected_access_token.is_some_and(|token| token == latest.access_token);
+        let rejected = rejected_access_token.is_some_and(|t| t == latest.access_token);
         let rotated = rejected_access_token.is_none()
             && held.as_deref() != Some(latest.access_token.as_str())
             && !latest.expired();
@@ -234,11 +223,9 @@ impl OAuthRuntime {
         let Some(refresh_token) = latest
             .refresh_token
             .as_deref()
-            .filter(|token| !token.trim().is_empty())
+            .filter(|t| !t.trim().is_empty())
         else {
-            self.store
-                .authorization_required(&self.server_name, &self.server_url)
-                .await;
+            self.require_auth().await;
             return Err(format!(
                 "OAuth credentials for `{}` cannot be refreshed; authorization required",
                 self.server_name
@@ -248,8 +235,8 @@ impl OAuthRuntime {
         self.credentials.store(Some(Arc::new(latest.clone())));
         let mut scopes = latest.scopes.clone();
         let (token_endpoint, resource) = match (&latest.token_endpoint, &self.base_url) {
-            (Some(token_endpoint), _) => (
-                token_endpoint.clone(),
+            (Some(ep), _) => (
+                ep.clone(),
                 latest
                     .resource
                     .clone()
@@ -285,9 +272,7 @@ impl OAuthRuntime {
         {
             Ok(Ok(response)) => response,
             Ok(Err(error @ TokenError::Rejected(_))) => {
-                self.store
-                    .authorization_required(&self.server_name, &self.server_url)
-                    .await;
+                self.require_auth().await;
                 return Err(format!(
                     "OAuth refresh token for `{}` was rejected; authorization required: OAuth refresh token was rejected: {error}",
                     self.server_name
@@ -315,18 +300,15 @@ impl OAuthRuntime {
             &response,
             &latest,
         );
-
-        if let Err(error) = self
-            .store
+        self.store
             .save(&self.server_name, &self.server_url, &refreshed)
             .await
-        {
-            return Err(format!(
-                "failed to persist refreshed OAuth credentials for `{}`: {error}",
-                self.server_name
-            ));
-        }
-
+            .map_err(|e| {
+                format!(
+                    "failed to persist refreshed OAuth credentials for `{}`: {e}",
+                    self.server_name
+                )
+            })?;
         self.settled
             .store(Some(Arc::new(refreshed.access_token.clone())));
         self.credentials.store(Some(Arc::new(refreshed)));
@@ -338,38 +320,24 @@ impl OAuthRuntime {
         base_url: &nanocode_http::Url,
         latest: &McpOAuthCredentials,
     ) -> Result<nanocode_mcp::oauth::AuthorizationMetadata, String> {
-        let policy = super::DiscoveryPolicy::default();
-        let discovery = super::discover(&self.http, base_url, &policy);
-        let metadata = timeout(REFRESH_REQUEST_TIMEOUT, discovery)
-            .await
-            .map_err(|_| {
-                format!(
-                    "timed out after {REFRESH_REQUEST_TIMEOUT:?} resolving current OAuth metadata for `{}`",
-                    self.server_name
-                )
-            })?
-            .map_err(|error| {
-                format!(
-                    "failed to resolve current OAuth metadata for `{}`: {error}",
-                    self.server_name
-                )
-            })?
-            .metadata;
-        super::validate_authorization_server_endpoints(&metadata, false).map_err(|error| {
+        let name = &self.server_name;
+        let metadata = timeout(
+            REFRESH_REQUEST_TIMEOUT,
+            super::discover(&self.http, base_url, &super::DiscoveryPolicy::default()),
+        )
+        .await
+        .map_err(|_| {
             format!(
-                "current OAuth metadata for `{}` is invalid: {error}",
-                self.server_name
+                "timed out after {REFRESH_REQUEST_TIMEOUT:?} resolving current OAuth metadata for `{name}`"
             )
-        })?;
+        })?
+        .map_err(|e| format!("failed to resolve current OAuth metadata for `{name}`: {e}"))?
+        .metadata;
+        super::validate_authorization_server_endpoints(&metadata, false)
+            .map_err(|e| format!("current OAuth metadata for `{name}` is invalid: {e}"))?;
         let current_issuer = super::authorization_issuer(&metadata)?;
-        super::validate_refresh_token_issuer(latest, current_issuer.as_deref()).map_err(
-            |error| {
-                format!(
-                    "OAuth refresh credentials for `{}` cannot be used: {error}",
-                    self.server_name
-                )
-            },
-        )?;
+        super::validate_refresh_token_issuer(latest, current_issuer.as_deref())
+            .map_err(|e| format!("OAuth refresh credentials for `{name}` cannot be used: {e}"))?;
         Ok(metadata)
     }
 }

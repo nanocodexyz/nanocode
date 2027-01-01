@@ -1,20 +1,25 @@
-pub mod identity;
-pub mod turn_types;
-pub use identity::BackendId;
-
-use serde::{Deserialize, Serialize};
-use std::{fmt, path::PathBuf, str::FromStr};
 pub mod events;
-mod fields;
+pub mod identity;
 pub mod preview;
 pub mod pricing;
 pub mod responses;
 #[doc(hidden)]
 pub mod sim;
 pub mod tools;
+pub mod turn_types;
+
+pub use identity::BackendId;
 pub use responses::{ContentItem, FunctionOutputContent, ResponseEvent, ResponseItem};
 
+use serde::{Deserialize, Serialize};
+use std::{fmt, path::PathBuf, str::FromStr};
+
+use responses::image_reference::{ImageReference, decode_image};
+
 pub const MODEL: &str = Model::Astra62.as_str();
+pub const CONTEXT_WINDOW_TOKENS: u64 = 272_000;
+pub const SOL_CONTEXT_WINDOW_TOKENS: u64 = 500_000;
+pub const MAX_CONTEXT_WINDOW_TOKENS: u64 = 872_000;
 
 const UNKNOWN_MODEL_TOOL_OUTPUT_BYTES: usize = 10_000;
 const APPROX_BYTES_PER_TOKEN: usize = 4;
@@ -25,37 +30,25 @@ const APPROX_BYTES_PER_TOKEN: usize = 4;
 pub enum Model {
     #[serde(rename = "gpt-6.2-sol")]
     Sol62,
-
     Sol,
-
     Terra,
-
     Luna,
-
     #[serde(rename = "gpt-6.3-astra")]
     Astra63,
-
     #[default]
     #[serde(rename = "gpt-6.2-astra")]
     Astra62,
-
     Astra,
-
     #[serde(rename = "glm-5.3")]
     Glm53,
-
     #[serde(rename = "kimi-k3", alias = "kimi")]
     Kimi,
-
     #[serde(rename = "mimo-v2.6-pro", alias = "mimo")]
     Mimo,
-
     #[serde(rename = "gpt-daybreak-blue-latest", alias = "daybreak-blue")]
     DaybreakBlue,
-
     #[serde(rename = "gpt-daybreak-red-latest", alias = "daybreak-red")]
     DaybreakRed,
-
     #[serde(untagged)]
     Custom(CustomModel),
 }
@@ -150,19 +143,8 @@ impl Model {
     #[must_use]
     pub const fn default_thinking(self) -> Thinking {
         match self {
-            Self::Astra63
-            | Self::Astra62
-            | Self::Sol62
-            | Self::Astra
-            | Self::Sol
-            | Self::Terra
-            | Self::DaybreakBlue
-            | Self::DaybreakRed
-            | Self::Glm53
-            | Self::Kimi
-            | Self::Mimo
-            | Self::Custom(_) => Thinking::Low,
             Self::Luna => Thinking::Medium,
+            _ => Thinking::Low,
         }
     }
 
@@ -183,6 +165,25 @@ impl Model {
             Self::DaybreakRed => "gpt-daybreak-red-latest",
             Self::Custom(model) => model.as_str(),
         }
+    }
+
+    #[must_use]
+    pub fn known(value: &str) -> Option<Self> {
+        Some(match value {
+            "gpt-6.2-sol" | "sol" => Self::Sol62,
+            "gpt-6.1-sol" => Self::Sol,
+            "gpt-6.1-terra" | "terra" => Self::Terra,
+            "gpt-6-luna" | "luna" => Self::Luna,
+            "gpt-6.3-astra" => Self::Astra63,
+            "gpt-6.2-astra" | "astra" => Self::Astra62,
+            "gpt-6-astra" => Self::Astra,
+            "@cf/zai-org/glm-5.3" | "glm-5.3" | "glm53" => Self::Glm53,
+            "kimi-k3" | "kimi" => Self::Kimi,
+            "mimo-v2.6-pro" | "mimo" => Self::Mimo,
+            "gpt-daybreak-blue-latest" | "daybreak-blue" => Self::DaybreakBlue,
+            "gpt-daybreak-red-latest" | "daybreak-red" => Self::DaybreakRed,
+            _ => return None,
+        })
     }
 
     #[must_use]
@@ -252,47 +253,32 @@ impl Model {
 
     #[must_use]
     pub const fn truncates_tool_output_by_bytes(self) -> bool {
-        matches!(self, Self::Custom(_))
+        self.is_custom()
     }
 
     #[must_use]
     pub const fn uses_responses_lite(self) -> bool {
-        !matches!(self, Self::Custom(_))
+        !self.is_custom()
     }
 
     #[must_use]
     pub const fn supports_verbosity(self) -> bool {
-        !matches!(self, Self::Custom(_))
+        !self.is_custom()
     }
 
     #[must_use]
     pub const fn requests_reasoning_summary(self) -> bool {
-        !matches!(
+        matches!(
             self,
-            Self::Astra63
-                | Self::Astra62
-                | Self::Sol62
-                | Self::Astra
-                | Self::Sol
-                | Self::Terra
-                | Self::Luna
-                | Self::DaybreakBlue
-                | Self::DaybreakRed
+            Self::Glm53 | Self::Kimi | Self::Mimo | Self::Custom(_)
         )
     }
 
     #[must_use]
     pub const fn supports_reasoning_effort_updates(self) -> bool {
-        matches!(
+        !matches!(
             self,
-            Self::Astra63
-                | Self::Astra62
-                | Self::Sol62
-                | Self::Astra
-                | Self::Sol
-                | Self::Terra
-                | Self::DaybreakBlue
-                | Self::DaybreakRed
+            Self::Luna | Self::Glm53 | Self::Kimi | Self::Mimo | Self::Custom(_)
         )
     }
 
@@ -343,27 +329,6 @@ impl fmt::Display for Model {
     }
 }
 
-impl Model {
-    #[must_use]
-    pub fn known(value: &str) -> Option<Self> {
-        match value {
-            "gpt-6.2-sol" | "sol" => Some(Self::Sol62),
-            "gpt-6.1-sol" => Some(Self::Sol),
-            "gpt-6.1-terra" | "terra" => Some(Self::Terra),
-            "gpt-6-luna" | "luna" => Some(Self::Luna),
-            "gpt-6.3-astra" => Some(Self::Astra63),
-            "gpt-6.2-astra" | "astra" => Some(Self::Astra62),
-            "gpt-6-astra" => Some(Self::Astra),
-            "@cf/zai-org/glm-5.3" | "glm-5.3" | "glm53" => Some(Self::Glm53),
-            "kimi-k3" | "kimi" => Some(Self::Kimi),
-            "mimo-v2.6-pro" | "mimo" => Some(Self::Mimo),
-            "gpt-daybreak-blue-latest" | "daybreak-blue" => Some(Self::DaybreakBlue),
-            "gpt-daybreak-red-latest" | "daybreak-red" => Some(Self::DaybreakRed),
-            _ => None,
-        }
-    }
-}
-
 impl FromStr for Model {
     type Err = String;
 
@@ -389,68 +354,61 @@ const fn starts_with_ignore_ascii_case(haystack: &[u8], prefix: &[u8]) -> bool {
     true
 }
 
-const fn strip_prefix_ignore_ascii_case<'a>(haystack: &'a [u8], prefix: &[u8]) -> &'a [u8] {
-    if starts_with_ignore_ascii_case(haystack, prefix) {
-        haystack.split_at(prefix.len()).1
-    } else {
-        haystack
-    }
-}
-
 const fn custom_context_window_tokens(raw: &[u8]) -> u64 {
-    let model = strip_prefix_ignore_ascii_case(raw, b"anthropic/");
+    let model = if starts_with_ignore_ascii_case(raw, b"anthropic/") {
+        raw.split_at(b"anthropic/".len()).1
+    } else {
+        raw
+    };
     if !starts_with_ignore_ascii_case(model, b"claude-") {
         return CONTEXT_WINDOW_TOKENS;
     }
-    if starts_with_ignore_ascii_case(model, b"claude-opus-5")
-        || starts_with_ignore_ascii_case(model, b"claude-sonnet-5")
-        || starts_with_ignore_ascii_case(model, b"claude-fable-5")
-        || starts_with_ignore_ascii_case(model, b"claude-haiku-5")
-        || starts_with_ignore_ascii_case(model, b"claude-mythos-5")
-        || starts_with_ignore_ascii_case(model, b"claude-opus-4-8")
-        || starts_with_ignore_ascii_case(model, b"claude-opus-4-7")
-    {
-        1_000_000
-    } else {
-        200_000
+    const MILLION: &[&[u8]] = &[
+        b"claude-opus-5",
+        b"claude-sonnet-5",
+        b"claude-fable-5",
+        b"claude-haiku-5",
+        b"claude-mythos-5",
+        b"claude-opus-4-8",
+        b"claude-opus-4-7",
+    ];
+    let mut i = 0;
+    while i < MILLION.len() {
+        if starts_with_ignore_ascii_case(model, MILLION[i]) {
+            return 1_000_000;
+        }
+        i += 1;
     }
+    200_000
 }
-
-pub const CONTEXT_WINDOW_TOKENS: u64 = 272_000;
-
-pub const SOL_CONTEXT_WINDOW_TOKENS: u64 = 500_000;
-
-pub const MAX_CONTEXT_WINDOW_TOKENS: u64 = 872_000;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Prompt {
     pub instruction: PromptInput,
-
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     transcript: Vec<PromptMessage>,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     instruction_revision: Option<u64>,
 }
 
 impl Prompt {
-    #[must_use]
-    pub fn new(instruction: impl Into<String>) -> Self {
+    const fn from_input(instruction: PromptInput) -> Self {
         Self {
-            instruction: PromptInput::Text(instruction.into()),
+            instruction,
             transcript: Vec::new(),
             instruction_revision: None,
         }
     }
 
     #[must_use]
+    pub fn new(instruction: impl Into<String>) -> Self {
+        Self::from_input(PromptInput::Text(instruction.into()))
+    }
+
+    #[must_use]
     pub fn content(input: impl IntoIterator<Item = UserInput>) -> Self {
-        Self {
-            instruction: PromptInput::Content(input.into_iter().collect()),
-            transcript: Vec::new(),
-            instruction_revision: None,
-        }
+        Self::from_input(PromptInput::Content(input.into_iter().collect()))
     }
 
     #[must_use]
@@ -499,11 +457,11 @@ impl Prompt {
         if self
             .transcript
             .first()
-            .is_some_and(|message| message.role() != PromptMessageRole::User)
+            .is_some_and(|m| m.role() != PromptMessageRole::User)
             || self
                 .transcript
                 .last()
-                .is_some_and(|message| message.role() != PromptMessageRole::Assistant)
+                .is_some_and(|m| m.role() != PromptMessageRole::Assistant)
         {
             return Err(PromptValidationError::InvalidTranscriptEndpoints);
         }
@@ -514,19 +472,19 @@ impl Prompt {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PromptValidationError {
     EmptyInstruction,
-
     EmptyTranscriptMessage,
-
     InvalidTranscriptEndpoints,
 }
 
-impl std::fmt::Display for PromptValidationError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::EmptyInstruction => formatter.write_str("prompt instruction must not be empty"),
-            Self::EmptyTranscriptMessage => formatter.write_str("prompt transcript messages must not be empty"),
-            Self::InvalidTranscriptEndpoints => formatter.write_str("prompt transcript must start with a user message and end with an assistant message"),
-        }
+impl fmt::Display for PromptValidationError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(match self {
+            Self::EmptyInstruction => "prompt instruction must not be empty",
+            Self::EmptyTranscriptMessage => "prompt transcript messages must not be empty",
+            Self::InvalidTranscriptEndpoints => {
+                "prompt transcript must start with a user message and end with an assistant message"
+            }
+        })
     }
 }
 
@@ -579,7 +537,6 @@ impl PromptMessage {
 #[serde(rename_all = "lowercase")]
 pub enum PromptMessageRole {
     User,
-
     Assistant,
 }
 
@@ -599,7 +556,6 @@ impl From<&str> for Prompt {
 #[serde(untagged)]
 pub enum PromptInput {
     Text(String),
-
     Content(Vec<UserInput>),
 }
 
@@ -647,41 +603,31 @@ pub enum UserInput {
     Text {
         text: String,
     },
-
     Image {
         image_url: String,
-
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
     },
-
     #[serde(rename = "image")]
     ImageFile {
-        #[serde(serialize_with = "serialize_image_file_id")]
+        #[serde(serialize_with = "crate::responses::image_reference::serialize_file_id")]
         file_id: String,
-
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
     },
-
     LocalImage {
         path: PathBuf,
-
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
     },
-
     Audio {
         audio_url: String,
     },
-
     LocalAudio {
         path: PathBuf,
     },
-
     File {
         file_data: String,
-
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<String>,
     },
@@ -691,11 +637,8 @@ pub enum UserInput {
 #[serde(rename_all = "lowercase")]
 pub enum ImageDetail {
     Auto,
-
     Low,
-
     High,
-
     Original,
 }
 
@@ -704,12 +647,7 @@ impl UserInput {
     pub const fn text_bytes(&self) -> usize {
         match self {
             Self::Text { text } => text.len(),
-            Self::Image { .. }
-            | Self::ImageFile { .. }
-            | Self::LocalImage { .. }
-            | Self::Audio { .. }
-            | Self::LocalAudio { .. }
-            | Self::File { .. } => 0,
+            _ => 0,
         }
     }
 
@@ -717,12 +655,7 @@ impl UserInput {
     pub fn text_chars(&self) -> usize {
         match self {
             Self::Text { text } => text.chars().count(),
-            Self::Image { .. }
-            | Self::ImageFile { .. }
-            | Self::LocalImage { .. }
-            | Self::Audio { .. }
-            | Self::LocalAudio { .. }
-            | Self::File { .. } => 0,
+            _ => 0,
         }
     }
 
@@ -730,13 +663,57 @@ impl UserInput {
     pub fn is_empty(&self) -> bool {
         match self {
             Self::Text { text } => text.trim().is_empty(),
-            Self::Image { .. }
-            | Self::ImageFile { .. }
-            | Self::LocalImage { .. }
-            | Self::Audio { .. }
-            | Self::LocalAudio { .. }
-            | Self::File { .. } => false,
+            _ => false,
         }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(
+    remote = "UserInput",
+    tag = "type",
+    rename_all = "snake_case",
+    deny_unknown_fields
+)]
+enum UserInputFields {
+    Text {
+        text: String,
+    },
+    Image {
+        image_url: String,
+        #[serde(default)]
+        detail: Option<ImageDetail>,
+    },
+    LocalImage {
+        path: PathBuf,
+        #[serde(default)]
+        detail: Option<ImageDetail>,
+    },
+    Audio {
+        audio_url: String,
+    },
+    LocalAudio {
+        path: PathBuf,
+    },
+    File {
+        file_data: String,
+        #[serde(default)]
+        filename: Option<String>,
+    },
+}
+
+impl<'de> Deserialize<'de> for UserInput {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let value = serde_json::Value::deserialize(deserializer)?;
+        if value.get("type").and_then(serde_json::Value::as_str) == Some("image") {
+            let (reference, detail) =
+                decode_image(value, false).map_err(serde::de::Error::custom)?;
+            return Ok(match reference {
+                ImageReference::Inline { image_url } => Self::Image { image_url, detail },
+                ImageReference::File { file_id } => Self::ImageFile { file_id, detail },
+            });
+        }
+        UserInputFields::deserialize(value).map_err(serde::de::Error::custom)
     }
 }
 
@@ -745,7 +722,6 @@ impl UserInput {
 pub enum ReasoningMode {
     #[default]
     Standard,
-
     Pro,
 }
 
@@ -796,20 +772,13 @@ impl FromStr for ReasoningMode {
 #[serde(rename_all = "snake_case")]
 pub enum Thinking {
     None,
-
     #[default]
     Low,
-
     Medium,
-
     High,
-
     Xhigh,
-
     Max,
-
     Ultra,
-
     Persistent,
 }
 
@@ -865,107 +834,13 @@ impl FromStr for Thinking {
     type Err = String;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value {
-            "none" => Ok(Self::None),
-            "low" => Ok(Self::Low),
-            "medium" => Ok(Self::Medium),
-            "high" => Ok(Self::High),
-            "xhigh" => Ok(Self::Xhigh),
-            "max" => Ok(Self::Max),
-            "ultra" => Ok(Self::Ultra),
-            "persistent" => Ok(Self::Persistent),
-            _ => Err(format!(
-                "invalid reasoning effort {value:?}; expected none, low, medium, high, xhigh, max, ultra, or persistent"
-            )),
-        }
-    }
-}
-
-fn serialize_image_file_id<S: serde::Serializer>(
-    file_id: &str,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    if !crate::responses::valid_image_file_id(file_id) {
-        return Err(serde::ser::Error::custom("invalid image file_id"));
-    }
-    serializer.serialize_str(file_id)
-}
-impl<'de> Deserialize<'de> for UserInput {
-    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        if value.get("type").and_then(serde_json::Value::as_str) == Some("image") {
-            let serde_json::Value::Object(mut object) = value else {
-                return Err(serde::de::Error::custom("expected image object"));
-            };
-            object.remove("type");
-            let detail = object.remove("detail");
-            let reference: crate::responses::ImageReference =
-                serde_json::from_value(serde_json::Value::Object(object))
-                    .map_err(serde::de::Error::custom)?;
-            let detail: Option<ImageDetail> =
-                serde_json::from_value(detail.unwrap_or(serde_json::Value::Null))
-                    .map_err(serde::de::Error::custom)?;
-            return Ok(match reference {
-                crate::responses::ImageReference::Inline { image_url } => {
-                    Self::Image { image_url, detail }
-                }
-                crate::responses::ImageReference::File { file_id } => {
-                    Self::ImageFile { file_id, detail }
-                }
-            });
-        }
-        Self::from_fields(value).map_err(serde::de::Error::custom)
-    }
-}
-
-impl UserInput {
-    fn from_fields(value: serde_json::Value) -> Result<Self, serde_json::Error> {
-        let mut fields = fields::Fields::new(value, "internally tagged enum UserInput")?;
-        let tag = fields.tag()?;
-        match tag.as_str() {
-            "text" => {
-                fields.deny(&["text"])?;
-                Ok(Self::Text {
-                    text: fields.take("text")?,
-                })
-            }
-            "local_image" => {
-                fields.deny(&["path", "detail"])?;
-                Ok(Self::LocalImage {
-                    path: fields.take("path")?,
-                    detail: fields.optional("detail")?,
-                })
-            }
-            "audio" => {
-                fields.deny(&["audio_url"])?;
-                Ok(Self::Audio {
-                    audio_url: fields.take("audio_url")?,
-                })
-            }
-            "local_audio" => {
-                fields.deny(&["path"])?;
-                Ok(Self::LocalAudio {
-                    path: fields.take("path")?,
-                })
-            }
-            "file" => {
-                fields.deny(&["file_data", "filename"])?;
-                Ok(Self::File {
-                    file_data: fields.take("file_data")?,
-                    filename: fields.optional("filename")?,
-                })
-            }
-            _ => Err(serde::de::Error::unknown_variant(
-                &tag,
-                &[
-                    "text",
-                    "image",
-                    "local_image",
-                    "audio",
-                    "local_audio",
-                    "file",
-                ],
-            )),
-        }
+        Self::ALL
+            .into_iter()
+            .find(|v| v.as_str() == value)
+            .ok_or_else(|| {
+                format!(
+                    "invalid reasoning effort {value:?}; expected none, low, medium, high, xhigh, max, ultra, or persistent"
+                )
+            })
     }
 }

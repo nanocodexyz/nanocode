@@ -21,8 +21,8 @@ pub mod error {
     pub struct RecvError(pub(super) ());
 
     impl fmt::Display for RecvError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("channel closed")
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("channel closed")
         }
     }
 
@@ -35,11 +35,11 @@ pub mod error {
     }
 
     impl fmt::Display for TryRecvError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Empty => formatter.write_str("channel empty"),
-                Self::Closed => formatter.write_str("channel closed"),
-            }
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(match self {
+                Self::Empty => "channel empty",
+                Self::Closed => "channel closed",
+            })
         }
     }
 
@@ -91,43 +91,33 @@ pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
 }
 
 impl<T> fmt::Debug for Sender<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Sender").finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sender").finish_non_exhaustive()
     }
 }
 
 impl<T> fmt::Debug for Receiver<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Receiver").finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Receiver").finish_non_exhaustive()
     }
 }
 
 impl<T> Sender<T> {
     pub fn send(mut self, value: T) -> Result<(), T> {
-        let inner = self
-            .inner
-            .take()
-            .expect("a sender holds its channel until it sends");
+        let inner = self.inner.take().expect("sender holds channel until send");
         if inner.state.load(Ordering::Acquire) & RECEIVER_CLOSED != 0 {
             return Err(value);
         }
         inner.value.store(Some(Box::new(value)));
-        let previous = inner.state.fetch_or(VALUE_SENT, Ordering::AcqRel);
-        if previous & RECEIVER_CLOSED != 0 {
-            let returned = inner
-                .value
-                .take()
-                .expect("a receiver closed before the value never takes it");
-            return Err(*returned);
+        if inner.state.fetch_or(VALUE_SENT, Ordering::AcqRel) & RECEIVER_CLOSED != 0 {
+            return Err(*inner.value.take().expect("closed before value taken"));
         }
         inner.receiver.wake_by_ref();
         Ok(())
     }
 
     fn inner(&self) -> &Inner<T> {
-        self.inner
-            .as_ref()
-            .expect("a sender holds its channel until it sends")
+        self.inner.as_ref().expect("sender holds channel")
     }
 
     pub fn is_closed(&self) -> bool {
@@ -135,29 +125,28 @@ impl<T> Sender<T> {
     }
 
     pub fn poll_closed(&mut self, context: &mut Context<'_>) -> Poll<()> {
-        let inner = self.inner();
-        if inner.state.load(Ordering::Acquire) & RECEIVER_CLOSED != 0 {
+        if self.is_closed() {
             return Poll::Ready(());
         }
-        inner.sender.register(context.waker());
-        if inner.state.load(Ordering::Acquire) & RECEIVER_CLOSED != 0 {
-            return Poll::Ready(());
+        self.inner().sender.register(context.waker());
+        if self.is_closed() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
         }
-        Poll::Pending
     }
 
     pub async fn closed(&mut self) {
-        std::future::poll_fn(|context| self.poll_closed(context)).await;
+        std::future::poll_fn(|cx| self.poll_closed(cx)).await;
     }
 }
 
 impl<T> Drop for Sender<T> {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.take() {
-            let previous = inner.state.fetch_or(SENDER_DROPPED, Ordering::AcqRel);
-            if previous & RECEIVER_CLOSED == 0 {
-                inner.receiver.wake_by_ref();
-            }
+        if let Some(inner) = self.inner.take()
+            && inner.state.fetch_or(SENDER_DROPPED, Ordering::AcqRel) & RECEIVER_CLOSED == 0
+        {
+            inner.receiver.wake_by_ref();
         }
     }
 }
@@ -169,33 +158,20 @@ impl<T> Receiver<T> {
         }
         let state = inner.state.load(Ordering::Acquire);
         if state & VALUE_SENT != 0 {
-            let value = inner
-                .value
-                .take()
-                .expect("a sent value waits for its one receiver");
-            return Some(Ok(*value));
+            return Some(Ok(*inner.value.take().expect("sent value present")));
         }
-        if state & SENDER_DROPPED != 0 {
-            return Some(Err(RecvError(())));
-        }
-        None
+        (state & SENDER_DROPPED != 0).then_some(Err(RecvError(())))
     }
 
     pub fn try_recv(&mut self) -> Result<T, TryRecvError> {
         let Some(inner) = self.inner.as_ref() else {
             return Err(TryRecvError::Closed);
         };
-        match self.ready(inner) {
-            Some(Ok(value)) => {
-                self.inner = None;
-                Ok(value)
-            }
-            Some(Err(_)) => {
-                self.inner = None;
-                Err(TryRecvError::Closed)
-            }
-            None => Err(TryRecvError::Empty),
-        }
+        let Some(outcome) = self.ready(inner) else {
+            return Err(TryRecvError::Empty);
+        };
+        self.inner = None;
+        outcome.map_err(|_| TryRecvError::Closed)
     }
 
     pub fn close(&mut self) {
@@ -221,7 +197,7 @@ impl<T> Receiver<T> {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn blocking_recv(self) -> Result<T, RecvError> {
-        crate::blocking::block_on(self)
+        crate::block_on(self)
     }
 }
 
@@ -238,9 +214,10 @@ impl<T> Future for Receiver<T> {
         inner.receiver.register(context.waker());
         if let Some(outcome) = this.ready(&inner) {
             this.inner = None;
-            return Poll::Ready(outcome);
+            Poll::Ready(outcome)
+        } else {
+            Poll::Pending
         }
-        Poll::Pending
     }
 }
 

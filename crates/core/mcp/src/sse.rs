@@ -39,13 +39,8 @@ pub struct Parser {
     line: Vec<u8>,
     retained_size: usize,
     previous_was_cr: bool,
-    start: Start,
+    bom: Option<usize>,
     current: Option<Event>,
-}
-
-enum Start {
-    Bom(usize),
-    Body,
 }
 
 impl Parser {
@@ -56,7 +51,7 @@ impl Parser {
             line: Vec::new(),
             retained_size: 0,
             previous_was_cr: false,
-            start: Start::Bom(0),
+            bom: Some(0),
             current: None,
         }
     }
@@ -64,31 +59,21 @@ impl Parser {
     pub fn feed(&mut self, chunk: &[u8], events: &mut Vec<Event>) -> Result<(), EventTooLarge> {
         let mut offset = 0;
         while offset < chunk.len()
-            && let Start::Bom(matched) = self.start
+            && let Some(matched) = self.bom
         {
             let byte = chunk[offset];
             offset += 1;
             if byte == BOM[matched] {
-                self.start = if matched + 1 == BOM.len() {
-                    Start::Body
-                } else {
-                    Start::Bom(matched + 1)
-                };
+                self.bom = (matched + 1 < BOM.len()).then_some(matched + 1);
                 continue;
             }
-            self.start = Start::Body;
-            for &prefix in &BOM[..matched] {
-                self.push_byte(prefix, events)?;
-            }
+            self.flush_bom(matched, events)?;
             self.push_byte(byte, events)?;
         }
         while offset < chunk.len() {
-            if self.previous_was_cr {
-                self.previous_was_cr = false;
-                if chunk[offset] == b'\n' {
-                    offset += 1;
-                    continue;
-                }
+            if std::mem::take(&mut self.previous_was_cr) && chunk[offset] == b'\n' {
+                offset += 1;
+                continue;
             }
             let remaining = &chunk[offset..];
             let available = self
@@ -111,12 +96,27 @@ impl Parser {
         Ok(())
     }
 
+    pub fn finish(&mut self, events: &mut Vec<Event>) -> Result<(), EventTooLarge> {
+        if let Some(matched) = self.bom {
+            self.flush_bom(matched, events)?;
+        }
+        if !self.line.is_empty() {
+            self.finish_line(events)?;
+        }
+        Ok(())
+    }
+
+    fn flush_bom(&mut self, matched: usize, events: &mut Vec<Event>) -> Result<(), EventTooLarge> {
+        self.bom = None;
+        for &prefix in &BOM[..matched] {
+            self.push_byte(prefix, events)?;
+        }
+        Ok(())
+    }
+
     fn push_byte(&mut self, byte: u8, events: &mut Vec<Event>) -> Result<(), EventTooLarge> {
-        if self.previous_was_cr {
-            self.previous_was_cr = false;
-            if byte == b'\n' {
-                return Ok(());
-            }
+        if std::mem::take(&mut self.previous_was_cr) && byte == b'\n' {
+            return Ok(());
         }
         match byte {
             b'\r' => {
@@ -128,19 +128,6 @@ impl Parser {
                 self.line.push(byte);
                 self.check_limit()?;
             }
-        }
-        Ok(())
-    }
-
-    pub fn finish(&mut self, events: &mut Vec<Event>) -> Result<(), EventTooLarge> {
-        if let Start::Bom(matched) = self.start {
-            self.start = Start::Body;
-            for &prefix in &BOM[..matched] {
-                self.push_byte(prefix, events)?;
-            }
-        }
-        if !self.line.is_empty() {
-            self.finish_line(events)?;
         }
         Ok(())
     }
@@ -180,10 +167,9 @@ impl Parser {
             .saturating_add(1);
         self.check_limit()?;
         let line = String::from_utf8_lossy(line);
-        let (field, value) = match line.split_once(':') {
-            Some((field, value)) => (field, value.strip_prefix(' ').unwrap_or(value)),
-            None => (line.as_ref(), ""),
-        };
+        let (field, value) = line.split_once(':').map_or((line.as_ref(), ""), |(f, v)| {
+            (f, v.strip_prefix(' ').unwrap_or(v))
+        });
         match field {
             "data" => match &mut self.current.get_or_insert_default().data {
                 Some(data) => {
@@ -196,10 +182,8 @@ impl Parser {
             "id" if !value.contains('\0') => {
                 self.current.get_or_insert_default().id = Some(value.to_owned());
             }
-            "retry" => {
-                if let Ok(retry) = value.parse::<u64>() {
-                    self.current.get_or_insert_default().retry = Some(retry);
-                }
+            "retry" if let Ok(retry) = value.parse::<u64>() => {
+                self.current.get_or_insert_default().retry = Some(retry);
             }
             _ => {}
         }

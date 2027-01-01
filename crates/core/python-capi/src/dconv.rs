@@ -32,6 +32,15 @@ fn symbol(pointer: *const c_char) -> Vec<u8> {
     }
 }
 
+unsafe fn free_boxed<T>(slot: *mut *mut c_void) {
+    unsafe {
+        if !(*slot).is_null() {
+            drop(Box::from_raw((*slot).cast::<T>()));
+        }
+        *slot = null_mut();
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dconv_d2s_init(
     d2s: *mut *mut c_void,
@@ -57,12 +66,7 @@ pub unsafe extern "C" fn dconv_d2s_init(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dconv_d2s_free(d2s: *mut *mut c_void) {
-    unsafe {
-        if !(*d2s).is_null() {
-            drop(Box::from_raw((*d2s).cast::<Shortest>()));
-        }
-        *d2s = null_mut();
-    }
+    unsafe { free_boxed::<Shortest>(d2s) };
 }
 
 fn shortest(state: &Shortest, value: f64) -> Option<Vec<u8>> {
@@ -135,8 +139,7 @@ pub unsafe extern "C" fn dconv_d2s(
     capacity: c_int,
     length: *mut c_int,
 ) -> bool {
-    let state = unsafe { &*d2s.cast::<Shortest>() };
-    match shortest(state, value) {
+    match shortest(unsafe { &*d2s.cast::<Shortest>() }, value) {
         Some(text) if text.len() < capacity.unsigned_abs() as usize => {
             unsafe {
                 buffer
@@ -173,45 +176,32 @@ pub unsafe extern "C" fn dconv_s2d_init(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn dconv_s2d_free(s2d: *mut *mut c_void) {
-    unsafe {
-        if !(*s2d).is_null() {
-            drop(Box::from_raw((*s2d).cast::<Parse>()));
-        }
-        *s2d = null_mut();
-    }
+    unsafe { free_boxed::<Parse>(s2d) };
 }
 
-fn digits(text: &[u8], at: usize) -> usize {
-    text[at..]
-        .iter()
-        .take_while(|byte| byte.is_ascii_digit())
-        .count()
-}
-
-fn parse(state: &Parse, text: &[u8]) -> (f64, usize) {
-    let mut at = usize::from(matches!(text.first(), Some(b'+' | b'-')));
-    let negative = text.first() == Some(&b'-');
-    let sign = if negative { -1.0 } else { 1.0 };
-    for (name, value) in [(&state.infinity, f64::INFINITY), (&state.nan, f64::NAN)] {
-        if !name.is_empty() && text[at..].starts_with(name) {
-            return (sign * value, at + name.len());
-        }
-    }
-    let whole = digits(text, at);
+pub(crate) fn parse_decimal_float(text: &[u8], mut at: usize, fallback: f64) -> (f64, usize) {
+    let digits = |pos: usize| {
+        text.get(pos..)
+            .unwrap_or_default()
+            .iter()
+            .take_while(|byte| byte.is_ascii_digit())
+            .count()
+    };
+    let whole = digits(at);
     at += whole;
     let mut fraction = 0;
     if text.get(at) == Some(&b'.') {
-        fraction = digits(text, at + 1);
+        fraction = digits(at + 1);
         if whole + fraction > 0 {
             at += 1 + fraction;
         }
     }
     if whole + fraction == 0 {
-        return (state.junk, 0);
+        return (fallback, 0);
     }
     if matches!(text.get(at), Some(b'e' | b'E')) {
         let signed = usize::from(matches!(text.get(at + 1), Some(b'+' | b'-')));
-        let count = digits(text, at + 1 + signed);
+        let count = digits(at + 1 + signed);
         if count > 0 {
             at += 1 + signed + count;
         }
@@ -219,8 +209,23 @@ fn parse(state: &Parse, text: &[u8]) -> (f64, usize) {
     let value = std::str::from_utf8(&text[..at])
         .ok()
         .and_then(|number| number.parse::<f64>().ok())
-        .unwrap_or(state.junk);
+        .unwrap_or(fallback);
     (value, at)
+}
+
+fn parse(state: &Parse, text: &[u8]) -> (f64, usize) {
+    let at = usize::from(matches!(text.first(), Some(b'+' | b'-')));
+    let sign = if text.first() == Some(&b'-') {
+        -1.0
+    } else {
+        1.0
+    };
+    for (name, value) in [(&state.infinity, f64::INFINITY), (&state.nan, f64::NAN)] {
+        if !name.is_empty() && text[at..].starts_with(name) {
+            return (sign * value, at + name.len());
+        }
+    }
+    parse_decimal_float(text, at, state.junk)
 }
 
 #[unsafe(no_mangle)]

@@ -28,7 +28,6 @@ impl SharedStr {
         Self::slice(text, start..end)
     }
 
-    /// The bytes of range within text, sharing text rather than copying it.
     #[must_use]
     pub fn slice(text: Arc<str>, range: Range<usize>) -> Option<Self> {
         (range.start <= range.end
@@ -47,7 +46,6 @@ impl SharedStr {
         &self.text[self.start..self.end]
     }
 
-    /// Where these bytes lie within their owner.
     #[must_use]
     pub const fn range(&self) -> Range<usize> {
         self.start..self.end
@@ -133,13 +131,13 @@ impl hash::Hash for SharedStr {
 }
 
 impl fmt::Debug for SharedStr {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Debug::fmt(self.as_str(), formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self.as_str(), f)
     }
 }
 
 impl fmt::Display for SharedStr {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(self.as_str(), formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self.as_str(), f)
     }
 }

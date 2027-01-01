@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 
+use crate::ensure_with;
 use crate::sim::{Mutation, mutated};
 
 const MINUTE_MS: i64 = 60_000;
@@ -58,36 +59,34 @@ fn field(text: &str, low: u32, high: u32, names: &[&str]) -> Result<u64, String>
     let mut bits = 0u64;
     for item in text.split(',') {
         let (base, step) = match item.split_once('/') {
-            Some((base, step)) => (
-                base,
-                step.parse::<u32>()
+            Some((b, s)) => (
+                b,
+                s.parse::<u32>()
                     .ok()
-                    .filter(|step| *step > 0)
+                    .filter(|&n| n > 0)
                     .ok_or_else(|| format!("bad step in {item:?}"))?,
             ),
             None => (item, 1),
         };
-        let number = |value: &str| {
+        let num = |v: &str| {
             names
                 .iter()
-                .position(|name| name.eq_ignore_ascii_case(value))
+                .position(|n| n.eq_ignore_ascii_case(v))
                 .map(|at| at as u32 + low + u32::from(mutated(Mutation::CronNamesShifted)))
-                .or_else(|| value.parse::<u32>().ok())
-                .filter(|value| (low..=high).contains(value))
-                .ok_or_else(|| format!("{value:?} is outside {low}-{high}"))
+                .or_else(|| v.parse::<u32>().ok())
+                .filter(|v| (low..=high).contains(v))
+                .ok_or_else(|| format!("{v:?} is outside {low}-{high}"))
         };
         let (from, to) = match base.split_once('-') {
             _ if base == "*" => (low, high),
-            Some((from, to)) => (number(from)?, number(to)?),
-            None if step > 1 => (number(base)?, high),
+            Some((a, b)) => (num(a)?, num(b)?),
+            None if step > 1 => (num(base)?, high),
             None => {
-                let at = number(base)?;
+                let at = num(base)?;
                 (at, at)
             }
         };
-        if from > to {
-            return Err(format!("{item:?} runs backwards"));
-        }
+        ensure_with(from <= to, || format!("{item:?} runs backwards"))?;
         let mut at = from;
         while at <= to {
             bits |= 1 << at;
@@ -101,24 +100,19 @@ fn field(text: &str, low: u32, high: u32, names: &[&str]) -> Result<u64, String>
 }
 
 pub const fn civil(days: i64) -> (u32, u32) {
-    let shifted = days + 719_468;
-    let era = shifted.div_euclid(CYCLE_DAYS);
-    let of_era = shifted - era * CYCLE_DAYS;
-    let year = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
-    let of_year = of_era - (365 * year + year / 4 - year / 100);
-    let shifted_month = (5 * of_year + 2) / 153;
-    let day = of_year - (153 * shifted_month + 2) / 5 + 1;
-    let month = if shifted_month < 10 {
-        shifted_month + 3
-    } else {
-        shifted_month - 9
-    };
+    let s = days + 719_468;
+    let of_era = s - s.div_euclid(CYCLE_DAYS) * CYCLE_DAYS;
+    let y = (of_era - of_era / 1_460 + of_era / 36_524 - of_era / 146_096) / 365;
+    let of_year = of_era - (365 * y + y / 4 - y / 100);
+    let sm = (5 * of_year + 2) / 153;
+    let day = of_year - (153 * sm + 2) / 5 + 1;
+    let month = if sm < 10 { sm + 3 } else { sm - 9 };
     (month as u32, day as u32)
 }
 
 impl Cron {
     pub fn parse(text: &str) -> Result<Self, String> {
-        let fields = text.split_whitespace().collect::<Vec<_>>();
+        let fields: Vec<_> = text.split_whitespace().collect();
         let [minute, hour, day, month, weekday] = fields[..] else {
             return Err(format!("{} fields, not 5", fields.len()));
         };
@@ -136,40 +130,43 @@ impl Cron {
 
     const fn on_day(&self, days: i64) -> bool {
         let (month, day) = civil(days);
-        let weekday = (days + 4).rem_euclid(7);
         let by_day = self.days & 1 << day != 0;
-        let by_weekday = self.weekdays & 1 << weekday != 0;
+        let by_wk = self.weekdays & 1 << (days + 4).rem_euclid(7) != 0;
         self.months & 1 << month != 0
-            && match (self.any_day, self.any_weekday) {
-                (false, false) => by_day || by_weekday,
-                _ => by_day && by_weekday,
+            && if !self.any_day && !self.any_weekday {
+                by_day || by_wk
+            } else {
+                by_day && by_wk
             }
     }
 
-    pub const fn matches(&self, local_minute: i64) -> bool {
-        let of_day = local_minute.rem_euclid(DAY_MINUTES);
-        self.on_day(local_minute.div_euclid(DAY_MINUTES))
-            && self.hours & 1 << (of_day / 60) != 0
-            && self.minutes & 1 << (of_day % 60) != 0
+    const fn on_minute(&self, of_day: i64) -> bool {
+        self.hours & 1 << (of_day / 60) != 0 && self.minutes & 1 << (of_day % 60) != 0
     }
 
-    fn first(&self, of_day: i64) -> Option<i64> {
-        (of_day..DAY_MINUTES)
-            .find(|at| self.hours & 1 << (at / 60) != 0 && self.minutes & 1 << (at % 60) != 0)
+    pub const fn matches(&self, local_minute: i64) -> bool {
+        self.on_day(local_minute.div_euclid(DAY_MINUTES))
+            && self.on_minute(local_minute.rem_euclid(DAY_MINUTES))
     }
 
     pub fn next_after(&self, after_ms: u64, offset_minutes: i16) -> Option<u64> {
         let offset = i64::from(offset_minutes) * MINUTE_MS;
-        let local = i64::try_from(after_ms).ok()?.checked_add(offset)?;
-        let start = local.div_euclid(MINUTE_MS).checked_add(1)?;
+        let start = i64::try_from(after_ms)
+            .ok()?
+            .checked_add(offset)?
+            .div_euclid(MINUTE_MS)
+            .checked_add(1)?;
         let day = start.div_euclid(DAY_MINUTES);
         let mut of_day = start.rem_euclid(DAY_MINUTES);
         for days in day..=day.checked_add(CYCLE_DAYS)? {
             if self.on_day(days)
-                && let Some(at) = self.first(of_day)
+                && let Some(at) = (of_day..DAY_MINUTES).find(|&m| self.on_minute(m))
             {
-                let minute = days.checked_mul(DAY_MINUTES)?.checked_add(at)?;
-                let utc = minute.checked_mul(MINUTE_MS)?.checked_sub(offset)?;
+                let utc = days
+                    .checked_mul(DAY_MINUTES)?
+                    .checked_add(at)?
+                    .checked_mul(MINUTE_MS)?
+                    .checked_sub(offset)?;
                 return u64::try_from(utc).ok();
             }
             of_day = 0;
@@ -204,8 +201,8 @@ impl Recur {
 
 impl Retry {
     pub fn delay(&self, attempts: u64) -> Option<u64> {
-        let doublings = u32::try_from(attempts.checked_sub(1)?).ok()?;
-        self.backoff_ms.checked_mul(1u64.checked_shl(doublings)?)
+        let shift = u32::try_from(attempts.checked_sub(1)?).ok()?;
+        self.backoff_ms.checked_mul(1u64.checked_shl(shift)?)
     }
 
     pub fn check(&self) -> Result<(), Invalid> {

@@ -1,6 +1,6 @@
-use std::{fmt, sync::mpsc as sync_channel, thread, time::Duration};
+use std::{fmt, path::PathBuf, sync::mpsc as sync_channel, thread, time::Duration};
 
-use crate::types::{HeaderMap, HeaderName, HeaderValue, StatusCode};
+use crate::types::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use nanocode_bytes::Bytes;
 use nanocode_sync::mpsc;
 use nanocode_url::Url;
@@ -39,11 +39,7 @@ impl ClientBuilder {
         }
     }
 
-    pub fn http1_header_order<I, S>(self, names: I) -> Self
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
+    pub fn http1_header_order<I: IntoIterator<Item = S>, S: AsRef<str>>(self, names: I) -> Self {
         Self {
             builder: self.builder.http1_header_order(names),
         }
@@ -73,7 +69,7 @@ impl ClientBuilder {
         }
     }
 
-    pub fn add_root_certificates_pem_file(self, path: impl Into<std::path::PathBuf>) -> Self {
+    pub fn add_root_certificates_pem_file(self, path: impl Into<PathBuf>) -> Self {
         Self {
             builder: self.builder.add_root_certificates_pem_file(path),
         }
@@ -92,8 +88,19 @@ impl ClientBuilder {
             .spawn(move || {
                 runtime.block_on(async move {
                     while let Some((request, reply)) = queue.recv().await {
-                        let response = run(&worker, request).await;
-                        drop(reply.send(response));
+                        let res = async {
+                            let resp = worker.execute(request).await?;
+                            let (status, headers, url) =
+                                (resp.status(), resp.headers().clone(), resp.url().clone());
+                            Ok(Response {
+                                status,
+                                headers,
+                                url,
+                                body: resp.bytes().await?,
+                            })
+                        }
+                        .await;
+                        drop(reply.send(res));
                     }
                 });
             })
@@ -102,24 +109,9 @@ impl ClientBuilder {
     }
 }
 
-async fn run(client: &super::Client, request: Request) -> Result<Response> {
-    let response = client.execute(request).await?;
-    let status = response.status();
-    let headers = response.headers().clone();
-    let url = response.url().clone();
-    let body = response.bytes().await?;
-    Ok(Response {
-        status,
-        headers,
-        url,
-        body,
-    })
-}
-
 impl fmt::Debug for Client {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("blocking::Client")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("blocking::Client")
             .field("client", &self.client)
             .finish()
     }
@@ -131,14 +123,14 @@ impl Client {
     }
 
     pub fn post<U: IntoUrl>(&self, url: U) -> RequestBuilder {
-        self.request(crate::types::Method::POST, url)
+        self.request(Method::POST, url)
     }
 
     pub fn get<U: IntoUrl>(&self, url: U) -> RequestBuilder {
-        self.request(crate::types::Method::GET, url)
+        self.request(Method::GET, url)
     }
 
-    pub fn request<U: IntoUrl>(&self, method: crate::types::Method, url: U) -> RequestBuilder {
+    pub fn request<U: IntoUrl>(&self, method: Method, url: U) -> RequestBuilder {
         RequestBuilder {
             client: self.clone(),
             inner: self.client.request(method, url),

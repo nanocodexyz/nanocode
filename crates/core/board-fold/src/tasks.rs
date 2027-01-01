@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Change, ClaimId, Event, Fold, NewTask, Op, Outcome, Phase, Rejection, Task, TaskId,
     access::{Actor, Can},
+    ensure, ensure_with,
     schedule::{Invalid, Recur, Retry},
     sim::{Mutation, mutated},
     stage::Act,
@@ -53,14 +54,12 @@ impl Terms {
             ..Self::default()
         }
     }
-
     pub fn every(self, every_ms: u64) -> Self {
         Self {
             recur: Some(Recur::Every { every_ms }),
             ..self
         }
     }
-
     pub fn cron(self, cron: &str, offset_minutes: i16) -> Self {
         Self {
             recur: Some(Recur::Cron {
@@ -70,7 +69,6 @@ impl Terms {
             ..self
         }
     }
-
     pub fn retry(self, max_attempts: u64, backoff_ms: u64) -> Self {
         Self {
             retry: Some(Retry {
@@ -80,18 +78,16 @@ impl Terms {
             ..self
         }
     }
-
     pub fn is_default(&self) -> bool {
         *self == Self::default()
     }
 
     pub fn check(&self) -> Result<(), Rejection> {
-        let checked = self
-            .recur
+        self.recur
             .as_ref()
-            .map_or(Ok(()), |recur| recur.check(self.due_at_ms))
-            .and(self.retry.as_ref().map_or(Ok(()), Retry::check));
-        checked.map_err(|invalid| Rejection::Tasks(Refusal::Schedule(invalid)))
+            .map_or(Ok(()), |r| r.check(self.due_at_ms))
+            .and(self.retry.as_ref().map_or(Ok(()), Retry::check))
+            .map_err(|invalid| Rejection::Tasks(Refusal::Schedule(invalid)))
     }
 }
 
@@ -209,29 +205,25 @@ pub fn resolve(name: &TaskId, tasks: &[Planned]) -> Vec<NewTask> {
     };
     tasks
         .iter()
-        .map(|planned| NewTask {
-            id: member(name, &planned.key),
-            parent: planned.parent.as_ref().map(id),
-            spec: planned.spec.clone(),
-            labels: planned.labels.clone(),
-            needs: planned.needs.iter().map(id).collect(),
-            terms: planned.terms.clone(),
+        .map(|p| NewTask {
+            id: member(name, &p.key),
+            parent: p.parent.as_ref().map(id),
+            spec: p.spec.clone(),
+            labels: p.labels.clone(),
+            needs: p.needs.iter().map(id).collect(),
+            terms: p.terms.clone(),
         })
         .collect()
 }
 
 fn cyclic(at: usize, edges: &[Vec<usize>], marks: &mut [u8]) -> bool {
-    match marks[at] {
-        1 => return true,
-        2 => return false,
-        _ => {}
+    if marks[at] != 0 {
+        return marks[at] == 1;
     }
     marks[at] = 1;
-    if edges[at].iter().any(|next| cyclic(*next, edges, marks)) {
-        return true;
-    }
+    let found = edges[at].iter().any(|&n| cyclic(n, edges, marks));
     marks[at] = 2;
-    false
+    found
 }
 
 impl Task {
@@ -268,19 +260,19 @@ impl Task {
 
 impl Fold {
     pub(crate) fn dooms(&self, above: &TaskId) -> bool {
-        self.tasks.get(above).is_some_and(|task| match task.phase {
+        self.tasks.get(above).is_some_and(|t| match t.phase {
             Phase::Cancelled { .. } => true,
-            Phase::Failed { .. } => task.cascades(),
+            Phase::Failed { .. } => t.cascades(),
             _ => false,
         })
     }
 
     pub(crate) fn cascades(&self, id: &TaskId) -> bool {
-        self.tasks.get(id).is_some_and(|task| task.cascades())
+        self.tasks.get(id).is_some_and(|t| t.cascades())
     }
 
     pub fn admits(&self, task: &TaskId, actor: &str) -> Result<(), Rejection> {
-        match self.tasks.get(task).and_then(|task| task.assignee.as_ref()) {
+        match self.tasks.get(task).and_then(|t| t.assignee.as_ref()) {
             Some(to) if !acts_for(actor, to) && !mutated(Mutation::ClaimIgnoresAssignee) => {
                 Err(Rejection::Tasks(Refusal::Assigned(to.clone())))
             }
@@ -296,7 +288,7 @@ impl Fold {
     }
 
     pub fn until(&self, task: &TaskId, claim: &ClaimId) -> Option<u64> {
-        match self.tasks.get(task).map(|task| &task.phase) {
+        match self.tasks.get(task).map(|t| &t.phase) {
             Some(Phase::Claimed {
                 claim: held,
                 until_ms,
@@ -325,22 +317,20 @@ impl Fold {
         let me = Actor::parse(actor).ok()?;
         let sets = labels
             .iter()
-            .map(|(key, value)| self.labelled.get(key).and_then(|values| values.get(value)))
+            .map(|(k, v)| self.labelled.get(k).and_then(|m| m.get(v)))
             .collect::<Option<Vec<_>>>()?;
-        let candidates = sets.into_iter().min_by_key(|ids| ids.len());
-        let candidates: Box<dyn Iterator<Item = &TaskId>> = match candidates {
-            Some(ids) => Box::new(ids.iter()),
-            None => Box::new(self.live.iter()),
-        };
-        let mut tier = None;
-        let mut head: Vec<(usize, &TaskId)> = Vec::new();
-        for id in candidates {
+        let source = sets
+            .into_iter()
+            .min_by_key(|ids| ids.len())
+            .unwrap_or(&self.live);
+        let (mut tier, mut head) = (None, Vec::<(usize, &TaskId)>::new());
+        for id in source {
             let (Some(task), Some(posted)) = (self.tasks.get(id), self.posted.get(id)) else {
                 continue;
             };
             if !labels
                 .iter()
-                .all(|(key, value)| task.spec.labels.get(key) == Some(value))
+                .all(|(k, v)| task.spec.labels.get(k) == Some(v))
                 || task.spec.terms.intent.is_goal()
                 || self.claimable(id, at_ms).is_err()
                 || self.admits(id, actor).is_err()
@@ -349,15 +339,14 @@ impl Fold {
                 continue;
             }
             let rank = task.rank.filter(|_| !mutated(Mutation::NextIgnoresRank));
-            let key = (
-                rank.is_none(),
-                rank,
-                task.assignee.is_none() && !mutated(Mutation::NextIgnoresAssignee),
-            );
             let key = if width > 1 && mutated(Mutation::SpreadIgnoresTier) {
                 (false, None, false)
             } else {
-                key
+                (
+                    rank.is_none(),
+                    rank,
+                    task.assignee.is_none() && !mutated(Mutation::NextIgnoresAssignee),
+                )
             };
             match tier.as_ref().map(|held| key.cmp(held)) {
                 Some(Ordering::Greater) => continue,
@@ -367,16 +356,16 @@ impl Fold {
                     head.clear();
                 }
             }
-            let at = head.partition_point(|(held, _)| held < posted);
+            let at = head.partition_point(|(h, _)| h < posted);
             if at < width {
                 head.insert(at, (*posted, id));
                 head.truncate(width);
             }
         }
         let salt = |id: &TaskId| {
-            let mut hasher = DefaultHasher::new();
-            (actor, id).hash(&mut hasher);
-            hasher.finish()
+            let mut h = DefaultHasher::new();
+            (actor, id).hash(&mut h);
+            h.finish()
         };
         head.into_iter()
             .map(|(_, id)| id)
@@ -388,12 +377,12 @@ impl Fold {
             return self.check_batch(name, tasks);
         }
         let task = self.tasks.get(op.task()).ok_or(Rejection::UnknownTask)?;
+        let now = self.now_ms.max(at_ms);
         match op {
             TaskOp::Block { claim, .. } => {
-                let now = self.now_ms.max(at_ms);
                 task.may(Act::Block, now)?;
                 match (&task.phase, claim) {
-                    (Phase::Claimed { claim: held, .. }, Some(claim)) if held == claim => Ok(()),
+                    (Phase::Claimed { claim: held, .. }, Some(c)) if held == c => Ok(()),
                     (_, Some(_)) => Err(Rejection::NotHolder),
                     (
                         Phase::Claimed {
@@ -409,50 +398,48 @@ impl Fold {
             }
             TaskOp::Unblock { .. } if mutated(Mutation::UnblockAnything) => Ok(()),
             TaskOp::Reopen { .. } if mutated(Mutation::ReopenAnything) => Ok(()),
-            TaskOp::Unblock { .. } => task.may(Act::Unblock, self.now_ms.max(at_ms)).map(drop),
-            TaskOp::Reopen { .. } => task.may(Act::Reopen, self.now_ms.max(at_ms)).map(drop),
-            TaskOp::Assign { .. } if task.finished() => Err(Rejection::Terminal),
-            TaskOp::Assign { .. } | TaskOp::Batch { .. } => Ok(()),
+            TaskOp::Unblock { .. } => task.may(Act::Unblock, now).map(drop),
+            TaskOp::Reopen { .. } => task.may(Act::Reopen, now).map(drop),
+            TaskOp::Assign { .. } => ensure(!task.finished(), Rejection::Terminal),
+            TaskOp::Batch { .. } => Ok(()),
         }
     }
 
     fn check_batch(&self, name: &TaskId, tasks: &[Planned]) -> Result<(), Rejection> {
-        if tasks.is_empty() {
-            return Err(Rejection::Tasks(Refusal::EmptyBatch));
-        }
-        if tasks.len() > BATCH {
-            return Err(Rejection::Tasks(Refusal::TooLarge(tasks.len())));
-        }
+        let refuse = Rejection::Tasks;
+        ensure(!tasks.is_empty(), refuse(Refusal::EmptyBatch))?;
+        ensure(tasks.len() <= BATCH, refuse(Refusal::TooLarge(tasks.len())))?;
         let mut keys = BTreeMap::new();
-        for (index, planned) in tasks.iter().enumerate() {
-            if keys.insert(planned.key.as_str(), index).is_some() {
-                return Err(Rejection::Tasks(Refusal::DuplicateKey(planned.key.clone())));
-            }
-            if self.tasks.contains_key(&member(name, &planned.key)) {
-                return Err(Rejection::Exists);
-            }
-            planned.terms.check()?;
+        for (i, p) in tasks.iter().enumerate() {
+            ensure_with(keys.insert(p.key.as_str(), i).is_none(), || {
+                refuse(Refusal::DuplicateKey(p.key.clone()))
+            })?;
+            ensure(
+                !self.tasks.contains_key(&member(name, &p.key)),
+                Rejection::Exists,
+            )?;
+            p.terms.check()?;
         }
         let mut edges = vec![Vec::new(); tasks.len()];
-        for (index, planned) in tasks.iter().enumerate() {
-            match &planned.parent {
+        for (i, p) in tasks.iter().enumerate() {
+            match &p.parent {
                 Some(Need::Task(parent)) if !self.tasks.contains_key(parent) => {
                     return Err(Rejection::UnknownParent(parent.clone()));
                 }
-                Some(Need::Key(key)) if keys.get(key.as_str()).is_none_or(|at| *at >= index) => {
-                    return Err(Rejection::Tasks(Refusal::UnknownKey(key.clone())));
+                Some(Need::Key(k)) if keys.get(k.as_str()).is_none_or(|&at| at >= i) => {
+                    return Err(refuse(Refusal::UnknownKey(k.clone())));
                 }
                 _ => {}
             }
-            for need in &planned.needs {
+            for need in &p.needs {
                 match need {
-                    Need::Task(task) if !self.tasks.contains_key(task) => {
-                        return Err(Rejection::UnknownNeed(task.clone()));
+                    Need::Task(t) if !self.tasks.contains_key(t) => {
+                        return Err(Rejection::UnknownNeed(t.clone()));
                     }
                     Need::Task(_) => {}
-                    Need::Key(key) => match keys.get(key.as_str()) {
-                        Some(at) => edges[index].push(*at),
-                        None => return Err(Rejection::Tasks(Refusal::UnknownKey(key.clone()))),
+                    Need::Key(k) => match keys.get(k.as_str()) {
+                        Some(&at) => edges[i].push(at),
+                        None => return Err(refuse(Refusal::UnknownKey(k.clone()))),
                     },
                 }
             }
@@ -461,8 +448,8 @@ impl Fold {
             return Ok(());
         }
         let mut marks = vec![0; tasks.len()];
-        match (0..tasks.len()).find(|at| cyclic(*at, &edges, &mut marks)) {
-            Some(at) => Err(Rejection::Tasks(Refusal::Cycle(tasks[at].key.clone()))),
+        match (0..tasks.len()).find(|&at| cyclic(at, &edges, &mut marks)) {
+            Some(at) => Err(refuse(Refusal::Cycle(tasks[at].key.clone()))),
             None => Ok(()),
         }
     }
@@ -480,7 +467,8 @@ impl Fold {
                 .or_default()
                 .insert(task.id.clone());
         }
-        self.tasks.insert(task.id.clone(), Box::new(Task::new(task, series)));
+        self.tasks
+            .insert(task.id.clone(), Box::new(Task::new(task, series)));
         self.record(seq, event, &task.id, Change::Posted);
     }
 
@@ -498,19 +486,19 @@ impl Fold {
             let delay = retry
                 .delay(task.attempts.max(1))
                 .ok_or(refuse(Invalid::Overflow))?;
-            let due_at_ms = now_ms.checked_add(delay).ok_or(refuse(Invalid::Overflow))?;
-            return Ok(Some(due_at_ms));
+            return now_ms
+                .checked_add(delay)
+                .ok_or(refuse(Invalid::Overflow))
+                .map(Some);
         }
-        if let Some(recur) = &task.spec.terms.recur
-            && let Some(occurrence) = &task.occurrence
-        {
-            recur.next_after(occurrence.slot).map_err(refuse)?;
+        if let (Some(recur), Some(occ)) = (&task.spec.terms.recur, &task.occurrence) {
+            recur.next_after(occ.slot).map_err(refuse)?;
         }
         Ok(None)
     }
 
     pub(crate) fn recur(&mut self, seq: u64, event: &Event, id: &TaskId) {
-        let Some(task) = self.tasks.get(id) else {
+        let Some(task) = self.tasks.get(id).filter(|t| t.finished()) else {
             return;
         };
         let (Some(recur), Some(Occurrence { series, slot })) =
@@ -518,9 +506,6 @@ impl Fold {
         else {
             return;
         };
-        if !task.finished() {
-            return;
-        }
         let after = if mutated(Mutation::RecurrenceSkipsOnRestart) {
             (*slot).max(self.now_ms)
         } else {
@@ -539,23 +524,14 @@ impl Fold {
             return;
         }
         let mut spec = task.spec.clone();
-        spec.id = next_id.clone();
+        spec.id = next_id;
         spec.terms.due_at_ms = Some(next);
         self.place(seq, event, &spec, series);
-        let doomed = spec
-            .parent
-            .iter()
-            .chain(&spec.needs)
-            .find(|above| self.dooms(above))
-            .cloned();
-        if let Some(above) = doomed {
-            self.cancel(seq, event, &next_id, format!("{above} did not finish"));
-        }
+        self.cancel_if_doomed(seq, event, &spec, false);
     }
 
     pub(crate) fn steer(&mut self, seq: u64, event: &Event, op: &TaskOp) {
-        let id = op.task().clone();
-        let now = self.now_ms;
+        let (id, now) = (op.task().clone(), self.now_ms);
         let change = match op {
             TaskOp::Batch { name, tasks } => {
                 assert!(tasks.len() <= BATCH, "a checked batch fits one write");
@@ -564,17 +540,7 @@ impl Fold {
                     self.place(seq, event, task, task.id.clone());
                 }
                 for task in &placed {
-                    let doomed = task
-                        .parent
-                        .iter()
-                        .chain(&task.needs)
-                        .find(|above| self.dooms(above))
-                        .cloned();
-                    if let Some(above) = doomed
-                        && !mutated(Mutation::PostIgnoresDoomedNeeds)
-                    {
-                        self.cancel(seq, event, &task.id, format!("{above} did not finish"));
-                    }
+                    self.cancel_if_doomed(seq, event, task, true);
                 }
                 return;
             }
@@ -586,17 +552,20 @@ impl Fold {
                     Phase::Claimed { claim, .. } => Some(claim.clone()),
                     _ => None,
                 };
-                let blocked = Phase::Blocked {
-                    kind: kind.clone(),
-                    reason: reason.clone(),
-                };
-                if let Err(illegal) = task.enter(blocked, now) {
+                let (kind, reason) = (kind.clone(), reason.clone());
+                if let Err(illegal) = task.enter(
+                    Phase::Blocked {
+                        kind: kind.clone(),
+                        reason: reason.clone(),
+                    },
+                    now,
+                ) {
                     self.refused = Some(illegal);
                     return;
                 }
                 Moved::Blocked {
-                    kind: kind.clone(),
-                    reason: reason.clone(),
+                    kind,
+                    reason,
                     ended,
                 }
             }

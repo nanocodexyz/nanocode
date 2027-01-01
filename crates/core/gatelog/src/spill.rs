@@ -1,12 +1,13 @@
 #[cfg(not(target_family = "wasm"))]
 mod native {
+    use std::borrow::Cow;
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
     use std::sync::{Arc, OnceLock, Weak};
 
     use nanocode_sync::{Atom, AtomMap, ExternalStore};
 
     const SHARDS: usize = 64;
-const RAM_CAP: usize = 512 * 1024;
+    const RAM_CAP: usize = 512 * 1024;
     const COMPRESS_MIN: usize = 1024;
     const COMPRESS_LEVEL: i32 = 1;
     const ZSTD_MAGIC: [u8; 4] = [0x28, 0xB5, 0x2F, 0xFD];
@@ -16,9 +17,12 @@ const RAM_CAP: usize = 512 * 1024;
 
     #[cfg(unix)]
     static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    #[cfg(unix)]
+    static SNAP_SEQ: AtomicU64 = AtomicU64::new(1);
 
     static NATIVE_STORE: OnceLock<Arc<NativeExternalStore>> = OnceLock::new();
-    static SNAP_STORE: OnceLock<Arc<SnapshotSpillStore>> = OnceLock::new();
+    #[cfg(unix)]
+    static SNAP_STORE: OnceLock<Arc<NativeExternalStore>> = OnceLock::new();
 
     #[cfg(unix)]
     struct SpillFile {
@@ -30,8 +34,7 @@ const RAM_CAP: usize = 512 * 1024;
     #[cfg(unix)]
     impl SpillFile {
         fn open() -> Option<Arc<Self>> {
-            let dir = std::env::temp_dir();
-            let pid = std::process::id();
+            let (dir, pid) = (std::env::temp_dir(), std::process::id());
             for _ in 0..16 {
                 let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
                 let path = dir.join(format!("nanocode-spill-{pid}-{seq}.tmp"));
@@ -56,15 +59,16 @@ const RAM_CAP: usize = 512 * 1024;
             if len <= MAX_CLASS_BYTES {
                 let cap = len.max(1 << MIN_CLASS_SHIFT).next_power_of_two();
                 let class = (cap.trailing_zeros() - MIN_CLASS_SHIFT) as usize;
-                if let Some(offset) = self.freelists[class].try_update(Vec::pop) {
-                    return (offset, class as u8);
-                }
-                let offset = self.end.fetch_add(cap as u64, Ordering::Relaxed);
+                let offset = self.freelists[class]
+                    .try_update(Vec::pop)
+                    .unwrap_or_else(|| self.end.fetch_add(cap as u64, Ordering::Relaxed));
                 return (offset, class as u8);
             }
             let aligned = (len + 4095) & !4095;
-            let offset = self.end.fetch_add(aligned as u64, Ordering::Relaxed);
-            (offset, u8::MAX)
+            (
+                self.end.fetch_add(aligned as u64, Ordering::Relaxed),
+                u8::MAX,
+            )
         }
 
         fn free_extent(&self, offset: u64, class: u8) {
@@ -120,12 +124,26 @@ const RAM_CAP: usize = 512 * 1024;
             &self.shards[(id as usize) & (SHARDS - 1)]
         }
 
+        fn free_slot(&self, slot: Slot) {
+            match slot {
+                Slot::Ram { data, .. } => {
+                    self.ram_bytes.fetch_sub(data.len(), Ordering::Relaxed);
+                }
+                #[cfg(unix)]
+                Slot::File {
+                    file,
+                    offset,
+                    class,
+                    ..
+                } => file.free_extent(offset, class),
+            }
+        }
+
         fn reserve_ram(&self, bytes: usize) -> bool {
             let mut current = self.ram_bytes.load(Ordering::Relaxed);
             loop {
-                let next = match current.checked_add(bytes) {
-                    Some(next) if next <= RAM_CAP => next,
-                    _ => return false,
+                let Some(next) = current.checked_add(bytes).filter(|&n| n <= RAM_CAP) else {
+                    return false;
                 };
                 match self.ram_bytes.compare_exchange_weak(
                     current,
@@ -141,7 +159,7 @@ const RAM_CAP: usize = 512 * 1024;
 
         #[cfg(unix)]
         fn spill_file(&self) -> Option<Arc<SpillFile>> {
-            if let Some(existing) = self.active.read(|w| w.upgrade()) {
+            if let Some(existing) = self.active.read(Weak::upgrade) {
                 return Some(existing);
             }
             let created = SpillFile::open()?;
@@ -159,20 +177,20 @@ const RAM_CAP: usize = 512 * 1024;
 
         fn put_inner(&self, id: u64, payload: &[u8], compressed: bool, prefer_file: bool) -> bool {
             if !prefer_file && self.reserve_ram(payload.len()) {
-                let data: Arc<[u8]> = Arc::from(payload);
-                let prev = self.shard(id).insert(id, Slot::Ram { data, compressed });
-                if let Some(Slot::Ram { data: old, .. }) = prev {
-                    self.ram_bytes.fetch_sub(old.len(), Ordering::Relaxed);
+                let slot = Slot::Ram {
+                    data: Arc::from(payload),
+                    compressed,
+                };
+                if let Some(prev) = self.shard(id).insert(id, slot) {
+                    self.free_slot(prev);
                 }
                 return true;
             }
             #[cfg(unix)]
             {
                 use std::os::unix::fs::FileExt;
-                let Ok(len) = u32::try_from(payload.len()) else {
-                    return false;
-                };
-                let Some(file) = self.spill_file() else {
+                let (Ok(len), Some(file)) = (u32::try_from(payload.len()), self.spill_file())
+                else {
                     return false;
                 };
                 let (offset, class) = file.alloc_extent(payload.len());
@@ -180,27 +198,15 @@ const RAM_CAP: usize = 512 * 1024;
                     file.free_extent(offset, class);
                     return false;
                 }
-                let prev = self.shard(id).insert(
-                    id,
-                    Slot::File {
-                        file,
-                        offset,
-                        len,
-                        class,
-                        compressed,
-                    },
-                );
-                match prev {
-                    Some(Slot::Ram { data: old, .. }) => {
-                        self.ram_bytes.fetch_sub(old.len(), Ordering::Relaxed);
-                    }
-                    Some(Slot::File {
-                        file: old_file,
-                        offset: old_off,
-                        class: old_cls,
-                        ..
-                    }) => old_file.free_extent(old_off, old_cls),
-                    None => {}
+                let slot = Slot::File {
+                    file,
+                    offset,
+                    len,
+                    class,
+                    compressed,
+                };
+                if let Some(prev) = self.shard(id).insert(id, slot) {
+                    self.free_slot(prev);
                 }
                 true
             }
@@ -212,15 +218,15 @@ const RAM_CAP: usize = 512 * 1024;
         }
     }
 
-    fn prepare(bytes: &[u8]) -> (std::borrow::Cow<'_, [u8]>, bool) {
+    fn prepare(bytes: &[u8]) -> (Cow<'_, [u8]>, bool) {
         if bytes.len() >= COMPRESS_MIN
             && bytes.get(..4) != Some(&ZSTD_MAGIC)
             && let Ok(compressed) = nanocode_zstd::compress(bytes, COMPRESS_LEVEL)
             && compressed.len() + 32 < bytes.len()
         {
-            return (std::borrow::Cow::Owned(compressed), true);
+            return (Cow::Owned(compressed), true);
         }
-        (std::borrow::Cow::Borrowed(bytes), false)
+        (Cow::Borrowed(bytes), false)
     }
 
     fn restore(raw: Vec<u8>, compressed: bool) -> Option<Vec<u8>> {
@@ -231,6 +237,14 @@ const RAM_CAP: usize = 512 * 1024;
         decoder.push(&raw).ok()?;
         decoder.finish().ok()?;
         Some(decoder.take_output())
+    }
+
+    fn copy_slice(src: &[u8], at: usize, out: &mut [u8]) -> bool {
+        let Some(slice) = at.checked_add(out.len()).and_then(|end| src.get(at..end)) else {
+            return false;
+        };
+        out.copy_from_slice(slice);
+        true
     }
 
     impl ExternalStore for NativeExternalStore {
@@ -244,8 +258,7 @@ const RAM_CAP: usize = 512 * 1024;
         }
 
         fn get(&self, id: u64) -> Option<Vec<u8>> {
-            let slot = self.shard(id).get(&id)?;
-            match slot {
+            match self.shard(id).get(&id)? {
                 Slot::Ram { data, compressed } => restore(data.to_vec(), compressed),
                 #[cfg(unix)]
                 Slot::File {
@@ -268,127 +281,40 @@ const RAM_CAP: usize = 512 * 1024;
                 return false;
             };
             match slot {
-                Slot::Ram { data, compressed } => {
-                    if !compressed {
-                        let Some(end) = at.checked_add(out.len()) else {
-                            return false;
-                        };
-                        let Some(slice) = data.get(at..end) else {
-                            return false;
-                        };
-                        out.copy_from_slice(slice);
-                        return true;
-                    }
-                    let Some(plain) = restore(data.to_vec(), true) else {
-                        return false;
-                    };
-                    let Some(end) = at.checked_add(out.len()) else {
-                        return false;
-                    };
-                    let Some(slice) = plain.get(at..end) else {
-                        return false;
-                    };
-                    out.copy_from_slice(slice);
-                    true
-                }
+                Slot::Ram {
+                    data,
+                    compressed: false,
+                } => copy_slice(&data, at, out),
                 #[cfg(unix)]
                 Slot::File {
                     file,
                     offset,
                     len,
-                    compressed,
+                    compressed: false,
                     ..
                 } => {
                     use std::os::unix::fs::FileExt;
-                    let size = len as usize;
-                    if !compressed {
-                        let Some(end) = at.checked_add(out.len()) else {
-                            return false;
-                        };
-                        if end > size {
-                            return false;
-                        }
-                        return file.file.read_exact_at(out, offset + at as u64).is_ok();
-                    }
-                    let mut raw = vec![0_u8; size];
-                    if file.file.read_exact_at(&mut raw, offset).is_err() {
-                        return false;
-                    }
-                    let Some(plain) = restore(raw, true) else {
-                        return false;
-                    };
-                    let Some(end) = at.checked_add(out.len()) else {
-                        return false;
-                    };
-                    let Some(slice) = plain.get(at..end) else {
-                        return false;
-                    };
-                    out.copy_from_slice(slice);
-                    true
+                    at.checked_add(out.len())
+                        .is_some_and(|end| end <= len as usize)
+                        && file.file.read_exact_at(out, offset + at as u64).is_ok()
                 }
+                _ => self
+                    .get(id)
+                    .is_some_and(|plain| copy_slice(&plain, at, out)),
             }
         }
 
         fn drop_blob(&self, id: u64) {
             if let Some(slot) = self.shard(id).remove_if(&id, |_| true) {
-                match slot {
-                    Slot::Ram { data, .. } => {
-                        self.ram_bytes.fetch_sub(data.len(), Ordering::Relaxed);
-                    }
-                    #[cfg(unix)]
-                    Slot::File {
-                        file,
-                        offset,
-                        class,
-                        ..
-                    } => {
-                        file.free_extent(offset, class);
-                    }
-                }
+                self.free_slot(slot);
             }
-        }
-    }
-
-    struct SnapshotSpillStore {
-        #[cfg(unix)]
-        active: Atom<Weak<SpillFile>>,
-        next_id: AtomicU64,
-        shards: [AtomMap<u64, Slot>; SHARDS],
-    }
-
-    impl SnapshotSpillStore {
-        fn new() -> Self {
-            Self {
-                #[cfg(unix)]
-                active: Atom::new(Weak::new()),
-                next_id: AtomicU64::new(1),
-                shards: std::array::from_fn(|_| AtomMap::new()),
-            }
-        }
-
-        #[cfg(unix)]
-        fn spill_file(&self) -> Option<Arc<SpillFile>> {
-            if let Some(existing) = self.active.read(|w| w.upgrade()) {
-                return Some(existing);
-            }
-            let created = SpillFile::open()?;
-            let mut chosen = Arc::clone(&created);
-            self.active.update(|weak| {
-                if let Some(existing) = weak.upgrade() {
-                    chosen = existing;
-                } else {
-                    *weak = Arc::downgrade(&created);
-                    chosen = Arc::clone(&created);
-                }
-            });
-            Some(chosen)
         }
     }
 
     pub struct SpilledChunk {
         id: u64,
         len: usize,
-        store: Arc<SnapshotSpillStore>,
+        store: Arc<NativeExternalStore>,
     }
 
     impl std::fmt::Debug for SpilledChunk {
@@ -406,65 +332,22 @@ const RAM_CAP: usize = 512 * 1024;
         }
 
         pub fn read(&self) -> Option<Vec<u8>> {
-            let slot = self.store.shards[(self.id as usize) & (SHARDS - 1)].get(&self.id)?;
-            match slot {
-                Slot::Ram { data, .. } => Some(data.to_vec()),
-                #[cfg(unix)]
-                Slot::File {
-                    file, offset, len, ..
-                } => {
-                    use std::os::unix::fs::FileExt;
-                    let mut buf = vec![0_u8; len as usize];
-                    file.file.read_exact_at(&mut buf, offset).ok()?;
-                    Some(buf)
-                }
-            }
+            self.store.get(self.id)
         }
     }
 
     impl Drop for SpilledChunk {
         fn drop(&mut self) {
-            if let Some(slot) =
-                self.store.shards[(self.id as usize) & (SHARDS - 1)].remove_if(&self.id, |_| true)
-            {
-                #[cfg(unix)]
-                if let Slot::File {
-                    file,
-                    offset,
-                    class,
-                    ..
-                } = slot
-                {
-                    file.free_extent(offset, class);
-                }
-            }
+            self.store.drop_blob(self.id);
         }
     }
 
     pub fn spill_snapshot_chunk(bytes: &[u8]) -> Option<SpilledChunk> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::FileExt;
-            let len = u32::try_from(bytes.len()).ok()?;
-            let store = Arc::clone(SNAP_STORE.get_or_init(|| Arc::new(SnapshotSpillStore::new())));
-            let file = store.spill_file()?;
-            let id = store.next_id.fetch_add(1, Ordering::Relaxed);
-            let (offset, class) = file.alloc_extent(bytes.len());
-            if file.file.write_all_at(bytes, offset).is_err() {
-                file.free_extent(offset, class);
-                return None;
-            }
-            store.shards[(id as usize) & (SHARDS - 1)].insert(
-                id,
-                Slot::File {
-                    file,
-                    offset,
-                    len,
-                    class,
-                    compressed: false,
-                },
-            );
-            Some(SpilledChunk {
+            let store = Arc::clone(SNAP_STORE.get_or_init(|| Arc::new(NativeExternalStore::new())));
+            let id = SNAP_SEQ.fetch_add(1, Ordering::Relaxed);
+            store.put_uncompressed(id, bytes).then_some(SpilledChunk {
                 id,
                 len: bytes.len(),
                 store,
@@ -498,6 +381,7 @@ impl SpilledChunk {
     pub fn len(&self) -> usize {
         0
     }
+
     pub fn read(&self) -> Option<Vec<u8>> {
         None
     }

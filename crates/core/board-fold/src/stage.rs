@@ -202,22 +202,20 @@ impl Fold {
             }
         }
     }
-}
 
-pub fn rejection(illegal: Illegal<Stage>) -> Rejection {
-    Rejection::Illegal {
-        from: illegal.from.wire().to_owned(),
-        to: illegal.to.wire().to_owned(),
-    }
-}
-
-impl Fold {
     pub(crate) fn miscount(&mut self, op: &Op) {
         if let Op::Claim { task, .. } = op
             && let Some(task) = self.tasks.get_mut(task)
         {
             task.attempts += 1;
         }
+    }
+}
+
+pub fn rejection(illegal: Illegal<Stage>) -> Rejection {
+    Rejection::Illegal {
+        from: illegal.from.wire().to_owned(),
+        to: illegal.to.wire().to_owned(),
     }
 }
 

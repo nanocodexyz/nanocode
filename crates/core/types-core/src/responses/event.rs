@@ -1,5 +1,7 @@
-use super::ResponseItem;
 use serde::{Deserialize, Serialize};
+
+use super::ResponseItem;
+use crate::pricing::{ReportedCost, UsdAmount};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct Usage {
@@ -13,23 +15,21 @@ pub struct Usage {
     pub output_tokens_details: Option<OutputTokenDetails>,
     #[serde(default)]
     pub total_tokens: u64,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reported_cost: Option<crate::pricing::ReportedCost>,
-
+    pub reported_cost: Option<ReportedCost>,
     #[serde(
         default,
         with = "crate::pricing::reported_usd_number",
         skip_serializing_if = "Option::is_none"
     )]
-    pub cost: Option<crate::pricing::UsdAmount>,
+    pub cost: Option<UsdAmount>,
 }
 
 impl Usage {
     #[must_use]
-    pub fn provider_cost(&self) -> Option<crate::pricing::ReportedCost> {
+    pub fn provider_cost(&self) -> Option<ReportedCost> {
         self.reported_cost.or_else(|| {
-            self.cost.map(|usd| crate::pricing::ReportedCost {
+            self.cost.map(|usd| ReportedCost {
                 usd,
                 input_usd: None,
             })
@@ -124,48 +124,32 @@ pub enum ServerEvent {
 #[non_exhaustive]
 pub enum ResponseEvent {
     Created,
-
     OutputItemAdded(ResponseItem),
-
     OutputTextDelta(String),
-
     ToolCallInputDelta {
         item_id: String,
-
         call_id: Option<String>,
-
         delta: String,
     },
-
     ReasoningSummaryDelta {
         delta: String,
-
         summary_index: i64,
     },
-
     ReasoningSummaryDone {
         item_id: String,
-
         text: String,
-
         summary_index: i64,
     },
-
     ReasoningContentDelta {
         delta: String,
-
         content_index: i64,
     },
-
     ReasoningSummaryPartAdded {
         summary_index: i64,
     },
-
     OutputItemDone(ResponseItem),
-
     Completed {
         usage: Option<Usage>,
-
         end_turn: Option<bool>,
     },
 }
@@ -173,23 +157,20 @@ pub enum ResponseEvent {
 impl ServerEvent {
     #[doc(hidden)]
     pub fn normalized(&self) -> Option<ResponseEvent> {
-        match self {
-            Self::Created { .. } => Some(ResponseEvent::Created),
-            Self::OutputItemAdded { item, .. } => {
-                Some(ResponseEvent::OutputItemAdded(item.clone()))
-            }
-            Self::OutputTextDelta { delta, .. } => {
-                Some(ResponseEvent::OutputTextDelta(delta.clone()))
-            }
+        use ResponseEvent as R;
+        Some(match self {
+            Self::Created { .. } => R::Created,
+            Self::OutputItemAdded { item, .. } => R::OutputItemAdded(item.clone()),
+            Self::OutputTextDelta { delta, .. } => R::OutputTextDelta(delta.clone()),
             Self::ToolCallInputDelta {
                 item_id,
                 call_id,
                 delta,
-            } => Some(ResponseEvent::ToolCallInputDelta {
+            } => R::ToolCallInputDelta {
                 item_id: item_id.clone().or_else(|| call_id.clone())?,
                 call_id: call_id.clone(),
                 delta: delta.clone(),
-            }),
+            },
             Self::ReasoningSummaryTextDelta {
                 delta,
                 summary_index,
@@ -197,45 +178,36 @@ impl ServerEvent {
             | Self::ReasoningSummaryDelta {
                 delta,
                 summary_index: Some(summary_index),
-            } => Some(ResponseEvent::ReasoningSummaryDelta {
+            } => R::ReasoningSummaryDelta {
                 delta: delta.clone(),
                 summary_index: *summary_index,
-            }),
+            },
             Self::ReasoningSummaryDone {
                 item_id,
                 text,
                 summary_index,
-            } => Some(ResponseEvent::ReasoningSummaryDone {
+            } => R::ReasoningSummaryDone {
                 item_id: item_id.clone(),
                 text: text.clone(),
                 summary_index: *summary_index,
-            }),
+            },
             Self::ReasoningContentDelta {
                 delta,
                 content_index,
-            } => Some(ResponseEvent::ReasoningContentDelta {
+            } => R::ReasoningContentDelta {
                 delta: delta.clone(),
                 content_index: *content_index,
-            }),
-            Self::ReasoningSummaryPartAdded { summary_index } => {
-                Some(ResponseEvent::ReasoningSummaryPartAdded {
-                    summary_index: *summary_index,
-                })
-            }
-            Self::OutputItemDone { item, .. } => Some(ResponseEvent::OutputItemDone(item.clone())),
-            Self::Completed { response } => Some(ResponseEvent::Completed {
+            },
+            Self::ReasoningSummaryPartAdded { summary_index } => R::ReasoningSummaryPartAdded {
+                summary_index: *summary_index,
+            },
+            Self::OutputItemDone { item, .. } => R::OutputItemDone(item.clone()),
+            Self::Completed { response } => R::Completed {
                 usage: response.usage.clone(),
                 end_turn: response.end_turn,
-            }),
-            Self::ReasoningSummaryDelta {
-                summary_index: None,
-                ..
-            }
-            | Self::Failed
-            | Self::Incomplete
-            | Self::Error
-            | Self::Other => None,
-        }
+            },
+            _ => return None,
+        })
     }
 }
 

@@ -11,7 +11,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 const RECEIVER_CLOSED: usize = 1;
@@ -24,14 +24,14 @@ pub mod error {
     pub struct SendError<T>(pub T);
 
     impl<T> fmt::Debug for SendError<T> {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.debug_struct("SendError").finish_non_exhaustive()
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SendError").finish_non_exhaustive()
         }
     }
 
     impl<T> fmt::Display for SendError<T> {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("channel closed")
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("channel closed")
         }
     }
 
@@ -52,20 +52,23 @@ pub mod error {
     }
 
     impl<T> fmt::Debug for TrySendError<T> {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Full(..) => fmt::Debug::fmt("Full(..)", formatter),
-                Self::Closed(..) => fmt::Debug::fmt("Closed(..)", formatter),
-            }
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            fmt::Debug::fmt(
+                match self {
+                    Self::Full(..) => "Full(..)",
+                    Self::Closed(..) => "Closed(..)",
+                },
+                f,
+            )
         }
     }
 
     impl<T> fmt::Display for TrySendError<T> {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Full(..) => formatter.write_str("no available capacity"),
-                Self::Closed(..) => formatter.write_str("channel closed"),
-            }
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(match self {
+                Self::Full(..) => "no available capacity",
+                Self::Closed(..) => "channel closed",
+            })
         }
     }
 
@@ -84,11 +87,11 @@ pub mod error {
     }
 
     impl fmt::Display for TryRecvError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            match self {
-                Self::Empty => formatter.write_str("receiving on an empty channel"),
-                Self::Disconnected => formatter.write_str("receiving on a closed channel"),
-            }
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str(match self {
+                Self::Empty => "receiving on an empty channel",
+                Self::Disconnected => "receiving on a closed channel",
+            })
         }
     }
 
@@ -120,6 +123,14 @@ impl<T> Chan<T> {
         })
     }
 
+    const fn semaphore(&self) -> &Semaphore {
+        &self.bound.as_ref().expect("bounded channel").0
+    }
+
+    const fn capacity(&self) -> usize {
+        self.bound.as_ref().expect("bounded channel").1
+    }
+
     fn is_closed(&self) -> bool {
         self.messages.load(Ordering::Acquire) & RECEIVER_CLOSED != 0
     }
@@ -131,20 +142,14 @@ impl<T> Chan<T> {
     }
 
     fn push_open(&self, value: T) -> Result<(), SendError<T>> {
-        let mut current = self.messages.load(Ordering::Acquire);
-        loop {
-            if current & RECEIVER_CLOSED != 0 {
-                return Err(SendError(value));
-            }
-            match self.messages.compare_exchange_weak(
-                current,
-                current + MESSAGE,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
+        if self
+            .messages
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |current| {
+                (current & RECEIVER_CLOSED == 0).then_some(current + MESSAGE)
+            })
+            .is_err()
+        {
+            return Err(SendError(value));
         }
         self.queue.push(value);
         self.receiver.wake();
@@ -160,12 +165,6 @@ impl<T> Chan<T> {
         }
     }
 
-    fn idle(&self) -> bool {
-        self.bound.as_ref().is_none_or(|(semaphore, capacity)| {
-            semaphore.available_permits() + self.queued() >= *capacity
-        })
-    }
-
     fn queued(&self) -> usize {
         self.messages.load(Ordering::Acquire) / MESSAGE
     }
@@ -178,7 +177,11 @@ impl<T> Chan<T> {
         if self.senders.load(Ordering::Acquire) == 0 {
             return true;
         }
-        messages & RECEIVER_CLOSED != 0 && self.idle()
+        messages & RECEIVER_CLOSED != 0
+            && self
+                .bound
+                .as_ref()
+                .is_none_or(|(sem, cap)| sem.available_permits() + self.queued() >= *cap)
     }
 
     fn close(&self) {
@@ -191,43 +194,12 @@ impl<T> Chan<T> {
         }
     }
 
-    fn add_sender(&self) {
-        self.senders.fetch_add(1, Ordering::AcqRel);
-    }
-
-    fn drop_sender(&self) {
-        if self.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
-            self.receiver.wake();
-        }
-    }
-
     fn upgrade(&self) -> bool {
-        let mut current = self.senders.load(Ordering::Acquire);
-        loop {
-            if current == 0 {
-                return false;
-            }
-            match self.senders.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
-        }
-    }
-
-    fn poll_closed(&self, ticket: &mut Option<u64>, context: &mut Context<'_>) -> Poll<()> {
-        if self.is_closed() {
-            return Poll::Ready(());
-        }
-        *ticket = Some(self.closed.register(*ticket, context.waker()));
-        if self.is_closed() {
-            return Poll::Ready(());
-        }
-        Poll::Pending
+        self.senders
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n > 0).then_some(n + 1)
+            })
+            .is_ok()
     }
 }
 
@@ -241,7 +213,15 @@ impl<T> Future for ClosedWait<'_, T> {
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<()> {
         let this = self.get_mut();
-        this.chan.poll_closed(&mut this.ticket, context)
+        if this.chan.is_closed() {
+            return Poll::Ready(());
+        }
+        this.ticket = Some(this.chan.closed.register(this.ticket, context.waker()));
+        if this.chan.is_closed() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
     }
 }
 
@@ -253,12 +233,6 @@ impl<T> Drop for ClosedWait<'_, T> {
     }
 }
 
-enum Popped<T> {
-    Value(T),
-    Empty,
-    Pushing,
-}
-
 struct Rx<T> {
     chan: Arc<Chan<T>>,
     consumer: Consumer,
@@ -266,47 +240,41 @@ struct Rx<T> {
 
 impl<T> Rx<T> {
     fn new(chan: Arc<Chan<T>>) -> Self {
-        let consumer = chan
-            .queue
-            .consumer()
-            .expect("a new channel has no receiver yet");
+        let consumer = chan.queue.consumer().expect("new channel has no receiver");
         Self { chan, consumer }
     }
 
-    fn pop(&mut self) -> Popped<T> {
-        match self.chan.queue.pop(&mut self.consumer) {
-            Pop::Value(value) => {
-                self.chan.messages.fetch_sub(MESSAGE, Ordering::AcqRel);
-                if let Some((semaphore, _)) = &self.chan.bound {
-                    semaphore.release(1);
-                }
-                Popped::Value(value)
+    fn pop(&mut self) -> Pop<T> {
+        let popped = self.chan.queue.pop(&mut self.consumer);
+        if matches!(popped, Pop::Value(_)) {
+            self.chan.messages.fetch_sub(MESSAGE, Ordering::AcqRel);
+            if let Some((semaphore, _)) = &self.chan.bound {
+                semaphore.release(1);
             }
-            Pop::Empty => Popped::Empty,
-            Pop::Pushing => Popped::Pushing,
         }
+        popped
     }
 
     fn pop_settled(&mut self) -> Option<T> {
         loop {
             match self.pop() {
-                Popped::Value(value) => return Some(value),
-                Popped::Empty => return None,
-                Popped::Pushing => std::thread::yield_now(),
+                Pop::Value(value) => return Some(value),
+                Pop::Empty => return None,
+                Pop::Pushing => std::thread::yield_now(),
             }
         }
     }
 
     fn poll_recv(&mut self, context: &mut Context<'_>) -> Poll<Option<T>> {
-        if let Popped::Value(value) = self.pop() {
+        if let Pop::Value(value) = self.pop() {
             return Poll::Ready(Some(value));
         }
         self.chan.receiver.register(context.waker());
         match self.pop() {
-            Popped::Value(value) => Poll::Ready(Some(value)),
-            Popped::Pushing => Poll::Pending,
-            Popped::Empty if self.chan.finished() => Poll::Ready(None),
-            Popped::Empty => Poll::Pending,
+            Pop::Value(value) => Poll::Ready(Some(value)),
+            Pop::Pushing => Poll::Pending,
+            Pop::Empty if self.chan.finished() => Poll::Ready(None),
+            Pop::Empty => Poll::Pending,
         }
     }
 
@@ -319,16 +287,13 @@ impl<T> Rx<T> {
         if limit == 0 {
             return Poll::Ready(0);
         }
-        let Poll::Ready(first) = self.poll_recv(context) else {
-            return Poll::Pending;
-        };
-        let Some(first) = first else {
+        let Some(first) = ready!(self.poll_recv(context)) else {
             return Poll::Ready(0);
         };
         buffer.push(first);
         let mut taken = 1;
         while taken < limit {
-            let Popped::Value(value) = self.pop() else {
+            let Pop::Value(value) = self.pop() else {
                 break;
             };
             buffer.push(value);
@@ -343,14 +308,6 @@ impl<T> Rx<T> {
             None if self.chan.finished() => Err(TryRecvError::Disconnected),
             None => Err(TryRecvError::Empty),
         }
-    }
-
-    fn close(&self) {
-        self.chan.close();
-    }
-
-    fn is_closed(&self) -> bool {
-        self.chan.is_closed() || self.chan.senders.load(Ordering::Acquire) == 0
     }
 }
 
@@ -412,7 +369,7 @@ macro_rules! sender_common {
     ($sender:ident, $weak:ident) => {
         impl<T> Clone for $sender<T> {
             fn clone(&self) -> Self {
-                self.chan.add_sender();
+                self.chan.senders.fetch_add(1, Ordering::AcqRel);
                 Self {
                     chan: Arc::clone(&self.chan),
                 }
@@ -421,15 +378,15 @@ macro_rules! sender_common {
 
         impl<T> Drop for $sender<T> {
             fn drop(&mut self) {
-                self.chan.drop_sender();
+                if self.chan.senders.fetch_sub(1, Ordering::AcqRel) == 1 {
+                    self.chan.receiver.wake();
+                }
             }
         }
 
         impl<T> fmt::Debug for $sender<T> {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter
-                    .debug_struct(stringify!($sender))
-                    .finish_non_exhaustive()
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($sender)).finish_non_exhaustive()
             }
         }
 
@@ -499,10 +456,8 @@ macro_rules! sender_common {
         }
 
         impl<T> fmt::Debug for $weak<T> {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter
-                    .debug_struct(stringify!($weak))
-                    .finish_non_exhaustive()
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($weak)).finish_non_exhaustive()
             }
         }
     };
@@ -514,20 +469,19 @@ sender_common!(UnboundedSender, WeakUnboundedSender);
 macro_rules! receiver_common {
     ($receiver:ident) => {
         impl<T> fmt::Debug for $receiver<T> {
-            fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter
-                    .debug_struct(stringify!($receiver))
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_struct(stringify!($receiver))
                     .finish_non_exhaustive()
             }
         }
 
         impl<T> $receiver<T> {
             pub async fn recv(&mut self) -> Option<T> {
-                std::future::poll_fn(|context| self.rx.poll_recv(context)).await
+                std::future::poll_fn(|cx| self.rx.poll_recv(cx)).await
             }
 
             pub async fn recv_many(&mut self, buffer: &mut Vec<T>, limit: usize) -> usize {
-                std::future::poll_fn(|context| self.rx.poll_recv_many(context, buffer, limit)).await
+                std::future::poll_fn(|cx| self.rx.poll_recv_many(cx, buffer, limit)).await
             }
 
             pub fn poll_recv(&mut self, context: &mut Context<'_>) -> Poll<Option<T>> {
@@ -549,15 +503,15 @@ macro_rules! receiver_common {
 
             #[cfg(not(target_family = "wasm"))]
             pub fn blocking_recv(&mut self) -> Option<T> {
-                crate::blocking::block_on(self.recv())
+                crate::block_on(self.recv())
             }
 
             pub fn close(&mut self) {
-                self.rx.close();
+                self.rx.chan.close();
             }
 
             pub fn is_closed(&self) -> bool {
-                self.rx.is_closed()
+                self.rx.chan.is_closed() || self.rx.chan.senders.load(Ordering::Acquire) == 0
             }
 
             pub fn is_empty(&self) -> bool {
@@ -598,28 +552,11 @@ impl<T> Receiver<T> {
     }
 }
 
-impl<T> Chan<T> {
-    const fn semaphore(&self) -> &Semaphore {
-        &self
-            .bound
-            .as_ref()
-            .expect("a bounded channel has a semaphore")
-            .0
-    }
-
-    const fn capacity(&self) -> usize {
-        self.bound
-            .as_ref()
-            .expect("a bounded channel has a capacity")
-            .1
-    }
-}
-
 impl<T> Sender<T> {
     pub async fn send(&self, message: T) -> Result<(), SendError<T>> {
-        match Acquire::new(self.chan.semaphore(), 1).await {
-            Ok(()) => {
-                self.chan.push(message);
+        match self.reserve().await {
+            Ok(permit) => {
+                permit.send(message);
                 Ok(())
             }
             Err(_) => Err(SendError(message)),
@@ -627,20 +564,19 @@ impl<T> Sender<T> {
     }
 
     pub fn try_send(&self, message: T) -> Result<(), TrySendError<T>> {
-        match self.chan.semaphore().try_acquire() {
+        match self.try_reserve() {
             Ok(permit) => {
-                permit.forget();
-                self.chan.push(message);
+                permit.send(message);
                 Ok(())
             }
-            Err(crate::TryAcquireError::NoPermits) => Err(TrySendError::Full(message)),
-            Err(crate::TryAcquireError::Closed) => Err(TrySendError::Closed(message)),
+            Err(TrySendError::Full(())) => Err(TrySendError::Full(message)),
+            Err(TrySendError::Closed(())) => Err(TrySendError::Closed(message)),
         }
     }
 
     #[cfg(not(target_family = "wasm"))]
     pub fn blocking_send(&self, message: T) -> Result<(), SendError<T>> {
-        crate::blocking::block_on(self.send(message))
+        crate::block_on(self.send(message))
     }
 
     pub async fn reserve(&self) -> Result<Permit<'_, T>, SendError<()>> {
@@ -730,8 +666,8 @@ impl<T> Drop for Permit<'_, T> {
 }
 
 impl<T> fmt::Debug for Permit<'_, T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Permit").finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Permit").finish_non_exhaustive()
     }
 }
 
@@ -744,10 +680,7 @@ impl<'a, T> Iterator for PermitIterator<'a, T> {
     type Item = Permit<'a, T>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.count == 0 {
-            return None;
-        }
-        self.count -= 1;
+        self.count = self.count.checked_sub(1)?;
         Some(Permit { chan: self.chan })
     }
 
@@ -772,13 +705,13 @@ pub struct OwnedPermit<T> {
 
 impl<T> OwnedPermit<T> {
     pub fn send(mut self, value: T) -> Sender<T> {
-        let sender = self.chan.take().expect("an owned permit holds its sender");
+        let sender = self.chan.take().expect("owned permit holds sender");
         sender.chan.push(value);
         sender
     }
 
     pub fn release(mut self) -> Sender<T> {
-        let sender = self.chan.take().expect("an owned permit holds its sender");
+        let sender = self.chan.take().expect("owned permit holds sender");
         sender.chan.unreserve(1);
         sender
     }
@@ -793,9 +726,7 @@ impl<T> Drop for OwnedPermit<T> {
 }
 
 impl<T> fmt::Debug for OwnedPermit<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OwnedPermit")
-            .finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedPermit").finish_non_exhaustive()
     }
 }

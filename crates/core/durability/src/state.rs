@@ -1,142 +1,124 @@
 use std::{
+    borrow::Cow,
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    fmt,
+    ops::Range,
+    sync::{Arc, OnceLock},
 };
 
+use nanocode_sync::{OrdMap, Vector};
 use nanocode_sys::base64::STANDARD;
 
 use crate::{EncodedPayload, Error, Result, StoreRecord};
 
 const STATE_FORMAT: u8 = 4;
-
 const SEALED_STATE_FORMAT: u8 = 5;
-
 const INLINE_STATE_FORMAT: u8 = 6;
-
 const HEAD_STATE_FORMAT: u8 = 7;
-
 const RECEIPT_STATE_FORMAT: u8 = 8;
-
 const STEER_STATE_FORMAT: u8 = 9;
-
 const INDEX_STATE_FORMAT: u8 = 10;
-
 const STEER_INDEX_STATE_FORMAT: u8 = 11;
-
-const RECEIPT_FIRST_RELEASE: &str = "build-de300ce";
-
-const STEER_FIRST_RELEASE: &str = "build-a0221eb";
-
-const INDEX_FIRST_RELEASE: &str = "build-b9cf33f";
-
-const STEER_INDEX_FIRST_RELEASE: &str = "build-4de86a6";
-
 const DEFAULT_STATE_FORMAT: u8 = STEER_INDEX_STATE_FORMAT;
-
+const RECEIPT_RELEASE: &str = "build-de300ce";
 const STATE_RELEASES: [(u8, Option<&str>); 7] = [
-    (STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
-    (INLINE_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
-    (HEAD_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
-    (RECEIPT_STATE_FORMAT, Some(RECEIPT_FIRST_RELEASE)),
-    (STEER_STATE_FORMAT, Some(STEER_FIRST_RELEASE)),
-    (INDEX_STATE_FORMAT, Some(INDEX_FIRST_RELEASE)),
-    (STEER_INDEX_STATE_FORMAT, Some(STEER_INDEX_FIRST_RELEASE)),
+    (STATE_FORMAT, Some(RECEIPT_RELEASE)),
+    (INLINE_STATE_FORMAT, Some(RECEIPT_RELEASE)),
+    (HEAD_STATE_FORMAT, Some(RECEIPT_RELEASE)),
+    (RECEIPT_STATE_FORMAT, Some(RECEIPT_RELEASE)),
+    (STEER_STATE_FORMAT, Some("build-a0221eb")),
+    (INDEX_STATE_FORMAT, Some("build-b9cf33f")),
+    (STEER_INDEX_STATE_FORMAT, Some("build-4de86a6")),
 ];
-
 const RECEIPT_PAGE: usize = 16;
-
 const RECEIPT_LEAF: usize = 1;
-
 const INDEX_BITS_PER_ID: u64 = 16;
-
 const INDEX_PROBES: u64 = 11;
+
+fn inv(msg: impl Into<String>) -> Error {
+    Error::InvalidState(msg.into())
+}
+
+fn ensure(ok: bool, err: impl FnOnce() -> Error) -> Result<()> {
+    if ok { Ok(()) } else { Err(err()) }
+}
+
+fn op_err(id: &str, detail: impl fmt::Display) -> Error {
+    inv(format!("operation `{id}` {detail}"))
+}
+
+fn steer_err(id: &str, steer: impl fmt::Display, detail: impl fmt::Display) -> Error {
+    inv(format!("steer {steer} in operation `{id}` {detail}"))
+}
+
+fn step_err(id: &str, step: &str, detail: impl fmt::Display) -> Error {
+    inv(format!("step `{step}` in operation `{id}` {detail}"))
+}
+
+fn model_call_id(id: &str) -> Option<u32> {
+    id.strip_prefix("model-")?.parse().ok()
+}
+
+fn overlaps(ranges: &[Range<u64>], start: u64, end: u64) -> bool {
+    ranges.iter().any(|r| r.start < end && start < r.end)
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Transition {
     ExecutionAdvanced {
         operation_id: String,
-
         continuation: EncodedPayload,
     },
-
     OperationAccepted {
         operation_id: String,
-
         input: EncodedPayload,
     },
-
     StepStarted {
         operation_id: String,
-
         step_id: String,
-
         kind: String,
-
         input: EncodedPayload,
     },
-
     StepCompleted {
         operation_id: String,
-
         step_id: String,
-
         output: EncodedPayload,
     },
-
     SteerAccepted {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         message_id: Option<String>,
-
         operation_id: String,
-
         steer_index: u32,
-
         accepted_after_model_call_index: u32,
-
         input: EncodedPayload,
-
         #[serde(default, skip_serializing_if = "Option::is_none")]
         input_key: Option<String>,
     },
-
     SteerWithdrawn {
         operation_id: String,
-
         steer_index: u32,
     },
-
     SteerBound {
         operation_id: String,
-
         steer_index: u32,
-
         model_call_index: u32,
     },
-
     OperationCompleted {
         operation_id: String,
-
         checkpoint: EncodedPayload,
-
         output: EncodedPayload,
     },
-
     OperationFailed {
         operation_id: String,
-
         checkpoint: EncodedPayload,
-
         error: String,
     },
-
     OperationCancelled {
         operation_id: String,
-
         #[serde(default, skip_serializing_if = "Option::is_none")]
         checkpoint: Option<EncodedPayload>,
     },
-
     CheckpointCommitted {
         checkpoint: EncodedPayload,
     },
@@ -146,20 +128,15 @@ pub enum Transition {
 #[serde(rename_all = "snake_case", deny_unknown_fields)]
 pub enum OperationStatus {
     Pending,
-
     Completed {
         checkpoint: EncodedPayload,
-
         #[serde(with = "crate::payload::step")]
         output: EncodedPayload,
     },
-
     Failed {
         checkpoint: EncodedPayload,
-
         error: String,
     },
-
     Cancelled {
         checkpoint: Option<EncodedPayload>,
     },
@@ -168,10 +145,29 @@ pub enum OperationStatus {
 impl OperationStatus {
     #[must_use]
     pub const fn is_terminal(&self) -> bool {
-        matches!(
-            self,
-            Self::Completed { .. } | Self::Failed { .. } | Self::Cancelled { .. }
-        )
+        !matches!(self, Self::Pending)
+    }
+
+    const fn checkpoint(&self) -> Option<&EncodedPayload> {
+        match self {
+            Self::Completed { checkpoint, .. }
+            | Self::Failed { checkpoint, .. }
+            | Self::Cancelled {
+                checkpoint: Some(checkpoint),
+            } => Some(checkpoint),
+            _ => None,
+        }
+    }
+
+    const fn checkpoint_mut(&mut self) -> Option<&mut EncodedPayload> {
+        match self {
+            Self::Completed { checkpoint, .. }
+            | Self::Failed { checkpoint, .. }
+            | Self::Cancelled {
+                checkpoint: Some(checkpoint),
+            } => Some(checkpoint),
+            _ => None,
+        }
     }
 }
 
@@ -179,7 +175,6 @@ impl OperationStatus {
 #[serde(rename_all = "snake_case")]
 pub enum StepStatus {
     EffectPending,
-
     Completed(#[serde(with = "crate::payload::step")] EncodedPayload),
 }
 
@@ -187,12 +182,9 @@ pub enum StepStatus {
 #[serde(deny_unknown_fields)]
 pub struct StepState {
     pub kind: String,
-
     #[serde(with = "crate::payload::step")]
     pub input: EncodedPayload,
-
     pub status: StepStatus,
-
     pub attempts: u32,
 }
 
@@ -201,11 +193,8 @@ pub struct StepState {
 pub struct SteerState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub message_id: Option<String>,
-
     pub input: EncodedPayload,
-
     pub accepted_after_model_call_index: u32,
-
     pub model_call_index: Option<u32>,
 }
 
@@ -213,40 +202,30 @@ pub struct SteerState {
 #[serde(deny_unknown_fields)]
 pub struct IdentifiedSteerReceipt {
     pub input_key: String,
-
     pub index: u32,
-
     pub withdrawn: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct OperationState {
-    #[serde(default, skip_serializing_if = "nanocode_sync::OrdMap::is_empty")]
-    pub steer_receipts: nanocode_sync::OrdMap<String, IdentifiedSteerReceipt>,
-
+    #[serde(default, skip_serializing_if = "OrdMap::is_empty")]
+    pub steer_receipts: OrdMap<String, IdentifiedSteerReceipt>,
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         with = "crate::payload::head"
     )]
     pub continuation: Option<EncodedPayload>,
-
     #[serde(default)]
     pub retired_model_calls: u32,
-
     pub retired_steers: u32,
-
     #[serde(with = "crate::payload::step")]
     pub input: EncodedPayload,
-
     pub status: OperationStatus,
-
     pub steps: BTreeMap<String, StepState>,
-
-    #[serde(default, skip_serializing_if = "nanocode_sync::Vector::is_empty")]
-    pub steers: nanocode_sync::Vector<SteerState>,
-
+    #[serde(default, skip_serializing_if = "Vector::is_empty")]
+    pub steers: Vector<SteerState>,
     #[serde(default, skip_serializing_if = "SealedSteers::is_empty")]
     steered: SealedSteers,
     accepted_order: u64,
@@ -292,21 +271,22 @@ impl OperationState {
         self.steered.count == 0 || self.steered.loaded
     }
 
+    fn steer_pos(&self, idx: u32) -> Option<usize> {
+        usize::try_from(idx.checked_sub(self.retired_steers)?.checked_sub(1)?).ok()
+    }
+
     #[must_use]
     pub fn steer_read(&self, message_id: &str) -> bool {
-        let Some(receipt) = self.steer_receipts.get(message_id) else {
+        let Some(r) = self.steer_receipts.get(message_id) else {
             return false;
         };
-        if receipt.withdrawn {
-            return false;
-        }
-        matches!(self.status, OperationStatus::Completed { .. })
-            || receipt.index <= self.retired_steers
-            || receipt
-                .index
-                .checked_sub(self.retired_steers + 1)
-                .and_then(|position| self.steers.get(position as usize))
-                .is_some_and(|steer| steer.model_call_index.is_some())
+        !r.withdrawn
+            && (matches!(self.status, OperationStatus::Completed { .. })
+                || r.index <= self.retired_steers
+                || self
+                    .steer_pos(r.index)
+                    .and_then(|p| self.steers.get(p))
+                    .is_some_and(|s| s.model_call_index.is_some()))
     }
 
     #[must_use]
@@ -314,104 +294,79 @@ impl OperationState {
         let stepped = self
             .steps
             .iter()
-            .filter(|(_, step)| step.kind == "model_call")
-            .filter_map(|(id, _)| id.strip_prefix("model-")?.parse::<u32>().ok());
-        let bound = self
-            .steers
-            .iter()
-            .filter_map(|steer| steer.model_call_index);
+            .filter(|(_, s)| s.kind == "model_call")
+            .filter_map(|(id, _)| model_call_id(id));
+        let bound = self.steers.iter().filter_map(|s| s.model_call_index);
         stepped
             .chain(bound)
             .fold(self.retired_model_calls, u32::max)
     }
 
-    const fn seals_steers(&self, inline: bool) -> bool {
-        self.steered.count > 0
-            || (!inline
-                && self.retired_steers == 0
-                && self.steers.is_empty()
-                && self.steer_receipts.is_empty())
-    }
-
-    fn wire(&self) -> std::borrow::Cow<'_, Self> {
+    fn wire(&self) -> Cow<'_, Self> {
         if self.steered.count == 0 {
-            return std::borrow::Cow::Borrowed(self);
+            return Cow::Borrowed(self);
         }
-        let mut bound = Vec::<(u32, u32)>::new();
-        for (index, steer) in (self.retired_steers + 1..).zip(&self.steers) {
-            let Some(call) = steer.model_call_index else {
-                break;
-            };
-            match bound.last_mut() {
-                Some((through, last)) if *last == call => *through = index,
-                _ => bound.push((index, call)),
+        let mut copy = self.clone();
+        copy.steer_receipts = Default::default();
+        copy.steers.clear();
+        if self.steered.loaded {
+            let mut bound = Vec::<(u32, u32)>::new();
+            for (idx, s) in (self.retired_steers + 1..).zip(&self.steers) {
+                let Some(call) = s.model_call_index else {
+                    break;
+                };
+                match bound.last_mut() {
+                    Some((through, last)) if *last == call => *through = idx,
+                    _ => bound.push((idx, call)),
+                }
             }
+            copy.steered.bound = bound;
         }
-        std::borrow::Cow::Owned(Self {
-            steer_receipts: nanocode_sync::OrdMap::new(),
-            continuation: self.continuation.clone(),
-            retired_model_calls: self.retired_model_calls,
-            retired_steers: self.retired_steers,
-            input: self.input.clone(),
-            status: self.status.clone(),
-            steps: self.steps.clone(),
-            steers: nanocode_sync::Vector::new(),
-            steered: SealedSteers {
-                bound: if self.steered.loaded {
-                    bound
-                } else {
-                    self.steered.bound.clone()
-                },
-                ..self.steered.clone()
-            },
-            accepted_order: self.accepted_order,
-        })
+        Cow::Owned(copy)
     }
 
-    fn absorb_steers(&mut self, operation_id: &str, slots: &[EncodedPayload]) -> Result<()> {
+    fn absorb_steers(&mut self, id: &str, slots: &[EncodedPayload]) -> Result<()> {
         if self.steered.loaded {
             return Ok(());
         }
-        if slots.len() != self.steered.count as usize
-            || !self.steers.is_empty()
-            || !self.steer_receipts.is_empty()
-        {
-            return Err(Error::InvalidState(format!(
-                "operation `{operation_id}` seals {} steers and its records hold {}",
-                self.steered.count,
-                slots.len()
-            )));
-        }
+        ensure(
+            slots.len() == self.steered.count as usize
+                && self.steers.is_empty()
+                && self.steer_receipts.is_empty(),
+            || {
+                op_err(
+                    id,
+                    format_args!(
+                        "seals {} steers and its records hold {}",
+                        self.steered.count,
+                        slots.len()
+                    ),
+                )
+            },
+        )?;
         let bound = std::mem::take(&mut self.steered.bound);
         let mut index = 0_u32;
-        for (position, slot) in (0_u32..).zip(slots) {
-            let SealedSteer {
-                message_id,
-                input,
-                input_key,
-                accepted_after_model_call_index,
-            } = slot.decode()?;
-            let order = &self.steered.withdrawn;
-            let withdrawal = order.iter().position(|slot| *slot == position);
+        for (pos, slot) in (0_u32..).zip(slots) {
+            let s: SealedSteer = slot.decode()?;
+            let ord = &self.steered.withdrawn;
+            let withdrawal = ord.iter().position(|p| *p == pos);
             let accepted_at = match withdrawal {
                 None => {
                     index += 1;
                     index
                 }
-                Some(withdrawal) => {
-                    let later = order[withdrawal..]
-                        .iter()
-                        .filter(|slot| **slot < position)
-                        .count();
+                Some(w) => {
+                    let later = ord[w..].iter().filter(|p| **p < pos).count();
                     index + 1 + u32::try_from(later).unwrap_or(u32::MAX)
                 }
             };
             let withdrawn = withdrawal.is_some();
-            if let Some(id) = &message_id {
+            if let Some(mid) = &s.message_id {
+                let input_key = s.input_key.unwrap_or_else(|| s.input.key().to_owned());
                 self.steer_receipts.insert(
-                    id.clone(),
+                    mid.clone(),
                     IdentifiedSteerReceipt {
-                        input_key: input_key.unwrap_or_else(|| input.key().to_owned()),
+                        input_key,
                         index: accepted_at,
                         withdrawn,
                     },
@@ -419,13 +374,10 @@ impl OperationState {
             }
             if !withdrawn && index > self.retired_steers {
                 self.steers.push_back(SteerState {
-                    message_id,
-                    input,
-                    accepted_after_model_call_index,
-                    model_call_index: bound
-                        .iter()
-                        .find(|(through, _)| index <= *through)
-                        .map(|(_, call)| *call),
+                    message_id: s.message_id,
+                    input: s.input,
+                    accepted_after_model_call_index: s.accepted_after_model_call_index,
+                    model_call_index: bound.iter().find(|(t, _)| index <= *t).map(|(_, c)| *c),
                 });
             }
         }
@@ -446,44 +398,29 @@ impl OperationState {
                 .continuation
                 .as_ref()
                 .is_some_and(EncodedPayload::stages_head)
-            || match &self.status {
-                OperationStatus::Completed { checkpoint, output } => {
-                    checkpoint.stages() || output.stages_step()
-                }
-                OperationStatus::Failed { checkpoint, .. }
-                | OperationStatus::Cancelled {
-                    checkpoint: Some(checkpoint),
-                } => checkpoint.stages(),
-                _ => false,
-            }
-            || self.steps.values().any(|step| {
-                step.input.stages_step()
-                    || matches!(&step.status, StepStatus::Completed(output) if output.stages_step())
+            || self.status.checkpoint().is_some_and(EncodedPayload::stages)
+            || matches!(&self.status, OperationStatus::Completed { output, .. } if output.stages_step())
+            || self.steps.values().any(|s| {
+                s.input.stages_step()
+                    || matches!(&s.status, StepStatus::Completed(o) if o.stages_step())
             })
     }
 
-    fn stage_unless(&mut self, records: &mut Vec<StoreRecord>, known: &dyn Fn(&str) -> bool) {
-        self.input.stage_step_unless(records, known);
-        if let Some(value) = &mut self.continuation {
-            value.stage_head_unless(records, known);
+    fn stage_unless(&mut self, recs: &mut Vec<StoreRecord>, known: &dyn Fn(&str) -> bool) {
+        self.input.stage_step_unless(recs, known);
+        if let Some(v) = &mut self.continuation {
+            v.stage_head_unless(recs, known);
         }
-        match &mut self.status {
-            OperationStatus::Completed { checkpoint, output } => {
-                checkpoint.stage_unless(records, known);
-                output.stage_step_unless(records, known);
-            }
-            OperationStatus::Failed { checkpoint, .. } => {
-                checkpoint.stage_unless(records, known);
-            }
-            OperationStatus::Cancelled {
-                checkpoint: Some(value),
-            } => value.stage_unless(records, known),
-            _ => {}
+        if let Some(cp) = self.status.checkpoint_mut() {
+            cp.stage_unless(recs, known);
         }
-        for step in self.steps.values_mut() {
-            step.input.stage_step_unless(records, known);
-            if let StepStatus::Completed(output) = &mut step.status {
-                output.stage_step_unless(records, known);
+        if let OperationStatus::Completed { output, .. } = &mut self.status {
+            output.stage_step_unless(recs, known);
+        }
+        for s in self.steps.values_mut() {
+            s.input.stage_step_unless(recs, known);
+            if let StepStatus::Completed(o) = &mut s.status {
+                o.stage_step_unless(recs, known);
             }
         }
     }
@@ -497,29 +434,25 @@ impl OperationState {
     }
 
     fn retire_steps(&mut self) {
-        for (id, step) in &self.steps {
-            if step.kind == "model_call"
-                && matches!(step.status, StepStatus::Completed(_))
-                && let Some(index) = id
-                    .strip_prefix("model-")
-                    .and_then(|id| id.parse::<u32>().ok())
+        for (id, s) in &self.steps {
+            if s.kind == "model_call"
+                && matches!(s.status, StepStatus::Completed(_))
+                && let Some(i) = model_call_id(id)
             {
-                self.retired_model_calls = self.retired_model_calls.max(index);
+                self.retired_model_calls = self.retired_model_calls.max(i);
             }
         }
         self.steps.clear();
-        let consumed = self
+        let n = self
             .steers
             .iter()
-            .take_while(|steer| {
-                steer
-                    .model_call_index
-                    .is_some_and(|index| index <= self.retired_model_calls)
+            .take_while(|s| {
+                s.model_call_index
+                    .is_some_and(|i| i <= self.retired_model_calls)
             })
             .count();
-
-        self.retired_steers += consumed as u32;
-        self.steers = self.steers.skip(consumed);
+        self.retired_steers += n as u32;
+        self.steers = self.steers.skip(n);
     }
 }
 
@@ -539,15 +472,13 @@ impl SealedReceipts {
         self.count == 0
     }
 
-    fn excludes(&self, operation_id: &str) -> bool {
+    fn excludes(&self, id: &str) -> bool {
         self.index
             .as_ref()
-            .is_some_and(|index| !index.may_hold(operation_id))
+            .is_some_and(|i| !i.filters.iter().any(|b| SealedIndex::has(b, id)))
     }
 }
 
-/// A sealed receipt page a claimed lookup reads, with the first sealed position it covers and
-/// its level (0 for a leaf).
 #[derive(Clone, Debug)]
 pub struct CoveredPage {
     pub page: EncodedPayload,
@@ -561,142 +492,98 @@ struct SealedIndex {
 }
 
 impl SealedIndex {
-    const fn capacity(filter: usize) -> u64 {
-        (RECEIPT_PAGE as u64) << filter
+    const fn filter_of(pos: u64) -> usize {
+        (pos / RECEIPT_PAGE as u64 + 1).ilog2() as usize
     }
 
-    fn filter_bytes(filter: usize) -> usize {
-        usize::try_from(Self::capacity(filter) * INDEX_BITS_PER_ID / 8)
+    fn filter_bytes(f: usize) -> usize {
+        usize::try_from(((RECEIPT_PAGE as u64) << f) * INDEX_BITS_PER_ID / 8)
             .expect("an index filter fits in memory")
     }
 
-    const fn filter_of(position: u64) -> usize {
-        (position / RECEIPT_PAGE as u64 + 1).ilog2() as usize
-    }
-
-    fn filters_for(count: u64) -> usize {
-        count
-            .checked_sub(1)
-            .map_or(0, |last| Self::filter_of(last) + 1)
-    }
-
     fn matches(&self, count: u64) -> bool {
-        self.filters.len() == Self::filters_for(count)
+        let want = count
+            .checked_sub(1)
+            .map_or(0, |last| Self::filter_of(last) + 1);
+        self.filters.len() == want
             && self
                 .filters
                 .iter()
                 .enumerate()
-                .all(|(filter, bits)| bits.len() == Self::filter_bytes(filter))
+                .all(|(f, b)| b.len() == Self::filter_bytes(f))
     }
 
-    fn probes(operation_id: &str) -> impl Iterator<Item = u64> {
-        let hash = nanocode_digest::blake3(operation_id.as_bytes());
-        let (start, rest) = hash.as_bytes().split_at(8);
-        let start = u64::from_le_bytes(start.try_into().expect("a hash holds 8 bytes"));
-        let step = u64::from_le_bytes(rest[..8].try_into().expect("a hash holds 16 bytes")) | 1;
-        (0..INDEX_PROBES).map(move |probe| start.wrapping_add(probe.wrapping_mul(step)))
+    fn probes(id: &str) -> impl Iterator<Item = u64> {
+        let hash = nanocode_digest::blake3(id.as_bytes());
+        let (a, b) = hash.as_bytes().split_at(8);
+        let start = u64::from_le_bytes(a.try_into().unwrap());
+        let step = u64::from_le_bytes(b[..8].try_into().unwrap()) | 1;
+        (0..INDEX_PROBES).map(move |p| start.wrapping_add(p.wrapping_mul(step)))
     }
 
-    fn may_hold(&self, operation_id: &str) -> bool {
-        self.filters
-            .iter()
-            .any(|bits| Self::filter_holds(bits, operation_id))
-    }
-
-    fn filter_holds(bits: &[u8], operation_id: &str) -> bool {
+    fn has(bits: &[u8], id: &str) -> bool {
         let mask = bits.len() as u64 * 8 - 1;
-        Self::probes(operation_id).all(|probe| {
-            let bit = probe & mask;
+        Self::probes(id).all(|p| {
+            let bit = p & mask;
             bits[(bit / 8) as usize] & (1 << (bit % 8)) != 0
         })
     }
 
-    /// The first sealed position filter covers: every filter before it holds its capacity.
-    const fn filter_start(filter: usize) -> u64 {
-        (RECEIPT_PAGE as u64) * ((1 << filter) - 1)
-    }
-
-    /// The sealed positions, below count, whose filters may hold this id.
-    fn claimed(&self, operation_id: &str, count: u64) -> Vec<std::ops::Range<u64>> {
+    fn claimed(&self, id: &str, count: u64) -> Vec<Range<u64>> {
         self.filters
             .iter()
             .enumerate()
-            .filter(|(_, bits)| Self::filter_holds(bits, operation_id))
-            .map(|(filter, _)| {
-                let start = Self::filter_start(filter);
-                start.min(count)..(start + Self::capacity(filter)).min(count)
+            .filter(|(_, b)| Self::has(b, id))
+            .filter_map(|(f, _)| {
+                let start = (RECEIPT_PAGE as u64) * ((1 << f) - 1);
+                let r = start.min(count)..(start + ((RECEIPT_PAGE as u64) << f)).min(count);
+                (!r.is_empty()).then_some(r)
             })
-            .filter(|range| !range.is_empty())
             .collect()
     }
 
-    /// Whether a filter not yet loaded by a claimed lookup may hold this id: None when the
-    /// index has more filters than a claimed mask tracks.
-    fn claimed_by_unloaded(&self, operation_id: &str, loaded: u64) -> Option<bool> {
-        if self.filters.len() > u64::BITS as usize {
-            return None;
-        }
-        Some(self.filters.iter().enumerate().any(|(filter, bits)| {
-            loaded & (1 << filter) == 0 && Self::filter_holds(bits, operation_id)
-        }))
-    }
-
-    /// The filters that may hold this id, as a mask.
-    fn claiming(&self, operation_id: &str) -> u64 {
+    fn claiming(&self, id: &str) -> u64 {
         self.filters
             .iter()
             .enumerate()
             .take(u64::BITS as usize)
-            .filter(|(_, bits)| Self::filter_holds(bits, operation_id))
-            .fold(0, |mask, (filter, _)| mask | 1 << filter)
+            .filter(|(_, b)| Self::has(b, id))
+            .fold(0, |m, (f, _)| m | 1 << f)
     }
 
-    /// Whether the filter of this sealed position may hold this id.
-    fn holds_at(&self, operation_id: &str, position: u64) -> bool {
-        self.filters
-            .get(Self::filter_of(position))
-            .is_some_and(|bits| Self::filter_holds(bits, operation_id))
-    }
-
-    fn insert_operation(&mut self, operation_id: &str, operation: &OperationState, position: u64) {
-        self.insert(operation_id, position);
-        for message_id in operation.steer_receipts.keys() {
-            self.insert(message_id, position);
+    fn insert_op(&mut self, id: &str, op: &OperationState, pos: u64) {
+        self.insert(id, pos);
+        for mid in op.steer_receipts.keys() {
+            self.insert(mid, pos);
         }
     }
 
-    fn insert(&mut self, operation_id: &str, position: u64) {
-        let filter = Self::filter_of(position);
-        while self.filters.len() <= filter {
+    fn insert(&mut self, id: &str, pos: u64) {
+        let f = Self::filter_of(pos);
+        while self.filters.len() <= f {
             self.filters
                 .push(vec![0; Self::filter_bytes(self.filters.len())]);
         }
-        let bits = &mut self.filters[filter];
+        let bits = &mut self.filters[f];
         let mask = bits.len() as u64 * 8 - 1;
-        for probe in Self::probes(operation_id) {
-            let bit = probe & mask;
+        for p in Self::probes(id) {
+            let bit = p & mask;
             bits[(bit / 8) as usize] |= 1 << (bit % 8);
         }
     }
 }
 
 impl serde::Serialize for SealedIndex {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.filters.iter().map(|bits| STANDARD.encode(bits)))
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_seq(self.filters.iter().map(|b| STANDARD.encode(b)))
     }
 }
 
 impl<'de> serde::Deserialize<'de> for SealedIndex {
-    fn deserialize<D: serde::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        let encoded = Vec::<String>::deserialize(deserializer)?;
-        let filters = encoded
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Self, D::Error> {
+        let filters = Vec::<String>::deserialize(d)?
             .iter()
-            .map(|text| STANDARD.decode(text))
+            .map(|t| STANDARD.decode(t))
             .collect::<std::result::Result<Vec<_>, _>>()
             .map_err(serde::de::Error::custom)?;
         Ok(Self { filters })
@@ -714,7 +601,7 @@ struct ReceiptPage {
 
 #[derive(serde::Serialize)]
 struct LeafPage<'a> {
-    operations: PageOperations<'a>,
+    operations: BTreeMap<&'a str, &'a OperationState>,
 }
 
 #[derive(serde::Serialize)]
@@ -722,45 +609,27 @@ struct NodePage<'a> {
     pages: &'a [EncodedPayload],
 }
 
-struct PageOperations<'a> {
-    ids: &'a [String],
-    operations: &'a BTreeMap<String, Arc<OperationState>>,
-}
-
-impl serde::Serialize for PageOperations<'_> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_map(
-            self.ids
-                .iter()
-                .filter_map(|id| Some((id, self.operations.get(id)?))),
-        )
-    }
-}
-
 #[derive(Clone, Debug, Default)]
 struct Archive {
-    operations: nanocode_sync::OrdMap<String, OperationState>,
+    operations: OrdMap<String, OperationState>,
     first: Option<(u64, String)>,
 }
 
 impl Archive {
     fn empty() -> Arc<Self> {
-        static EMPTY: std::sync::OnceLock<Arc<Archive>> = std::sync::OnceLock::new();
+        static EMPTY: OnceLock<Arc<Archive>> = OnceLock::new();
         Arc::clone(EMPTY.get_or_init(|| Arc::new(Archive::default())))
     }
 
-    fn insert(&mut self, operation_id: String, operation: OperationState) {
+    fn insert(&mut self, id: String, op: OperationState) {
         if self
             .first
             .as_ref()
-            .is_none_or(|(order, _)| operation.accepted_order < *order)
+            .is_none_or(|(ord, _)| op.accepted_order < *ord)
         {
-            self.first = Some((operation.accepted_order, operation_id.clone()));
+            self.first = Some((op.accepted_order, id.clone()));
         }
-        self.operations.insert(operation_id, operation);
+        self.operations.insert(id, op);
     }
 }
 
@@ -772,48 +641,41 @@ pub struct Operations<'a> {
 
 impl<'a> Operations<'a> {
     pub fn iter(self) -> impl Iterator<Item = (&'a String, &'a OperationState)> + 'a {
-        self.archive.operations.iter().chain(
-            self.head
-                .iter()
-                .map(|(operation_id, operation)| (operation_id, &**operation)),
-        )
+        self.archive
+            .operations
+            .iter()
+            .chain(self.head.iter().map(|(id, op)| (id, &**op)))
     }
-
     pub fn values(self) -> impl Iterator<Item = &'a OperationState> + 'a {
-        self.iter().map(|(_, operation)| operation)
+        self.iter().map(|(_, op)| op)
     }
-
     pub fn keys(self) -> impl Iterator<Item = &'a String> + 'a {
-        self.iter().map(|(operation_id, _)| operation_id)
+        self.iter().map(|(id, _)| id)
     }
-
     #[must_use]
     pub fn len(self) -> usize {
         self.head.len() + self.archive.operations.len()
     }
-
     #[must_use]
     pub fn is_empty(self) -> bool {
         self.head.is_empty() && self.archive.operations.is_empty()
     }
-
     #[must_use]
-    pub fn get(self, operation_id: &str) -> Option<&'a OperationState> {
+    pub fn get(self, id: &str) -> Option<&'a OperationState> {
         self.head
-            .get(operation_id)
-            .map(|operation| &**operation)
-            .or_else(|| self.archive.operations.get(operation_id))
+            .get(id)
+            .map(Arc::as_ref)
+            .or_else(|| self.archive.operations.get(id))
     }
-
     #[must_use]
     pub fn first_accepted(self) -> Option<(&'a String, &'a OperationState)> {
-        if let Some((_, operation_id)) = &self.archive.first {
-            return self.archive.operations.get_key_value(operation_id);
+        if let Some((_, id)) = &self.archive.first {
+            return self.archive.operations.get_key_value(id);
         }
         self.head
             .iter()
-            .map(|(operation_id, operation)| (operation_id, &**operation))
-            .min_by_key(|(_, operation)| operation.accepted_order)
+            .map(|(id, op)| (id, &**op))
+            .min_by_key(|(_, op)| op.accepted_order)
     }
 }
 
@@ -833,33 +695,21 @@ pub struct SteerScan {
 impl SteerScan {
     #[must_use]
     pub fn next_pages(&mut self) -> Vec<EncodedPayload> {
-        let start = self.pending.len().saturating_sub(RECEIPT_PAGE);
-        let pages = self.pending.split_off(start);
-        assert!(
-            pages.len() <= RECEIPT_PAGE,
-            "a steer scan reads at most one receipt page of pages at once"
-        );
+        let pages = self
+            .pending
+            .split_off(self.pending.len().saturating_sub(RECEIPT_PAGE));
+        assert!(pages.len() <= RECEIPT_PAGE);
         pages
     }
 
     pub fn absorb(&mut self, pages: &[EncodedPayload]) -> Result<()> {
-        assert!(
-            pages.len() <= RECEIPT_PAGE,
-            "a steer scan absorbs the pages it asked for"
-        );
+        assert!(pages.len() <= RECEIPT_PAGE);
         for page in pages {
-            let (operations, children) = JournalState::receipt_page(page)?;
+            let (ops, children) = JournalState::receipt_page(page)?;
             self.pending.extend(children.into_iter().rev());
-            for (operation_id, operation) in &operations {
-                validate_operation(operation_id, operation, self.through)?;
-                if !operation.status.is_terminal() {
-                    return Err(Error::InvalidState(format!(
-                        "sealed receipt page {} holds unfinished operation `{operation_id}`",
-                        page.key()
-                    )));
-                }
-                self.index
-                    .insert_operation(operation_id, operation, self.operations);
+            for (id, op) in &ops {
+                validate_sealed(id, op, self.through, Some(page.key()))?;
+                self.index.insert_op(id, op, self.operations);
                 self.operations += 1;
             }
         }
@@ -876,8 +726,6 @@ pub struct JournalState {
     sealed: SealedReceipts,
     unloaded: u64,
     resident: u64,
-    /// The sealed index filters whose positions a claimed lookup loaded: an id they alone
-    /// claim is not among the unloaded receipts.
     claimed_filters: u64,
     staged: Vec<StoreRecord>,
     sealing: Vec<OperationState>,
@@ -902,7 +750,6 @@ pub struct DurableCheckpoint {
 #[serde(bound(deserialize = "R: serde::Deserialize<'de>"))]
 pub struct RetainedCheckpoint<R> {
     pub nanocode_durable_state: DurableCheckpoint,
-
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nanocode_session: Option<R>,
 }
@@ -910,20 +757,34 @@ pub struct RetainedCheckpoint<R> {
 struct WireOperations<'a>(&'a BTreeMap<String, Arc<OperationState>>);
 
 impl serde::Serialize for WireOperations<'_> {
-    fn serialize<S: serde::Serializer>(
-        &self,
-        serializer: S,
-    ) -> std::result::Result<S::Ok, S::Error> {
-        serializer.collect_map(self.0.iter().map(|(id, operation)| (id, operation.wire())))
+    fn serialize<S: serde::Serializer>(&self, s: S) -> std::result::Result<S::Ok, S::Error> {
+        s.collect_map(self.0.iter().map(|(id, op)| (id, op.wire())))
     }
 }
 
-fn level_width(level: usize) -> Result<usize> {
+#[derive(serde::Serialize)]
+struct DurableCheckpointRef<'a> {
+    format: u8,
+    operations: WireOperations<'a>,
+    latest_checkpoint: Option<&'a EncodedPayload>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sealed: Option<&'a SealedReceipts>,
+}
+
+#[derive(serde::Serialize)]
+struct RetainedCheckpointRef<'a, R> {
+    nanocode_durable_state: DurableCheckpointRef<'a>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    nanocode_session: Option<&'a R>,
+}
+
+fn level_width(level: usize) -> Result<u64> {
     u32::try_from(level)
         .ok()
-        .and_then(|level| RECEIPT_PAGE.checked_pow(level))
+        .and_then(|l| RECEIPT_PAGE.checked_pow(l))
+        .map(|w| w as u64 * RECEIPT_LEAF as u64)
         .ok_or_else(|| {
-            Error::InvalidState(format!(
+            inv(format!(
                 "sealed receipt level {level} is deeper than a count reaches"
             ))
         })
@@ -949,22 +810,6 @@ fn seal_page(
         page = EncodedPayload::encode(&NodePage { pages: &pages })?;
         level += 1;
     }
-}
-
-#[derive(serde::Serialize)]
-struct DurableCheckpointRef<'a> {
-    format: u8,
-    operations: WireOperations<'a>,
-    latest_checkpoint: Option<&'a EncodedPayload>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    sealed: Option<&'a SealedReceipts>,
-}
-
-#[derive(serde::Serialize)]
-struct RetainedCheckpointRef<'a, R> {
-    nanocode_durable_state: DurableCheckpointRef<'a>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    nanocode_session: Option<&'a R>,
 }
 
 impl Default for JournalState {
@@ -994,40 +839,38 @@ impl JournalState {
     #[must_use]
     pub fn state_formats() -> Vec<(u8, Option<&'static str>)> {
         let formats = STATE_RELEASES.to_vec();
-        assert_eq!(
-            formats.last().map(|(format, _)| *format),
-            Some(Self::NEWEST_FORMAT)
-        );
-        assert!(formats.is_sorted_by_key(|(format, _)| *format));
+        assert_eq!(formats.last().map(|(f, _)| *f), Some(Self::NEWEST_FORMAT));
+        assert!(formats.is_sorted_by_key(|(f, _)| *f));
         formats
     }
 
     #[must_use]
     pub fn writable_format() -> u8 {
-        let released = STATE_RELEASES
-            .iter()
-            .any(|(format, release)| *format == DEFAULT_STATE_FORMAT && release.is_some());
-        assert!(released, "a release reads the default state format");
         assert!(
-            DEFAULT_STATE_FORMAT <= Self::NEWEST_FORMAT,
-            "the default state format is registered"
+            STATE_RELEASES
+                .iter()
+                .any(|(f, r)| *f == DEFAULT_STATE_FORMAT && r.is_some())
         );
+        assert!(DEFAULT_STATE_FORMAT <= Self::NEWEST_FORMAT);
         DEFAULT_STATE_FORMAT
     }
 
     pub fn write_format(&mut self, format: u8) -> Result<()> {
-        if !(RECEIPT_STATE_FORMAT..=Self::NEWEST_FORMAT).contains(&format) {
-            return Err(Error::InvalidState(format!(
-                "state format {format} is not one this build writes ({RECEIPT_STATE_FORMAT} to {})",
-                Self::NEWEST_FORMAT
-            )));
-        }
-        let writable = Self::writable_format();
-        if format > writable {
-            return Err(Error::InvalidState(format!(
-                "state format {format} is newer than the default state format {writable}, which formats.txt records as deployed"
-            )));
-        }
+        ensure(
+            (RECEIPT_STATE_FORMAT..=Self::NEWEST_FORMAT).contains(&format),
+            || {
+                inv(format!(
+                    "state format {format} is not one this build writes ({RECEIPT_STATE_FORMAT} to {})",
+                    Self::NEWEST_FORMAT
+                ))
+            },
+        )?;
+        let w = Self::writable_format();
+        ensure(format <= w, || {
+            inv(format!(
+                "state format {format} is newer than the default state format {w}, which formats.txt records as deployed"
+            ))
+        })?;
         self.inline_steers = format < STEER_STATE_FORMAT;
         self.unindexed = format < INDEX_STATE_FORMAT;
         self.steers_unlabeled = format < STEER_INDEX_STATE_FORMAT;
@@ -1037,33 +880,26 @@ impl JournalState {
         Ok(())
     }
 
-    pub fn stage_records(&mut self) -> Vec<crate::StoreRecord> {
+    pub fn stage_records(&mut self) -> Vec<StoreRecord> {
         self.stage_records_unless(&|_| false)
     }
 
-    pub fn stage_records_unless(
-        &mut self,
-        known: &dyn Fn(&str) -> bool,
-    ) -> Vec<crate::StoreRecord> {
-        let mut records: Vec<_> = self
-            .staged
-            .drain(..)
-            .filter(|record| !known(&record.key))
-            .collect();
-        for mut operation in std::mem::take(&mut self.sealing) {
-            operation.stage_unless(&mut records, known);
+    pub fn stage_records_unless(&mut self, known: &dyn Fn(&str) -> bool) -> Vec<StoreRecord> {
+        let mut recs: Vec<_> = self.staged.drain(..).filter(|r| !known(&r.key)).collect();
+        for mut op in std::mem::take(&mut self.sealing) {
+            op.stage_unless(&mut recs, known);
         }
-        for operation in self.operations.values_mut() {
-            if operation.stages() {
-                Arc::make_mut(operation).stage_unless(&mut records, known);
+        for op in self.operations.values_mut() {
+            if op.stages() {
+                Arc::make_mut(op).stage_unless(&mut recs, known);
             }
         }
-        if let Some((_, value)) = &mut self.latest_checkpoint {
-            value.stage_unless(&mut records, known);
+        if let Some((_, v)) = &mut self.latest_checkpoint {
+            v.stage_unless(&mut recs, known);
         }
-        records.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        records.dedup_by(|a, b| a.key == b.key);
-        records
+        recs.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+        recs.dedup_by(|a, b| a.key == b.key);
+        recs
     }
 
     #[must_use]
@@ -1090,11 +926,11 @@ impl JournalState {
     }
 
     #[must_use]
-    pub fn receipts_exclude(&self, operation_id: &str) -> bool {
+    pub fn receipts_exclude(&self, id: &str) -> bool {
         self.unloaded == 0
-            || self.sealed.excludes(operation_id)
-            || self.sealed.index.as_ref().is_some_and(|index| {
-                index.claimed_by_unloaded(operation_id, self.claimed_filters) == Some(false)
+            || self.sealed.excludes(id)
+            || self.sealed.index.as_ref().is_some_and(|i| {
+                i.filters.len() <= u64::BITS as usize && i.claiming(id) & !self.claimed_filters == 0
             })
     }
 
@@ -1103,57 +939,31 @@ impl JournalState {
         self.unloaded == 0 || self.steers_indexed && self.sealed.excludes(message_id)
     }
 
-    fn sealable(&self) -> Vec<String> {
-        let mut head = self
-            .operations
-            .iter()
-            .map(|(id, operation)| (id.as_str(), &**operation))
-            .collect::<Vec<_>>();
-        sort_accepted(&mut head);
-        let settled = head
-            .iter()
-            .take_while(|(_, operation)| operation.status.is_terminal())
-            .count();
-        head[..settled / RECEIPT_LEAF * RECEIPT_LEAF]
-            .iter()
-            .map(|(id, _)| (*id).to_owned())
-            .collect()
-    }
-
-    fn archive_index(&self) -> SealedIndex {
-        let mut index = SealedIndex::default();
-        for (position, (operation_id, operation)) in (0..).zip(self.archive.operations.iter()) {
-            index.insert_operation(operation_id, operation, position);
-        }
-        index
-    }
-
     #[must_use]
     pub fn first_receipt_page(&self) -> Option<EncodedPayload> {
-        if self.unloaded == 0 {
-            return None;
-        }
-        self.sealed
-            .levels
-            .iter()
-            .rev()
-            .find_map(|level| level.first())
-            .cloned()
+        (self.unloaded != 0)
+            .then(|| {
+                self.sealed
+                    .levels
+                    .iter()
+                    .rev()
+                    .find_map(|l| l.first())
+                    .cloned()
+            })
+            .flatten()
     }
 
     pub fn first_in_receipt_page(page: &EncodedPayload) -> Result<FirstReceipt> {
-        let ReceiptPage {
-            operations, pages, ..
-        } = page.decode()?;
+        let ReceiptPage { operations, pages } = page.decode()?;
         if let Some(child) = pages.into_iter().next() {
             return Ok(FirstReceipt::Page(child));
         }
         operations
             .into_iter()
-            .min_by_key(|(_, operation)| operation.accepted_order)
-            .map(|(operation_id, operation)| FirstReceipt::Operation(operation_id, operation))
+            .min_by_key(|(_, op)| op.accepted_order)
+            .map(|(id, op)| FirstReceipt::Operation(id, op))
             .ok_or_else(|| {
-                Error::InvalidState(format!(
+                inv(format!(
                     "sealed receipt page {} must hold either receipts or pages",
                     page.key()
                 ))
@@ -1165,33 +975,24 @@ impl JournalState {
         !self.operations.is_empty() || !self.sealed.is_empty()
     }
 
-    /// The sealed position ranges whose index filters claim this id, while the sealed receipts
-    /// are not loaded. None when no index answers: then only a whole hydrate can.
     #[must_use]
-    pub fn claimed_receipts(&self, operation_id: &str) -> Option<Vec<std::ops::Range<u64>>> {
-        if self.unloaded == 0 {
-            return None;
-        }
-        let index = self.sealed.index.as_ref()?;
-        Some(index.claimed(operation_id, self.sealed.count))
+    pub fn claimed_receipts(&self, id: &str) -> Option<Vec<Range<u64>>> {
+        (self.unloaded != 0)
+            .then(|| {
+                self.sealed
+                    .index
+                    .as_ref()
+                    .map(|i| i.claimed(id, self.sealed.count))
+            })
+            .flatten()
     }
 
-    /// The top sealed receipt pages that cover any of these positions. Levels keep the oldest
-    /// pages in the top level, and a page in level k covers RECEIPT_PAGE^k positions in order.
-    pub fn receipt_pages_covering(
-        &self,
-        ranges: &[std::ops::Range<u64>],
-    ) -> Result<Vec<CoveredPage>> {
-        let mut covered = Vec::new();
-        let mut first = 0;
+    pub fn receipt_pages_covering(&self, ranges: &[Range<u64>]) -> Result<Vec<CoveredPage>> {
+        let (mut covered, mut first) = (Vec::new(), 0);
         for (level, pages) in self.sealed.levels.iter().enumerate().rev() {
-            let width = level_width(level)? as u64 * RECEIPT_LEAF as u64;
+            let width = level_width(level)?;
             for page in pages {
-                let span = first..first + width;
-                if ranges
-                    .iter()
-                    .any(|range| range.start < span.end && span.start < range.end)
-                {
+                if overlaps(ranges, first, first + width) {
                     covered.push(CoveredPage {
                         page: page.clone(),
                         first,
@@ -1201,99 +1002,82 @@ impl JournalState {
                 first += width;
             }
         }
-        if first != self.sealed.count {
-            return Err(Error::InvalidState(format!(
+        ensure(first == self.sealed.count, || {
+            inv(format!(
                 "sealed receipt levels cover {first} operations, not the {} their head records",
                 self.sealed.count
-            )));
-        }
+            ))
+        })?;
         Ok(covered)
     }
 
-    /// The children of a loaded node page that cover any of these positions.
     pub fn receipt_children_covering(
         covered: &CoveredPage,
         page: &EncodedPayload,
-        ranges: &[std::ops::Range<u64>],
+        ranges: &[Range<u64>],
     ) -> Result<Vec<CoveredPage>> {
-        assert!(covered.level > 0, "only a node page has children");
-        let (operations, pages) = Self::receipt_page(page)?;
+        assert!(covered.level > 0);
+        let (ops, pages) = Self::receipt_page(page)?;
         let level = covered.level - 1;
-        let width = level_width(level)? as u64 * RECEIPT_LEAF as u64;
-        if !operations.is_empty() || pages.len() != RECEIPT_PAGE {
-            return Err(Error::InvalidState(format!(
+        let width = level_width(level)?;
+        ensure(ops.is_empty() && pages.len() == RECEIPT_PAGE, || {
+            inv(format!(
                 "sealed receipt node {} holds {} pages and {} receipts",
                 page.key(),
                 pages.len(),
-                operations.len()
-            )));
-        }
+                ops.len()
+            ))
+        })?;
         Ok((covered.first..)
             .step_by(usize::try_from(width).expect("a level width fits usize"))
             .zip(pages)
-            .filter(|(first, _)| {
-                ranges
-                    .iter()
-                    .any(|range| range.start < first + width && *first < range.end)
-            })
+            .filter(|(first, _)| overlaps(ranges, *first, first + width))
             .map(|(first, page)| CoveredPage { page, first, level })
             .collect())
     }
 
-    /// Takes the receipts of loaded leaf pages a claimed lookup read. Each receipt must be held
-    /// by its position's filter; when one is not, the index does not follow the pages (an index
-    /// rebuilt over the archive in id order) and nothing is taken: Ok(false), and the caller
-    /// hydrates every page.
     pub fn absorb_claimed(
         &mut self,
-        operation_id: &str,
+        id: &str,
         leaves: Vec<(CoveredPage, EncodedPayload)>,
     ) -> Result<bool> {
         let Some(index) = self.sealed.index.as_ref() else {
             return Ok(false);
         };
-        let claiming = index.claiming(operation_id);
+        let claiming = index.claiming(id);
         let mut taken = Vec::new();
         for (covered, page) in leaves {
-            assert_eq!(covered.level, 0, "a claimed lookup absorbs leaf pages");
-            let (operations, pages) = Self::receipt_page(&page)?;
-            if !pages.is_empty() {
-                return Err(Error::InvalidState(format!(
-                    "sealed receipt leaf {} holds pages",
-                    page.key()
-                )));
-            }
-            let mut ordered = operations.into_iter().collect::<Vec<_>>();
-            ordered.sort_by_key(|(_, operation)| operation.accepted_order);
-            for (position, (operation_id, operation)) in (covered.first..).zip(ordered) {
-                if !index.holds_at(&operation_id, position) {
+            assert_eq!(covered.level, 0);
+            let (ops, pages) = Self::receipt_page(&page)?;
+            ensure(pages.is_empty(), || {
+                inv(format!("sealed receipt leaf {} holds pages", page.key()))
+            })?;
+            let mut ordered: Vec<_> = ops.into_iter().collect();
+            ordered.sort_by_key(|(_, op)| op.accepted_order);
+            for (pos, (op_id, op)) in (covered.first..).zip(ordered) {
+                if !index
+                    .filters
+                    .get(SealedIndex::filter_of(pos))
+                    .is_some_and(|b| SealedIndex::has(b, &op_id))
+                {
                     return Ok(false);
                 }
-                taken.push((operation_id, operation));
+                taken.push((op_id, op));
             }
         }
-        for (operation_id, operation) in taken {
-            validate_operation(&operation_id, &operation, self.sealed.through)?;
-            if !operation.status.is_terminal() {
-                return Err(Error::InvalidState(format!(
-                    "a sealed receipt page holds unfinished operation `{operation_id}`"
-                )));
-            }
-            if self.archive.operations.contains_key(&operation_id) {
+        for (op_id, op) in taken {
+            validate_sealed(&op_id, &op, self.sealed.through, None)?;
+            if self.archive.operations.contains_key(&op_id) {
                 continue;
             }
-            if self.operations.contains_key(&operation_id) {
-                return Err(Error::InvalidState(format!(
-                    "sealed operation `{operation_id}` appears more than once"
-                )));
-            }
+            ensure(!self.operations.contains_key(&op_id), || {
+                inv(format!("sealed operation `{op_id}` appears more than once"))
+            })?;
             self.unloaded = self.unloaded.checked_sub(1).ok_or_else(|| {
-                Error::InvalidState(
-                    "sealed receipt pages hold more operations than their head records".to_owned(),
-                )
+                inv("sealed receipt pages hold more operations than their head records")
             })?;
             self.resident += 1;
-            Arc::make_mut(&mut self.archive).insert(operation_id, operation);
+            Arc::make_mut(&mut self.archive).insert(op_id, op);
         }
         if self.unloaded == 0 {
             self.resident = 0;
@@ -1305,31 +1089,31 @@ impl JournalState {
     #[must_use]
     pub fn receipt_pages(&self) -> Vec<EncodedPayload> {
         if self.unloaded == 0 {
-            return Vec::new();
+            Vec::new()
+        } else {
+            self.sealed.levels.iter().flatten().cloned().collect()
         }
-        self.sealed.levels.iter().flatten().cloned().collect()
     }
 
     #[must_use]
     pub fn receipt_pages_oldest_first(&self) -> Vec<EncodedPayload> {
         if self.unloaded == 0 {
-            return Vec::new();
+            Vec::new()
+        } else {
+            self.sealed.levels.iter().rev().flatten().cloned().collect()
         }
-        self.sealed.levels.iter().rev().flatten().cloned().collect()
     }
 
     pub fn receipt_page(
         page: &EncodedPayload,
     ) -> Result<(BTreeMap<String, OperationState>, Vec<EncodedPayload>)> {
-        let ReceiptPage {
-            operations, pages, ..
-        } = page.decode()?;
-        if operations.is_empty() == pages.is_empty() {
-            return Err(Error::InvalidState(format!(
+        let ReceiptPage { operations, pages } = page.decode()?;
+        ensure(operations.is_empty() != pages.is_empty(), || {
+            inv(format!(
                 "sealed receipt page {} must hold either receipts or pages",
                 page.key()
-            )));
-        }
+            ))
+        })?;
         Ok((operations, pages))
     }
 
@@ -1339,54 +1123,36 @@ impl JournalState {
     ) -> Result<Vec<EncodedPayload>> {
         let mut children = Vec::new();
         for page in pages {
-            let ReceiptPage {
-                operations, pages, ..
-            } = page.decode()?;
-            if operations.is_empty() == pages.is_empty() {
-                return Err(Error::InvalidState(format!(
-                    "sealed receipt page {} must hold either receipts or pages",
-                    page.key()
-                )));
-            }
-            children.extend(pages);
-            for (operation_id, operation) in operations {
-                validate_operation(&operation_id, &operation, self.sealed.through)?;
-                if !operation.status.is_terminal() {
-                    return Err(Error::InvalidState(format!(
-                        "sealed receipt page {} holds unfinished operation `{operation_id}`",
-                        page.key()
-                    )));
-                }
-                if self.resident != 0 && self.archive.operations.contains_key(&operation_id) {
+            let (ops, next) = Self::receipt_page(&page)?;
+            children.extend(next);
+            for (id, op) in ops {
+                validate_sealed(&id, &op, self.sealed.through, Some(page.key()))?;
+                if self.resident != 0 && self.archive.operations.contains_key(&id) {
                     self.resident -= 1;
                     continue;
                 }
-                if self.unloaded == 0 || self.operations().get(&operation_id).is_some() {
-                    return Err(Error::InvalidState(format!(
-                        "sealed operation `{operation_id}` appears more than once"
-                    )));
-                }
-                Arc::make_mut(&mut self.archive).insert(operation_id, operation);
+                ensure(
+                    self.unloaded != 0 && self.operations().get(&id).is_none(),
+                    || inv(format!("sealed operation `{id}` appears more than once")),
+                )?;
+                Arc::make_mut(&mut self.archive).insert(id, op);
                 self.unloaded -= 1;
             }
         }
-        if children.is_empty() && self.unloaded + self.resident != 0 {
-            return Err(Error::InvalidState(format!(
-                "sealed receipt pages hold {} fewer operations than their head records",
-                self.unloaded + self.resident
-            )));
-        }
         if children.is_empty() {
+            let left = self.unloaded + self.resident;
+            ensure(left == 0, || {
+                inv(format!(
+                    "sealed receipt pages hold {left} fewer operations than their head records"
+                ))
+            })?;
             let mut orders = BTreeSet::new();
-            if !self
-                .operations()
-                .values()
-                .all(|operation| orders.insert(operation.accepted_order))
-            {
-                return Err(Error::InvalidState(
-                    "sealed operations repeat an acceptance order".to_owned(),
-                ));
-            }
+            ensure(
+                self.operations()
+                    .values()
+                    .all(|op| orders.insert(op.accepted_order)),
+                || inv("sealed operations repeat an acceptance order"),
+            )?;
         }
         Ok(children)
     }
@@ -1398,10 +1164,7 @@ impl JournalState {
         }
         let mut pending = self.receipt_pages_oldest_first();
         pending.reverse();
-        assert!(
-            !pending.is_empty(),
-            "unloaded sealed receipts have pages to scan"
-        );
+        assert!(!pending.is_empty());
         Some(SteerScan {
             index: SealedIndex::default(),
             operations: 0,
@@ -1411,71 +1174,71 @@ impl JournalState {
     }
 
     pub fn index_steers(&mut self, scan: SteerScan) -> Result<()> {
-        assert!(
-            scan.pending.is_empty(),
-            "a steer scan indexes once it has read every page"
-        );
-        assert!(
-            !self.steers_indexed,
-            "a steer scan runs only while steers are unindexed"
-        );
-        if scan.operations != self.sealed.count {
-            return Err(Error::InvalidState(format!(
+        assert!(scan.pending.is_empty() && !self.steers_indexed);
+        ensure(scan.operations == self.sealed.count, || {
+            inv(format!(
                 "sealed receipt pages hold {} operations, not the {} their head records",
                 scan.operations, self.sealed.count
-            )));
-        }
+            ))
+        })?;
         self.sealed.index = Some(scan.index);
         self.steers_indexed = true;
-        assert!(
-            self.receipts_indexed(),
-            "an indexed steer scan leaves the receipts indexed"
-        );
         Ok(())
     }
 
     pub fn seal_receipts(&mut self) -> Result<()> {
-        if !self.receipts_indexed() {
-            return Err(Error::InvalidState(
-                "receipts cannot be sealed before the sealed pages are loaded".to_owned(),
-            ));
-        }
-        let rebuilt = self.sealed.index.is_none() || (!self.steers_indexed && self.unloaded == 0);
-        if rebuilt && !self.unindexed {
-            assert_eq!(
-                self.archive.operations.len() as u64,
-                self.sealed.count,
-                "a sealed index is built over every sealed operation"
-            );
-            self.sealed.index = Some(self.archive_index());
+        ensure(self.receipts_indexed(), || {
+            inv("receipts cannot be sealed before the sealed pages are loaded")
+        })?;
+        if (self.sealed.index.is_none() || (!self.steers_indexed && self.unloaded == 0))
+            && !self.unindexed
+        {
+            assert_eq!(self.archive.operations.len() as u64, self.sealed.count);
+            let mut index = SealedIndex::default();
+            for (pos, (id, op)) in (0..).zip(self.archive.operations.iter()) {
+                index.insert_op(id, op, pos);
+            }
+            self.sealed.index = Some(index);
             self.steers_indexed = true;
         }
-        let sealed = self.sealable();
+        let mut head: Vec<_> = self
+            .operations
+            .iter()
+            .map(|(id, op)| (id.as_str(), &**op))
+            .collect();
+        head.sort_by_key(|(_, op)| op.accepted_order);
+        let settled = head
+            .iter()
+            .take_while(|(_, op)| op.status.is_terminal())
+            .count();
+        let sealed: Vec<String> = head[..settled / RECEIPT_LEAF * RECEIPT_LEAF]
+            .iter()
+            .map(|(id, _)| (*id).to_owned())
+            .collect();
         for chunk in sealed.chunks(RECEIPT_LEAF) {
-            for operation_id in chunk {
-                if let Some(operation) = self.operations.get_mut(operation_id) {
-                    self.sealing.push(OperationState::clone(operation));
-                    Arc::make_mut(operation).stage_unless(&mut Vec::new(), &|_| true);
+            for id in chunk {
+                if let Some(op) = self.operations.get_mut(id) {
+                    self.sealing.push(OperationState::clone(op));
+                    Arc::make_mut(op).stage_unless(&mut Vec::new(), &|_| true);
                 }
             }
-            let page = EncodedPayload::encode(&LeafPage {
-                operations: PageOperations {
-                    ids: chunk,
-                    operations: &self.operations,
-                },
-            })?;
-            self.push_receipt_page(page)?;
-            if let Some(operation) = chunk.last().and_then(|id| self.operations.get(id)) {
-                self.sealed.through = operation.accepted_order;
+            let ops = chunk
+                .iter()
+                .filter_map(|id| Some((id.as_str(), &**self.operations.get(id)?)))
+                .collect();
+            let page = EncodedPayload::encode(&LeafPage { operations: ops })?;
+            seal_page(&mut self.sealed.levels, &mut self.staged, page)?;
+            if let Some(op) = chunk.last().and_then(|id| self.operations.get(id)) {
+                self.sealed.through = op.accepted_order;
             }
             if let Some(index) = &mut self.sealed.index {
-                for (position, operation_id) in (self.sealed.count..).zip(chunk) {
-                    let operation = self.operations.get(operation_id).ok_or_else(|| {
-                        Error::InvalidState(format!(
-                            "sealed operation {operation_id} left the head before its index"
+                for (pos, id) in (self.sealed.count..).zip(chunk) {
+                    let op = self.operations.get(id).ok_or_else(|| {
+                        inv(format!(
+                            "sealed operation {id} left the head before its index"
                         ))
                     })?;
-                    index.insert_operation(operation_id, operation, position);
+                    index.insert_op(id, op, pos);
                 }
             }
             self.sealed.count += chunk.len() as u64;
@@ -1485,80 +1248,67 @@ impl JournalState {
                 self.resident += sealed.len() as u64;
             }
             let archive = Arc::make_mut(&mut self.archive);
-            for operation_id in sealed {
-                if let Some(operation) = self.operations.remove(&operation_id) {
-                    archive.insert(operation_id, Arc::unwrap_or_clone(operation));
+            for id in sealed {
+                if let Some(op) = self.operations.remove(&id) {
+                    archive.insert(id, Arc::unwrap_or_clone(op));
                 }
             }
         }
         Ok(())
     }
 
-    fn push_receipt_page(&mut self, page: EncodedPayload) -> Result<()> {
-        seal_page(&mut self.sealed.levels, &mut self.staged, page)
-    }
-
     #[must_use]
     pub fn steers_loaded(&self) -> bool {
-        self.operations
-            .values()
-            .all(|operation| operation.steers_loaded())
+        self.operations.values().all(|op| op.steers_loaded())
     }
 
     #[must_use]
     pub fn steer_pages(&self) -> Vec<(String, Vec<Vec<EncodedPayload>>)> {
         self.operations
             .iter()
-            .filter(|(_, operation)| !operation.steers_loaded())
-            .map(|(id, operation)| (id.clone(), operation.steered.levels.clone()))
+            .filter(|(_, op)| !op.steers_loaded())
+            .map(|(id, op)| (id.clone(), op.steered.levels.clone()))
             .collect()
     }
 
     pub fn steer_page_children(pages: &[EncodedPayload]) -> Result<Vec<EncodedPayload>> {
         let mut children = Vec::new();
         for page in pages {
-            let ReceiptPage {
-                operations, pages, ..
-            } = page.decode()?;
-            if !operations.is_empty() || pages.is_empty() {
-                return Err(Error::InvalidState(format!(
-                    "sealed steer page {} must hold pages",
-                    page.key()
-                )));
-            }
+            let ReceiptPage { operations, pages } = page.decode()?;
+            ensure(operations.is_empty() && !pages.is_empty(), || {
+                inv(format!("sealed steer page {} must hold pages", page.key()))
+            })?;
             children.extend(pages);
         }
         Ok(children)
     }
 
-    pub fn absorb_steers(&mut self, operation_id: &str, slots: &[EncodedPayload]) -> Result<()> {
-        let revision = self.revision;
-        let operation = self
+    pub fn absorb_steers(&mut self, id: &str, slots: &[EncodedPayload]) -> Result<()> {
+        let rev = self.revision;
+        let op = self
             .operations
-            .get_mut(operation_id)
+            .get_mut(id)
             .map(Arc::make_mut)
-            .ok_or_else(|| {
-                Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-            })?;
-        operation.absorb_steers(operation_id, slots)?;
-        validate_operation(operation_id, operation, revision)
+            .ok_or_else(|| op_err(id, "was not accepted"))?;
+        op.absorb_steers(id, slots)?;
+        validate_operation(id, op, rev)
     }
 
     #[must_use]
-    pub fn operation(&self, operation_id: &str) -> Option<&OperationState> {
-        self.operations().get(operation_id)
+    pub fn operation(&self, id: &str) -> Option<&OperationState> {
+        self.operations().get(id)
     }
 
     #[must_use]
     pub fn pending_operations(&self) -> Vec<(&str, &OperationState)> {
-        let mut operations = self
+        let mut ops: Vec<_> = self
             .operations
             .iter()
-            .filter(|(_, operation)| !operation.status.is_terminal())
-            .map(|(id, operation)| (id.as_str(), &**operation))
-            .collect::<Vec<_>>();
-        sort_accepted(&mut operations);
-        operations
+            .filter(|(_, op)| !op.status.is_terminal())
+            .map(|(id, op)| (id.as_str(), &**op))
+            .collect();
+        ops.sort_by_key(|(_, op)| op.accepted_order);
+        ops
     }
 
     pub fn first_pending_operation(&self) -> Option<(&str, &OperationState)> {
@@ -1567,71 +1317,44 @@ impl JournalState {
 
     pub fn first_pending_operation_where(
         &self,
-        mut predicate: impl FnMut(&str) -> bool,
+        mut pred: impl FnMut(&str) -> bool,
     ) -> Option<(&str, &OperationState)> {
         self.operations
             .iter()
-            .filter(|(id, operation)| !operation.status.is_terminal() && predicate(id.as_str()))
-            .min_by_key(|(_, operation)| operation.accepted_order)
-            .map(|(id, operation)| (id.as_str(), &**operation))
+            .filter(|(id, op)| !op.status.is_terminal() && pred(id.as_str()))
+            .min_by_key(|(_, op)| op.accepted_order)
+            .map(|(id, op)| (id.as_str(), &**op))
     }
 
     #[must_use]
     pub fn latest_checkpoint(&self) -> Option<&EncodedPayload> {
-        self.latest_checkpoint
-            .as_ref()
-            .map(|(_, checkpoint)| checkpoint)
-    }
-
-    fn inlines_continuations(&self) -> bool {
-        self.operations.values().any(|operation| {
-            operation
-                .continuation
-                .as_ref()
-                .is_some_and(EncodedPayload::is_head_inline)
-        })
-    }
-
-    fn inlines_receipts(&self) -> bool {
-        !self.sealed.is_empty()
-            || self.operations.values().any(|operation| {
-                operation.input.is_step_inline()
-                    || matches!(&operation.status, OperationStatus::Completed { output, .. } if output.is_step_inline())
-            })
-    }
-
-    fn seals_steers(&self) -> bool {
-        self.operations
-            .values()
-            .any(|operation| !operation.steered.is_empty())
-    }
-
-    fn inlines_steps(&self) -> bool {
-        self.operations.values().any(|operation| {
-            operation.steps.values().any(|step| {
-                step.input.is_step_inline()
-                    || matches!(&step.status, StepStatus::Completed(output) if output.is_step_inline())
-            })
-        })
+        self.latest_checkpoint.as_ref().map(|(_, cp)| cp)
     }
 
     #[must_use]
     pub fn format(&self) -> u8 {
-        if self.sealed.index.is_some()
-            && !self.sealed.is_empty()
-            && self.steers_indexed
-            && !self.steers_unlabeled
-        {
+        let indexed = self.sealed.index.is_some() && !self.sealed.is_empty();
+        if indexed && self.steers_indexed && !self.steers_unlabeled {
             STEER_INDEX_STATE_FORMAT
-        } else if self.sealed.index.is_some() && !self.sealed.is_empty() {
+        } else if indexed {
             INDEX_STATE_FORMAT
-        } else if self.seals_steers() {
+        } else if self.operations.values().any(|o| !o.steered.is_empty()) {
             STEER_STATE_FORMAT
-        } else if self.inlines_receipts() {
+        } else if !self.sealed.is_empty()
+            || self.operations.values().any(|o| {
+                o.input.is_step_inline()
+                    || matches!(&o.status, OperationStatus::Completed { output, .. } if output.is_step_inline())
+            })
+        {
             RECEIPT_STATE_FORMAT
-        } else if self.inlines_continuations() {
+        } else if self.operations.values().any(|o| o.continuation.as_ref().is_some_and(EncodedPayload::is_head_inline)) {
             HEAD_STATE_FORMAT
-        } else if self.inlines_steps() {
+        } else if self.operations.values().any(|o| {
+            o.steps.values().any(|s| {
+                s.input.is_step_inline()
+                    || matches!(&s.status, StepStatus::Completed(out) if out.is_step_inline())
+            })
+        }) {
             INLINE_STATE_FORMAT
         } else {
             STATE_FORMAT
@@ -1660,186 +1383,141 @@ impl JournalState {
                 archive
                     .operations
                     .into_iter()
-                    .map(|(operation_id, operation)| (operation_id, Arc::new(operation))),
+                    .map(|(k, v)| (k, Arc::new(v))),
             );
             changed = true;
         }
         let before = self.operations.len();
-        Self::retain_terminal_operations(&mut self.operations, limit);
+        let mut orders: Vec<_> = self
+            .operations
+            .values()
+            .filter(|o| o.status.is_terminal())
+            .map(|o| o.accepted_order)
+            .collect();
+        if orders.len() > limit {
+            let drop_n = orders.len() - limit;
+            let keep_from = (limit > 0).then(|| *orders.select_nth_unstable(drop_n).1);
+            self.operations.retain(|_, o| {
+                !o.status.is_terminal() || keep_from.is_some_and(|k| o.accepted_order >= k)
+            });
+        }
         changed |= self.operations.len() != before;
-        for operation in self.operations.values_mut().filter(|operation| {
-            operation.status.is_terminal()
-                && (!operation.steps.is_empty()
-                    || operation.continuation.is_some()
-                    || !operation.steers.is_empty())
+        for op in self.operations.values_mut().filter(|o| {
+            o.status.is_terminal()
+                && (!o.steps.is_empty() || o.continuation.is_some() || !o.steers.is_empty())
         }) {
-            let operation = Arc::make_mut(operation);
-            operation.steps.clear();
-            operation.continuation = None;
-            operation.steers.clear();
+            let op = Arc::make_mut(op);
+            op.steps.clear();
+            op.continuation = None;
+            op.steers.clear();
             changed = true;
         }
         changed
     }
 
-    fn retain_terminal_operations(
-        operations: &mut BTreeMap<String, Arc<OperationState>>,
-        limit: usize,
-    ) {
-        let mut terminal_orders = operations
-            .values()
-            .filter(|operation| operation.status.is_terminal())
-            .map(|operation| operation.accepted_order)
-            .collect::<Vec<_>>();
-        if terminal_orders.len() <= limit {
-            return;
-        }
-        let dropped = terminal_orders.len() - limit;
-        let oldest_kept = (limit > 0).then(|| *terminal_orders.select_nth_unstable(dropped).1);
-        operations.retain(|_, operation| {
-            !operation.status.is_terminal()
-                || oldest_kept.is_some_and(|oldest| operation.accepted_order >= oldest)
-        });
-    }
-
-    pub fn from_checkpoint(revision: u64, checkpoint: DurableCheckpoint) -> Result<Self> {
-        if revision == 0 {
-            return Err(Error::InvalidState(
-                "a compacted state checkpoint must have a positive revision".to_owned(),
-            ));
-        }
-        let sealed = checkpoint.sealed;
-        if !(checkpoint.format == STATE_FORMAT && sealed.is_empty()
-            || checkpoint.format == SEALED_STATE_FORMAT
-            || checkpoint.format == INLINE_STATE_FORMAT
-            || checkpoint.format == HEAD_STATE_FORMAT
-            || checkpoint.format == RECEIPT_STATE_FORMAT
-                && !crate::sim::mutated(crate::sim::Mutation::StateFormatForgotten)
-            || checkpoint.format == STEER_STATE_FORMAT
-            || checkpoint.format == INDEX_STATE_FORMAT
-            || checkpoint.format == STEER_INDEX_STATE_FORMAT)
-        {
-            return Err(Error::InvalidState(format!(
-                "unsupported state format {}",
-                checkpoint.format
-            )));
-        }
-        if sealed.through > revision
-            || sealed.count > sealed.through
-            || sealed.is_empty() != sealed.levels.iter().all(Vec::is_empty)
-            || ((checkpoint.format == INDEX_STATE_FORMAT
-                || checkpoint.format == STEER_INDEX_STATE_FORMAT)
-                && !sealed.is_empty())
-                != sealed.index.is_some()
-            || sealed
-                .index
-                .as_ref()
-                .is_some_and(|index| !index.matches(sealed.count))
-        {
-            return Err(Error::InvalidState(
-                "sealed receipts do not match their head".to_owned(),
-            ));
-        }
-        let mut accepted_orders = BTreeSet::new();
-        for (operation_id, operation) in &checkpoint.operations {
-            validate_operation(operation_id, operation, revision)?;
-            if operation.accepted_order <= sealed.through
-                || !accepted_orders.insert(operation.accepted_order)
-            {
-                return Err(Error::InvalidState(format!(
-                    "operation `{operation_id}` has an invalid compacted acceptance order"
-                )));
+    pub fn from_checkpoint(rev: u64, cp: DurableCheckpoint) -> Result<Self> {
+        ensure(rev > 0, || {
+            inv("a compacted state checkpoint must have a positive revision")
+        })?;
+        let sealed = cp.sealed;
+        let ok_fmt = match cp.format {
+            STATE_FORMAT => sealed.is_empty(),
+            RECEIPT_STATE_FORMAT => {
+                !crate::sim::mutated(crate::sim::Mutation::StateFormatForgotten)
             }
+            SEALED_STATE_FORMAT
+            | INLINE_STATE_FORMAT
+            | HEAD_STATE_FORMAT
+            | STEER_STATE_FORMAT
+            | INDEX_STATE_FORMAT
+            | STEER_INDEX_STATE_FORMAT => true,
+            _ => false,
+        };
+        ensure(ok_fmt, || {
+            inv(format!("unsupported state format {}", cp.format))
+        })?;
+        let want_idx = matches!(cp.format, INDEX_STATE_FORMAT | STEER_INDEX_STATE_FORMAT)
+            && !sealed.is_empty();
+        ensure(
+            sealed.through <= rev
+                && sealed.count <= sealed.through
+                && sealed.is_empty() == sealed.levels.iter().all(Vec::is_empty)
+                && want_idx == sealed.index.is_some()
+                && sealed
+                    .index
+                    .as_ref()
+                    .is_none_or(|i| i.matches(sealed.count)),
+            || inv("sealed receipts do not match their head"),
+        )?;
+        let mut orders = BTreeSet::new();
+        for (id, op) in &cp.operations {
+            validate_operation(id, op, rev)?;
+            ensure(
+                op.accepted_order > sealed.through && orders.insert(op.accepted_order),
+                || op_err(id, "has an invalid compacted acceptance order"),
+            )?;
         }
-
-        let latest_checkpoint = checkpoint.latest_checkpoint.map(|latest| {
-            let shared = checkpoint.operations.values().rev().find_map(|operation| {
-                let candidate = match &operation.status {
-                    OperationStatus::Completed { checkpoint, .. }
-                    | OperationStatus::Failed { checkpoint, .. }
-                    | OperationStatus::Cancelled {
-                        checkpoint: Some(checkpoint),
-                    } => checkpoint,
-                    _ => return None,
-                };
-                (candidate == &latest).then(|| candidate.clone())
+        let latest_checkpoint = cp.latest_checkpoint.map(|latest| {
+            let shared = cp.operations.values().rev().find_map(|o| {
+                let c = o.status.checkpoint()?;
+                (c == &latest).then(|| c.clone())
             });
-            (revision, shared.unwrap_or(latest))
+            (rev, shared.unwrap_or(latest))
         });
         let state = Self {
-            revision,
-            operations: checkpoint
+            revision: rev,
+            operations: cp
                 .operations
                 .into_iter()
-                .map(|(operation_id, operation)| (operation_id, Arc::from(operation)))
+                .map(|(k, v)| (k, Arc::from(v)))
                 .collect(),
-            archive: Archive::empty(),
             latest_checkpoint,
             unloaded: sealed.count,
-            resident: 0,
-            claimed_filters: 0,
-            steers_indexed: sealed.is_empty() || checkpoint.format == STEER_INDEX_STATE_FORMAT,
+            steers_indexed: sealed.is_empty() || cp.format == STEER_INDEX_STATE_FORMAT,
             sealed,
-            staged: Vec::new(),
-            sealing: Vec::new(),
-            inline_steers: false,
-            unindexed: false,
-            steers_unlabeled: Self::writable_format() < STEER_INDEX_STATE_FORMAT,
+            ..Self::default()
         };
-        for (operation_id, operation) in &state.operations {
-            if matches!(
-                &operation.status,
-                OperationStatus::Completed { .. }
-                    | OperationStatus::Failed { .. }
-                    | OperationStatus::Cancelled {
-                        checkpoint: Some(_)
-                    }
-            ) {
-                state.ensure_prior_operations_terminal(operation_id)?;
+        for (id, op) in &state.operations {
+            if op.status.checkpoint().is_some() {
+                state.ensure_prior_terminal(id)?;
             }
         }
         Ok(state)
     }
 
-    pub fn validate_transition(&self, revision: u64, entry: &Transition) -> Result<()> {
-        let expected_revision = self.revision.checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
-        if revision != expected_revision {
-            return Err(Error::InvalidState(format!(
-                "expected revision {}, found {revision}",
-                expected_revision
-            )));
-        }
+    fn check_next(&self, rev: u64) -> Result<()> {
+        let exp = self
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| inv("state revision exceeded the u64 range"))?;
+        ensure(rev == exp, || {
+            inv(format!("expected revision {exp}, found {rev}"))
+        })
+    }
+
+    pub fn validate_transition(&self, rev: u64, entry: &Transition) -> Result<()> {
+        self.check_next(rev)?;
         self.validate(entry)
     }
 
-    pub fn apply_transition(&mut self, revision: u64, entry: Transition) -> Result<()> {
-        self.validate_transition(revision, &entry)?;
-        self.apply(revision, entry)?;
-        self.revision = revision;
+    pub fn apply_transition(&mut self, rev: u64, entry: Transition) -> Result<()> {
+        self.validate_transition(rev, &entry)?;
+        self.apply(rev, entry)?;
+        self.revision = rev;
         Ok(())
     }
 
-    pub fn apply_within(&mut self, revision: u64, entry: Transition) -> Result<()> {
-        if revision == 0 || revision != self.revision {
-            return Err(Error::InvalidState(format!(
-                "expected revision {}, found {revision}",
-                self.revision
-            )));
-        }
-        if matches!(entry, Transition::OperationAccepted { .. })
-            && self
-                .operations
-                .values()
-                .any(|operation| operation.accepted_order == revision)
-        {
-            return Err(Error::InvalidState(
-                "one revision accepted more than one operation".to_owned(),
-            ));
-        }
+    pub fn apply_within(&mut self, rev: u64, entry: Transition) -> Result<()> {
+        ensure(rev != 0 && rev == self.revision, || {
+            inv(format!("expected revision {}, found {rev}", self.revision))
+        })?;
+        ensure(
+            !matches!(entry, Transition::OperationAccepted { .. })
+                || !self.operations.values().any(|o| o.accepted_order == rev),
+            || inv("one revision accepted more than one operation"),
+        )?;
         self.validate(&entry)?;
-        self.apply(revision, entry)
+        self.apply(rev, entry)
     }
 
     pub fn retracted(revision: u64) -> Self {
@@ -1849,258 +1527,203 @@ impl JournalState {
         }
     }
 
-    pub fn advance_revision(&mut self, revision: u64) -> Result<()> {
-        let expected_revision = self.revision.checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
-        if revision != expected_revision {
-            return Err(Error::InvalidState(format!(
-                "expected revision {}, found {revision}",
-                expected_revision
-            )));
-        }
-        self.revision = revision;
+    pub fn advance_revision(&mut self, rev: u64) -> Result<()> {
+        self.check_next(rev)?;
+        self.revision = rev;
         Ok(())
+    }
+
+    fn active_pending(&self, id: &str) -> Result<&OperationState> {
+        self.ensure_prior_terminal(id)?;
+        self.pending_op(id)
     }
 
     fn validate(&self, entry: &Transition) -> Result<()> {
-        if let Some(operation_id) = entry.operation_id() {
-            ensure_nonempty(operation_id, "operation ID")?;
+        if let Some(id) = entry.operation_id() {
+            nonempty(id, "operation ID")?;
         }
         match entry {
-            Transition::ExecutionAdvanced { operation_id, .. } => {
-                self.ensure_prior_operations_terminal(operation_id)?;
-                let operation = self.pending_operation(operation_id)?;
-                if operation
-                    .steps
-                    .values()
-                    .any(|step| matches!(step.status, StepStatus::EffectPending))
-                {
-                    return Err(Error::InvalidState(format!(
-                        "operation `{operation_id}` cannot advance past an unsettled effect"
-                    )));
-                }
+            Transition::ExecutionAdvanced {
+                operation_id: id, ..
+            } => {
+                let op = self.active_pending(id)?;
+                ensure(
+                    !op.steps
+                        .values()
+                        .any(|s| matches!(s.status, StepStatus::EffectPending)),
+                    || op_err(id, "cannot advance past an unsettled effect"),
+                )?;
             }
-            Transition::OperationAccepted { operation_id, .. } => {
-                if !self.receipts_exclude(operation_id) {
-                    return Err(Error::InvalidState(format!(
-                        "operation `{operation_id}` was accepted before the sealed receipts were loaded"
-                    )));
-                }
-                if self.operations().get(operation_id).is_some() {
-                    return Err(Error::InvalidState(format!(
-                        "operation `{operation_id}` was accepted more than once"
-                    )));
-                }
+            Transition::OperationAccepted {
+                operation_id: id, ..
+            } => {
+                ensure(self.receipts_exclude(id), || {
+                    op_err(id, "was accepted before the sealed receipts were loaded")
+                })?;
+                ensure(self.operations().get(id).is_none(), || {
+                    op_err(id, "was accepted more than once")
+                })?;
             }
             Transition::StepStarted {
-                operation_id,
-                step_id,
+                operation_id: id,
+                step_id: sid,
                 kind,
                 input,
             } => {
-                ensure_nonempty(step_id, "step ID")?;
-                ensure_nonempty(kind, "step kind")?;
-                self.ensure_prior_operations_terminal(operation_id)?;
-                let operation = self.pending_operation(operation_id)?;
-                if kind == "model_call"
-                    && step_id
-                        .strip_prefix("model-")
-                        .and_then(|id| id.parse::<u32>().ok())
-                        .is_some_and(|index| index <= operation.retired_model_calls)
-                {
-                    return Err(Error::InvalidState(
-                        "cannot execute a retired model batch".into(),
-                    ));
-                }
-                if let Some(step) = operation.steps.get(step_id) {
-                    if step.kind != *kind || step.input != *input {
-                        return Err(Error::StepChanged {
-                            operation_id: operation_id.to_string(),
-                            step_id: step_id.to_string(),
-                        });
-                    }
-                    if matches!(step.status, StepStatus::Completed(_)) {
-                        return Err(Error::InvalidState(format!(
-                            "settled step `{step_id}` in operation `{operation_id}` restarted"
-                        )));
-                    }
-                    if step.attempts == u32::MAX {
-                        return Err(Error::InvalidState(format!(
-                            "step `{step_id}` in operation `{operation_id}` exceeded the attempt counter range"
-                        )));
-                    }
+                nonempty(sid, "step ID")?;
+                nonempty(kind, "step kind")?;
+                let op = self.active_pending(id)?;
+                ensure(
+                    !(kind == "model_call"
+                        && model_call_id(sid).is_some_and(|i| i <= op.retired_model_calls)),
+                    || inv("cannot execute a retired model batch"),
+                )?;
+                if let Some(s) = op.steps.get(sid) {
+                    ensure(s.kind == *kind && s.input == *input, || {
+                        Error::StepChanged {
+                            operation_id: id.clone(),
+                            step_id: sid.clone(),
+                        }
+                    })?;
+                    ensure(!matches!(s.status, StepStatus::Completed(_)), || {
+                        inv(format!(
+                            "settled step `{sid}` in operation `{id}` restarted"
+                        ))
+                    })?;
+                    ensure(s.attempts < u32::MAX, || {
+                        step_err(id, sid, "exceeded the attempt counter range")
+                    })?;
                 }
             }
             Transition::StepCompleted {
-                operation_id,
-                step_id,
-                output: _,
+                operation_id: id,
+                step_id: sid,
+                ..
             } => {
-                ensure_nonempty(step_id, "step ID")?;
-                self.ensure_prior_operations_terminal(operation_id)?;
-                let operation = self.pending_operation(operation_id)?;
-                let step = operation.steps.get(step_id).ok_or_else(|| {
-                    Error::InvalidState(format!(
-                        "step `{step_id}` in operation `{operation_id}` completed before start"
-                    ))
+                nonempty(sid, "step ID")?;
+                let op = self.active_pending(id)?;
+                let s = op
+                    .steps
+                    .get(sid)
+                    .ok_or_else(|| step_err(id, sid, "completed before start"))?;
+                ensure(!matches!(s.status, StepStatus::Completed(_)), || {
+                    step_err(id, sid, "completed more than once")
                 })?;
-                match &step.status {
-                    StepStatus::EffectPending => {}
-                    StepStatus::Completed(_) => {
-                        return Err(Error::InvalidState(format!(
-                            "step `{step_id}` in operation `{operation_id}` completed more than once"
-                        )));
-                    }
-                }
             }
             Transition::SteerAccepted {
-                operation_id,
-                steer_index,
-                accepted_after_model_call_index,
-                input: _,
-                input_key: _,
-                message_id,
+                operation_id: id,
+                steer_index: si,
+                accepted_after_model_call_index: after,
+                message_id: mid,
+                ..
             } => {
-                self.ensure_prior_operations_terminal(operation_id)?;
-                let operation = self.pending_operation(operation_id)?;
-                if *accepted_after_model_call_index == 0 && operation.model_calls_started() != 0 {
-                    return Err(Error::InvalidState(format!(
-                        "steer {steer_index} in operation `{operation_id}` has an invalid acceptance boundary"
-                    )));
-                }
-                if message_id
-                    .as_ref()
-                    .is_some_and(|id| id.is_empty() || operation.steer_receipts.contains_key(id))
-                {
-                    return Err(Error::InvalidState(
-                        "steer identity was already accepted or is empty".into(),
-                    ));
-                }
-                let expected = u32::try_from(operation.steers.len())
+                let op = self.active_pending(id)?;
+                ensure(!(*after == 0 && op.model_calls_started() != 0), || {
+                    steer_err(id, si, "has an invalid acceptance boundary")
+                })?;
+                ensure(
+                    !mid.as_ref()
+                        .is_some_and(|m| m.is_empty() || op.steer_receipts.contains_key(m)),
+                    || inv("steer identity was already accepted or is empty"),
+                )?;
+                let exp = u32::try_from(op.steers.len())
                     .ok()
-                    .and_then(|length| length.checked_add(operation.retired_steers)?.checked_add(1))
-                    .ok_or_else(|| {
-                        Error::InvalidState(format!(
-                            "operation `{operation_id}` exceeded the steer counter range"
-                        ))
-                    })?;
-                if *steer_index != expected {
-                    return Err(Error::InvalidState(format!(
-                        "operation `{operation_id}` expected steer {expected}, found {steer_index}"
-                    )));
-                }
+                    .and_then(|n| n.checked_add(op.retired_steers)?.checked_add(1))
+                    .ok_or_else(|| op_err(id, "exceeded the steer counter range"))?;
+                ensure(*si == exp, || {
+                    op_err(id, format_args!("expected steer {exp}, found {si}"))
+                })?;
             }
             Transition::SteerWithdrawn {
-                operation_id,
-                steer_index,
+                operation_id: id,
+                steer_index: si,
             } => {
-                self.ensure_prior_operations_terminal(operation_id)?;
-                let operation = self.pending_operation(operation_id)?;
-                if steer_index
-                    .checked_sub(operation.retired_steers)
-                    .and_then(|index| usize::try_from(index).ok())
-                    != Some(operation.steers.len())
-                    || !operation
-                        .steers
-                        .last()
-                        .is_some_and(|steer| steer.model_call_index.is_none())
-                {
-                    return Err(Error::InvalidState(format!(
-                        "steer {steer_index} in operation `{operation_id}` is not the latest unbound steer"
-                    )));
-                }
+                let op = self.active_pending(id)?;
+                let is_last = si
+                    .checked_sub(op.retired_steers)
+                    .and_then(|i| usize::try_from(i).ok())
+                    == Some(op.steers.len());
+                ensure(
+                    is_last
+                        && op
+                            .steers
+                            .last()
+                            .is_some_and(|s| s.model_call_index.is_none()),
+                    || steer_err(id, si, "is not the latest unbound steer"),
+                )?;
             }
             Transition::SteerBound {
-                operation_id,
-                steer_index,
-                model_call_index,
+                operation_id: id,
+                steer_index: si,
+                model_call_index: mc,
             } => {
-                self.ensure_prior_operations_terminal(operation_id)?;
-                if *model_call_index == 0 {
-                    return Err(Error::InvalidState(format!(
-                        "steer {steer_index} in operation `{operation_id}` has an invalid model boundary"
-                    )));
-                }
-                let operation = self.pending_operation(operation_id)?;
-                let steer = steer_index
-                    .checked_sub(operation.retired_steers)
-                    .and_then(|index| index.checked_sub(1))
-                    .and_then(|index| usize::try_from(index).ok())
-                    .and_then(|index| operation.steers.get(index))
-                    .ok_or_else(|| {
-                        Error::InvalidState(format!(
-                            "steer {steer_index} in operation `{operation_id}` was bound before acceptance"
-                        ))
-                    })?;
-                if *model_call_index <= steer.accepted_after_model_call_index {
-                    return Err(Error::InvalidState(format!(
-                        "steer {steer_index} in operation `{operation_id}` cannot bind to model call {model_call_index} after acceptance at {}",
-                        steer.accepted_after_model_call_index
-                    )));
-                }
-                if steer.model_call_index.is_some() {
-                    return Err(Error::InvalidState(format!(
-                        "steer {steer_index} in operation `{operation_id}` was bound more than once"
-                    )));
-                }
-                if *steer_index - operation.retired_steers > 1 {
-                    let previous_index = usize::try_from(
-                        *steer_index - operation.retired_steers - 2,
+                self.ensure_prior_terminal(id)?;
+                ensure(*mc != 0, || {
+                    steer_err(id, si, "has an invalid model boundary")
+                })?;
+                let op = self.pending_op(id)?;
+                let pos = op.steer_pos(*si);
+                let s = pos
+                    .and_then(|i| op.steers.get(i))
+                    .ok_or_else(|| steer_err(id, si, "was bound before acceptance"))?;
+                ensure(*mc > s.accepted_after_model_call_index, || {
+                    steer_err(
+                        id,
+                        si,
+                        format_args!(
+                            "cannot bind to model call {mc} after acceptance at {}",
+                            s.accepted_after_model_call_index
+                        ),
                     )
-                    .map_err(|_| {
-                        Error::InvalidState(format!(
-                            "steer {steer_index} in operation `{operation_id}` has an invalid index"
-                        ))
+                })?;
+                ensure(s.model_call_index.is_none(), || {
+                    steer_err(id, si, "was bound more than once")
+                })?;
+                if let Some(prev) = pos.and_then(|i| i.checked_sub(1)) {
+                    let prev_mc = op.steers[prev]
+                        .model_call_index
+                        .ok_or_else(|| steer_err(id, si, "was bound before an earlier steer"))?;
+                    ensure(*mc >= prev_mc, || {
+                        steer_err(id, si, "moved before an earlier steer")
                     })?;
-                    let previous = &operation.steers[previous_index];
-                    let Some(previous_model_call_index) = previous.model_call_index else {
-                        return Err(Error::InvalidState(format!(
-                            "steer {steer_index} in operation `{operation_id}` was bound before an earlier steer"
-                        )));
-                    };
-                    if *model_call_index < previous_model_call_index {
-                        return Err(Error::InvalidState(format!(
-                            "steer {steer_index} in operation `{operation_id}` moved before an earlier steer"
-                        )));
-                    }
                 }
             }
-            Transition::OperationCompleted { operation_id, .. } => {
-                self.ensure_prior_operations_terminal(operation_id)?;
-                let operation = self.pending_operation(operation_id)?;
-                if operation
-                    .steps
-                    .values()
-                    .any(|step| !matches!(step.status, StepStatus::Completed(_)))
-                {
-                    return Err(Error::InvalidState(format!(
-                        "operation `{operation_id}` completed with an unfinished step"
-                    )));
-                }
-                ensure_completed_steers_consumed(operation_id, operation)?;
+            Transition::OperationCompleted {
+                operation_id: id, ..
+            } => {
+                let op = self.active_pending(id)?;
+                ensure(
+                    op.steps
+                        .values()
+                        .all(|s| matches!(s.status, StepStatus::Completed(_))),
+                    || op_err(id, "completed with an unfinished step"),
+                )?;
+                ensure_steers_consumed(id, op)?;
             }
-            Transition::OperationFailed { operation_id, .. } => {
-                self.ensure_prior_operations_terminal(operation_id)?;
-                self.pending_operation(operation_id)?;
+            Transition::OperationFailed {
+                operation_id: id, ..
+            } => {
+                self.active_pending(id)?;
             }
             Transition::OperationCancelled {
-                operation_id,
+                operation_id: id,
                 checkpoint,
             } => {
-                let operation = self.pending_operation(operation_id)?;
+                let op = self.pending_op(id)?;
                 if checkpoint.is_some() {
-                    self.ensure_prior_operations_terminal(operation_id)?;
-                } else if operation.cancellation_requires_checkpoint() {
-                    return Err(Error::InvalidState(format!(
-                        "started operation `{operation_id}` was cancelled without a checkpoint"
-                    )));
+                    self.ensure_prior_terminal(id)?;
+                } else {
+                    ensure(!op.cancellation_requires_checkpoint(), || {
+                        inv(format!(
+                            "started operation `{id}` was cancelled without a checkpoint"
+                        ))
+                    })?;
                 }
             }
             Transition::CheckpointCommitted { .. } => {
-                if let Some((pending_id, _)) = self.first_pending_operation() {
-                    return Err(Error::InvalidState(format!(
-                        "standalone checkpoint effect crossed pending operation `{pending_id}`"
+                if let Some((pid, _)) = self.first_pending_operation() {
+                    return Err(inv(format!(
+                        "standalone checkpoint effect crossed pending operation `{pid}`"
                     )));
                 }
             }
@@ -2108,364 +1731,313 @@ impl JournalState {
         Ok(())
     }
 
-    fn apply(&mut self, revision: u64, entry: Transition) -> Result<()> {
+    fn op_mut(&mut self, id: &str) -> &mut OperationState {
+        Arc::make_mut(
+            self.operations
+                .get_mut(id)
+                .expect("validated operation exists"),
+        )
+    }
+
+    fn apply(&mut self, rev: u64, entry: Transition) -> Result<()> {
         match entry {
             Transition::ExecutionAdvanced {
-                operation_id,
+                operation_id: id,
                 continuation,
             } => {
-                let operation = self.pending_operation_mut(&operation_id)?;
-                operation.continuation = Some(continuation);
-                operation.retire_steps();
+                let op = self.op_mut(&id);
+                op.continuation = Some(continuation);
+                op.retire_steps();
             }
             Transition::OperationAccepted {
-                operation_id,
+                operation_id: id,
                 input,
             } => {
                 self.operations.insert(
-                    operation_id,
+                    id,
                     Arc::new(OperationState {
-                        steer_receipts: nanocode_sync::OrdMap::new(),
+                        steer_receipts: OrdMap::new(),
                         continuation: None,
                         retired_model_calls: 0,
                         retired_steers: 0,
                         input,
                         status: OperationStatus::Pending,
                         steps: BTreeMap::new(),
-                        steers: nanocode_sync::Vector::new(),
+                        steers: Vector::new(),
                         steered: SealedSteers::default(),
-                        accepted_order: revision,
+                        accepted_order: rev,
                     }),
                 );
             }
             Transition::StepStarted {
-                operation_id,
+                operation_id: id,
                 step_id,
                 kind,
                 input,
             } => {
-                let operation = self.pending_operation_mut(&operation_id)?;
-                if let Some(step) = operation.steps.get_mut(&step_id) {
-                    step.attempts = step.attempts.checked_add(1).ok_or_else(|| {
-                        Error::InvalidState(format!(
-                            "step `{step_id}` in operation `{operation_id}` exceeded the attempt counter range"
-                        ))
-                    })?;
-                } else {
-                    operation.steps.insert(
-                        step_id,
-                        StepState {
-                            kind,
-                            input,
-                            status: StepStatus::EffectPending,
-                            attempts: 1,
-                        },
-                    );
+                let op = self.op_mut(&id);
+                match op.steps.get_mut(&step_id) {
+                    Some(s) => s.attempts += 1,
+                    None => {
+                        op.steps.insert(
+                            step_id,
+                            StepState {
+                                kind,
+                                input,
+                                status: StepStatus::EffectPending,
+                                attempts: 1,
+                            },
+                        );
+                    }
                 }
             }
             Transition::StepCompleted {
-                operation_id,
+                operation_id: id,
                 step_id,
                 output,
             } => {
-                let operation = self.pending_operation_mut(&operation_id)?;
-                let step = operation.steps.get_mut(&step_id).ok_or_else(|| {
-                    Error::InvalidState(format!(
-                        "step `{step_id}` in operation `{operation_id}` completed before start"
-                    ))
-                })?;
-                step.status = StepStatus::Completed(output);
+                self.op_mut(&id)
+                    .steps
+                    .get_mut(&step_id)
+                    .expect("validated")
+                    .status = StepStatus::Completed(output);
             }
             Transition::SteerAccepted {
-                operation_id,
-                steer_index,
-                accepted_after_model_call_index,
+                operation_id: id,
+                steer_index: si,
+                accepted_after_model_call_index: after,
                 mut input,
                 input_key,
-                message_id,
+                message_id: mid,
             } => {
                 let mut staged = Vec::new();
                 input.stage(&mut staged);
                 let inline = self.inline_steers;
-                let operation = self.pending_operation_mut(&operation_id)?;
-                if operation.seals_steers(inline) {
+                let op = self.op_mut(&id);
+                let seals = op.steered.count > 0
+                    || (!inline
+                        && op.retired_steers == 0
+                        && op.steers.is_empty()
+                        && op.steer_receipts.is_empty());
+                if seals {
                     let slot = EncodedPayload::encode(&SealedSteer {
-                        message_id: message_id.clone(),
+                        message_id: mid.clone(),
                         input: input.reference(),
                         input_key: input_key.clone(),
-                        accepted_after_model_call_index,
+                        accepted_after_model_call_index: after,
                     })?;
-                    seal_page(&mut operation.steered.levels, &mut staged, slot)?;
-                    operation.steered.count =
-                        operation.steered.count.checked_add(1).ok_or_else(|| {
-                            Error::InvalidState(format!(
-                                "operation `{operation_id}` exceeded the steer counter range"
-                            ))
-                        })?;
-                    operation.steered.loaded = true;
+                    seal_page(&mut op.steered.levels, &mut staged, slot)?;
+                    op.steered.count = op
+                        .steered
+                        .count
+                        .checked_add(1)
+                        .ok_or_else(|| op_err(&id, "exceeded the steer counter range"))?;
+                    op.steered.loaded = true;
                 }
-                if let Some(id) = &message_id {
-                    operation.steer_receipts.insert(
-                        id.clone(),
+                if let Some(m) = &mid {
+                    let input_key = input_key.unwrap_or_else(|| input.key().to_owned());
+                    op.steer_receipts.insert(
+                        m.clone(),
                         IdentifiedSteerReceipt {
-                            input_key: input_key.unwrap_or_else(|| input.key().to_owned()),
-                            index: steer_index,
+                            input_key,
+                            index: si,
                             withdrawn: false,
                         },
                     );
                 }
-                operation.steers.push_back(SteerState {
-                    message_id,
+                op.steers.push_back(SteerState {
+                    message_id: mid,
                     input,
-                    accepted_after_model_call_index,
+                    accepted_after_model_call_index: after,
                     model_call_index: None,
                 });
                 self.staged.extend(staged);
             }
             Transition::SteerBound {
-                operation_id,
-                steer_index,
-                model_call_index,
+                operation_id: id,
+                steer_index: si,
+                model_call_index: mc,
             } => {
-                let operation = self.pending_operation_mut(&operation_id)?;
-                let index =
-                    usize::try_from(steer_index - operation.retired_steers - 1).map_err(|_| {
-                        Error::InvalidState(format!(
-                            "steer {steer_index} in operation `{operation_id}` has an invalid index"
-                        ))
-                    })?;
-                operation.steers[index].model_call_index = Some(model_call_index);
+                let op = self.op_mut(&id);
+                let pos = op.steer_pos(si).expect("validated");
+                op.steers[pos].model_call_index = Some(mc);
             }
-            Transition::SteerWithdrawn { operation_id, .. } => {
-                let operation = self.pending_operation_mut(&operation_id)?;
-                if let Some(latest) = (0..operation.steered.count)
+            Transition::SteerWithdrawn {
+                operation_id: id, ..
+            } => {
+                let op = self.op_mut(&id);
+                if let Some(latest) = (0..op.steered.count)
                     .rev()
-                    .find(|position| !operation.steered.withdrawn.contains(position))
+                    .find(|p| !op.steered.withdrawn.contains(p))
                 {
-                    operation.steered.withdrawn.push(latest);
+                    op.steered.withdrawn.push(latest);
                 }
-                if let Some(steer) = operation.steers.pop_back()
-                    && let Some(id) = steer.message_id
-                    && let Some(receipt) = operation.steer_receipts.get_mut(&id)
+                if let Some(s) = op.steers.pop_back()
+                    && let Some(m) = s.message_id
+                    && let Some(r) = op.steer_receipts.get_mut(&m)
                 {
-                    receipt.withdrawn = true;
+                    r.withdrawn = true;
                 }
             }
             Transition::OperationCompleted {
-                operation_id,
-                checkpoint,
+                operation_id: id,
+                checkpoint: cp,
                 output,
             } => {
-                self.pending_operation_mut(&operation_id)?
-                    .settle(OperationStatus::Completed {
-                        checkpoint: checkpoint.clone(),
-                        output,
-                    });
-                self.latest_checkpoint = Some((revision, checkpoint));
+                self.op_mut(&id).settle(OperationStatus::Completed {
+                    checkpoint: cp.clone(),
+                    output,
+                });
+                self.latest_checkpoint = Some((rev, cp));
             }
             Transition::OperationFailed {
-                operation_id,
-                checkpoint,
+                operation_id: id,
+                checkpoint: cp,
                 error,
             } => {
-                self.pending_operation_mut(&operation_id)?
-                    .settle(OperationStatus::Failed {
-                        checkpoint: checkpoint.clone(),
-                        error,
-                    });
-                self.latest_checkpoint = Some((revision, checkpoint));
+                self.op_mut(&id).settle(OperationStatus::Failed {
+                    checkpoint: cp.clone(),
+                    error,
+                });
+                self.latest_checkpoint = Some((rev, cp));
             }
             Transition::OperationCancelled {
-                operation_id,
-                checkpoint,
+                operation_id: id,
+                checkpoint: cp,
             } => {
-                self.pending_operation_mut(&operation_id)?
-                    .settle(OperationStatus::Cancelled {
-                        checkpoint: checkpoint.clone(),
-                    });
-                if let Some(checkpoint) = checkpoint {
-                    self.latest_checkpoint = Some((revision, checkpoint));
+                self.op_mut(&id).settle(OperationStatus::Cancelled {
+                    checkpoint: cp.clone(),
+                });
+                if let Some(cp) = cp {
+                    self.latest_checkpoint = Some((rev, cp));
                 }
             }
             Transition::CheckpointCommitted { checkpoint } => {
-                self.latest_checkpoint = Some((revision, checkpoint));
+                self.latest_checkpoint = Some((rev, checkpoint));
             }
         }
         Ok(())
     }
 
-    fn pending_operation_mut(&mut self, operation_id: &str) -> Result<&mut OperationState> {
-        if self.archive.operations.contains_key(operation_id) {
-            return Err(Error::InvalidState(format!(
-                "terminal operation `{operation_id}` was changed"
-            )));
-        }
-        let operation = self
-            .operations
-            .get_mut(operation_id)
-            .map(Arc::make_mut)
-            .ok_or_else(|| {
-                Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-            })?;
-        if operation.status.is_terminal() {
-            return Err(Error::InvalidState(format!(
-                "terminal operation `{operation_id}` was changed"
-            )));
-        }
-        ensure_steers_loaded(operation_id, operation)?;
-        Ok(operation)
+    fn pending_op(&self, id: &str) -> Result<&OperationState> {
+        let op = self
+            .operation(id)
+            .ok_or_else(|| op_err(id, "was not accepted"))?;
+        ensure(!op.status.is_terminal(), || {
+            inv(format!("terminal operation `{id}` was changed"))
+        })?;
+        ensure(op.steers_loaded(), || {
+            op_err(id, "was changed before its sealed steers were loaded")
+        })?;
+        Ok(op)
     }
 
-    fn pending_operation(&self, operation_id: &str) -> Result<&OperationState> {
-        let operation = self.operation(operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
-        if operation.status.is_terminal() {
-            return Err(Error::InvalidState(format!(
-                "terminal operation `{operation_id}` was changed"
-            )));
-        }
-        ensure_steers_loaded(operation_id, operation)?;
-        Ok(operation)
-    }
-
-    fn ensure_prior_operations_terminal(&self, operation_id: &str) -> Result<()> {
-        let operation = self.operation(operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
-        if let Some((pending_id, _)) = self.operations.iter().find(|(id, candidate)| {
-            candidate.accepted_order < operation.accepted_order
-                && !candidate.status.is_terminal()
-                && id.as_str() != operation_id
+    fn ensure_prior_terminal(&self, id: &str) -> Result<()> {
+        let op = self
+            .operation(id)
+            .ok_or_else(|| op_err(id, "was not accepted"))?;
+        if let Some((pid, _)) = self.operations.iter().find(|(cid, c)| {
+            c.accepted_order < op.accepted_order && !c.status.is_terminal() && cid.as_str() != id
         }) {
-            return Err(Error::InvalidState(format!(
-                "operation `{operation_id}` completed before `{pending_id}`"
-            )));
+            return Err(op_err(id, format_args!("completed before `{pid}`")));
         }
         Ok(())
     }
 }
 
-fn ensure_steers_loaded(operation_id: &str, operation: &OperationState) -> Result<()> {
-    if operation.steers_loaded() {
-        return Ok(());
-    }
-    Err(Error::InvalidState(format!(
-        "operation `{operation_id}` was changed before its sealed steers were loaded"
-    )))
+fn validate_sealed(id: &str, op: &OperationState, through: u64, key: Option<&str>) -> Result<()> {
+    validate_operation(id, op, through)?;
+    ensure(op.status.is_terminal(), || match key {
+        Some(k) => inv(format!(
+            "sealed receipt page {k} holds unfinished operation `{id}`"
+        )),
+        None => inv(format!(
+            "a sealed receipt page holds unfinished operation `{id}`"
+        )),
+    })
 }
 
-fn sort_accepted(operations: &mut [(&str, &OperationState)]) {
-    operations.sort_by_key(|(_, operation)| operation.accepted_order);
-}
-
-fn validate_operation(operation_id: &str, operation: &OperationState, revision: u64) -> Result<()> {
-    ensure_nonempty(operation_id, "operation ID")?;
-    if operation.accepted_order == 0 || operation.accepted_order > revision {
-        return Err(Error::InvalidState(format!(
-            "operation `{operation_id}` has an invalid compacted acceptance order"
-        )));
+fn validate_operation(id: &str, op: &OperationState, rev: u64) -> Result<()> {
+    nonempty(id, "operation ID")?;
+    ensure(op.accepted_order > 0 && op.accepted_order <= rev, || {
+        op_err(id, "has an invalid compacted acceptance order")
+    })?;
+    ensure(
+        !(op.status.is_terminal() && op.continuation.is_some()),
+        || inv("terminal operation retained active execution state"),
+    )?;
+    ensure(
+        !(!op.status.is_terminal() && op.retired_model_calls != 0 && op.continuation.is_none()),
+        || inv("retired model batches have no current conversation"),
+    )?;
+    for (sid, s) in &op.steps {
+        nonempty(sid, "step ID")?;
+        nonempty(&s.kind, "step kind")?;
+        ensure(s.attempts != 0, || {
+            step_err(id, sid, "has no committed start")
+        })?;
     }
-    if operation.status.is_terminal() && operation.continuation.is_some() {
-        return Err(Error::InvalidState(
-            "terminal operation retained active execution state".into(),
-        ));
-    }
-    if !operation.status.is_terminal()
-        && operation.retired_model_calls != 0
-        && operation.continuation.is_none()
-    {
-        return Err(Error::InvalidState(
-            "retired model batches have no current conversation".into(),
-        ));
-    }
-    for (step_id, step) in &operation.steps {
-        ensure_nonempty(step_id, "step ID")?;
-        ensure_nonempty(&step.kind, "step kind")?;
-        if step.attempts == 0 {
-            return Err(Error::InvalidState(format!(
-                "step `{step_id}` in operation `{operation_id}` has no committed start"
-            )));
-        }
-    }
-    let sealed = &operation.steered;
-    if !sealed.is_empty()
-        && (operation.status.is_terminal()
-            || sealed.levels.iter().all(Vec::is_empty)
-            || sealed
-                .withdrawn
-                .iter()
-                .any(|position| *position >= sealed.count)
-            || (!sealed.loaded
-                && !(operation.steers.is_empty() && operation.steer_receipts.is_empty())))
-    {
-        return Err(Error::InvalidState(format!(
-            "operation `{operation_id}` has invalid sealed steers"
-        )));
-    }
-    let mut previous_model_call_index = None;
-    let mut saw_unbound_steer = false;
-    for (offset, steer) in operation.steers.iter().enumerate() {
-        if steer.model_call_index.is_some_and(|model_call_index| {
-            model_call_index <= steer.accepted_after_model_call_index
-        }) {
-            return Err(Error::InvalidState(format!(
-                "steer {} in operation `{operation_id}` has an invalid model boundary",
-                offset + 1 + operation.retired_steers as usize
-            )));
-        }
-        match steer.model_call_index {
-            Some(current) => {
-                if saw_unbound_steer {
-                    return Err(Error::InvalidState(format!(
-                        "steer {} in operation `{operation_id}` was bound after an unbound steer",
-                        offset + 1 + operation.retired_steers as usize
-                    )));
-                }
-                if previous_model_call_index.is_some_and(|previous| current < previous) {
-                    return Err(Error::InvalidState(format!(
-                        "steer {} in operation `{operation_id}` moved before an earlier steer",
-                        offset + 1 + operation.retired_steers as usize
-                    )));
-                }
-                previous_model_call_index = Some(current);
+    let st = &op.steered;
+    ensure(
+        st.is_empty()
+            || (!op.status.is_terminal()
+                && !st.levels.iter().all(Vec::is_empty)
+                && !st.withdrawn.iter().any(|p| *p >= st.count)
+                && (st.loaded || (op.steers.is_empty() && op.steer_receipts.is_empty()))),
+        || op_err(id, "has invalid sealed steers"),
+    )?;
+    let (mut prev, mut unbound) = (None, false);
+    for (off, s) in op.steers.iter().enumerate() {
+        let num = off + 1 + op.retired_steers as usize;
+        ensure(
+            !s.model_call_index
+                .is_some_and(|i| i <= s.accepted_after_model_call_index),
+            || steer_err(id, num, "has an invalid model boundary"),
+        )?;
+        match s.model_call_index {
+            Some(cur) => {
+                ensure(!unbound, || {
+                    steer_err(id, num, "was bound after an unbound steer")
+                })?;
+                ensure(!prev.is_some_and(|p| cur < p), || {
+                    steer_err(id, num, "moved before an earlier steer")
+                })?;
+                prev = Some(cur);
             }
-            None => saw_unbound_steer = true,
+            None => unbound = true,
         }
     }
-    if matches!(operation.status, OperationStatus::Completed { .. }) {
-        ensure_completed_steers_consumed(operation_id, operation)?;
+    if matches!(op.status, OperationStatus::Completed { .. }) {
+        ensure_steers_consumed(id, op)?;
     }
-    if matches!(
-        &operation.status,
-        OperationStatus::Cancelled { checkpoint: None }
-    ) && operation.cancellation_requires_checkpoint()
-    {
-        return Err(Error::InvalidState(format!(
-            "started operation `{operation_id}` was cancelled without a checkpoint"
-        )));
-    }
-    Ok(())
-}
-
-fn ensure_completed_steers_consumed(operation_id: &str, operation: &OperationState) -> Result<()> {
-    for (offset, steer) in operation.steers.iter().enumerate() {
-        let steer_index = offset + 1 + operation.retired_steers as usize;
-        let model_call_index = steer.model_call_index.ok_or_else(|| {
-            Error::InvalidState(format!(
-                "operation `{operation_id}` completed with unbound steer {steer_index}"
+    ensure(
+        !(matches!(op.status, OperationStatus::Cancelled { checkpoint: None })
+            && op.cancellation_requires_checkpoint()),
+        || {
+            inv(format!(
+                "started operation `{id}` was cancelled without a checkpoint"
             ))
-        })?;
-        let step_id = format!("model-{model_call_index}");
-        let consumed = model_call_index <= operation.retired_model_calls
-            || operation.steps.get(&step_id).is_some_and(|step| {
-                step.kind == "model_call" && matches!(step.status, StepStatus::Completed(_))
+        },
+    )
+}
+
+fn ensure_steers_consumed(id: &str, op: &OperationState) -> Result<()> {
+    for (off, s) in op.steers.iter().enumerate() {
+        let si = off + 1 + op.retired_steers as usize;
+        let mc = s
+            .model_call_index
+            .ok_or_else(|| op_err(id, format_args!("completed with unbound steer {si}")))?;
+        let sid = format!("model-{mc}");
+        let ok = mc <= op.retired_model_calls
+            || op.steps.get(&sid).is_some_and(|st| {
+                st.kind == "model_call" && matches!(st.status, StepStatus::Completed(_))
             });
-        if !consumed {
-            return Err(Error::InvalidState(format!(
-                "operation `{operation_id}` completed before steer {steer_index} was consumed by `{step_id}`"
-            )));
-        }
+        ensure(ok, || {
+            op_err(
+                id,
+                format_args!("completed before steer {si} was consumed by `{sid}`"),
+            )
+        })?;
     }
     Ok(())
 }
@@ -2488,9 +2060,8 @@ impl Transition {
     }
 }
 
-fn ensure_nonempty(value: &str, name: &str) -> Result<()> {
-    if value.trim().is_empty() {
-        return Err(Error::InvalidState(format!("{name} must not be empty")));
-    }
-    Ok(())
+fn nonempty(v: &str, name: &str) -> Result<()> {
+    ensure(!v.trim().is_empty(), || {
+        inv(format!("{name} must not be empty"))
+    })
 }

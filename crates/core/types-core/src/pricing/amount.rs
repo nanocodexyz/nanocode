@@ -22,7 +22,17 @@ impl UsdAmount {
 
     #[must_use]
     pub fn decimal(self) -> String {
-        format_decimal_usd(self.nano_usd)
+        let (whole, fractional) = (
+            self.nano_usd / NANO_USD_PER_USD,
+            self.nano_usd % NANO_USD_PER_USD,
+        );
+        if fractional == 0 {
+            return whole.to_string();
+        }
+        format!(
+            "{whole}.{}",
+            format!("{fractional:09}").trim_end_matches('0')
+        )
     }
 
     #[must_use]
@@ -51,28 +61,26 @@ pub mod usd_number {
     use serde::{Deserialize, Deserializer, Serializer, de};
 
     #[allow(clippy::ref_option)]
-    pub fn serialize<S>(value: &Option<UsdAmount>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
+    pub fn serialize<S: Serializer>(
+        value: &Option<UsdAmount>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
         match value {
             Some(amount) => serializer.serialize_f64(amount.as_f64()),
             None => serializer.serialize_none(),
         }
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<UsdAmount>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<UsdAmount>, D::Error> {
         Option::<f64>::deserialize(deserializer)?
             .map(|usd| {
                 if !usd.is_finite() || usd < 0.0 {
                     return Err(de::Error::custom("cost must be a non-negative USD amount"));
                 }
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-                let nano_usd = (usd * 1e9).round() as u64;
-                Ok(UsdAmount::from_nano_usd(nano_usd))
+                Ok(UsdAmount::from_nano_usd((usd * 1e9).round() as u64))
             })
             .transpose()
     }
@@ -99,8 +107,7 @@ pub mod reported_usd_number {
             return None;
         }
         #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        let nano_usd = scaled as u64;
-        Some(UsdAmount::from_nano_usd(nano_usd))
+        Some(UsdAmount::from_nano_usd(scaled as u64))
     }
 
     struct ReportedUsdVisitor;
@@ -134,12 +141,9 @@ pub mod reported_usd_number {
         }
 
         fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
-            if value < 0 {
-                return Ok(None);
-            }
-            #[allow(clippy::cast_sign_loss)]
-            Ok((value as u64)
-                .checked_mul(NANO_USD_PER_USD)
+            Ok(u64::try_from(value)
+                .ok()
+                .and_then(|v| v.checked_mul(NANO_USD_PER_USD))
                 .map(UsdAmount::from_nano_usd))
         }
 
@@ -158,10 +162,9 @@ pub mod reported_usd_number {
         }
     }
 
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<Option<UsdAmount>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<UsdAmount>, D::Error> {
         deserializer.deserialize_any(ReportedUsdVisitor)
     }
 }
@@ -173,21 +176,14 @@ impl fmt::Display for UsdAmount {
 }
 
 impl Serialize for UsdAmount {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         serializer.serialize_str(&self.decimal())
     }
 }
 
 impl<'de> Deserialize<'de> for UsdAmount {
-    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let value = String::deserialize(deserializer)?;
-        parse_decimal_usd(&value)
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        parse_decimal_usd(&String::deserialize(deserializer)?)
             .map(Self::from_nano_usd)
             .map_err(de::Error::custom)
     }
@@ -199,40 +195,28 @@ fn parse_decimal_usd(value: &str) -> Result<u64, &'static str> {
     }
     let (whole, fractional) = value.split_once('.').unwrap_or((value, ""));
     if whole.is_empty()
-        || !whole.bytes().all(|byte| byte.is_ascii_digit())
-        || !fractional.bytes().all(|byte| byte.is_ascii_digit())
+        || !whole.bytes().all(|b| b.is_ascii_digit())
+        || !fractional.bytes().all(|b| b.is_ascii_digit())
     {
         return Err("expected a non-negative decimal USD amount");
     }
     if fractional.len() > 9 {
         return Err("USD amount has more than nine decimal places");
     }
-    let fractional_digits =
-        u32::try_from(fractional.len()).map_err(|_| "USD amount is too large")?;
-    let whole = whole
-        .parse::<u64>()
-        .map_err(|_| "USD amount is too large")?;
+    let too_large = "USD amount is too large";
+    let whole = whole.parse::<u64>().map_err(|_| too_large)?;
     let fractional = if fractional.is_empty() {
         0
     } else {
+        let scale = 10_u64.pow(9 - fractional.len() as u32);
         fractional
             .parse::<u64>()
-            .map_err(|_| "USD amount is too large")?
-            .checked_mul(10_u64.pow(9_u32.saturating_sub(fractional_digits)))
-            .ok_or("USD amount is too large")?
+            .map_err(|_| too_large)?
+            .checked_mul(scale)
+            .ok_or(too_large)?
     };
     whole
         .checked_mul(NANO_USD_PER_USD)
-        .and_then(|whole| whole.checked_add(fractional))
-        .ok_or("USD amount is too large")
-}
-
-fn format_decimal_usd(nano_usd: u64) -> String {
-    let whole = nano_usd / NANO_USD_PER_USD;
-    let fractional = nano_usd % NANO_USD_PER_USD;
-    if fractional == 0 {
-        return whole.to_string();
-    }
-    let fractional = format!("{fractional:09}");
-    format!("{whole}.{}", fractional.trim_end_matches('0'))
+        .and_then(|w| w.checked_add(fractional))
+        .ok_or(too_large)
 }

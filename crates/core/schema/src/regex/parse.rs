@@ -5,15 +5,8 @@ use super::Error;
 use super::set::{CodePointSet, Interval};
 use super::unicode::{self, PropertyName};
 
-pub(super) const GROUP_COUNT_MAX: usize = u16::MAX as usize;
-pub(super) const LOOP_COUNT_MAX: usize = u16::MAX as usize;
-pub(super) const NESTING_DEPTH_MAX: u32 = 256;
-
-const ZERO_WIDTH_NON_JOINER: char = '\u{200C}';
-const ZERO_WIDTH_JOINER: char = '\u{200D}';
-const BACKSPACE: u32 = 0x08;
-const CONTROL_LETTER_MODULUS: u32 = 32;
-const SURROGATE_HIGH: std::ops::RangeInclusive<u16> = 0xD800..=0xDBFF;
+const LIMIT_MAX: usize = u16::MAX as usize;
+const NESTING_DEPTH_MAX: u32 = 256;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Quantifier {
@@ -31,12 +24,11 @@ pub(super) enum Node {
         invert: bool,
         set: CodePointSet,
     },
-    MatchAny,
-    MatchAnyExceptLineTerminator,
-    StartOfLine {
-        multiline: bool,
+    Any {
+        dot_all: bool,
     },
-    EndOfLine {
+    Anchor {
+        end: bool,
         multiline: bool,
     },
     WordBoundary {
@@ -66,36 +58,16 @@ pub(super) enum Node {
     },
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Flags {
     ignore_case: bool,
     multiline: bool,
     dot_all: bool,
 }
 
-#[derive(Clone, Copy)]
-enum ClassType {
-    Digits,
-    Spaces,
-    Words,
-}
-
 enum ClassAtom {
     CodePoint(u32),
-    Class { class: ClassType, positive: bool },
-    Set { set: CodePointSet, negate: bool },
-}
-
-#[derive(Clone, PartialEq, Eq)]
-struct AlternativePath {
-    segments: Vec<(usize, usize)>,
-}
-
-impl AlternativePath {
-    fn conflicts_with(&self, other: &Self) -> bool {
-        let shared = self.segments.len().min(other.segments.len());
-        self.segments[..shared] == other.segments[..shared]
-    }
+    Set(CodePointSet),
 }
 
 pub(super) struct Parsed {
@@ -107,12 +79,8 @@ pub(super) fn parse(pattern: &str) -> Result<Parsed, Error> {
     let input: Vec<char> = pattern.chars().collect();
     let mut parser = Parser {
         input: &input,
-        position: 0,
-        flags: Flags {
-            ignore_case: false,
-            multiline: false,
-            dot_all: false,
-        },
+        pos: 0,
+        flags: Flags::default(),
         loop_count: 0,
         group_count: 0,
         group_count_max: 0,
@@ -130,43 +98,34 @@ pub(super) fn parse(pattern: &str) -> Result<Parsed, Error> {
     })
 }
 
-fn error<T>(text: impl Into<String>) -> Result<T, Error> {
+fn err<T>(text: impl Into<String>) -> Result<T, Error> {
     Err(Error { text: text.into() })
 }
 
-fn make_cat(mut nodes: Vec<Node>) -> Node {
+fn wrap_nodes(mut nodes: Vec<Node>, is_alt: bool) -> Node {
     match nodes.len() {
         0 => Node::Empty,
-        1 => nodes.pop().expect("one node"),
+        1 => nodes.pop().unwrap(),
+        _ if is_alt => Node::Alt(nodes),
         _ => Node::Cat(nodes),
     }
 }
 
-fn make_alt(mut nodes: Vec<Node>) -> Node {
-    match nodes.len() {
-        0 => Node::Empty,
-        1 => nodes.pop().expect("one node"),
-        _ => Node::Alt(nodes),
-    }
-}
-
-fn reverse_lookbehind_cats(node: &mut Node, in_lookbehind: bool) {
+fn reverse_lookbehind_cats(node: &mut Node, in_lb: bool) {
     match node {
         Node::Cat(nodes) => {
-            if in_lookbehind {
+            if in_lb {
                 nodes.reverse();
             }
-            for child in nodes {
-                reverse_lookbehind_cats(child, in_lookbehind);
-            }
+            nodes
+                .iter_mut()
+                .for_each(|n| reverse_lookbehind_cats(n, in_lb));
         }
-        Node::Alt(nodes) => {
-            for child in nodes {
-                reverse_lookbehind_cats(child, in_lookbehind);
-            }
-        }
-        Node::Group { contents, .. } => reverse_lookbehind_cats(contents, in_lookbehind),
-        Node::Loop { body, .. } => reverse_lookbehind_cats(body, in_lookbehind),
+        Node::Alt(nodes) => nodes
+            .iter_mut()
+            .for_each(|n| reverse_lookbehind_cats(n, in_lb)),
+        Node::Group { contents, .. } => reverse_lookbehind_cats(contents, in_lb),
+        Node::Loop { body, .. } => reverse_lookbehind_cats(body, in_lb),
         Node::Lookaround {
             backwards,
             contents,
@@ -176,33 +135,23 @@ fn reverse_lookbehind_cats(node: &mut Node, in_lookbehind: bool) {
     }
 }
 
-fn class_set(class: ClassType) -> CodePointSet {
-    match class {
-        ClassType::Digits => CodePointSet::from_intervals(&unicode::DIGITS),
-        ClassType::Words => CodePointSet::from_intervals(&unicode::WORD_CHARACTERS),
-        ClassType::Spaces => {
-            let mut set = CodePointSet::from_intervals(&unicode::WHITE_SPACE);
-            set.add_set(&CodePointSet::from_intervals(&unicode::LINE_TERMINATORS));
-            set
+fn builtin_class_set(ch: char) -> Option<(CodePointSet, bool)> {
+    let set = match ch {
+        'd' | 'D' => CodePointSet::from_intervals(&unicode::DIGITS),
+        'w' | 'W' => CodePointSet::from_intervals(&unicode::WORD_CHARACTERS),
+        's' | 'S' => {
+            let mut s = CodePointSet::from_intervals(&unicode::WHITE_SPACE);
+            s.add_set(&CodePointSet::from_intervals(&unicode::LINE_TERMINATORS));
+            s
         }
-    }
-}
-
-fn class_atom_set(class: ClassType, positive: bool) -> CodePointSet {
-    let set = class_set(class);
-    if positive { set } else { set.inverted() }
-}
-
-const fn is_syntax_character(c: char) -> bool {
-    matches!(
-        c,
-        '^' | '$' | '\\' | '.' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|' | '/'
-    )
+        _ => return None,
+    };
+    Some((set, ch.is_ascii_lowercase()))
 }
 
 struct Parser<'a> {
     input: &'a [char],
-    position: usize,
+    pos: usize,
     flags: Flags,
     loop_count: usize,
     group_count: u16,
@@ -214,37 +163,33 @@ struct Parser<'a> {
 
 impl Parser<'_> {
     fn peek(&self) -> Option<char> {
-        self.input.get(self.position).copied()
+        self.input.get(self.pos).copied()
     }
 
     fn next(&mut self) -> Option<char> {
         let c = self.peek()?;
-        self.position += 1;
+        self.pos += 1;
         Some(c)
-    }
-
-    fn consume(&mut self, expected: char) {
-        let c = self.next();
-        assert_eq!(c, Some(expected));
     }
 
     fn try_consume(&mut self, expected: char) -> bool {
         if self.peek() == Some(expected) {
-            self.position += 1;
-            return true;
+            self.pos += 1;
+            true
+        } else {
+            false
         }
-        false
     }
 
     fn try_consume_str(&mut self, expected: &str) -> bool {
-        let mut position = self.position;
+        let mut p = self.pos;
         for c in expected.chars() {
-            if self.input.get(position) != Some(&c) {
+            if self.input.get(p) != Some(&c) {
                 return false;
             }
-            position += 1;
+            p += 1;
         }
-        self.position = position;
+        self.pos = p;
         true
     }
 
@@ -254,17 +199,18 @@ impl Parser<'_> {
         }
         let mut variants = unicode::unfold(c);
         if variants.len() == 1 {
-            return Node::Char(variants.pop().expect("one variant"));
+            Node::Char(variants.pop().unwrap())
+        } else {
+            Node::CharSet(variants)
         }
-        Node::CharSet(variants)
     }
 
     fn parse_pattern(&mut self) -> Result<Node, Error> {
         self.scan_capture_groups()?;
         let body = self.parse_disjunction()?;
         match self.peek() {
-            Some(')') => error("Unbalanced parenthesis"),
-            Some(c) => error(format!("Unexpected char: {c}")),
+            Some(')') => err("Unbalanced parenthesis"),
+            Some(c) => err(format!("Unexpected char: {c}")),
             None => Ok(body),
         }
     }
@@ -272,85 +218,77 @@ impl Parser<'_> {
     fn parse_disjunction(&mut self) -> Result<Node, Error> {
         self.depth += 1;
         if self.depth > NESTING_DEPTH_MAX {
-            return error("Regular expression is too deeply nested");
+            return err("Regular expression is too deeply nested");
         }
         let mut terms = vec![self.parse_term()?];
         while self.try_consume('|') {
             terms.push(self.parse_term()?);
         }
         self.depth -= 1;
-        Ok(make_alt(terms))
+        Ok(wrap_nodes(terms, true))
     }
 
     fn parse_term(&mut self) -> Result<Node, Error> {
-        let mut result: Vec<Node> = Vec::new();
+        let mut result = Vec::new();
         while let Some(c) = self.peek() {
-            if c == ')' || c == '|' {
+            if matches!(c, ')' | '|') {
                 break;
             }
             let start_group = self.group_count;
-            let quantifier_allowed = self.parse_atom(c, &mut result)?;
+            let quant_ok = self.parse_atom(c, &mut result)?;
             let Some(quantifier) = self.try_consume_quantifier()? else {
                 continue;
             };
-            if !quantifier_allowed {
-                return error("Quantifier not allowed here");
+            if !quant_ok {
+                return err("Quantifier not allowed here");
             }
             if quantifier.max.is_some_and(|max| quantifier.min > max) {
-                return error("Invalid quantifier");
+                return err("Invalid quantifier");
             }
-            let body = result.pop().expect("an atom precedes its quantifier");
-            if self.loop_count >= LOOP_COUNT_MAX {
-                return error("Loop count limit exceeded");
+            if self.loop_count >= LIMIT_MAX {
+                return err("Loop count limit exceeded");
             }
             self.loop_count += 1;
+            let body = Box::new(result.pop().unwrap());
             result.push(Node::Loop {
-                body: Box::new(body),
+                body,
                 quantifier,
                 groups: start_group..self.group_count,
             });
         }
-        Ok(make_cat(result))
+        Ok(wrap_nodes(result, false))
     }
 
     fn parse_atom(&mut self, c: char, result: &mut Vec<Node>) -> Result<bool, Error> {
         match c {
-            '^' => {
-                self.consume('^');
-                result.push(Node::StartOfLine {
-                    multiline: self.flags.multiline,
-                });
-                Ok(false)
-            }
-            '$' => {
-                self.consume('$');
-                result.push(Node::EndOfLine {
+            '^' | '$' => {
+                self.pos += 1;
+                result.push(Node::Anchor {
+                    end: c == '$',
                     multiline: self.flags.multiline,
                 });
                 Ok(false)
             }
             '\\' => {
-                self.consume('\\');
-                let Some(escaped) = self.peek() else {
-                    return error("Incomplete escape");
+                self.pos += 1;
+                let Some(esc) = self.peek() else {
+                    return err("Incomplete escape");
                 };
-                if escaped == 'b' || escaped == 'B' {
-                    self.consume(escaped);
+                if matches!(esc, 'b' | 'B') {
+                    self.pos += 1;
                     result.push(Node::WordBoundary {
-                        invert: escaped == 'B',
+                        invert: esc == 'B',
                         ignore_case: self.flags.ignore_case,
                     });
                 } else {
-                    result.push(self.parse_atom_escape()?);
+                    result.push(self.parse_atom_escape(esc)?);
                 }
                 Ok(true)
             }
             '.' => {
-                self.consume('.');
-                result.push(if self.flags.dot_all {
-                    Node::MatchAny
-                } else {
-                    Node::MatchAnyExceptLineTerminator
+                self.pos += 1;
+                result.push(Node::Any {
+                    dot_all: self.flags.dot_all,
                 });
                 Ok(true)
             }
@@ -359,9 +297,9 @@ impl Parser<'_> {
                 result.push(self.parse_bracket()?);
                 Ok(true)
             }
-            '*' | '+' | '?' | ']' | '{' | '}' => error("Invalid atom character"),
+            '*' | '+' | '?' | ']' | '{' | '}' => err("Invalid atom character"),
             _ => {
-                self.consume(c);
+                self.pos += 1;
                 result.push(self.char_node(u32::from(c)));
                 Ok(true)
             }
@@ -369,133 +307,107 @@ impl Parser<'_> {
     }
 
     fn parse_group(&mut self, result: &mut Vec<Node>) -> Result<bool, Error> {
-        let mut quantifier_allowed = true;
+        let mut quant_ok = true;
         let lookarounds = [
             ("(?=", false, false),
             ("(?!", true, false),
             ("(?<=", false, true),
             ("(?<!", true, true),
         ];
-        if let Some(&(_, negate, backwards)) = lookarounds
-            .iter()
-            .find(|(prefix, _, _)| self.try_consume_str(prefix))
+        if let Some(&(_, negate, backwards)) =
+            lookarounds.iter().find(|(p, _, _)| self.try_consume_str(p))
         {
-            quantifier_allowed = false;
-            if backwards {
-                self.has_lookbehind = true;
-            }
+            quant_ok = false;
+            self.has_lookbehind |= backwards;
             let start_group = self.group_count;
-            let contents = self.parse_disjunction()?;
+            let contents = Box::new(self.parse_disjunction()?);
             result.push(Node::Lookaround {
                 negate,
                 backwards,
                 groups: start_group..self.group_count,
-                contents: Box::new(contents),
+                contents,
             });
         } else if self.try_consume_str("(?:") {
             result.push(self.parse_disjunction()?);
         } else if let Some(group) = self.try_parse_modifier_group()? {
             result.push(group);
         } else {
-            self.consume('(');
+            self.pos += 1;
             let id = self.group_count;
-            if usize::from(self.group_count) >= GROUP_COUNT_MAX {
-                return error("Capture group count limit exceeded");
+            if usize::from(id) >= LIMIT_MAX {
+                return err("Capture group count limit exceeded");
             }
             self.group_count += 1;
             if self.try_consume('?') && self.try_parse_group_name().is_none() {
-                return error("Invalid token at named capture group identifier");
+                return err("Invalid token at named capture group identifier");
             }
-            let contents = self.parse_disjunction()?;
-            result.push(Node::Group {
-                id,
-                contents: Box::new(contents),
-            });
+            let contents = Box::new(self.parse_disjunction()?);
+            result.push(Node::Group { id, contents });
         }
         if !self.try_consume(')') {
-            return error("Unbalanced parenthesis");
+            return err("Unbalanced parenthesis");
         }
-        Ok(quantifier_allowed)
+        Ok(quant_ok)
     }
 
     fn try_parse_modifier_group(&mut self) -> Result<Option<Node>, Error> {
-        let mut cursor = self.position;
+        let mut cursor = self.pos;
         if self.input.get(cursor) != Some(&'(') || self.input.get(cursor + 1) != Some(&'?') {
             return Ok(None);
         }
         cursor += 2;
-        let Some(&first) = self.input.get(cursor) else {
-            return Ok(None);
-        };
-        if first == '<' {
+        if matches!(self.input.get(cursor), None | Some('<')) {
             return Ok(None);
         }
-        let mut seen_hyphen = false;
-        let mut saw_flag = false;
-        let mut overrides: [Option<bool>; 3] = [None; 3];
-        let mut current = first;
-        loop {
-            match current {
+        let (mut seen_hyphen, mut saw_flag) = (false, false);
+        let mut overrides = [None; 3];
+        while let Some(&ch) = self.input.get(cursor) {
+            match ch {
                 'i' | 'm' | 's' => {
-                    let slot = match current {
+                    let slot = match ch {
                         'i' => 0,
                         'm' => 1,
                         _ => 2,
                     };
                     if overrides[slot].is_some() {
-                        return error("Invalid group modifier");
+                        return err("Invalid group modifier");
                     }
                     overrides[slot] = Some(!seen_hyphen);
                     saw_flag = true;
                 }
-                '-' => {
-                    if seen_hyphen {
-                        return error("Invalid group modifier");
+                '-' if !seen_hyphen => seen_hyphen = true,
+                ':' if saw_flag => {
+                    self.pos = cursor + 1;
+                    let saved = self.flags;
+                    if let Some(v) = overrides[0] {
+                        self.flags.ignore_case = v;
                     }
-                    seen_hyphen = true;
-                }
-                ':' => {
-                    if !saw_flag {
-                        return error("Invalid group modifier");
+                    if let Some(v) = overrides[1] {
+                        self.flags.multiline = v;
                     }
-                    self.position = cursor + 1;
-                    return self.parse_modified_disjunction(overrides).map(Some);
+                    if let Some(v) = overrides[2] {
+                        self.flags.dot_all = v;
+                    }
+                    let contents = self.parse_disjunction();
+                    self.flags = saved;
+                    return contents.map(Some);
                 }
-                _ => return error("Invalid group modifier"),
+                _ => return err("Invalid group modifier"),
             }
             cursor += 1;
-            let Some(&next) = self.input.get(cursor) else {
-                return error("Invalid group modifier");
-            };
-            current = next;
         }
-    }
-
-    fn parse_modified_disjunction(&mut self, overrides: [Option<bool>; 3]) -> Result<Node, Error> {
-        let saved = self.flags;
-        if let Some(value) = overrides[0] {
-            self.flags.ignore_case = value;
-        }
-        if let Some(value) = overrides[1] {
-            self.flags.multiline = value;
-        }
-        if let Some(value) = overrides[2] {
-            self.flags.dot_all = value;
-        }
-        let contents = self.parse_disjunction();
-        self.flags = saved;
-        contents
+        err("Invalid group modifier")
     }
 
     fn parse_bracket(&mut self) -> Result<Node, Error> {
-        self.consume('[');
+        self.pos += 1;
         let invert = self.try_consume('^');
         let mut set = CodePointSet::new();
         loop {
             match self.peek() {
-                None => return error("Unbalanced bracket"),
+                None => return err("Unbalanced bracket"),
                 Some(']') => {
-                    self.consume(']');
+                    self.pos += 1;
                     if self.flags.ignore_case {
                         set = unicode::add_case_variants(&set);
                     }
@@ -512,328 +424,296 @@ impl Parser<'_> {
             }
             let Some(second) = self.try_parse_class_atom()? else {
                 add_class_atom(&mut set, first);
-                add_class_atom(&mut set, ClassAtom::CodePoint(u32::from('-')));
+                set.add_one(u32::from('-'));
                 continue;
             };
-            let (ClassAtom::CodePoint(low), ClassAtom::CodePoint(high)) = (&first, &second) else {
-                return error("Invalid character range");
+            let (ClassAtom::CodePoint(low), ClassAtom::CodePoint(high)) = (first, second) else {
+                return err("Invalid character range");
             };
             if low > high {
-                return error(
+                return err(
                     "Range values reversed, start char code is greater than end char code.",
                 );
             }
-            set.add(Interval::new(*low, *high));
+            set.add(Interval::new(low, high));
         }
     }
 
     fn try_parse_class_atom(&mut self) -> Result<Option<ClassAtom>, Error> {
-        let Some(c) = self.peek() else {
-            return Ok(None);
-        };
-        match c {
-            ']' => Ok(None),
-            '\\' => {
-                self.consume('\\');
-                let Some(escaped) = self.peek() else {
-                    return error("Unterminated escape");
+        match self.peek() {
+            None | Some(']') => Ok(None),
+            Some('\\') => {
+                self.pos += 1;
+                let Some(esc) = self.peek() else {
+                    return err("Unterminated escape");
                 };
-                self.parse_class_escape(escaped).map(Some)
+                match esc {
+                    'b' => {
+                        self.pos += 1;
+                        Ok(Some(ClassAtom::CodePoint(0x08)))
+                    }
+                    '-' => {
+                        self.pos += 1;
+                        Ok(Some(ClassAtom::CodePoint(u32::from('-'))))
+                    }
+                    'p' | 'P' => {
+                        self.pos += 1;
+                        let s = self.parse_property_escape()?;
+                        Ok(Some(ClassAtom::Set(if esc == 'P' {
+                            s.inverted()
+                        } else {
+                            s
+                        })))
+                    }
+                    _ if builtin_class_set(esc).is_some() => {
+                        self.pos += 1;
+                        let (s, pos) = builtin_class_set(esc).unwrap();
+                        Ok(Some(ClassAtom::Set(if pos { s } else { s.inverted() })))
+                    }
+                    _ => Ok(Some(ClassAtom::CodePoint(self.parse_character_escape()?))),
+                }
             }
-            _ => {
-                self.consume(c);
+            Some(c) => {
+                self.pos += 1;
                 Ok(Some(ClassAtom::CodePoint(u32::from(c))))
             }
         }
     }
 
-    fn parse_class_escape(&mut self, escaped: char) -> Result<ClassAtom, Error> {
-        let class = match escaped {
-            'b' => {
-                self.consume('b');
-                return Ok(ClassAtom::CodePoint(BACKSPACE));
-            }
-            '-' => {
-                self.consume('-');
-                return Ok(ClassAtom::CodePoint(u32::from('-')));
-            }
-            'p' | 'P' => {
-                self.consume(escaped);
-                let set = self.parse_property_escape()?;
-                return Ok(ClassAtom::Set {
-                    set,
-                    negate: escaped == 'P',
-                });
-            }
-            'd' | 'D' => ClassType::Digits,
-            's' | 'S' => ClassType::Spaces,
-            'w' | 'W' => ClassType::Words,
-            _ => return Ok(ClassAtom::CodePoint(self.parse_character_escape()?)),
-        };
-        self.consume(escaped);
-        Ok(ClassAtom::Class {
-            class,
-            positive: escaped.is_ascii_lowercase(),
-        })
-    }
-
     fn try_consume_quantifier(&mut self) -> Result<Option<Quantifier>, Error> {
         let (min, max) = match self.peek() {
-            Some(symbol @ ('+' | '*' | '?')) => {
-                self.consume(symbol);
-                match symbol {
-                    '+' => (1, None),
-                    '*' => (0, None),
-                    _ => (0, Some(1)),
-                }
+            Some('+') => {
+                self.pos += 1;
+                (1, None)
             }
-            Some('{') => match self.try_consume_braced_quantifier() {
-                Some(bounds) => bounds,
-                None => return error("Invalid quantifier"),
-            },
+            Some('*') => {
+                self.pos += 1;
+                (0, None)
+            }
+            Some('?') => {
+                self.pos += 1;
+                (0, Some(1))
+            }
+            Some('{') => {
+                let start = self.pos;
+                self.pos += 1;
+                let Some(min) = self.try_consume_decimal() else {
+                    self.pos = start;
+                    return err("Invalid quantifier");
+                };
+                let max = if self.try_consume(',') {
+                    self.try_consume_decimal()
+                } else {
+                    Some(min)
+                };
+                if !self.try_consume('}') {
+                    self.pos = start;
+                    return err("Invalid quantifier");
+                }
+                (min, max)
+            }
             _ => return Ok(None),
         };
-        let greedy = !self.try_consume('?');
-        Ok(Some(Quantifier { min, max, greedy }))
-    }
-
-    fn try_consume_braced_quantifier(&mut self) -> Option<(usize, Option<usize>)> {
-        let start = self.position;
-        self.consume('{');
-        let Some(min) = self.try_consume_decimal() else {
-            self.position = start;
-            return None;
-        };
-        let mut max = Some(min);
-        if self.try_consume(',') {
-            max = self.try_consume_decimal();
-        }
-        if !self.try_consume('}') {
-            self.position = start;
-            return None;
-        }
-        Some((min, max))
+        Ok(Some(Quantifier {
+            min,
+            max,
+            greedy: !self.try_consume('?'),
+        }))
     }
 
     fn try_consume_decimal(&mut self) -> Option<usize> {
-        let mut value: usize = 0;
-        let mut digits = 0;
-        while let Some(digit) = self.peek().and_then(|c| c.to_digit(10)) {
-            self.position += 1;
-            digits += 1;
-            value = value.saturating_mul(10).saturating_add(digit as usize);
+        let mut value = 0usize;
+        let mut any = false;
+        while let Some(d) = self.peek().and_then(|c| c.to_digit(10)) {
+            self.pos += 1;
+            any = true;
+            value = value.saturating_mul(10).saturating_add(d as usize);
         }
-        if digits > 0 { Some(value) } else { None }
+        any.then_some(value)
     }
-}
 
-fn add_class_atom(set: &mut CodePointSet, atom: ClassAtom) {
-    match atom {
-        ClassAtom::CodePoint(c) => set.add_one(c),
-        ClassAtom::Class { class, positive } => set.add_set(&class_atom_set(class, positive)),
-        ClassAtom::Set {
-            set: atom_set,
-            negate,
-        } => {
-            if negate {
-                set.add_set(&atom_set.inverted());
-            } else {
-                set.add_set(&atom_set);
+    fn parse_atom_escape(&mut self, c: char) -> Result<Node, Error> {
+        if let Some((mut set, positive)) = builtin_class_set(c) {
+            self.pos += 1;
+            if self.flags.ignore_case {
+                set = unicode::add_case_variants(&set);
             }
+            if !positive {
+                set = set.inverted();
+            }
+            return Ok(Node::Bracket { invert: false, set });
         }
-    }
-}
-
-impl Parser<'_> {
-    fn parse_atom_escape(&mut self) -> Result<Node, Error> {
-        let Some(c) = self.peek() else {
-            return error("Incomplete escape");
-        };
-        let class = match c {
-            'd' | 'D' => ClassType::Digits,
-            's' | 'S' => ClassType::Spaces,
-            'w' | 'W' => ClassType::Words,
+        match c {
             'p' | 'P' => {
-                self.consume(c);
+                self.pos += 1;
                 let set = self.parse_property_escape()?;
-                return Ok(self.property_node(set, c == 'P'));
+                let negate = c == 'P';
+                if !self.flags.ignore_case {
+                    Ok(Node::Bracket {
+                        invert: negate,
+                        set,
+                    })
+                } else {
+                    let s = if negate { set.inverted() } else { set };
+                    Ok(Node::Bracket {
+                        invert: false,
+                        set: unicode::add_case_variants(&s),
+                    })
+                }
             }
             '1'..='9' => {
-                let group = self.try_consume_decimal().expect("a digit follows");
+                let group = self.try_consume_decimal().unwrap();
                 if group > self.group_count_max as usize {
-                    return error("Invalid character escape");
+                    return err("Invalid character escape");
                 }
-                return Ok(Node::BackReference {
-                    group: u32::try_from(group).expect("bounded by the group count"),
+                Ok(Node::BackReference {
+                    group: group as u32,
                     ignore_case: self.flags.ignore_case,
-                });
+                })
             }
             'k' => {
-                self.consume('k');
-                return self.parse_named_back_reference();
+                self.pos += 1;
+                let Some(name) = self.try_parse_group_name() else {
+                    return err("Invalid named backreference syntax");
+                };
+                let Some(indices) = self.named_groups.get(&name) else {
+                    return err(format!(
+                        "Backreference to invalid named capture group: {name}"
+                    ));
+                };
+                let ignore_case = self.flags.ignore_case;
+                let refs = indices
+                    .iter()
+                    .map(|i| Node::BackReference {
+                        group: i + 1,
+                        ignore_case,
+                    })
+                    .collect();
+                Ok(wrap_nodes(refs, true))
             }
             _ => {
-                let c = self.parse_character_escape()?;
-                return Ok(self.char_node(c));
+                let ch = self.parse_character_escape()?;
+                Ok(self.char_node(ch))
             }
-        };
-        self.consume(c);
-        let positive = c.is_ascii_lowercase();
-        let mut set = class_set(class);
-        if self.flags.ignore_case {
-            set = unicode::add_case_variants(&set);
         }
-        if !positive {
-            set = set.inverted();
-        }
-        Ok(Node::Bracket { invert: false, set })
-    }
-
-    fn property_node(&self, set: CodePointSet, negate: bool) -> Node {
-        if !self.flags.ignore_case {
-            return Node::Bracket {
-                invert: negate,
-                set,
-            };
-        }
-        let set = if negate {
-            unicode::add_case_variants(&set.inverted())
-        } else {
-            unicode::add_case_variants(&set)
-        };
-        Node::Bracket { invert: false, set }
-    }
-
-    fn parse_named_back_reference(&mut self) -> Result<Node, Error> {
-        let Some(name) = self.try_parse_group_name() else {
-            return error("Invalid named backreference syntax");
-        };
-        let Some(indices) = self.named_groups.get(&name) else {
-            return error(format!(
-                "Backreference to invalid named capture group: {name}"
-            ));
-        };
-        let ignore_case = self.flags.ignore_case;
-        let references: Vec<Node> = indices
-            .iter()
-            .map(|index| Node::BackReference {
-                group: index + 1,
-                ignore_case,
-            })
-            .collect();
-        assert!(!references.is_empty());
-        Ok(make_alt(references))
     }
 
     fn parse_property_escape(&mut self) -> Result<CodePointSet, Error> {
         if !self.try_consume('{') {
-            return error("Invalid character at property escape start");
+            return err("Invalid character at property escape start");
         }
-        let mut buffer = String::new();
+        let mut buf = String::new();
         let mut name: Option<PropertyName> = None;
         while let Some(c) = self.peek() {
             match c {
                 '}' => {
-                    self.consume('}');
-                    let Some(set) = unicode::property(&buffer, name) else {
-                        break;
-                    };
-                    return Ok(set);
+                    self.pos += 1;
+                    return unicode::property(&buf, name).ok_or_else(|| Error {
+                        text: "Invalid property name".into(),
+                    });
                 }
                 '=' if name.is_none() => {
-                    self.consume('=');
-                    let Some(property) = unicode::property_name(&buffer) else {
+                    self.pos += 1;
+                    let Some(prop) = unicode::property_name(&buf) else {
                         break;
                     };
-                    name = Some(property);
-                    buffer.clear();
+                    name = Some(prop);
+                    buf.clear();
                 }
                 c if c.is_ascii_alphanumeric() || c == '_' => {
-                    self.consume(c);
-                    buffer.push(c);
+                    self.pos += 1;
+                    buf.push(c);
                 }
                 _ => break,
             }
         }
-        error("Invalid property name")
+        err("Invalid property name")
     }
 
     fn parse_character_escape(&mut self) -> Result<u32, Error> {
-        let c = self.next().expect("an escaped character follows");
-        match c {
+        match self.next().unwrap() {
             'f' => Ok(0x0C),
             'n' => Ok(0x0A),
             'r' => Ok(0x0D),
             't' => Ok(0x09),
             'v' => Ok(0x0B),
             'c' => match self.next() {
-                Some(letter) if letter.is_ascii_alphabetic() => {
-                    Ok(u32::from(letter) % CONTROL_LETTER_MODULUS)
-                }
-                _ => error("Invalid character escape"),
+                Some(l) if l.is_ascii_alphabetic() => Ok(u32::from(l) % 32),
+                _ => err("Invalid character escape"),
             },
-            '0' if !self.peek().is_some_and(|next| next.is_ascii_digit()) => Ok(0),
-            'x' => {
-                let high = self.next().and_then(|digit| digit.to_digit(16));
-                let low = self.next().and_then(|digit| digit.to_digit(16));
-                match (high, low) {
-                    (Some(high), Some(low)) => Ok(high * 16 + low),
-                    _ => error("Invalid character escape"),
-                }
+            '0' if !self.peek().is_some_and(|n| n.is_ascii_digit()) => Ok(0),
+            'x' => match (
+                self.next().and_then(|d| d.to_digit(16)),
+                self.next().and_then(|d| d.to_digit(16)),
+            ) {
+                (Some(h), Some(l)) => Ok(h * 16 + l),
+                _ => err("Invalid character escape"),
+            },
+            'u' => self.try_parse_unicode_escape().ok_or_else(|| Error {
+                text: "Invalid unicode escape".into(),
+            }),
+            c if matches!(
+                c,
+                '^' | '$'
+                    | '\\'
+                    | '.'
+                    | '*'
+                    | '+'
+                    | '?'
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '|'
+                    | '/'
+            ) =>
+            {
+                Ok(u32::from(c))
             }
-            'u' => match self.try_parse_unicode_escape() {
-                Some(code_point) => Ok(code_point),
-                None => error("Invalid unicode escape"),
-            },
-            c if is_syntax_character(c) => Ok(u32::from(c)),
-            _ => error("Invalid character escape"),
+            _ => err("Invalid character escape"),
         }
     }
 
     fn try_parse_unicode_escape(&mut self) -> Option<u32> {
-        let start = self.position;
+        let start = self.pos;
         if self.try_consume('{') {
             let mut digits = String::new();
-            loop {
-                match self.next() {
-                    Some('}') => break,
-                    Some(c) => digits.push(c),
-                    None => {
-                        self.position = start;
-                        return None;
-                    }
+            while let Some(c) = self.next() {
+                if c == '}' {
+                    return u32::from_str_radix(&digits, 16)
+                        .ok()
+                        .filter(|&cp| cp <= super::set::CODE_POINT_MAX)
+                        .or_else(|| {
+                            self.pos = start;
+                            None
+                        });
                 }
+                digits.push(c);
             }
-            return match u32::from_str_radix(&digits, 16) {
-                Ok(code_point) if code_point <= super::set::CODE_POINT_MAX => Some(code_point),
-                _ => {
-                    self.position = start;
-                    None
-                }
-            };
+            self.pos = start;
+            return None;
         }
         let Some(unit) = self.try_parse_hex4() else {
-            self.position = start;
+            self.pos = start;
             return None;
         };
-        if !SURROGATE_HIGH.contains(&unit) || !self.try_consume_str("\\u") {
+        if !(0xD800..=0xDBFF).contains(&unit) || !self.try_consume_str("\\u") {
             return Some(u32::from(unit));
         }
-        let after_escape = self.position;
-        let pair = self
-            .try_parse_hex4()
-            .and_then(|low| char::decode_utf16([unit, low]).next()?.ok());
-        match pair {
-            Some(c) => Some(u32::from(c)),
-            None => {
-                self.position = after_escape;
+        let after = self.pos;
+        self.try_parse_hex4()
+            .and_then(|low| char::decode_utf16([unit, low]).next()?.ok())
+            .map(u32::from)
+            .or_else(|| {
+                self.pos = after;
                 Some(u32::from(unit))
-            }
-        }
+            })
     }
 
     fn try_parse_hex4(&mut self) -> Option<u16> {
-        let mut digits = String::new();
+        let mut digits = String::with_capacity(4);
         for _ in 0..4 {
             digits.push(self.next()?);
         }
@@ -844,112 +724,109 @@ impl Parser<'_> {
         if !self.try_consume('<') {
             return None;
         }
-        let start = self.position;
-        let name = self.parse_group_name_body();
-        if name.is_none() {
-            self.position = start;
-        }
-        name
-    }
-
-    fn next_group_name_char(&mut self) -> Option<char> {
-        let c = self.next()?;
-        if c == '\\' && self.try_consume('u') {
-            return self.try_parse_unicode_escape().and_then(char::from_u32);
-        }
-        Some(c)
-    }
-
-    fn parse_group_name_body(&mut self) -> Option<String> {
-        let first = self.next_group_name_char()?;
-        if !(unicode::is_identifier_start(u32::from(first)) || first == '$' || first == '_') {
-            return None;
-        }
-        let mut name = String::from(first);
-        loop {
-            let c = self.next_group_name_char()?;
-            if c == '>' {
-                return Some(name);
+        let start = self.pos;
+        let next_ch = |p: &mut Self| -> Option<char> {
+            let c = p.next()?;
+            if c == '\\' && p.try_consume('u') {
+                p.try_parse_unicode_escape().and_then(char::from_u32)
+            } else {
+                Some(c)
             }
-            let continues = unicode::is_identifier_continue(u32::from(c))
-                || matches!(c, '$' | '_' | ZERO_WIDTH_NON_JOINER | ZERO_WIDTH_JOINER);
-            if !continues {
+        };
+        let parsed = (|| {
+            let first = next_ch(self)?;
+            if !(unicode::is_identifier_start(u32::from(first)) || matches!(first, '$' | '_')) {
                 return None;
             }
-            name.push(c);
+            let mut name = String::from(first);
+            loop {
+                let c = next_ch(self)?;
+                if c == '>' {
+                    return Some(name);
+                }
+                if !(unicode::is_identifier_continue(u32::from(c))
+                    || matches!(c, '$' | '_' | '\u{200C}' | '\u{200D}'))
+                {
+                    return None;
+                }
+                name.push(c);
+            }
+        })();
+        if parsed.is_none() {
+            self.pos = start;
         }
+        parsed
     }
 
     fn scan_capture_groups(&mut self) -> Result<(), Error> {
-        let start = self.position;
-        let mut depth: usize = 0;
-        let mut alternatives: HashMap<usize, usize> = HashMap::from([(0, 0)]);
-        let mut locations: HashMap<String, Vec<AlternativePath>> = HashMap::new();
+        let start = self.pos;
+        let mut depth = 0usize;
+        let mut alts = HashMap::from([(0usize, 0usize)]);
+        let mut locs: HashMap<String, Vec<Vec<(usize, usize)>>> = HashMap::new();
         while let Some(c) = self.next() {
             match c {
                 '\\' => {
                     self.next();
                 }
-                '[' => self.skip_bracket(),
+                '[' => {
+                    while let Some(bc) = self.next() {
+                        if bc == '\\' {
+                            self.next();
+                        } else if bc == ']' {
+                            break;
+                        }
+                    }
+                }
                 '(' => {
                     let (capturing, name) = if self.try_consume('?') {
-                        let name = self.try_parse_group_name();
-                        (name.is_some(), name)
+                        let n = self.try_parse_group_name();
+                        (n.is_some(), n)
                     } else {
                         (true, None)
                     };
                     if let Some(name) = name {
-                        let segments = (0..=depth)
-                            .map(|level| (level, alternatives.get(&level).copied().unwrap_or(0)))
+                        let path = (0..=depth)
+                            .map(|l| (l, alts.get(&l).copied().unwrap_or(0)))
                             .collect();
-                        locations
-                            .entry(name.clone())
-                            .or_default()
-                            .push(AlternativePath { segments });
+                        locs.entry(name.clone()).or_default().push(path);
                         self.named_groups
                             .entry(name)
                             .or_default()
                             .push(self.group_count_max);
                     }
-                    if capturing && (self.group_count_max as usize) < GROUP_COUNT_MAX {
+                    if capturing && (self.group_count_max as usize) < LIMIT_MAX {
                         self.group_count_max += 1;
                     }
                     depth += 1;
-                    alternatives.insert(depth, 0);
+                    alts.insert(depth, 0);
                 }
-                ')' => {
-                    if depth > 0 {
-                        alternatives.remove(&depth);
-                        depth -= 1;
-                    }
+                ')' if depth > 0 => {
+                    alts.remove(&depth);
+                    depth -= 1;
                 }
-                '|' => *alternatives.entry(depth).or_insert(0) += 1,
+                '|' => *alts.entry(depth).or_insert(0) += 1,
                 _ => {}
             }
         }
-        self.position = start;
-        let conflict = locations.values().any(|paths| {
-            paths.iter().enumerate().any(|(index, path)| {
-                paths[index + 1..]
-                    .iter()
-                    .any(|other| path.conflicts_with(other))
+        self.pos = start;
+        let conflict = locs.values().any(|paths| {
+            paths.iter().enumerate().any(|(i, p)| {
+                paths[i + 1..].iter().any(|o| {
+                    let n = p.len().min(o.len());
+                    p[..n] == o[..n]
+                })
             })
         });
         if conflict {
-            return error("Duplicate capture group name");
+            return err("Duplicate capture group name");
         }
         Ok(())
     }
+}
 
-    fn skip_bracket(&mut self) {
-        while let Some(c) = self.next() {
-            match c {
-                '\\' => {
-                    self.next();
-                }
-                ']' => return,
-                _ => {}
-            }
-        }
+fn add_class_atom(set: &mut CodePointSet, atom: ClassAtom) {
+    match atom {
+        ClassAtom::CodePoint(c) => set.add_one(c),
+        ClassAtom::Set(s) => set.add_set(&s),
     }
 }

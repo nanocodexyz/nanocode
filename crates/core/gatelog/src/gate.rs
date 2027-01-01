@@ -52,7 +52,6 @@ pub struct Call {
 }
 
 pub const DEFAULT_AT_RISK_TOKENS: u64 = 25_000;
-
 pub const DEFAULT_AT_RISK_ROUNDS: u64 = 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,7 +67,6 @@ impl Default for AtRisk {
 
 impl AtRisk {
     pub const DISABLED: Self = Self { max: None };
-
     pub const STANDARD: Self = Self {
         max: Some(DEFAULT_AT_RISK_TOKENS),
     };
@@ -81,9 +79,9 @@ impl AtRisk {
         if max == 0 {
             cost > 0 || !retrievable
         } else {
-            let round_hit =
-                !sim::mutated(Mutation::AtRiskRoundsIgnored) && rounds >= DEFAULT_AT_RISK_ROUNDS;
-            cost > max || round_hit
+            cost > max
+                || (!sim::mutated(Mutation::AtRiskRoundsIgnored)
+                    && rounds >= DEFAULT_AT_RISK_ROUNDS)
         }
     }
 }
@@ -239,35 +237,27 @@ pub struct Writer {
     predicted_epoch: Option<u64>,
 }
 
-const fn retains_turn(live: &LiveContext) -> bool {
-    live.holds_turn()
-}
-
 #[must_use]
 pub fn key(session_key: u64, epoch: u64, turn: u64, seq: u64, call: u64, block: u64) -> Key {
     let mut buf = [0_u8; 48];
-    buf[0..8].copy_from_slice(&session_key.to_le_bytes());
-    buf[8..16].copy_from_slice(&epoch.to_le_bytes());
-    buf[16..24].copy_from_slice(&turn.to_le_bytes());
-    buf[24..32].copy_from_slice(&seq.to_le_bytes());
-    buf[32..40].copy_from_slice(&call.to_le_bytes());
-    buf[40..48].copy_from_slice(&block.to_le_bytes());
-    let mut key = [0; ID_BYTES];
-    key.copy_from_slice(&blake3(&buf).as_bytes()[..ID_BYTES]);
-    key
+    for (slot, val) in buf
+        .chunks_exact_mut(8)
+        .zip([session_key, epoch, turn, seq, call, block])
+    {
+        slot.copy_from_slice(&val.to_le_bytes());
+    }
+    blake3(&buf).as_bytes()[..ID_BYTES]
+        .try_into()
+        .expect("key bytes")
 }
 
 impl Writer {
     #[must_use]
     pub fn new(session: Session, live: LiveContext, codec: Codec, at_risk: AtRisk) -> Self {
-        let last = live.gates().last();
-        let ordinal = last.map_or(0, |gate| {
-            if gate.kind == Kind::Reply {
-                gate.turn + 1
-            } else {
-                gate.turn
-            }
-        });
+        let ordinal = live
+            .gates()
+            .last()
+            .map_or(0, |gate| gate.turn + u64::from(gate.kind == Kind::Reply));
         let turn = opened(&live, &live.open_calls());
         let previous = live.last().map(|live| live.into_owned().entry);
         Self {
@@ -378,15 +368,11 @@ impl Writer {
         self.live.head().next() + u64::from(self.sending.is_some())
     }
 
-    fn at(&self) -> At {
-        At {
+    fn place(&mut self, bytes: &[u8]) -> Content {
+        let at = At {
             seq: self.next_seq(),
             entry: self.pending.entries.len() as u64,
-        }
-    }
-
-    fn place(&mut self, bytes: &[u8]) -> Content {
-        let at = self.at();
+        };
         let placed = self.live.index().place(bytes, at);
         self.pending.rows.extend(placed.rows);
         placed.content
@@ -400,12 +386,16 @@ impl Writer {
         Ok(())
     }
 
+    const fn illegal(&self, to: TurnGate) -> WriterError {
+        WriterError::Illegal(Illegal {
+            from: self.turn.state(),
+            to,
+        })
+    }
+
     const fn writable(&self) -> Result<(), WriterError> {
         match self.turn {
-            Turn::Replied { .. } | Turn::Closed => Err(WriterError::Illegal(Illegal {
-                from: self.turn.state(),
-                to: TurnGate::Pending,
-            })),
+            Turn::Replied { .. } | Turn::Closed => Err(self.illegal(TurnGate::Pending)),
             _ => Ok(()),
         }
     }
@@ -421,13 +411,9 @@ impl Writer {
             let queued = self.pending.entries.iter().any(|entry| {
                 matches!(
                     entry,
-                    Entry::Input {
-                        class: kind,
-                        id: known,
-                        ..
-                    } if (*kind != InputClass::Harness
-                        || sim::mutated(Mutation::HarnessDeduplicated))
-                        && *known == id
+                    Entry::Input { class: kind, id: known, .. }
+                        if (*kind != InputClass::Harness || sim::mutated(Mutation::HarnessDeduplicated))
+                            && *known == id
                 )
             });
             if self.live.seen(&id) || queued {
@@ -450,7 +436,7 @@ impl Writer {
             .iter()
             .rev()
             .find_map(|entry| match entry {
-                Entry::Template(digest) => Some(*digest),
+                Entry::Template(d) => Some(*d),
                 _ => None,
             });
         if queued.or(self.live.template()) != Some(digest) {
@@ -482,9 +468,7 @@ impl Writer {
         self.writable()?;
         self.open()?;
         if let Some(names) = self.live.indexed()
-            && blocks
-                .iter()
-                .any(|block| matches!(block, Block::ToolUse { .. }))
+            && blocks.iter().any(|b| matches!(b, Block::ToolUse { .. }))
         {
             let queued = self
                 .pending
@@ -510,10 +494,7 @@ impl Writer {
     pub fn batch(&mut self, calls: Vec<Call>) -> Result<Option<&Encoded>, WriterError> {
         self.idle()?;
         if self.turn != Turn::Pending {
-            return Err(WriterError::Illegal(Illegal {
-                from: self.turn.state(),
-                to: TurnGate::Gated,
-            }));
+            return Err(self.illegal(TurnGate::Gated));
         }
         if !calls.iter().any(|call| call.effect == Effect::External) {
             self.turn.state().next(TurnGate::Pending)?;
@@ -521,47 +502,40 @@ impl Writer {
         }
         self.turn.state().next(TurnGate::Gated)?;
         let seq = self.next_seq();
-        let then = Turn::Gated { seq, batch: calls };
-        self.send(Kind::Effect, then).map(Some)
+        self.send(Kind::Effect, Turn::Gated { seq, batch: calls }, None, None)
+            .map(Some)
     }
 
     pub fn at_risk(&mut self) -> Result<&Encoded, WriterError> {
         self.idle()?;
         self.turn.state().next(TurnGate::Pending)?;
-        self.send(Kind::AtRisk, Turn::Pending)
+        self.send(Kind::AtRisk, Turn::Pending, None, None)
     }
 
     pub fn reply(&mut self, outcome: Outcome) -> Result<&Encoded, WriterError> {
         self.idle()?;
         self.turn.state().next(TurnGate::Replied)?;
+        let is_thinking = |b: &Block| matches!(b, Block::Thinking { .. } | Block::Redacted(_));
         let strip_thinking = self.thinking == ThinkingRetention::Turn
             && !sim::mutated(Mutation::ClosedThinkingWritten)
             && self.pending.entries.iter().any(|entry| {
-                matches!(
-                    entry,
-                    Entry::Output { blocks, .. }
-                        if blocks
-                            .iter()
-                            .any(|block| matches!(block, Block::Thinking { .. } | Block::Redacted(_)))
-                )
+                matches!(entry, Entry::Output { blocks, .. } if blocks.iter().any(is_thinking))
             });
-        let restore_entries = if strip_thinking {
-            let snapshot = (!sim::mutated(Mutation::ReplyCancelLosesThinking))
-                .then(|| self.pending.entries.clone());
-            for entry in &mut self.pending.entries {
-                if let Entry::Output { blocks, .. } = entry {
-                    blocks.retain(|block| {
-                        !matches!(block, Block::Thinking { .. } | Block::Redacted(_))
-                    });
+        let restore_entries = strip_thinking
+            .then(|| {
+                let snapshot = (!sim::mutated(Mutation::ReplyCancelLosesThinking))
+                    .then(|| self.pending.entries.clone());
+                for entry in &mut self.pending.entries {
+                    if let Entry::Output { blocks, .. } = entry {
+                        blocks.retain(|b| !is_thinking(b));
+                    }
                 }
-            }
-            snapshot
-        } else {
-            None
-        };
+                snapshot
+            })
+            .flatten();
         self.pending.entries.push(Entry::Close(outcome));
         let seq = self.next_seq();
-        self.send_inner(Kind::Reply, Turn::Replied { seq }, None, restore_entries)
+        self.send(Kind::Reply, Turn::Replied { seq }, None, restore_entries)
     }
 
     fn carried(&self) -> impl Iterator<Item = (usize, &Entry)> {
@@ -584,7 +558,7 @@ impl Writer {
                 continue;
             };
             for chunk in chunks {
-                if !self.pending.rows.iter().any(|row| row.hash == chunk.hash)
+                if !self.pending.rows.iter().any(|r| r.hash == chunk.hash)
                     && !missing.contains(&chunk.hash)
                 {
                     missing.push(chunk.hash);
@@ -606,7 +580,7 @@ impl Writer {
                 let first = if *seq == self.next_seq() {
                     usize::try_from(*entry)
                         .ok()
-                        .and_then(|entry| self.pending.entries.get(entry))
+                        .and_then(|e| self.pending.entries.get(e))
                         .and_then(Entry::content)
                         .map(Cow::Borrowed)
                 } else {
@@ -661,24 +635,18 @@ impl Writer {
         let then = match self.turn {
             Turn::Open => Turn::Open,
             Turn::Pending => Turn::Pending,
-            _ => {
-                return Err(WriterError::Illegal(Illegal {
-                    from: self.turn.state(),
-                    to: TurnGate::Open,
-                }));
-            }
+            _ => return Err(self.illegal(TurnGate::Open)),
         };
         let carried = self
             .carried()
             .map(|(index, entry)| {
-                let bytes = match entry.content() {
-                    Some(content) => self.carried_bytes(content, bodies)?,
-                    None => None,
-                };
+                let bytes = entry
+                    .content()
+                    .map(|content| self.carried_bytes(content, bodies))
+                    .transpose()?
+                    .flatten();
                 let bytes = match (entry, bytes) {
-                    (Entry::Input { class, .. }, Some(bytes)) => {
-                        Some(carry(index, *class, bytes))
-                    }
+                    (Entry::Input { class, .. }, Some(bytes)) => Some(carry(index, *class, bytes)),
                     (_, bytes) => bytes,
                 };
                 Ok((entry.clone(), bytes))
@@ -712,22 +680,11 @@ impl Writer {
         entries.push(Entry::Summary(summary));
         for mut entry in retained {
             let at = entries.len();
-            let replaced = match &entry {
-                Entry::Input { content, .. }
-                | Entry::Result { content, .. }
-                | Entry::Summary(content) => match content {
-                    Content::Inline(bytes) => Some(place(bytes, at, &mut rows)),
-                    Content::Workspace { .. } => None,
+            if let Some(content) = entry.content_mut() {
+                match content {
+                    Content::Inline(bytes) => *content = place(bytes, at, &mut rows),
+                    Content::Workspace { .. } => {}
                     other => return Err(WriterError::Unresolved(other.clone())),
-                },
-                _ => None,
-            };
-            if let Some(placed) = replaced {
-                match &mut entry {
-                    Entry::Input { content, .. }
-                    | Entry::Result { content, .. }
-                    | Entry::Summary(content) => *content = placed,
-                    _ => {}
                 }
             }
             entries.push(entry);
@@ -756,27 +713,14 @@ impl Writer {
             rounds: 0,
             shifted: false,
         };
-        self.send_with_index(Kind::Compaction, then, Some(index))
+        self.send(Kind::Compaction, then, Some(index), None)
     }
 
     pub fn predict_epoch(&mut self, epoch: Option<u64>) {
         self.predicted_epoch = epoch;
     }
 
-    fn send(&mut self, kind: Kind, then: Turn) -> Result<&Encoded, WriterError> {
-        self.send_with_index(kind, then, None)
-    }
-
-    fn send_with_index(
-        &mut self,
-        kind: Kind,
-        then: Turn,
-        compaction_index: Option<ContentIndex>,
-    ) -> Result<&Encoded, WriterError> {
-        self.send_inner(kind, then, compaction_index, None)
-    }
-
-    fn send_inner(
+    fn send(
         &mut self,
         kind: Kind,
         then: Turn,
@@ -865,36 +809,23 @@ impl Writer {
         head: Head,
         stored_bytes: Option<u64>,
     ) -> Result<Committed, WriterError> {
-        let Some(Sending {
-            gate,
-            entries,
-            restore_entries,
-            templates,
-            then,
-            cost,
-            index_valid,
-            compaction_index,
-        }) = self.sending.take()
-        else {
+        let Some(sending) = self.sending.as_ref() else {
             return Err(WriterError::NotSending);
         };
-        if head.last != gate.header.seq {
-            let expected = gate.header.seq;
-            self.sending = Some(Sending {
-                gate,
-                entries,
-                restore_entries,
-                templates,
-                then,
-                cost,
-                index_valid,
-                compaction_index,
-            });
+        if head.last != sending.gate.header.seq {
             return Err(WriterError::Seq {
-                expected,
+                expected: sending.gate.header.seq,
                 got: head.last,
             });
         }
+        let Sending {
+            gate,
+            entries,
+            then,
+            index_valid,
+            compaction_index,
+            ..
+        } = self.sending.take().expect("sending checked above");
         let compressed = gate.compressed();
         let decoded = Decoded {
             header: gate.header.clone(),
@@ -912,13 +843,10 @@ impl Writer {
             .collect();
         self.previous = decoded.entries.last().cloned();
         let stored = stored_bytes.unwrap_or(gate.bytes.len() as u64);
-        if index_valid {
-            self.live.apply_stored_inner(decoded, stored, false)?;
-            if let Some(index) = compaction_index {
-                self.live.set_index(index);
-            }
-        } else {
-            self.live.apply_stored_inner(decoded, stored, true)?;
+        self.live
+            .apply_stored_inner(decoded, stored, !index_valid)?;
+        if index_valid && let Some(index) = compaction_index {
+            self.live.set_index(index);
         }
         self.live.claimed(head);
         self.turn = then;
@@ -969,10 +897,7 @@ impl Writer {
     pub fn dispatch(&mut self) -> Result<Vec<(Call, Key)>, WriterError> {
         self.idle()?;
         let Turn::Gated { seq, batch } = &self.turn else {
-            return Err(WriterError::Illegal(Illegal {
-                from: self.turn.state(),
-                to: TurnGate::Executing,
-            }));
+            return Err(self.illegal(TurnGate::Executing));
         };
         let (seq, batch) = (*seq, batch.clone());
         self.turn.state().next(TurnGate::Executing)?;
@@ -1059,26 +984,20 @@ impl Writer {
         match &mut self.turn {
             Turn::Pending => {}
             Turn::Executing { waiting, .. } => {
-                let Some(at) = waiting
+                let at = waiting
                     .iter()
-                    .position(|known| known.call == call && known.block == block)
-                else {
-                    return Err(WriterError::UnknownCall { call, block });
-                };
+                    .position(|k| k.call == call && k.block == block)
+                    .ok_or(WriterError::UnknownCall { call, block })?;
                 waiting.remove(at);
             }
             Turn::Reconciling { unresolved, .. } => {
-                let Some(at) = unresolved.iter().position(|known| *known == (call, block)) else {
-                    return Err(WriterError::UnknownCall { call, block });
-                };
+                let at = unresolved
+                    .iter()
+                    .position(|k| *k == (call, block))
+                    .ok_or(WriterError::UnknownCall { call, block })?;
                 unresolved.remove(at);
             }
-            _ => {
-                return Err(WriterError::Illegal(Illegal {
-                    from: self.turn.state(),
-                    to: TurnGate::Pending,
-                }));
-            }
+            _ => return Err(self.illegal(TurnGate::Pending)),
         }
         Ok(())
     }
@@ -1125,15 +1044,14 @@ fn opened(live: &LiveContext, open: &[(u64, u64, u64)]) -> Turn {
     match (live.gates().last(), open.first()) {
         (_, Some((seq, _, _))) => Turn::Reconciling {
             seq: *seq,
-            unresolved: open
-                .iter()
-                .map(|(_, call, block)| (*call, *block))
-                .collect(),
+            unresolved: open.iter().map(|(_, c, b)| (*c, *b)).collect(),
         },
-        (Some(gate), None) if gate.kind != Kind::Reply && gate.kind != Kind::Compaction => {
+        (Some(gate), None)
+            if (gate.kind != Kind::Reply && gate.kind != Kind::Compaction)
+                || (gate.kind == Kind::Compaction && live.holds_turn()) =>
+        {
             Turn::Pending
         }
-        (Some(gate), None) if gate.kind == Kind::Compaction && retains_turn(live) => Turn::Pending,
         _ => Turn::Open,
     }
 }
@@ -1144,9 +1062,8 @@ mod tests {
 
     #[test]
     fn cancel_sending_restores_pending_and_allows_retry() {
-        let session = Session::new("dst-cancel-sending");
         let mut writer = Writer::new(
-            session,
+            Session::new("dst-cancel-sending"),
             LiveContext::default(),
             Codec::Plain,
             AtRisk::default(),
@@ -1159,9 +1076,8 @@ mod tests {
                 deferred_base: 0,
             })
             .unwrap();
-        let prompt = b"hello world";
         writer
-            .input(InputClass::Prompt, [1u8; ID_BYTES], prompt)
+            .input(InputClass::Prompt, [1u8; ID_BYTES], b"hello world")
             .unwrap();
         writer.reply(Outcome::Completed).unwrap();
         assert!(writer.sending().is_some());
@@ -1177,13 +1093,14 @@ mod tests {
 
         let encoded = writer.reply(Outcome::Completed).unwrap();
         assert_eq!(encoded.header.seq, 1);
-        let head = Head {
-            epoch: 1,
-            last: 1,
-            root: 0,
-            deferred_base: 0,
-        };
-        writer.committed(head).unwrap();
+        writer
+            .committed(Head {
+                epoch: 1,
+                last: 1,
+                root: 0,
+                deferred_base: 0,
+            })
+            .unwrap();
         assert_eq!(writer.live().head().last, 1);
     }
 

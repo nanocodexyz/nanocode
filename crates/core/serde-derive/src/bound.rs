@@ -1,372 +1,246 @@
 use crate::internals::ast::{Container, Data};
 use crate::internals::{attr, ungroup};
 use nanocode_macro_support as syntax;
-use nanocode_macro_support::Span;
 use std::collections::HashSet;
-use syntax::{Pair, Punctuated};
+use syntax::{
+    GenericArgument, GenericParam, Generics, Ident, Lifetime, LifetimeParam, Pair, Path,
+    PathArguments, PredicateType, Punctuated, ReturnType, Span, TraitBound, TraitBoundModifier,
+    Type, TypeArray, TypeGroup, TypeImplTrait, TypeParam, TypeParamBound, TypeParen, TypePath,
+    TypePtr, TypeReference, TypeSlice, TypeTraitObject, WherePredicate, parse_quote,
+};
 
-pub fn without_defaults(generics: &syntax::Generics) -> syntax::Generics {
-    syntax::Generics {
-        params: generics
-            .params
-            .iter()
-            .map(|param| match param {
-                syntax::GenericParam::Type(param) => {
-                    syntax::GenericParam::Type(syntax::TypeParam {
-                        eq_token: None,
-                        default: None,
-                        ..param.clone()
-                    })
-                }
-                _ => param.clone(),
-            })
-            .collect(),
-        ..generics.clone()
-    }
-}
-
-pub fn with_where_predicates(
-    generics: &syntax::Generics,
-    predicates: &[syntax::WherePredicate],
-) -> syntax::Generics {
+fn extend_where(
+    generics: &Generics,
+    predicates: impl IntoIterator<Item = WherePredicate>,
+) -> Generics {
     let mut generics = generics.clone();
-    generics
-        .make_where_clause()
-        .predicates
-        .extend(predicates.iter().cloned());
+    generics.make_where_clause().predicates.extend(predicates);
     generics
 }
 
-pub fn with_where_predicates_from_fields(
+fn trait_predicate(bounded_ty: Type, bound: &Path) -> WherePredicate {
+    WherePredicate::Type(PredicateType {
+        lifetimes: None,
+        bounded_ty,
+        colon_token: <syntax::token::Colon>::default(),
+        bounds: std::iter::once(TypeParamBound::Trait(TraitBound {
+            paren_span: None,
+            modifier: TraitBoundModifier::None,
+            lifetimes: None,
+            path: bound.clone(),
+        }))
+        .collect(),
+    })
+}
+
+pub fn base_generics(
     cont: &Container,
-    generics: &syntax::Generics,
-    from_field: fn(&attr::Field) -> Option<&[syntax::WherePredicate]>,
-) -> syntax::Generics {
-    let predicates = cont
+    from_field: fn(&attr::Field) -> Option<&[WherePredicate]>,
+    from_variant: fn(&attr::Variant) -> Option<&[WherePredicate]>,
+) -> Generics {
+    let params = cont
+        .generics
+        .params
+        .iter()
+        .map(|param| match param {
+            GenericParam::Type(param) => GenericParam::Type(TypeParam {
+                eq_token: None,
+                default: None,
+                ..param.clone()
+            }),
+            _ => param.clone(),
+        })
+        .collect();
+    let generics = Generics {
+        params,
+        ..cont.generics.clone()
+    };
+    let field_preds = cont
         .data
         .all_fields()
-        .filter_map(|field| from_field(&field.attrs))
-        .flat_map(<[syntax::WherePredicate]>::to_vec);
-
-    let mut generics = generics.clone();
-    generics.make_where_clause().predicates.extend(predicates);
-    generics
+        .filter_map(|f| from_field(&f.attrs))
+        .flat_map(<[WherePredicate]>::to_vec);
+    let variant_preds = match &cont.data {
+        Data::Enum(variants) => variants
+            .iter()
+            .filter_map(|v| from_variant(&v.attrs))
+            .flat_map(<[WherePredicate]>::to_vec)
+            .collect(),
+        Data::Struct(_, _) => Vec::new(),
+    };
+    extend_where(&generics, field_preds.chain(variant_preds))
 }
 
-pub fn with_where_predicates_from_variants(
-    cont: &Container,
-    generics: &syntax::Generics,
-    from_variant: fn(&attr::Variant) -> Option<&[syntax::WherePredicate]>,
-) -> syntax::Generics {
-    let variants = match &cont.data {
-        Data::Enum(variants) => variants,
-        Data::Struct(_, _) => {
-            return generics.clone();
-        }
-    };
-
-    let predicates = variants
-        .iter()
-        .filter_map(|variant| from_variant(&variant.attrs))
-        .flat_map(<[syntax::WherePredicate]>::to_vec);
-
-    let mut generics = generics.clone();
-    generics.make_where_clause().predicates.extend(predicates);
-    generics
+pub fn with_where_predicates(generics: &Generics, predicates: &[WherePredicate]) -> Generics {
+    extend_where(generics, predicates.iter().cloned())
 }
 
 pub fn with_bound(
     cont: &Container,
-    generics: &syntax::Generics,
+    generics: &Generics,
     filter: fn(&attr::Field, Option<&attr::Variant>) -> bool,
-    bound: &syntax::Path,
-) -> syntax::Generics {
+    bound: &Path,
+) -> Generics {
     struct FindTyParams<'ast> {
-        all_type_params: HashSet<syntax::Ident>,
-
-        relevant_type_params: HashSet<syntax::Ident>,
-
-        associated_type_usage: Vec<&'ast syntax::TypePath>,
+        all: HashSet<Ident>,
+        relevant: HashSet<Ident>,
+        assoc: Vec<&'ast TypePath>,
     }
 
     impl<'ast> FindTyParams<'ast> {
         fn visit_field(&mut self, field: &'ast syntax::Field) {
-            if let syntax::Type::Path(ty) = ungroup(&field.ty)
+            if let Type::Path(ty) = ungroup(&field.ty)
                 && let Some(Pair::Punctuated(t, _)) = ty.path.segments.pairs().next()
-                && self.all_type_params.contains(&t.ident)
+                && self.all.contains(&t.ident)
             {
-                self.associated_type_usage.push(ty);
+                self.assoc.push(ty);
             }
             self.visit_type(&field.ty);
         }
 
-        fn visit_path(&mut self, path: &'ast syntax::Path) {
-            if let Some(seg) = path.segments.last()
-                && seg.ident == "PhantomData"
+        fn visit_path(&mut self, path: &'ast Path) {
+            if path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "PhantomData")
             {
                 return;
             }
             if path.leading_colon.is_none() && path.segments.len() == 1 {
                 let id = &path.segments[0].ident;
-                if self.all_type_params.contains(id) {
-                    self.relevant_type_params.insert(id.clone());
+                if self.all.contains(id) {
+                    self.relevant.insert(id.clone());
                 }
             }
-            for segment in &path.segments {
-                self.visit_path_segment(segment);
+            for seg in &path.segments {
+                match &seg.arguments {
+                    PathArguments::None => {}
+                    PathArguments::AngleBracketed(args) => {
+                        for arg in &args.args {
+                            match arg {
+                                GenericArgument::Type(t) => self.visit_type(t),
+                                GenericArgument::AssocType(t) => self.visit_type(&t.ty),
+                                _ => {}
+                            }
+                        }
+                    }
+                    PathArguments::Parenthesized(args) => {
+                        for arg in &args.inputs {
+                            self.visit_type(arg);
+                        }
+                        if let ReturnType::Type(_, out) = &args.output {
+                            self.visit_type(out);
+                        }
+                    }
+                }
             }
         }
 
-        fn visit_type(&mut self, ty: &'ast syntax::Type) {
+        fn visit_type(&mut self, ty: &'ast Type) {
             match ty {
-                syntax::Type::Array(ty) => self.visit_type(&ty.elem),
-                syntax::Type::BareFn(ty) => {
+                Type::Array(TypeArray { elem, .. })
+                | Type::Group(TypeGroup { elem, .. })
+                | Type::Paren(TypeParen { elem, .. })
+                | Type::Ptr(TypePtr { elem, .. })
+                | Type::Reference(TypeReference { elem, .. })
+                | Type::Slice(TypeSlice { elem, .. }) => self.visit_type(elem),
+                Type::BareFn(ty) => {
                     for arg in &ty.inputs {
                         self.visit_type(&arg.ty);
                     }
-                    self.visit_return_type(&ty.output);
-                }
-                syntax::Type::Group(ty) => self.visit_type(&ty.elem),
-                syntax::Type::ImplTrait(ty) => {
-                    for bound in &ty.bounds {
-                        self.visit_type_param_bound(bound);
+                    if let ReturnType::Type(_, out) = &ty.output {
+                        self.visit_type(out);
                     }
                 }
-                syntax::Type::Macro(ty) => self.visit_macro(ty),
-                syntax::Type::Paren(ty) => self.visit_type(&ty.elem),
-                syntax::Type::Path(ty) => {
+                Type::ImplTrait(TypeImplTrait { bounds, .. })
+                | Type::TraitObject(TypeTraitObject { bounds, .. }) => {
+                    for b in bounds {
+                        if let TypeParamBound::Trait(b) = b {
+                            self.visit_path(&b.path);
+                        }
+                    }
+                }
+                Type::Path(ty) => {
                     if let Some(qself) = &ty.qself {
                         self.visit_type(&qself.ty);
                     }
                     self.visit_path(&ty.path);
                 }
-                syntax::Type::Ptr(ty) => self.visit_type(&ty.elem),
-                syntax::Type::Reference(ty) => self.visit_type(&ty.elem),
-                syntax::Type::Slice(ty) => self.visit_type(&ty.elem),
-                syntax::Type::TraitObject(ty) => {
-                    for bound in &ty.bounds {
-                        self.visit_type_param_bound(bound);
-                    }
-                }
-                syntax::Type::Tuple(ty) => {
+                Type::Tuple(ty) => {
                     for elem in &ty.elems {
                         self.visit_type(elem);
                     }
                 }
-
-                syntax::Type::Infer(_) | syntax::Type::Never(_) | syntax::Type::Verbatim(_) => {}
+                Type::Macro(_) | Type::Infer(_) | Type::Never(_) | Type::Verbatim(_) => {}
             }
         }
-
-        fn visit_path_segment(&mut self, segment: &'ast syntax::PathSegment) {
-            self.visit_path_arguments(&segment.arguments);
-        }
-
-        fn visit_path_arguments(&mut self, arguments: &'ast syntax::PathArguments) {
-            match arguments {
-                syntax::PathArguments::None => {}
-                syntax::PathArguments::AngleBracketed(arguments) => {
-                    for arg in &arguments.args {
-                        match arg {
-                            syntax::GenericArgument::Type(arg) => self.visit_type(arg),
-                            syntax::GenericArgument::AssocType(arg) => self.visit_type(&arg.ty),
-                            syntax::GenericArgument::Lifetime(_)
-                            | syntax::GenericArgument::Const(_)
-                            | syntax::GenericArgument::AssocConst(_)
-                            | syntax::GenericArgument::Constraint(_) => {}
-                        }
-                    }
-                }
-                syntax::PathArguments::Parenthesized(arguments) => {
-                    for argument in &arguments.inputs {
-                        self.visit_type(argument);
-                    }
-                    self.visit_return_type(&arguments.output);
-                }
-            }
-        }
-
-        fn visit_return_type(&mut self, return_type: &'ast syntax::ReturnType) {
-            match return_type {
-                syntax::ReturnType::Default => {}
-                syntax::ReturnType::Type(_, output) => self.visit_type(output),
-            }
-        }
-
-        fn visit_type_param_bound(&mut self, bound: &'ast syntax::TypeParamBound) {
-            match bound {
-                syntax::TypeParamBound::Trait(bound) => self.visit_path(&bound.path),
-                syntax::TypeParamBound::Lifetime(_)
-                | syntax::TypeParamBound::PreciseCapture(_)
-                | syntax::TypeParamBound::Verbatim(_) => {}
-            }
-        }
-
-        const fn visit_macro(&mut self, _mac: &'ast syntax::TypeMacro) {}
     }
 
-    let all_type_params = generics
-        .type_params()
-        .map(|param| param.ident.clone())
-        .collect();
-
     let mut visitor = FindTyParams {
-        all_type_params,
-        relevant_type_params: HashSet::new(),
-        associated_type_usage: Vec::new(),
+        all: generics.type_params().map(|p| p.ident.clone()).collect(),
+        relevant: HashSet::new(),
+        assoc: Vec::new(),
     };
     match &cont.data {
         Data::Enum(variants) => {
-            for variant in variants {
-                let relevant_fields = variant
-                    .fields
-                    .iter()
-                    .filter(|field| filter(&field.attrs, Some(&variant.attrs)));
-                for field in relevant_fields {
-                    visitor.visit_field(field.original);
+            for v in variants {
+                for f in v.fields.iter().filter(|f| filter(&f.attrs, Some(&v.attrs))) {
+                    visitor.visit_field(f.original);
                 }
             }
         }
         Data::Struct(_, fields) => {
-            for field in fields.iter().filter(|field| filter(&field.attrs, None)) {
-                visitor.visit_field(field.original);
+            for f in fields.iter().filter(|f| filter(&f.attrs, None)) {
+                visitor.visit_field(f.original);
             }
         }
     }
 
-    let relevant_type_params = visitor.relevant_type_params;
-    let associated_type_usage = visitor.associated_type_usage;
-    let new_predicates = generics
+    let new_preds = generics
         .type_params()
-        .map(|param| param.ident.clone())
-        .filter(|id| relevant_type_params.contains(id))
-        .map(|id| syntax::TypePath {
+        .map(|p| p.ident.clone())
+        .filter(|id| visitor.relevant.contains(id))
+        .map(|id| TypePath {
             qself: None,
             path: id.into(),
         })
-        .chain(associated_type_usage.into_iter().cloned())
-        .map(|bounded_ty| {
-            syntax::WherePredicate::Type(syntax::PredicateType {
-                lifetimes: None,
+        .chain(visitor.assoc.into_iter().cloned())
+        .map(|ty| trait_predicate(Type::Path(ty), bound));
 
-                bounded_ty: syntax::Type::Path(bounded_ty),
-                colon_token: <syntax::token::Colon>::default(),
-
-                bounds: vec![syntax::TypeParamBound::Trait(syntax::TraitBound {
-                    paren_span: None,
-                    modifier: syntax::TraitBoundModifier::None,
-                    lifetimes: None,
-                    path: bound.clone(),
-                })]
-                .into_iter()
-                .collect(),
-            })
-        });
-
-    let mut generics = generics.clone();
-    generics
-        .make_where_clause()
-        .predicates
-        .extend(new_predicates);
-    generics
+    extend_where(generics, new_preds)
 }
 
-pub fn with_self_bound(
-    cont: &Container,
-    generics: &syntax::Generics,
-    bound: &syntax::Path,
-) -> syntax::Generics {
-    let mut generics = generics.clone();
-    generics
-        .make_where_clause()
-        .predicates
-        .push(syntax::WherePredicate::Type(syntax::PredicateType {
-            lifetimes: None,
-
-            bounded_ty: type_of_item(cont),
-            colon_token: <syntax::token::Colon>::default(),
-
-            bounds: vec![syntax::TypeParamBound::Trait(syntax::TraitBound {
-                paren_span: None,
-                modifier: syntax::TraitBoundModifier::None,
-                lifetimes: None,
-                path: bound.clone(),
-            })]
-            .into_iter()
-            .collect(),
-        }));
-    generics
+pub fn with_self_bound(cont: &Container, generics: &Generics, bound: &Path) -> Generics {
+    assert!(
+        cont.generics.const_params().next().is_none(),
+        "Serde does not support const generics yet"
+    );
+    let ident = &cont.ident;
+    let (_, ty_generics, _) = cont.generics.split_for_impl();
+    let self_ty: Type = parse_quote!(#ident #ty_generics);
+    extend_where(generics, std::iter::once(trait_predicate(self_ty, bound)))
 }
 
-pub fn with_lifetime_bound(generics: &syntax::Generics, lifetime: &str) -> syntax::Generics {
-    let bound = syntax::Lifetime::new(lifetime, Span::call_site());
-    let def = syntax::LifetimeParam {
+pub fn with_lifetime_bound(generics: &Generics, lifetime: &str) -> Generics {
+    let bound = Lifetime::new(lifetime, Span::call_site());
+    let def = LifetimeParam {
         attrs: Vec::new(),
         lifetime: bound.clone(),
         colon_token: None,
         bounds: Punctuated::new(),
     };
-
-    let params = Some(syntax::GenericParam::Lifetime(def))
-        .into_iter()
+    let params = std::iter::once(GenericParam::Lifetime(def))
         .chain(generics.params.iter().cloned().map(|mut param| {
             match &mut param {
-                syntax::GenericParam::Lifetime(param) => {
-                    param.bounds.push(bound.clone());
-                }
-                syntax::GenericParam::Type(param) => {
-                    param
-                        .bounds
-                        .push(syntax::TypeParamBound::Lifetime(bound.clone()));
-                }
-                syntax::GenericParam::Const(_) => {}
+                GenericParam::Lifetime(p) => p.bounds.push(bound.clone()),
+                GenericParam::Type(p) => p.bounds.push(TypeParamBound::Lifetime(bound.clone())),
+                GenericParam::Const(_) => {}
             }
             param
         }))
         .collect();
-
-    syntax::Generics {
+    Generics {
         params,
         ..generics.clone()
     }
-}
-
-fn type_of_item(cont: &Container) -> syntax::Type {
-    syntax::Type::Path(syntax::TypePath {
-        qself: None,
-        path: syntax::Path {
-            leading_colon: None,
-            segments: vec![syntax::PathSegment {
-                ident: cont.ident.clone(),
-                arguments: syntax::PathArguments::AngleBracketed(
-                    syntax::AngleBracketedGenericArguments {
-                        colon2_token: None,
-                        lt_token: <syntax::token::Lt>::default(),
-                        args: cont
-                            .generics
-                            .params
-                            .iter()
-                            .map(|param| match param {
-                                syntax::GenericParam::Type(param) => syntax::GenericArgument::Type(
-                                    syntax::Type::Path(syntax::TypePath {
-                                        qself: None,
-                                        path: param.ident.clone().into(),
-                                    }),
-                                ),
-                                syntax::GenericParam::Lifetime(param) => {
-                                    syntax::GenericArgument::Lifetime(param.lifetime.clone())
-                                }
-                                syntax::GenericParam::Const(_) => {
-                                    panic!("Serde does not support const generics yet");
-                                }
-                            })
-                            .collect(),
-                        gt_token: <syntax::token::Gt>::default(),
-                    },
-                ),
-            }]
-            .into_iter()
-            .collect(),
-        },
-    })
 }

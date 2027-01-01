@@ -1,34 +1,34 @@
-use crate::de::{FieldWithAliases, Parameters};
-use crate::fragment::{Fragment, Stmts};
+use crate::de::{FieldWithAliases, Parameters, define_visitor};
 use crate::internals::ast::{Style, Variant};
 use crate::internals::attr;
 use crate::private;
-use nanocode_macro_support::{Literal, Tokens};
-use nanocode_macro_support::{ToTokens, quote};
+use crate::support::{Fragment, Stmts};
+use nanocode_macro_support::{Ident, Literal, Span, ToTokens, Tokens, quote};
 
 pub(super) fn deserialize_custom(
     params: &Parameters,
     variants: &[Variant],
     cattrs: &attr::Container,
 ) -> Fragment {
-    let is_variant = match cattrs.identifier() {
+    let is_variant = match cattrs.identifier {
         attr::Identifier::Variant => true,
         attr::Identifier::Field => false,
         attr::Identifier::No => unreachable!(),
     };
 
-    let this_type = params.this_type.to_token_stream();
     let this_value = params.this_value.to_token_stream();
-
-    let (ordinary, fallthrough, fallthrough_borrowed) = if let Some(last) = variants.last() {
-        let last_ident = &last.ident;
-        if last.attrs.other() {
-            let ordinary = &variants[..variants.len() - 1];
-            let fallthrough = quote!(_serde::#private::Ok(#this_value::#last_ident));
-            (ordinary, Some(fallthrough), None)
-        } else if let Style::Newtype = last.style {
-            let ordinary = &variants[..variants.len() - 1];
-            let fallthrough = |value| {
+    let (ordinary, fallthrough, fallthrough_borrowed) = match variants.last() {
+        Some(last) if last.attrs.other => {
+            let last_ident = &last.ident;
+            (
+                &variants[..variants.len() - 1],
+                Some(quote!(_serde::#private::Ok(#this_value::#last_ident))),
+                None,
+            )
+        }
+        Some(last) if matches!(last.style, Style::Newtype) => {
+            let last_ident = &last.ident;
+            let wrap = |value: Tokens| {
                 quote! {
                     _serde::#private::Result::map(
                         _serde::Deserialize::deserialize(
@@ -38,48 +38,34 @@ pub(super) fn deserialize_custom(
                 }
             };
             (
-                ordinary,
-                Some(fallthrough(quote!(__value))),
-                Some(fallthrough(quote!(_serde::#private::de::Borrowed(
-                    __value
-                )))),
+                &variants[..variants.len() - 1],
+                Some(wrap(quote!(__value))),
+                Some(wrap(quote!(_serde::#private::de::Borrowed(__value)))),
             )
-        } else {
-            (variants, None, None)
         }
-    } else {
-        (variants, None, None)
+        _ => (variants, None, None),
     };
 
     let idents_aliases: Vec<_> = ordinary
         .iter()
-        .map(|variant| FieldWithAliases {
-            ident: variant.ident.clone(),
-            aliases: variant.attrs.aliases(),
+        .map(|v| FieldWithAliases {
+            ident: v.ident.clone(),
+            aliases: &v.attrs.name.deserialize_aliases,
         })
         .collect();
 
-    let names = idents_aliases.iter().flat_map(|variant| variant.aliases);
-
-    let names_const = if fallthrough.is_some() {
-        None
-    } else if is_variant {
-        let variants = quote! {
+    let names_const = fallthrough.is_none().then(|| {
+        let names = idents_aliases.iter().flat_map(|v| v.aliases);
+        let const_ident = Ident::new(
+            if is_variant { "VARIANTS" } else { "FIELDS" },
+            Span::call_site(),
+        );
+        quote! {
             #[doc(hidden)]
-            const VARIANTS: &'static [&'static str] = &[ #(#names),* ];
-        };
-        Some(variants)
-    } else {
-        let fields = quote! {
-            #[doc(hidden)]
-            const FIELDS: &'static [&'static str] = &[ #(#names),* ];
-        };
-        Some(fields)
-    };
+            const #const_ident: &'static [&'static str] = &[ #(#names),* ];
+        }
+    });
 
-    let (de_impl_generics, de_ty_generics, ty_generics, where_clause) =
-        params.generics_with_de_lifetime();
-    let delife = params.borrowed.de_lifetime();
     let visitor_impl = Stmts(deserialize_identifier(
         &this_value,
         &idents_aliases,
@@ -87,29 +73,15 @@ pub(super) fn deserialize_custom(
         fallthrough,
         fallthrough_borrowed,
         false,
-        cattrs.expecting(),
+        cattrs.expecting.as_deref(),
     ));
+    let (visitor_def, visitor_expr) =
+        define_visitor(params, "__FieldVisitor", None, quote!(#visitor_impl));
 
     quote_block! {
         #names_const
-
-        #[doc(hidden)]
-        struct __FieldVisitor #de_impl_generics #where_clause {
-            marker: _serde::#private::PhantomData<#this_type #ty_generics>,
-            lifetime: _serde::#private::PhantomData<&#delife ()>,
-        }
-
-        #[automatically_derived]
-        impl #de_impl_generics _serde::de::Visitor<#delife> for __FieldVisitor #de_ty_generics #where_clause {
-            type Value = #this_type #ty_generics;
-
-            #visitor_impl
-        }
-
-        let __visitor = __FieldVisitor {
-            marker: _serde::#private::PhantomData::<#this_type #ty_generics>,
-            lifetime: _serde::#private::PhantomData,
-        };
+        #visitor_def
+        let __visitor = #visitor_expr;
         _serde::Deserializer::deserialize_identifier(__deserializer, __visitor)
     }
 }
@@ -122,26 +94,18 @@ pub(super) fn deserialize_generated(
     fallthrough: Option<Tokens>,
 ) -> Fragment {
     let this_value = quote!(__Field);
-    let field_idents: &Vec<_> = &deserialized_fields
-        .iter()
-        .map(|field| &field.ident)
-        .collect();
-
+    let field_idents = deserialized_fields.iter().map(|f| &f.ident);
+    let collect_other = !is_variant && has_flatten;
     let visitor_impl = Stmts(deserialize_identifier(
         &this_value,
         deserialized_fields,
         is_variant,
         fallthrough,
         None,
-        !is_variant && has_flatten,
+        collect_other,
         None,
     ));
-
-    let lifetime = if !is_variant && has_flatten {
-        Some(quote!(<'de>))
-    } else {
-        None
-    };
+    let lifetime = collect_other.then(|| quote!(<'de>));
 
     quote_block! {
         #[allow(non_camel_case_types)]
@@ -157,7 +121,6 @@ pub(super) fn deserialize_generated(
         #[automatically_derived]
         impl<'de> _serde::de::Visitor<'de> for __FieldVisitor {
             type Value = __Field #lifetime;
-
             #visitor_impl
         }
 
@@ -174,6 +137,30 @@ pub(super) fn deserialize_generated(
     }
 }
 
+fn visit_ident_method(
+    name: &str,
+    arg_ty: Tokens,
+    mapping: &[Tokens],
+    pre: Tokens,
+    fallthrough: &Tokens,
+) -> Tokens {
+    let fn_ident = Ident::new(name, Span::call_site());
+    quote! {
+        fn #fn_ident<__E>(self, __value: #arg_ty) -> _serde::#private::Result<Self::Value, __E>
+        where
+            __E: _serde::de::Error,
+        {
+            match __value {
+                #(#mapping)*
+                _ => {
+                    #pre
+                    #fallthrough
+                }
+            }
+        }
+    }
+}
+
 fn deserialize_identifier(
     this_value: &Tokens,
     deserialized_fields: &[FieldWithAliases],
@@ -183,31 +170,27 @@ fn deserialize_identifier(
     collect_other_fields: bool,
     expecting: Option<&str>,
 ) -> Fragment {
-    let str_mapping = deserialized_fields.iter().map(|field| {
-        let ident = &field.ident;
-        let aliases = field.aliases;
-        let private2 = private;
-
-        quote! {
-            #(
-                #aliases => _serde::#private2::Ok(#this_value::#ident),
-            )*
-        }
-    });
-    let bytes_mapping = deserialized_fields.iter().map(|field| {
-        let ident = &field.ident;
-
-        let aliases = field
-            .aliases
-            .iter()
-            .map(|alias| Literal::byte_string(alias.value.as_bytes()));
-        let private2 = private;
-        quote! {
-            #(
-                #aliases => _serde::#private2::Ok(#this_value::#ident),
-            )*
-        }
-    });
+    let str_mapping: Vec<_> = deserialized_fields
+        .iter()
+        .map(|field| {
+            let ident = &field.ident;
+            let aliases = field.aliases;
+            let private2 = private;
+            quote! { #(#aliases => _serde::#private2::Ok(#this_value::#ident),)* }
+        })
+        .collect();
+    let bytes_mapping: Vec<_> = deserialized_fields
+        .iter()
+        .map(|field| {
+            let ident = &field.ident;
+            let aliases = field
+                .aliases
+                .iter()
+                .map(|a| Literal::byte_string(a.value.as_bytes()));
+            let private2 = private;
+            quote! { #(#aliases => _serde::#private2::Ok(#this_value::#ident),)* }
+        })
+        .collect();
 
     let expecting = expecting.unwrap_or(if is_variant {
         "variant identifier"
@@ -215,139 +198,49 @@ fn deserialize_identifier(
         "field identifier"
     });
 
-    let bytes_to_str = if fallthrough.is_some() || collect_other_fields {
-        None
-    } else {
-        Some(quote! {
-            let __value = &_serde::#private::from_utf8_lossy(__value);
-        })
-    };
+    let bytes_to_str = (!(fallthrough.is_some() || collect_other_fields)).then(|| {
+        quote! { let __value = &_serde::#private::from_utf8_lossy(__value); }
+    });
 
-    let (
-        value_as_str_content,
-        value_as_borrowed_str_content,
-        value_as_bytes_content,
-        value_as_borrowed_bytes_content,
-    ) = if collect_other_fields {
-        (
-            Some(quote! {
-                let __value = _serde::#private::de::Content::String(_serde::#private::ToString::to_string(__value));
-            }),
-            Some(quote! {
-                let __value = _serde::#private::de::Content::Str(__value);
-            }),
-            Some(quote! {
-                let __value = _serde::#private::de::Content::ByteBuf(__value.to_vec());
-            }),
-            Some(quote! {
-                let __value = _serde::#private::de::Content::Bytes(__value);
-            }),
-        )
-    } else {
-        (None, None, None, None)
-    };
+    let fallthrough_arm = fallthrough.unwrap_or_else(|| {
+        if is_variant {
+            quote!(_serde::#private::Err(_serde::de::Error::unknown_variant(__value, VARIANTS)))
+        } else {
+            quote!(_serde::#private::Err(_serde::de::Error::unknown_field(__value, FIELDS)))
+        }
+    });
 
-    let fallthrough_arm_tokens;
-    let fallthrough_arm = if let Some(fallthrough) = &fallthrough {
-        fallthrough
-    } else if is_variant {
-        fallthrough_arm_tokens = quote! {
-            _serde::#private::Err(_serde::de::Error::unknown_variant(__value, VARIANTS))
-        };
-        &fallthrough_arm_tokens
-    } else {
-        fallthrough_arm_tokens = quote! {
-            _serde::#private::Err(_serde::de::Error::unknown_field(__value, FIELDS))
-        };
-        &fallthrough_arm_tokens
-    };
-
-    let visit_other = if collect_other_fields {
+    let visit_other = collect_other_fields.then(|| {
+        let primitives = [
+            ("visit_bool", "bool", "Bool"),
+            ("visit_i8", "i8", "I8"),
+            ("visit_i16", "i16", "I16"),
+            ("visit_i32", "i32", "I32"),
+            ("visit_i64", "i64", "I64"),
+            ("visit_u8", "u8", "U8"),
+            ("visit_u16", "u16", "U16"),
+            ("visit_u32", "u32", "U32"),
+            ("visit_u64", "u64", "U64"),
+            ("visit_f32", "f32", "F32"),
+            ("visit_f64", "f64", "F64"),
+            ("visit_char", "char", "Char"),
+        ]
+        .into_iter()
+        .map(|(method, ty, variant)| {
+            let method = Ident::new(method, Span::call_site());
+            let ty = Ident::new(ty, Span::call_site());
+            let variant = Ident::new(variant, Span::call_site());
+            quote! {
+                fn #method<__E>(self, __value: #ty) -> _serde::#private::Result<Self::Value, __E>
+                where
+                    __E: _serde::de::Error,
+                {
+                    _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::#variant(__value)))
+                }
+            }
+        });
         quote! {
-            fn visit_bool<__E>(self, __value: bool) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::Bool(__value)))
-            }
-
-            fn visit_i8<__E>(self, __value: i8) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::I8(__value)))
-            }
-
-            fn visit_i16<__E>(self, __value: i16) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::I16(__value)))
-            }
-
-            fn visit_i32<__E>(self, __value: i32) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::I32(__value)))
-            }
-
-            fn visit_i64<__E>(self, __value: i64) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::I64(__value)))
-            }
-
-            fn visit_u8<__E>(self, __value: u8) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::U8(__value)))
-            }
-
-            fn visit_u16<__E>(self, __value: u16) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::U16(__value)))
-            }
-
-            fn visit_u32<__E>(self, __value: u32) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::U32(__value)))
-            }
-
-            fn visit_u64<__E>(self, __value: u64) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::U64(__value)))
-            }
-
-            fn visit_f32<__E>(self, __value: f32) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::F32(__value)))
-            }
-
-            fn visit_f64<__E>(self, __value: f64) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::F64(__value)))
-            }
-
-            fn visit_char<__E>(self, __value: char) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::Char(__value)))
-            }
-
+            #(#primitives)*
             fn visit_unit<__E>(self) -> _serde::#private::Result<Self::Value, __E>
             where
                 __E: _serde::de::Error,
@@ -355,115 +248,57 @@ fn deserialize_identifier(
                 _serde::#private::Ok(__Field::__other(_serde::#private::de::Content::Unit))
             }
         }
-    } else {
-        let u64_mapping = deserialized_fields.iter().enumerate().map(|(i, field)| {
-            let i = i as u64;
-            let ident = &field.ident;
-            quote!(#i => _serde::#private::Ok(#this_value::#ident))
-        });
+    });
 
-        let u64_fallthrough_arm_tokens;
-        let u64_fallthrough_arm = if let Some(fallthrough) = &fallthrough {
-            fallthrough
-        } else {
-            let index_expecting = if is_variant { "variant" } else { "field" };
-            let fallthrough_msg = format!(
-                "{} index 0 <= i < {}",
-                index_expecting,
-                deserialized_fields.len(),
-            );
-            u64_fallthrough_arm_tokens = quote! {
-                _serde::#private::Err(_serde::de::Error::invalid_value(
-                    _serde::de::Unexpected::Unsigned(__value),
-                    &#fallthrough_msg,
-                ))
-            };
-            &u64_fallthrough_arm_tokens
+    let str_pre = if collect_other_fields {
+        quote! { let __value = _serde::#private::de::Content::String(_serde::#private::ToString::to_string(__value)); }
+    } else {
+        quote!()
+    };
+    let visit_str = visit_ident_method(
+        "visit_str",
+        quote!(&str),
+        &str_mapping,
+        str_pre,
+        &fallthrough_arm,
+    );
+
+    let visit_bytes = collect_other_fields.then(|| {
+        let pre = quote! {
+            #bytes_to_str
+            let __value = _serde::#private::de::Content::ByteBuf(__value.to_vec());
         };
+        visit_ident_method(
+            "visit_bytes",
+            quote!(&[u8]),
+            &bytes_mapping,
+            pre,
+            &fallthrough_arm,
+        )
+    });
 
-        let _ = (u64_mapping, u64_fallthrough_arm);
-        quote! {}
-    };
-
-    let visit_borrowed = if fallthrough_borrowed.is_some() || collect_other_fields {
-        let str_mapping = str_mapping.clone();
-        let bytes_mapping = bytes_mapping.clone();
-        let fallthrough_borrowed_arm = fallthrough_borrowed.as_ref().unwrap_or(fallthrough_arm);
-        Some(quote! {
-            fn visit_borrowed_str<__E>(self, __value: &'de str) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                match __value {
-                    #(#str_mapping)*
-                    _ => {
-                        #value_as_borrowed_str_content
-                        #fallthrough_borrowed_arm
-                    }
-                }
-            }
-
-            fn visit_borrowed_bytes<__E>(self, __value: &'de [u8]) -> _serde::#private::Result<Self::Value, __E>
-            where
-                __E: _serde::de::Error,
-            {
-                match __value {
-                    #(#bytes_mapping)*
-                    _ => {
-                        #bytes_to_str
-                        #value_as_borrowed_bytes_content
-                        #fallthrough_borrowed_arm
-                    }
-                }
-            }
-        })
-    } else {
-        None
-    };
-
-    let visit_bytes = if collect_other_fields {
-        Some(quote! {
-        fn visit_bytes<__E>(self, __value: &[u8]) -> _serde::#private::Result<Self::Value, __E>
-        where
-            __E: _serde::de::Error,
-        {
-            match __value {
-                #(#bytes_mapping)*
-                _ => {
-                    #bytes_to_str
-                    #value_as_bytes_content
-                    #fallthrough_arm
-                }
-            }
-        }
-        })
-    } else {
-        let _ = (&bytes_to_str, &value_as_bytes_content);
-        None
-    };
+    let visit_borrowed = (fallthrough_borrowed.is_some() || collect_other_fields).then(|| {
+        let arm = fallthrough_borrowed.as_ref().unwrap_or(&fallthrough_arm);
+        let (str_pre, bytes_pre) = if collect_other_fields {
+            (
+                quote! { let __value = _serde::#private::de::Content::Str(__value); },
+                quote! { #bytes_to_str let __value = _serde::#private::de::Content::Bytes(__value); },
+            )
+        } else {
+            (quote!(), quote! { #bytes_to_str })
+        };
+        let bstr = visit_ident_method("visit_borrowed_str", quote!(&'de str), &str_mapping, str_pre, arm);
+        let bbytes = visit_ident_method("visit_borrowed_bytes", quote!(&'de [u8]), &bytes_mapping, bytes_pre, arm);
+        quote! { #bstr #bbytes }
+    });
 
     quote_block! {
         fn expecting(&self, __formatter: &mut _serde::#private::Formatter) -> _serde::#private::fmt::Result {
             _serde::#private::Formatter::write_str(__formatter, #expecting)
         }
-
         #visit_other
-
-        fn visit_str<__E>(self, __value: &str) -> _serde::#private::Result<Self::Value, __E>
-        where
-            __E: _serde::de::Error,
-        {
-            match __value {
-                #(#str_mapping)*
-                _ => {
-                    #value_as_str_content
-                    #fallthrough_arm
-                }
-            }
-        }
-
+        #visit_str
         #visit_bytes
-
         #visit_borrowed
     }
 }

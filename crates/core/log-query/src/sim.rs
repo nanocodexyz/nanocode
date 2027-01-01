@@ -61,23 +61,12 @@ impl Mutation {
 
     #[must_use]
     pub fn parse(name: &str) -> Option<Self> {
-        match name {
-            "none" => Some(Self::None),
-            "skip_exclusion" => Some(Self::SkipExclusion),
-            "drop_event" => Some(Self::DropEvent),
-            "allow_write" => Some(Self::AllowWrite),
-            "deferred_dropped" => Some(Self::DeferredDropped),
-            "ambiguous_named" => Some(Self::AmbiguousNamed),
-            "existing_refused" => Some(Self::ExistingRefused),
-            "ties_unordered" => Some(Self::TiesUnordered),
-            "window_gap" => Some(Self::WindowGap),
-            "compaction_race" => Some(Self::CompactionRace),
-            "replay_non_idempotent" => Some(Self::ReplayNonIdempotent),
-            "gate_cross_batch_state_lost" => Some(Self::GateCrossBatchStateLost),
-            "gate_seq_unordered" => Some(Self::GateSeqUnordered),
-            "gate_chunk_unbounded" => Some(Self::GateChunkUnbounded),
-            _ => None,
+        if name == "none" {
+            return Some(Self::None);
         }
+        Self::ALL
+            .into_iter()
+            .find(|mutation| mutation.name() == name)
     }
 }
 

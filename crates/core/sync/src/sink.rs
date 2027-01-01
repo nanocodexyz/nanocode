@@ -2,7 +2,7 @@ use std::{
     marker::PhantomData,
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 use nanocode_sys::{AtomicBox, AtomicWaker};
@@ -64,9 +64,8 @@ impl<S: Sink<Item> + Unpin + ?Sized, Item> Sink<Item> for Box<S> {
     }
 }
 
-impl<P, Item> Sink<Item> for Pin<P>
+impl<P: std::ops::DerefMut + Unpin, Item> Sink<Item> for Pin<P>
 where
-    P: std::ops::DerefMut + Unpin,
     P::Target: Sink<Item>,
 {
     type Error = <P::Target as Sink<Item>>::Error;
@@ -166,11 +165,11 @@ pub trait SinkExt<Item>: Sink<Item> {
         Pin::new(self).poll_close(context)
     }
 
-    fn with<U, Fut, F, E>(self, change: F) -> With<Self, Item, U, Fut, F>
+    fn with<U, Fut: Future<Output = Result<Item, E>>, F: FnMut(U) -> Fut, E: From<Self::Error>>(
+        self,
+        change: F,
+    ) -> With<Self, Item, U, Fut, F>
     where
-        F: FnMut(U) -> Fut,
-        Fut: Future<Output = Result<Item, E>>,
-        E: From<Self::Error>,
         Self: Sized,
     {
         With {
@@ -197,13 +196,8 @@ impl<S: Sink<Item> + Unpin + ?Sized, Item> Future for Feed<'_, S, Item> {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let mut sink = Pin::new(&mut *this.sink);
-        match sink.as_mut().poll_ready(context) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {}
-        }
-        let item = this.item.take().expect("polled Feed after completion");
-        Poll::Ready(sink.start_send(item))
+        ready!(sink.as_mut().poll_ready(context))?;
+        Poll::Ready(sink.start_send(this.item.take().expect("polled Feed after completion")))
     }
 }
 
@@ -220,15 +214,10 @@ impl<S: Sink<Item> + Unpin + ?Sized, Item> Future for Send<'_, S, Item> {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let mut sink = Pin::new(&mut *this.sink);
-        if let Some(item) = this.item.take() {
-            match sink.as_mut().poll_ready(context) {
-                Poll::Pending => {
-                    this.item = Some(item);
-                    return Poll::Pending;
-                }
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => sink.as_mut().start_send(item)?,
-            }
+        if this.item.is_some() {
+            ready!(sink.as_mut().poll_ready(context))?;
+            sink.as_mut()
+                .start_send(this.item.take().expect("item present"))?;
         }
         sink.poll_flush(context)
     }
@@ -271,52 +260,45 @@ pub struct With<S, Item, U, Fut, F> {
     items: PhantomData<fn(U) -> Item>,
 }
 
+impl<S, Item, U, Fut, F> Unpin for With<S, Item, U, Fut, F> {}
+
 impl<S: Unpin, Item, U, Fut, F> With<S, Item, U, Fut, F> {
     pub fn get_mut(&mut self) -> &mut S {
         self.sink.as_mut().get_mut()
     }
 }
 
-impl<S, Item, U, Fut, F, E> With<S, Item, U, Fut, F>
-where
+impl<
     S: Sink<Item>,
-    F: FnMut(U) -> Fut,
+    Item,
+    U,
     Fut: Future<Output = Result<Item, E>>,
+    F: FnMut(U) -> Fut,
     E: From<S::Error>,
+> With<S, Item, U, Fut, F>
 {
-    fn poll_pending(&mut self, context: &mut Context<'_>) -> Poll<Result<(), E>> {
-        let Some(pending) = self.pending.as_mut().as_pin_mut() else {
-            return Poll::Ready(Ok(()));
-        };
-        let Poll::Ready(item) = pending.poll(context) else {
-            return Poll::Pending;
-        };
-        let item = item?;
-        self.pending.set(None);
-        self.sink.as_mut().start_send(item)?;
-        Poll::Ready(Ok(()))
-    }
-
     fn poll_then(
         &mut self,
         context: &mut Context<'_>,
-        then: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<Result<(), S::Error>>,
+        then: fn(Pin<&mut S>, &mut Context<'_>) -> Poll<Result<(), S::Error>>,
     ) -> Poll<Result<(), E>> {
-        match self.poll_pending(context) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {}
+        if let Some(pending) = self.pending.as_mut().as_pin_mut() {
+            let item = ready!(pending.poll(context))?;
+            self.pending.set(None);
+            self.sink.as_mut().start_send(item)?;
         }
         then(self.sink.as_mut(), context).map(|done| done.map_err(E::from))
     }
 }
 
-impl<S, Item, U, Fut, F, E> Sink<U> for With<S, Item, U, Fut, F>
-where
+impl<
     S: Sink<Item>,
-    F: FnMut(U) -> Fut,
+    Item,
+    U,
     Fut: Future<Output = Result<Item, E>>,
+    F: FnMut(U) -> Fut,
     E: From<S::Error>,
+> Sink<U> for With<S, Item, U, Fut, F>
 {
     type Error = E;
 
@@ -358,43 +340,31 @@ struct Halves<T> {
     sink_waker: AtomicWaker,
 }
 
-#[derive(Clone, Copy)]
-enum Half {
-    Stream,
-    Sink,
-}
-
 struct Held<'a, T> {
     halves: &'a Halves<T>,
-    half: Half,
+    peer: &'a AtomicWaker,
     value: Option<Box<Pin<Box<T>>>>,
 }
 
 impl<T> Held<'_, T> {
     fn as_pin_mut(&mut self) -> Pin<&mut T> {
-        Pin::as_mut(
-            self.value
-                .as_mut()
-                .expect("a held half holds the value until it drops"),
-        )
+        Pin::as_mut(self.value.as_mut().expect("held value"))
     }
 }
 
 impl<T> Drop for Held<'_, T> {
     fn drop(&mut self) {
         self.halves.value.store(self.value.take());
-        match self.half {
-            Half::Stream => self.halves.sink_waker.wake(),
-            Half::Sink => self.halves.stream_waker.wake(),
-        }
+        self.peer.wake();
     }
 }
 
 impl<T> Halves<T> {
-    fn poll_hold(&self, half: Half, context: &mut Context<'_>) -> Poll<Held<'_, T>> {
-        let own = match half {
-            Half::Stream => &self.stream_waker,
-            Half::Sink => &self.sink_waker,
+    fn poll_hold(&self, stream: bool, context: &mut Context<'_>) -> Poll<Held<'_, T>> {
+        let (own, peer) = if stream {
+            (&self.stream_waker, &self.sink_waker)
+        } else {
+            (&self.sink_waker, &self.stream_waker)
         };
         let value = match self.value.take() {
             Some(value) => value,
@@ -409,7 +379,7 @@ impl<T> Halves<T> {
         };
         Poll::Ready(Held {
             halves: self,
-            half,
+            peer,
             value: Some(value),
         })
     }
@@ -445,10 +415,9 @@ impl<S: Stream> Stream for SplitStream<S> {
     type Item = S::Item;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
-        let Poll::Ready(mut held) = self.halves.poll_hold(Half::Stream, context) else {
-            return Poll::Pending;
-        };
-        held.as_pin_mut().poll_next(context)
+        ready!(self.halves.poll_hold(true, context))
+            .as_pin_mut()
+            .poll_next(context)
     }
 }
 
@@ -458,32 +427,24 @@ impl<S: Sink<Item>, Item> SplitSink<S, Item> {
         slot: &mut Option<Item>,
         context: &mut Context<'_>,
     ) -> Poll<Result<(), S::Error>> {
-        if slot.is_none() {
-            return Poll::Ready(Ok(()));
+        if slot.is_some() {
+            ready!(held.as_mut().poll_ready(context))?;
+            held.start_send(slot.take().expect("slot holds item"))?;
         }
-        match held.as_mut().poll_ready(context) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {
-                let item = slot.take().expect("the slot holds an item");
-                Poll::Ready(held.start_send(item))
-            }
-        }
+        Poll::Ready(Ok(()))
     }
 
     fn poll_then(
         &mut self,
         context: &mut Context<'_>,
-        then: impl FnOnce(Pin<&mut S>, &mut Context<'_>) -> Poll<Result<(), S::Error>>,
+        then: fn(Pin<&mut S>, &mut Context<'_>) -> Poll<Result<(), S::Error>>,
     ) -> Poll<Result<(), S::Error>> {
-        let Poll::Ready(mut held) = self.halves.poll_hold(Half::Sink, context) else {
-            return Poll::Pending;
-        };
-        match Self::poll_flush_slot(held.as_pin_mut(), &mut self.slot, context) {
-            Poll::Pending => return Poll::Pending,
-            Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-            Poll::Ready(Ok(())) => {}
-        }
+        let mut held = ready!(self.halves.poll_hold(false, context));
+        ready!(Self::poll_flush_slot(
+            held.as_pin_mut(),
+            &mut self.slot,
+            context
+        ))?;
         then(held.as_pin_mut(), context)
     }
 }
@@ -493,19 +454,15 @@ impl<S: Sink<Item>, Item> Sink<Item> for SplitSink<S, Item> {
 
     fn poll_ready(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Result<(), S::Error>> {
         let this = self.get_mut();
-        loop {
-            if this.slot.is_none() {
-                return Poll::Ready(Ok(()));
-            }
-            let Poll::Ready(mut held) = this.halves.poll_hold(Half::Sink, context) else {
-                return Poll::Pending;
-            };
-            match Self::poll_flush_slot(held.as_pin_mut(), &mut this.slot, context) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Ready(Ok(())) => {}
-            }
+        while this.slot.is_some() {
+            let mut held = ready!(this.halves.poll_hold(false, context));
+            ready!(Self::poll_flush_slot(
+                held.as_pin_mut(),
+                &mut this.slot,
+                context
+            ))?;
         }
+        Poll::Ready(Ok(()))
     }
 
     fn start_send(self: Pin<&mut Self>, item: Item) -> Result<(), S::Error> {
@@ -521,5 +478,3 @@ impl<S: Sink<Item>, Item> Sink<Item> for SplitSink<S, Item> {
         self.get_mut().poll_then(context, Sink::poll_close)
     }
 }
-
-impl<S, Item, U, Fut, F> Unpin for With<S, Item, U, Fut, F> {}

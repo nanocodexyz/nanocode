@@ -1,17 +1,28 @@
 use std::{
-    cell::RefCell,
-    ffi::{c_char, c_int, c_void},
-    ptr::null_mut,
+    cell::{Cell, RefCell},
+    ffi::{c_char, c_int, c_long, c_void},
+    mem::transmute,
+    ptr::{null, null_mut},
+    sync::{
+        OnceLock,
+        atomic::{AtomicIsize, Ordering},
+    },
+    thread::LocalKey,
 };
 
 use rustpython_vm::{
-    AsObject, PyObject, PyRef, PyResult, VirtualMachine,
+    AsObject, Context, PyObject, PyObjectRef, PyRef, PyResult, VirtualMachine,
     builtins::{PyModule, PyModuleDef, PyModuleSlots},
 };
 
 use crate::{
     abi::*,
-    bridge::{self, arg, enter, finish, guard, incref, new_ref, take_error, text},
+    address::{AddressMap, map},
+    bridge::{
+        self, arg, borrowed, borrowed_object, enter, finish, guard, incref, new_ref, object,
+        status, take_error, text,
+    },
+    cast::{call1, call2},
     heap,
     types::{invoke, module_function},
 };
@@ -28,7 +39,7 @@ impl Extension {
         Self {
             name,
             init: unsafe {
-                std::mem::transmute::<
+                transmute::<
                     unsafe extern "C" fn() -> *mut c_void,
                     unsafe extern "C" fn() -> *mut Object,
                 >(init)
@@ -37,7 +48,7 @@ impl Extension {
     }
 }
 
-static ADDED: std::sync::OnceLock<&'static [Extension]> = std::sync::OnceLock::new();
+static ADDED: OnceLock<&'static [Extension]> = OnceLock::new();
 
 pub fn add_extensions(extensions: &'static [Extension]) -> Result<(), &'static [Extension]> {
     ADDED.set(extensions)
@@ -49,18 +60,23 @@ fn extensions() -> impl Iterator<Item = &'static Extension> {
         .chain(ADDED.get().copied().unwrap_or_default())
 }
 
-/// The dotted names of every compiled-in extension module, added ones included.
 pub fn extension_names() -> impl Iterator<Item = &'static str> {
     extensions().map(|extension| extension.name)
 }
 
 thread_local! {
-    static MODULES: RefCell<crate::address::AddressMap<usize>> = const { RefCell::new(crate::address::map()) };
-    static STATES: RefCell<crate::address::AddressMap<usize>> = const { RefCell::new(crate::address::map()) };
-    static DEFS: RefCell<crate::address::AddressMap<usize>> = const { RefCell::new(crate::address::map()) };
-    static CONTEXT: std::cell::Cell<Option<&'static str>> = const { std::cell::Cell::new(None) };
-    static EXTENSIONS_ALLOWED: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
-    static EXTENSION_BLOCKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MODULES: RefCell<AddressMap<usize>> = const { RefCell::new(map()) };
+    static STATES: RefCell<AddressMap<usize>> = const { RefCell::new(map()) };
+    static DEFS: RefCell<AddressMap<usize>> = const { RefCell::new(map()) };
+    static CONTEXT: Cell<Option<&'static str>> = const { Cell::new(None) };
+    static EXTENSIONS_ALLOWED: Cell<bool> = const { Cell::new(true) };
+    static EXTENSION_BLOCKED: Cell<bool> = const { Cell::new(false) };
+}
+
+fn lookup_ptr<T>(table: &'static LocalKey<RefCell<AddressMap<usize>>>, key: usize) -> *mut T {
+    table
+        .with_borrow(|map| map.get(&key).copied())
+        .map_or(null_mut(), |value| value as *mut T)
 }
 
 pub fn set_extensions_allowed(allowed: bool) -> bool {
@@ -71,13 +87,6 @@ pub fn take_extension_blocked() -> bool {
     EXTENSION_BLOCKED.replace(false)
 }
 
-/// Runs the C and C++ static constructors once, on wasm32.
-///
-/// Nothing called `__wasm_call_ctors` before, so wasm-ld built the module in
-/// its command model: every export ran all constructors again on entry (and
-/// destructors on exit), which reset C++ globals such as ft2font's enum table
-/// and pybind11 state between calls. Calling it here makes wasm-ld drop those
-/// wrappers, so the constructors run exactly once, before any extension.
 #[cfg(target_family = "wasm")]
 pub fn run_constructors() {
     unsafe extern "C" {
@@ -90,35 +99,24 @@ pub fn run_constructors() {
 #[cfg(not(target_family = "wasm"))]
 pub fn run_constructors() {}
 
-pub fn module_defs(ctx: &rustpython_vm::Context) -> Vec<&'static PyModuleDef> {
+pub fn module_defs(ctx: &Context) -> Vec<&'static PyModuleDef> {
     rustpython_vm::common::static_cell! {
         static BUILT: Vec<&'static PyModuleDef>;
         static BUILT_ADDED: Vec<&'static PyModuleDef>;
     }
     run_constructors();
     if rustpython_vm::sim::mutated(rustpython_vm::sim::Mutation::DefsPerInterpreter) {
-        return extensions()
-            .map(|extension| define(ctx, extension))
-            .collect();
+        return extensions().map(|ext| define(ctx, ext)).collect();
     }
-    let built = BUILT.get_or_init(|| {
-        EXTENSIONS
-            .iter()
-            .map(|extension| define(ctx, extension))
-            .collect()
-    });
-    let added = ADDED.get().map_or(&[][..], |added| {
-        BUILT_ADDED.get_or_init(|| {
-            added
-                .iter()
-                .map(|extension| define(ctx, extension))
-                .collect()
-        })
-    });
+    let build = |list: &'static [Extension]| list.iter().map(|ext| define(ctx, ext)).collect();
+    let built = BUILT.get_or_init(|| build(EXTENSIONS));
+    let added = ADDED
+        .get()
+        .map_or(&[][..], |added| BUILT_ADDED.get_or_init(|| build(added)));
     built.iter().chain(added).copied().collect()
 }
 
-fn define(ctx: &rustpython_vm::Context, extension: &'static Extension) -> &'static PyModuleDef {
+fn define(ctx: &Context, extension: &'static Extension) -> &'static PyModuleDef {
     Box::leak(Box::new(PyModuleDef {
         name: ctx.intern_str(extension.name),
         doc: None,
@@ -128,6 +126,18 @@ fn define(ctx: &rustpython_vm::Context, extension: &'static Extension) -> &'stat
             exec: None,
         },
     }))
+}
+
+fn missing_error(
+    vm: &VirtualMachine,
+    phase: &str,
+    name: &str,
+) -> rustpython_vm::builtins::PyBaseExceptionRef {
+    take_error().unwrap_or_else(|| {
+        vm.new_system_error(format!(
+            "{phase} of {name} failed without raising an exception"
+        ))
+    })
 }
 
 fn create(
@@ -157,11 +167,7 @@ fn create(
         let result = unsafe { (extension.init)() };
         CONTEXT.set(None);
         if result.is_null() {
-            return Err(take_error().unwrap_or_else(|| {
-                vm.new_system_error(format!(
-                    "initialization of {name} failed without raising an exception"
-                ))
-            }));
+            return Err(missing_error(vm, "initialization", name));
         }
         if unsafe { (*result).ty } == bridge::PyModuleDef_Type.get() {
             multi_phase(vm, result.cast(), name, spec)
@@ -193,18 +199,14 @@ fn multi_phase(vm: &VirtualMachine, def: *mut ModuleDef, name: &str, spec: &PyOb
     let pointer = match creator {
         Some(creator) => {
             let creator = unsafe {
-                std::mem::transmute::<
+                transmute::<
                     *mut c_void,
                     unsafe extern "C" fn(*mut Object, *mut ModuleDef) -> *mut Object,
                 >(creator)
             };
-            let pointer = unsafe { crate::cast::call2(creator, bridge::borrowed(vm, spec), def) };
+            let pointer = unsafe { call2(creator, borrowed(vm, spec), def) };
             if pointer.is_null() {
-                return Err(take_error().unwrap_or_else(|| {
-                    vm.new_system_error(format!(
-                        "creation of {name} failed without raising an exception"
-                    ))
-                }));
+                return Err(missing_error(vm, "creation", name));
             }
             adopt(vm, def, pointer)?
         }
@@ -218,21 +220,39 @@ fn multi_phase(vm: &VirtualMachine, def: *mut ModuleDef, name: &str, spec: &PyOb
     while !slot.is_null() && unsafe { (*slot).slot } != 0 {
         if unsafe { (*slot).slot } == MOD_EXEC {
             let exec = unsafe {
-                std::mem::transmute::<*mut c_void, unsafe extern "C" fn(*mut Object) -> c_int>(
-                    (*slot).value,
-                )
+                transmute::<*mut c_void, unsafe extern "C" fn(*mut Object) -> c_int>((*slot).value)
             };
-            if unsafe { crate::cast::call1(exec, pointer) } != 0 {
-                return Err(take_error().unwrap_or_else(|| {
-                    vm.new_system_error(format!(
-                        "execution of {name} failed without raising an exception"
-                    ))
-                }));
+            if unsafe { call1(exec, pointer) } != 0 {
+                return Err(missing_error(vm, "execution", name));
             }
         }
         slot = unsafe { slot.add(1) };
     }
     Ok(module)
+}
+
+fn add_methods(
+    vm: &VirtualMachine,
+    target: &PyObject,
+    address: usize,
+    mut method: *mut MethodDef,
+) -> PyResult<()> {
+    while !method.is_null() && !unsafe { (*method).name }.is_null() {
+        let key = text(unsafe { (*method).name }).unwrap_or("?");
+        let entry = method as usize;
+        let f = module_function(vm, target, key, move |vm, args| {
+            invoke(
+                vm,
+                entry as *const MethodDef,
+                null_mut(),
+                &|_| address as *mut Object,
+                args,
+            )
+        })?;
+        target.set_attr(vm.ctx.intern_str(key), f, vm)?;
+        method = unsafe { method.add(1) };
+    }
+    Ok(())
 }
 
 fn new_module(vm: &VirtualMachine, def: *mut ModuleDef, name: &str) -> PyResult<*mut Object> {
@@ -246,22 +266,7 @@ fn new_module(vm: &VirtualMachine, def: *mut ModuleDef, name: &str) -> PyResult<
 fn adopt(vm: &VirtualMachine, def: *mut ModuleDef, pointer: *mut Object) -> PyResult<*mut Object> {
     let module = arg(vm, pointer)?;
     let address = pointer as usize;
-    let mut method = unsafe { (*def).methods };
-    while !method.is_null() && !unsafe { (*method).name }.is_null() {
-        let key = text(unsafe { (*method).name }).unwrap_or("?");
-        let entry = method as usize;
-        let f = module_function(vm, module.as_object(), key, move |vm, args| {
-            invoke(
-                vm,
-                entry as *const MethodDef,
-                null_mut(),
-                &|_| address as *mut Object,
-                args,
-            )
-        })?;
-        module.as_object().set_attr(vm.ctx.intern_str(key), f, vm)?;
-        method = unsafe { method.add(1) };
-    }
+    add_methods(vm, module.as_object(), address, unsafe { (*def).methods })?;
     let size = unsafe { (*def).size };
     if size > 0 {
         STATES.with_borrow_mut(|states| {
@@ -273,7 +278,7 @@ fn adopt(vm: &VirtualMachine, def: *mut ModuleDef, pointer: *mut Object) -> PyRe
     Ok(pointer)
 }
 
-static DEFINITIONS: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
+static DEFINITIONS: AtomicIsize = AtomicIsize::new(0);
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyModuleDef_Init(def: *mut ModuleDef) -> *mut Object {
@@ -281,7 +286,7 @@ pub unsafe extern "C" fn PyModuleDef_Init(def: *mut ModuleDef) -> *mut Object {
         if (*def).base.index == 0 {
             (*def).base.base.ty = bridge::PyModuleDef_Type.get();
             (*def).base.base.refcnt = 1;
-            (*def).base.index = DEFINITIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            (*def).base.index = DEFINITIONS.fetch_add(1, Ordering::Relaxed) + 1;
         }
     }
     def.cast()
@@ -314,16 +319,12 @@ pub unsafe extern "C" fn PyModule_ExecDef(_module: *mut Object, _def: *mut Modul
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyModule_GetState(module: *mut Object) -> *mut c_void {
-    STATES
-        .with_borrow(|states| states.get(&(module as usize)).copied())
-        .map_or(null_mut(), |state| state as *mut c_void)
+    lookup_ptr(&STATES, module as usize)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyState_FindModule(def: *mut ModuleDef) -> *mut Object {
-    MODULES
-        .with_borrow(|modules| modules.get(&(def as usize)).copied())
-        .map_or(null_mut(), |module| module as *mut Object)
+    lookup_ptr(&MODULES, def as usize)
 }
 
 #[unsafe(no_mangle)]
@@ -334,9 +335,8 @@ pub extern "C" fn PyState_AddModule(module: *mut Object, def: *mut ModuleDef) ->
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyModule_GetDict(module: *mut Object) -> *mut Object {
-    bridge::borrowed_object(|vm| {
-        let module = arg(vm, module)?;
-        Ok(module
+    borrowed_object(|vm| {
+        Ok(arg(vm, module)?
             .dict()
             .map(Into::into)
             .unwrap_or_else(|| vm.ctx.new_dict().into()))
@@ -345,7 +345,22 @@ pub extern "C" fn PyModule_GetDict(module: *mut Object) -> *mut Object {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyModule_GetNameObject(module: *mut Object) -> *mut Object {
-    bridge::object(|vm| arg(vm, module)?.get_attr("__name__", vm))
+    object(|vm| arg(vm, module)?.get_attr("__name__", vm))
+}
+
+fn add_attr(
+    module: *mut Object,
+    name: *const c_char,
+    caller: &str,
+    value: impl FnOnce(&VirtualMachine) -> PyResult<PyObjectRef>,
+) -> c_int {
+    status(|vm| {
+        let module = arg(vm, module)?;
+        let value = value(vm)?;
+        let name =
+            text(name).ok_or_else(|| vm.new_system_error(format!("{caller}() needs a name")))?;
+        module.set_attr(vm.ctx.intern_str(name), value, vm)
+    })
 }
 
 #[unsafe(no_mangle)]
@@ -354,14 +369,7 @@ pub extern "C" fn PyModule_AddObjectRef(
     name: *const c_char,
     value: *mut Object,
 ) -> c_int {
-    bridge::status(|vm| {
-        let module = arg(vm, module)?;
-        let value = arg(vm, value)?;
-        let name = text(name).ok_or_else(|| {
-            vm.new_system_error("PyModule_AddObjectRef() needs a name".to_owned())
-        })?;
-        module.set_attr(vm.ctx.intern_str(name), value, vm)
-    })
+    add_attr(module, name, "PyModule_AddObjectRef", |vm| arg(vm, value))
 }
 
 #[unsafe(no_mangle)]
@@ -392,14 +400,10 @@ pub unsafe extern "C" fn PyModule_Add(
 pub extern "C" fn PyModule_AddIntConstant(
     module: *mut Object,
     name: *const c_char,
-    value: std::ffi::c_long,
+    value: c_long,
 ) -> c_int {
-    bridge::status(|vm| {
-        let module = arg(vm, module)?;
-        let name = text(name).ok_or_else(|| {
-            vm.new_system_error("PyModule_AddIntConstant() needs a name".to_owned())
-        })?;
-        module.set_attr(vm.ctx.intern_str(name), vm.ctx.new_int(value), vm)
+    add_attr(module, name, "PyModule_AddIntConstant", |vm| {
+        Ok(vm.ctx.new_int(value).into())
     })
 }
 
@@ -409,22 +413,14 @@ pub extern "C" fn PyModule_AddStringConstant(
     name: *const c_char,
     value: *const c_char,
 ) -> c_int {
-    bridge::status(|vm| {
-        let module = arg(vm, module)?;
-        let name = text(name).ok_or_else(|| {
-            vm.new_system_error("PyModule_AddStringConstant() needs a name".to_owned())
-        })?;
-        module.set_attr(
-            vm.ctx.intern_str(name),
-            vm.ctx.new_str(text(value).unwrap_or_default()),
-            vm,
-        )
+    add_attr(module, name, "PyModule_AddStringConstant", |vm| {
+        Ok(vm.ctx.new_str(text(value).unwrap_or_default()).into())
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyModule_AddType(module: *mut Object, ty: *mut Type) -> c_int {
-    bridge::status(|vm| {
+    status(|vm| {
         let module = arg(vm, module)?;
         let class = arg(vm, ty.cast())?;
         let full = text(unsafe { (*ty).name }).unwrap_or("?");
@@ -435,46 +431,25 @@ pub extern "C" fn PyModule_AddType(module: *mut Object, ty: *mut Type) -> c_int 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyModule_AddFunctions(module: *mut Object, methods: *mut MethodDef) -> c_int {
-    bridge::status(|vm| {
-        let target = arg(vm, module)?;
-        let address = module as usize;
-        let mut method = methods;
-        while !method.is_null() && !unsafe { (*method).name }.is_null() {
-            let key = text(unsafe { (*method).name }).unwrap_or("?");
-            let entry = method as usize;
-            let f = module_function(vm, &target, key, move |vm, args| {
-                invoke(
-                    vm,
-                    entry as *const MethodDef,
-                    null_mut(),
-                    &|_| address as *mut Object,
-                    args,
-                )
-            })?;
-            target.set_attr(vm.ctx.intern_str(key), f, vm)?;
-            method = unsafe { method.add(1) };
-        }
-        Ok(())
-    })
+    status(|vm| add_methods(vm, &*arg(vm, module)?, module as usize, methods))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyModule_GetDef(module: *mut Object) -> *mut ModuleDef {
-    DEFS.with_borrow(|defs| defs.get(&(module as usize)).copied())
-        .map_or(null_mut(), |def| def as *mut ModuleDef)
+    lookup_ptr(&DEFS, module as usize)
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyModule_GetName(module: *mut Object) -> *const c_char {
-    guard(std::ptr::null(), |vm| {
+    guard(null(), |vm| {
         let name = arg(vm, module)?.get_attr("__name__", vm)?;
-        Ok(unsafe { crate::api::PyUnicode_AsUTF8(bridge::borrowed(vm, &name)) })
+        Ok(unsafe { crate::api::PyUnicode_AsUTF8(borrowed(vm, &name)) })
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyModule_NewObject(name: *mut Object) -> *mut Object {
-    bridge::object(|vm| {
+    object(|vm| {
         let name = arg(vm, name)?.str(vm)?;
         Ok(vm
             .new_module(&name.to_string_lossy(), vm.ctx.new_dict(), None)

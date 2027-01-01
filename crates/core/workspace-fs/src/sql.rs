@@ -245,10 +245,6 @@ fn object_key(hex: &str) -> String {
     format!("{OBJECT_PREFIX}{hex}")
 }
 
-fn stamp(data: &str) -> Option<u64> {
-    data.strip_prefix(GONE)?.get(..STAMP_DIGITS)?.parse().ok()
-}
-
 #[must_use]
 pub fn system_clock() -> Clock {
     Arc::new(|| {
@@ -282,42 +278,40 @@ fn number<T: std::str::FromStr>(row: &SqlRow, at: usize, path: &str) -> Result<T
 }
 
 fn entry_row(path: &str, entry: &Entry) -> Value {
-    let text = |value: String| Value::String(value);
-    match entry {
+    let (kind, digest, size, mode, mtime_ns, target) = match entry {
         Entry::File {
             digest,
             size,
             mode,
             mtime_ns,
             link,
-        } => Value::Array(vec![
-            text(path.to_owned()),
-            text(FILE.to_owned()),
-            text(digest.hex()),
-            text(size.to_string()),
-            text(mode.to_string()),
-            text(mtime_ns.to_string()),
-            link.map_or(Value::Null, |link| text(link.to_string())),
-        ]),
-        Entry::Dir { mode, mtime_ns } => Value::Array(vec![
-            text(path.to_owned()),
-            text(DIR.to_owned()),
+        } => (
+            FILE,
+            Value::String(digest.hex()),
+            *size,
+            *mode,
+            *mtime_ns,
+            link.map_or(Value::Null, |link| Value::String(link.to_string())),
+        ),
+        Entry::Dir { mode, mtime_ns } => (DIR, Value::Null, 0, *mode, *mtime_ns, Value::Null),
+        Entry::Symlink { target, mtime_ns } => (
+            SYMLINK,
             Value::Null,
-            text("0".to_owned()),
-            text(mode.to_string()),
-            text(mtime_ns.to_string()),
-            Value::Null,
-        ]),
-        Entry::Symlink { target, mtime_ns } => Value::Array(vec![
-            text(path.to_owned()),
-            text(SYMLINK.to_owned()),
-            Value::Null,
-            text("0".to_owned()),
-            text("0".to_owned()),
-            text(mtime_ns.to_string()),
-            text(target.clone()),
-        ]),
-    }
+            0,
+            0,
+            *mtime_ns,
+            Value::String(target.clone()),
+        ),
+    };
+    Value::Array(vec![
+        Value::String(path.to_owned()),
+        Value::String(kind.to_owned()),
+        digest,
+        Value::String(size.to_string()),
+        Value::String(mode.to_string()),
+        Value::String(mtime_ns.to_string()),
+        target,
+    ])
 }
 
 fn parse_entry(row: &SqlRow) -> Result<Option<(String, Entry)>, Failure> {
@@ -350,8 +344,19 @@ fn parse_entry(row: &SqlRow) -> Result<Option<(String, Entry)>, Failure> {
     Ok(Some((path.to_owned(), entry)))
 }
 
-fn json(values: Vec<Value>) -> String {
-    Value::Array(values).to_string()
+fn json_strings(values: impl IntoIterator<Item = String>) -> String {
+    Value::Array(values.into_iter().map(Value::String).collect()).to_string()
+}
+
+fn check_answers(results: &[Vec<SqlRow>], expected: usize) -> Result<(), Failure> {
+    if results.len() == expected {
+        Ok(())
+    } else {
+        Err(Failure::Backend(format!(
+            "the SQL host answered {} of {expected} statements",
+            results.len()
+        )))
+    }
 }
 
 impl SqlStore {
@@ -402,43 +407,88 @@ impl SqlStore {
         store
     }
 
-    async fn put_objects(&self, batch: &Batch) -> Result<(), Failure> {
-        let Some(bucket) = &self.bucket else {
-            return Ok(());
-        };
-        let started = (bucket.clock)();
-        let mut blobs: Vec<&Blob> = batch.blobs().iter().collect();
-        blobs.sort_unstable_by_key(|blob| blob.digest().hex());
-        for blob in blobs {
-            let bytes = Bytes::copy_from_slice(blob.bytes());
-            bucket
-                .objects
-                .put(&object_key(&blob.digest().hex()), &bytes)
-                .await?;
+    fn stmt<'a>(&self, sql: &Dialects, params: &[&'a str]) -> SqlStatement<'a> {
+        SqlStatement {
+            sql: self.dialect.pick(sql),
+            params: params.to_vec(),
         }
-        if (bucket.clock)().saturating_sub(started) > bucket.sweep.put_ms {
-            return Err(Failure::Backend(
-                "object puts outlasted the sweep's put window".to_owned(),
-            ));
-        }
-        Ok(())
+    }
+
+    async fn run_one(
+        &self,
+        access: SqlAccess,
+        name: &'static str,
+        sql: &Dialects,
+        params: &[&str],
+    ) -> Result<Vec<Vec<SqlRow>>, Failure> {
+        self.host
+            .run(access, name, &[self.stmt(sql, params)])
+            .await
+            .map_err(backend)
+    }
+
+    async fn tx(
+        &self,
+        name: &'static str,
+        statements: &[SqlStatement<'_>],
+    ) -> Result<Vec<Vec<SqlRow>>, Failure> {
+        self.host
+            .transaction(name, statements)
+            .await
+            .map_err(backend)
     }
 
     pub async fn sweep(&self, after: &str, limit: usize) -> Result<Swept, Failure> {
         let Some(bucket) = &self.bucket else {
             return Ok(Swept::default());
         };
-        let mut swept = self.reap(bucket, limit).await?;
+        let mut swept = Swept::default();
+        let limit_text = limit.to_string();
+        let dead = self
+            .run_one(SqlAccess::Read, "workspace_dead", &DEAD, &[&limit_text])
+            .await?;
+        let now = (bucket.clock)();
+        let sweep = bucket.sweep;
+        let (mut exp_hex, mut exp_marks) = (Vec::new(), Vec::new());
+        for row in dead.first().into_iter().flatten() {
+            let (Some(hex), Some(data)) = (column(row, 0), column(row, 1)) else {
+                continue;
+            };
+            let Some(at) = data
+                .strip_prefix(GONE)
+                .and_then(|s| s.get(..STAMP_DIGITS))
+                .and_then(|s| s.parse::<u64>().ok())
+            else {
+                continue;
+            };
+            let age = now.saturating_sub(at);
+            if age >= sweep.grace_ms() {
+                exp_hex.push(hex.to_owned());
+                exp_marks.push(data.to_owned());
+            } else if age >= sweep.settle_ms && age < sweep.settle_ms + sweep.window_ms {
+                bucket.objects.delete(&object_key(hex)).await?;
+                swept.deleted += 1;
+            }
+        }
+        if !exp_hex.is_empty() {
+            swept.expired = exp_hex.len();
+            let (digests, marks) = (json_strings(exp_hex), json_strings(exp_marks));
+            self.tx(
+                "workspace_expire",
+                &[self.stmt(&EXPIRE, &[&digests, &marks])],
+            )
+            .await?;
+        }
         let listed = bucket.objects.list(OBJECT_PREFIX, after, limit).await?;
         swept.next = (listed.len() >= limit)
             .then(|| listed.last().map(|last| last.key.clone()))
             .flatten();
         let now = (bucket.clock)();
-        let young = bucket.sweep.put_ms.saturating_add(bucket.sweep.settle_ms);
+        let young = sweep.put_ms.saturating_add(sweep.settle_ms);
         let mut old: Vec<String> = listed
             .iter()
-            .filter(|listed| listed.modified_ms.saturating_add(young) < now)
-            .filter_map(|listed| listed.key.strip_prefix(OBJECT_PREFIX))
+            .filter(|item| item.modified_ms.saturating_add(young) < now)
+            .filter_map(|item| item.key.strip_prefix(OBJECT_PREFIX))
             .filter(|hex| Digest::parse(hex).is_some())
             .map(str::to_owned)
             .collect();
@@ -458,17 +508,13 @@ impl SqlStore {
             nanocode_platform::uuid_v4().simple(),
             width = STAMP_DIGITS
         );
-        let marked = old.len();
-        let list = json(old.into_iter().map(Value::String).collect());
-        let statements = [SqlStatement {
-            sql: self.pick(&TOMBSTONE),
-            params: vec![&list, &mark],
-        }];
-        self.host
-            .transaction("workspace_tombstone", &statements)
-            .await
-            .map_err(backend)?;
-        swept.marked = marked;
+        swept.marked = old.len();
+        let list = json_strings(old);
+        self.tx(
+            "workspace_tombstone",
+            &[self.stmt(&TOMBSTONE, &[&list, &mark])],
+        )
+        .await?;
         Ok(swept)
     }
 
@@ -488,63 +534,34 @@ impl SqlStore {
         limit: usize,
         roots: &dyn Roots,
     ) -> Result<Collected, Failure> {
-        let mut rooted: Vec<String> = roots
-            .roots()
-            .await?
-            .iter()
-            .map(Digest::hex)
-            .collect();
+        let mut rooted: Vec<String> = roots.roots().await?.iter().map(Digest::hex).collect();
         rooted.sort_unstable();
         rooted.dedup();
-        let rooted = json(rooted.into_iter().map(Value::String).collect());
+        let rooted = json_strings(rooted);
         let (limit_text, grace) = (limit.to_string(), grace_ms.to_string());
-        let page = vec![after, limit_text.as_str()];
-        let held = vec![after, limit_text.as_str(), rooted.as_str()];
+        let page = [after, limit_text.as_str()];
+        let held = [after, limit_text.as_str(), rooted.as_str()];
         let ignores = mutated(Mutation::SqlSweepIgnoresRefs);
+        let (mark_sql, mark_params): (&Dialects, &[&str]) = if ignores {
+            (&MARK_ANY, &page)
+        } else {
+            (&MARK, &held)
+        };
+        let purge_params_any = [grace.as_str(), limit_text.as_str()];
+        let purge_params_held = [grace.as_str(), limit_text.as_str(), rooted.as_str()];
+        let (purge_sql, purge_params): (&Dialects, &[&str]) = if ignores {
+            (&PURGE_ANY, &purge_params_any)
+        } else {
+            (&PURGE, &purge_params_held)
+        };
         let statements = [
-            SqlStatement {
-                sql: self.pick(&PAGE),
-                params: page.clone(),
-            },
-            SqlStatement {
-                sql: self.pick(&UNMARK),
-                params: held.clone(),
-            },
-            if ignores {
-                SqlStatement {
-                    sql: self.pick(&MARK_ANY),
-                    params: page,
-                }
-            } else {
-                SqlStatement {
-                    sql: self.pick(&MARK),
-                    params: held,
-                }
-            },
-            if ignores {
-                SqlStatement {
-                    sql: self.pick(&PURGE_ANY),
-                    params: vec![&grace, &limit_text],
-                }
-            } else {
-                SqlStatement {
-                    sql: self.pick(&PURGE),
-                    params: vec![&grace, &limit_text, &rooted],
-                }
-            },
+            self.stmt(&PAGE, &page),
+            self.stmt(&UNMARK, &held),
+            self.stmt(mark_sql, mark_params),
+            self.stmt(purge_sql, purge_params),
         ];
-        let results = self
-            .host
-            .transaction("workspace_collect", &statements)
-            .await
-            .map_err(backend)?;
-        if results.len() != statements.len() {
-            return Err(Failure::Backend(format!(
-                "the SQL host answered {} of {} statements",
-                results.len(),
-                statements.len()
-            )));
-        }
+        let results = self.tx("workspace_collect", &statements).await?;
+        check_answers(&results, statements.len())?;
         let paged = &results[0];
         let next = (paged.len() >= limit)
             .then(|| {
@@ -561,294 +578,39 @@ impl SqlStore {
             deleted: results[3].len(),
         })
     }
-
-    async fn reap(&self, bucket: &Bucket, limit: usize) -> Result<Swept, Failure> {
-        let mut swept = Swept::default();
-        let limit_text = limit.to_string();
-        let statements = [SqlStatement {
-            sql: self.pick(&DEAD),
-            params: vec![&limit_text],
-        }];
-        let results = self
-            .host
-            .run(SqlAccess::Read, "workspace_dead", &statements)
-            .await
-            .map_err(backend)?;
-        let now = (bucket.clock)();
-        let sweep = bucket.sweep;
-        let mut expired = (Vec::new(), Vec::new());
-        for row in results.first().into_iter().flatten() {
-            let (Some(hex), Some(data)) = (column(row, 0), column(row, 1)) else {
-                continue;
-            };
-            let Some(at) = stamp(data) else {
-                continue;
-            };
-            let age = now.saturating_sub(at);
-            if age >= sweep.grace_ms() {
-                expired.0.push(Value::String(hex.to_owned()));
-                expired.1.push(Value::String(data.to_owned()));
-            } else if age >= sweep.settle_ms && age < sweep.settle_ms + sweep.window_ms {
-                bucket.objects.delete(&object_key(hex)).await?;
-                swept.deleted += 1;
-            }
-        }
-        if !expired.0.is_empty() {
-            swept.expired = expired.0.len();
-            let (digests, marks) = (json(expired.0), json(expired.1));
-            let statements = [SqlStatement {
-                sql: self.pick(&EXPIRE),
-                params: vec![&digests, &marks],
-            }];
-            self.host
-                .transaction("workspace_expire", &statements)
-                .await
-                .map_err(backend)?;
-        }
-        Ok(swept)
-    }
-
-    const fn pick(&self, sql: &Dialects) -> &'static str {
-        self.dialect.pick(sql)
-    }
-
-    async fn load_manifest(&self, workspace: &str) -> Result<Manifest, Failure> {
-        if mutated(Mutation::SqlOpenMigrates) {
-            migrate_format(&*self.host, COMPONENT, &MIGRATIONS)
-                .await
-                .map_err(backend)?;
-        }
-        let statements = [SqlStatement {
-            sql: self.pick(&LOAD),
-            params: vec![workspace],
-        }];
-        let results = self
-            .host
-            .run(SqlAccess::Read, "workspace_load", &statements)
-            .await
-            .map_err(backend)?;
-        let rows = results
-            .first()
-            .ok_or_else(|| Failure::Backend("the SQL host answered no rows set".to_owned()))?;
-        let Some(first) = rows.first() else {
-            return Ok(Manifest::default());
-        };
-        let version: u64 = number(first, 0, "")?;
-        let mut entries = BTreeMap::new();
-        for row in rows {
-            if number::<u64>(row, 0, "")? != version {
-                return Err(corrupt("", "rows disagree on the head version"));
-            }
-            if let Some((path, entry)) = parse_entry(row)?
-                && entries.insert(path.clone(), entry).is_some()
-            {
-                return Err(corrupt(&path, "a path is stored twice"));
-            }
-        }
-        Ok(Manifest::from_entries(version, entries)?)
-    }
-
-    async fn commit_batch(&self, workspace: &str, batch: &Batch) -> Result<u64, Failure> {
-        let change = batch.change();
-        let token = nanocode_platform::uuid_v4().to_string();
-        let base = change.base.to_string();
-        let cleared = json(
-            change
-                .entries
-                .keys()
-                .map(|path| Value::String(path.clone()))
-                .collect(),
-        );
-        let put = json(
-            change
-                .entries
-                .iter()
-                .filter_map(|(path, entry)| entry.as_ref().map(|entry| entry_row(path, entry)))
-                .collect(),
-        );
-        let dropped = json(
-            change
-                .dropped
-                .iter()
-                .map(|digest| Value::String(digest.hex()))
-                .collect(),
-        );
-        self.put_objects(batch).await?;
-        let fresh = json(
-            batch
-                .blobs()
-                .iter()
-                .map(|blob| Value::String(blob.digest().hex()))
-                .collect(),
-        );
-        let early = mutated(Mutation::SqlReleaseBeforeCommit) && !change.dropped.is_empty();
-        let mut blobs: Vec<(String, String)> = batch
-            .blobs()
-            .iter()
-            .map(|blob| {
-                let data = if self.bucket.is_some() {
-                    OBJECT.to_owned()
-                } else {
-                    STANDARD.encode(blob.bytes())
-                };
-                (blob.digest().hex(), data)
-            })
-            .collect();
-        blobs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let mut statements = Vec::with_capacity(7 + blobs.len());
-        statements.push(if change.base == 0 {
-            SqlStatement {
-                sql: self.pick(&CLAIM_FIRST),
-                params: vec![workspace, &token, &fresh],
-            }
-        } else {
-            SqlStatement {
-                sql: self.pick(if mutated(Mutation::SqlSkipVersionCas) {
-                    &CLAIM_ANY
-                } else {
-                    &CLAIM_NEXT
-                }),
-                params: vec![workspace, &token, &base, &fresh],
-            }
-        });
-        if !change.entries.is_empty() {
-            statements.push(SqlStatement {
-                sql: self.pick(&CLEAR),
-                params: vec![workspace, &token, &cleared],
-            });
-            statements.push(SqlStatement {
-                sql: self.pick(&PUT),
-                params: vec![workspace, &token, &put],
-            });
-        }
-        if !blobs.is_empty() {
-            statements.push(SqlStatement {
-                sql: self.pick(&REVIVE),
-                params: vec![workspace, &token, &fresh],
-            });
-        }
-        for (digest, data) in &blobs {
-            statements.push(SqlStatement {
-                sql: self.pick(&ADD_BLOB),
-                params: vec![workspace, &token, digest, data],
-            });
-        }
-        if !blobs.is_empty() {
-            statements.push(SqlStatement {
-                sql: self.pick(&ADD_REFS),
-                params: vec![workspace, &token, &fresh],
-            });
-        }
-        if early {
-            let release = [SqlStatement {
-                sql: self.pick(&DROP_EARLY),
-                params: vec![workspace, &token, &dropped],
-            }];
-            self.host
-                .run(SqlAccess::Write, "workspace_release", &release)
-                .await
-                .map_err(backend)?;
-        }
-        if !change.dropped.is_empty() && !early {
-            statements.push(SqlStatement {
-                sql: self.pick(&DROP_REFS),
-                params: vec![workspace, &token, &dropped],
-            });
-        }
-        statements.push(SqlStatement {
-            sql: self.pick(&HEAD),
-            params: vec![workspace],
-        });
-        let results = if mutated(Mutation::SqlSplitTransaction) {
-            let mut results = Vec::with_capacity(statements.len());
-            for statement in &statements {
-                let one = std::slice::from_ref(statement);
-                let answered = self
-                    .host
-                    .run(SqlAccess::Write, "workspace_commit", one)
-                    .await
-                    .map_err(backend)?;
-                results.extend(answered);
-            }
-            results
-        } else {
-            self.host
-                .transaction("workspace_commit", &statements)
-                .await
-                .map_err(backend)?
-        };
-        if results.len() != statements.len() {
-            return Err(Failure::Backend(format!(
-                "the SQL host answered {} of {} statements",
-                results.len(),
-                statements.len()
-            )));
-        }
-        let head = results
-            .last()
-            .and_then(|rows| rows.first())
-            .map(|row| -> Result<(u64, bool), Failure> {
-                Ok((number(row, 0, "")?, column(row, 1) == Some(token.as_str())))
-            })
-            .transpose()?;
-        match head {
-            Some((version, true)) if version == change.version => Ok(version),
-            Some((_, true)) => Err(corrupt("", "a claimed head skipped a version")),
-            Some((head, false)) => Err(Failure::Refused(Refusal::Stale {
-                base: change.base,
-                head,
-            })),
-            None => Err(Failure::Refused(Refusal::Stale {
-                base: change.base,
-                head: 0,
-            })),
-        }
-    }
-
-    async fn read_blob(&self, digest: &Digest) -> Result<Blob, Failure> {
-        let hex = digest.hex();
-        let statements = [SqlStatement {
-            sql: self.pick(&BLOB),
-            params: vec![&hex],
-        }];
-        let results = self
-            .host
-            .run(SqlAccess::Read, "workspace_blob", &statements)
-            .await
-            .map_err(backend)?;
-        let Some(data) = results
-            .first()
-            .and_then(|rows| rows.first())
-            .and_then(|row| column(row, 0))
-        else {
-            return Err(Failure::Missing(*digest));
-        };
-        if data.starts_with(GONE) {
-            return Err(Failure::Missing(*digest));
-        }
-        if data == OBJECT {
-            let Some(bucket) = &self.bucket else {
-                return Err(Failure::Backend(format!(
-                    "blob {hex} lives in object storage but this store has none"
-                )));
-            };
-            let bytes = bucket
-                .objects
-                .get(&object_key(&hex))
-                .await?
-                .ok_or(Failure::Missing(*digest))?;
-            return Blob::verified(*digest, bytes);
-        }
-        let bytes = STANDARD
-            .decode(data)
-            .map_err(|_| corrupt(&hex, "a stored blob is not base64"))?;
-        Blob::verified(*digest, Bytes::from(bytes))
-    }
 }
 
 impl Store for SqlStore {
     fn load<'a>(&'a self, workspace: &'a str) -> StoreFuture<'a, Result<Manifest, Failure>> {
-        Box::pin(self.load_manifest(workspace))
+        Box::pin(async move {
+            if mutated(Mutation::SqlOpenMigrates) {
+                migrate_format(&*self.host, COMPONENT, &MIGRATIONS)
+                    .await
+                    .map_err(backend)?;
+            }
+            let results = self
+                .run_one(SqlAccess::Read, "workspace_load", &LOAD, &[workspace])
+                .await?;
+            let rows = results
+                .first()
+                .ok_or_else(|| Failure::Backend("the SQL host answered no rows set".to_owned()))?;
+            let Some(first) = rows.first() else {
+                return Ok(Manifest::default());
+            };
+            let version: u64 = number(first, 0, "")?;
+            let mut entries = BTreeMap::new();
+            for row in rows {
+                if number::<u64>(row, 0, "")? != version {
+                    return Err(corrupt("", "rows disagree on the head version"));
+                }
+                if let Some((path, entry)) = parse_entry(row)?
+                    && entries.insert(path.clone(), entry).is_some()
+                {
+                    return Err(corrupt(&path, "a path is stored twice"));
+                }
+            }
+            Ok(Manifest::from_entries(version, entries)?)
+        })
     }
 
     fn commit<'a>(
@@ -856,10 +618,153 @@ impl Store for SqlStore {
         workspace: &'a str,
         batch: &'a Batch,
     ) -> StoreFuture<'a, Result<u64, Failure>> {
-        Box::pin(self.commit_batch(workspace, batch))
+        Box::pin(async move {
+            let change = batch.change();
+            let token = nanocode_platform::uuid_v4().to_string();
+            let base = change.base.to_string();
+            let cleared = json_strings(change.entries.keys().cloned());
+            let put = Value::Array(
+                change
+                    .entries
+                    .iter()
+                    .filter_map(|(path, entry)| entry.as_ref().map(|entry| entry_row(path, entry)))
+                    .collect(),
+            )
+            .to_string();
+            let dropped = json_strings(change.dropped.iter().map(Digest::hex));
+            let mut sorted_blobs: Vec<(String, &Blob)> = batch
+                .blobs()
+                .iter()
+                .map(|blob| (blob.digest().hex(), blob))
+                .collect();
+            sorted_blobs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+            if let Some(bucket) = &self.bucket {
+                let started = (bucket.clock)();
+                for (hex, blob) in &sorted_blobs {
+                    let bytes = Bytes::copy_from_slice(blob.bytes());
+                    bucket.objects.put(&object_key(hex), &bytes).await?;
+                }
+                if (bucket.clock)().saturating_sub(started) > bucket.sweep.put_ms {
+                    return Err(Failure::Backend(
+                        "object puts outlasted the sweep's put window".to_owned(),
+                    ));
+                }
+            }
+            let fresh = json_strings(batch.blobs().iter().map(|blob| blob.digest().hex()));
+            let early = mutated(Mutation::SqlReleaseBeforeCommit) && !change.dropped.is_empty();
+            let blobs: Vec<(String, String)> = sorted_blobs
+                .into_iter()
+                .map(|(hex, blob)| {
+                    let data = if self.bucket.is_some() {
+                        OBJECT.to_owned()
+                    } else {
+                        STANDARD.encode(blob.bytes())
+                    };
+                    (hex, data)
+                })
+                .collect();
+            let mut statements = Vec::with_capacity(7 + blobs.len());
+            statements.push(if change.base == 0 {
+                self.stmt(&CLAIM_FIRST, &[workspace, &token, &fresh])
+            } else {
+                let claim = if mutated(Mutation::SqlSkipVersionCas) {
+                    &CLAIM_ANY
+                } else {
+                    &CLAIM_NEXT
+                };
+                self.stmt(claim, &[workspace, &token, &base, &fresh])
+            });
+            if !change.entries.is_empty() {
+                statements.push(self.stmt(&CLEAR, &[workspace, &token, &cleared]));
+                statements.push(self.stmt(&PUT, &[workspace, &token, &put]));
+            }
+            if !blobs.is_empty() {
+                statements.push(self.stmt(&REVIVE, &[workspace, &token, &fresh]));
+                for (digest, data) in &blobs {
+                    statements.push(self.stmt(&ADD_BLOB, &[workspace, &token, digest, data]));
+                }
+                statements.push(self.stmt(&ADD_REFS, &[workspace, &token, &fresh]));
+            }
+            if early {
+                self.run_one(
+                    SqlAccess::Write,
+                    "workspace_release",
+                    &DROP_EARLY,
+                    &[workspace, &token, &dropped],
+                )
+                .await?;
+            } else if !change.dropped.is_empty() {
+                statements.push(self.stmt(&DROP_REFS, &[workspace, &token, &dropped]));
+            }
+            statements.push(self.stmt(&HEAD, &[workspace]));
+            let results = if mutated(Mutation::SqlSplitTransaction) {
+                let mut results = Vec::with_capacity(statements.len());
+                for statement in &statements {
+                    results.extend(
+                        self.host
+                            .run(
+                                SqlAccess::Write,
+                                "workspace_commit",
+                                std::slice::from_ref(statement),
+                            )
+                            .await
+                            .map_err(backend)?,
+                    );
+                }
+                results
+            } else {
+                self.tx("workspace_commit", &statements).await?
+            };
+            check_answers(&results, statements.len())?;
+            let head = results
+                .last()
+                .and_then(|rows| rows.first())
+                .map(|row| -> Result<(u64, bool), Failure> {
+                    Ok((number(row, 0, "")?, column(row, 1) == Some(token.as_str())))
+                })
+                .transpose()?;
+            match head {
+                Some((version, true)) if version == change.version => Ok(version),
+                Some((_, true)) => Err(corrupt("", "a claimed head skipped a version")),
+                other => Err(Failure::Refused(Refusal::Stale {
+                    base: change.base,
+                    head: other.map_or(0, |(head, _)| head),
+                })),
+            }
+        })
     }
 
     fn blob<'a>(&'a self, digest: &'a Digest) -> StoreFuture<'a, Result<Blob, Failure>> {
-        Box::pin(self.read_blob(digest))
+        Box::pin(async move {
+            let hex = digest.hex();
+            let results = self
+                .run_one(SqlAccess::Read, "workspace_blob", &BLOB, &[&hex])
+                .await?;
+            let Some(data) = results
+                .first()
+                .and_then(|rows| rows.first())
+                .and_then(|row| column(row, 0))
+                .filter(|data| !data.starts_with(GONE))
+            else {
+                return Err(Failure::Missing(*digest));
+            };
+            if data == OBJECT {
+                let Some(bucket) = &self.bucket else {
+                    return Err(Failure::Backend(format!(
+                        "blob {hex} lives in object storage but this store has none"
+                    )));
+                };
+                let bytes = bucket
+                    .objects
+                    .get(&object_key(&hex))
+                    .await?
+                    .ok_or(Failure::Missing(*digest))?;
+                return Blob::verified(*digest, bytes);
+            }
+            let bytes = STANDARD
+                .decode(data)
+                .map_err(|_| corrupt(&hex, "a stored blob is not base64"))?;
+            Blob::verified(*digest, Bytes::from(bytes))
+        })
     }
 }

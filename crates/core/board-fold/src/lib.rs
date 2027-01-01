@@ -31,8 +31,8 @@ macro_rules! id {
         pub struct $name(pub String);
 
         impl std::fmt::Display for $name {
-            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str(&self.0)
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
             }
         }
     };
@@ -44,18 +44,13 @@ id!(EventId);
 
 pub mod blocks;
 pub mod group;
-mod ids;
 pub mod messages;
 
 pub use compact::Spread;
+pub use messages::{MessageId, Say};
 pub use retain::{Evicted, Retain};
 
-/// The version a board writes its fold checkpoints under, and the only one it reopens from: the
-/// snapshot format and a hash of the fold's source, so a build whose fold changed replays the
-/// whole log once instead of trusting a fold an older build made. Bump the format when the
-/// fold's state changes in a way no source hash sees.
 pub const CHECKPOINT_VERSION: &str = concat!("board-fold/1/", env!("NANOCODE_BOARD_FOLD_SOURCE"));
-pub use messages::{MessageId, Say};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NewTask {
@@ -198,13 +193,7 @@ impl Op {
             Self::Tasks(op) => Some(op.task()),
             Self::Sync { sync } => sync.task(),
             Self::Steer(op) => Some(op.task()),
-            Self::Grant { .. }
-            | Self::Revoke { .. }
-            | Self::Epoch { .. }
-            | Self::Charter {}
-            | Self::TextLimit { .. }
-            | Self::Say { .. }
-            | Self::Watch(_) => None,
+            _ => None,
         }
     }
 }
@@ -265,7 +254,6 @@ pub struct Task {
     pub due_at_ms: Option<u64>,
     #[serde(default)]
     pub occurrence: Option<Occurrence>,
-    /// The cap the current claim was taken under: renewing a lapsed claim takes a slot again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cap: Option<Cap>,
 }
@@ -369,19 +357,17 @@ pub enum BoardError {
 }
 
 impl std::fmt::Display for BoardError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Store(error) => write!(formatter, "board store: {error}"),
-            Self::Corrupt { seq, detail } => write!(formatter, "board row {seq}: {detail}"),
-            Self::Rejected(rejection) => {
-                write!(formatter, "board rejected the write: {rejection:?}")
-            }
+            Self::Store(e) => write!(f, "board store: {e}"),
+            Self::Corrupt { seq, detail } => write!(f, "board row {seq}: {detail}"),
+            Self::Rejected(r) => write!(f, "board rejected the write: {r:?}"),
             Self::Unsettled { event, error } => {
-                write!(formatter, "board write {event} is unsettled: {error}")
+                write!(f, "board write {event} is unsettled: {error}")
             }
-            Self::Dropped(why) => write!(formatter, "board middleware dropped the write: {why}"),
+            Self::Dropped(why) => write!(f, "board middleware dropped the write: {why}"),
             Self::Row { bytes, max } => write!(
-                formatter,
+                f,
                 "board row of {bytes} bytes is over the host's {max}-byte row bound"
             ),
         }
@@ -391,6 +377,47 @@ impl std::fmt::Display for BoardError {
 impl From<StoreError> for BoardError {
     fn from(error: StoreError) -> Self {
         Self::Store(error)
+    }
+}
+
+pub(crate) fn applied(
+    id: &EventId,
+    verdict: &Result<u64, Rejection>,
+) -> Result<Applied, BoardError> {
+    verdict
+        .clone()
+        .map(|seq| Applied {
+            seq,
+            event: id.clone(),
+        })
+        .map_err(BoardError::Rejected)
+}
+
+pub(crate) fn unsettled(id: &EventId, error: StoreError) -> BoardError {
+    if matches!(error, StoreError::Fenced) && !mutated(Mutation::FencedUnsettled) {
+        BoardError::Store(StoreError::Fenced)
+    } else {
+        BoardError::Unsettled {
+            event: id.clone(),
+            error,
+        }
+    }
+}
+
+pub(crate) fn ensure<E>(ok: bool, err: E) -> Result<(), E> {
+    if ok { Ok(()) } else { Err(err) }
+}
+
+pub(crate) fn ensure_with<E>(ok: bool, err: impl FnOnce() -> E) -> Result<(), E> {
+    if ok { Ok(()) } else { Err(err()) }
+}
+
+pub(crate) fn prune_set<K: Ord, V: Ord>(map: &mut BTreeMap<K, BTreeSet<V>>, key: &K, value: &V) {
+    if let Some(set) = map.get_mut(key) {
+        set.remove(value);
+        if set.is_empty() {
+            map.remove(key);
+        }
     }
 }
 
@@ -413,7 +440,7 @@ pub struct Fold {
     #[serde(skip)]
     posted: BTreeMap<TaskId, usize>,
     #[serde(with = "crate::pairs")]
-    labelled: BTreeMap<String, BTreeMap<String, ids::Ids>>,
+    labelled: BTreeMap<String, BTreeMap<String, BTreeSet<TaskId>>>,
     said: messages::Said,
     marks: watch::Marks,
     #[serde(default)]
@@ -460,8 +487,6 @@ impl Fold {
         self.next
     }
 
-    /// What the fold holds now, in records: tasks, entries, dedupe outcomes and said messages. Unlike
-    /// next (every row ever folded), it stays flat on a board whose retention keeps up.
     pub fn records(&self) -> usize {
         self.tasks.len() + self.entries.len() + self.seen.len() + self.said.len()
     }
@@ -475,7 +500,7 @@ impl Fold {
     }
 
     pub fn task(&self, id: &TaskId) -> Option<&Task> {
-        self.tasks.get(id).map(|task| &**task)
+        self.tasks.get(id).map(|t| &**t)
     }
 
     pub fn epoch(&self, partition: u32) -> u64 {
@@ -495,7 +520,7 @@ impl Fold {
         self.seen
             .range(EventId(prefix.clone())..)
             .map_while(|(id, _)| id.0.strip_prefix(&prefix))
-            .filter_map(|count| count.parse::<u64>().ok())
+            .filter_map(|n| n.parse::<u64>().ok())
             .max()
             .unwrap_or(0)
             .max(self.retention.minted(writer))
@@ -527,18 +552,17 @@ impl Fold {
         if let Phase::Claimed { claim, .. } = &task.phase {
             return Ok(Some(claim.clone()));
         }
-        if mutated(Mutation::ClaimIgnoresNeeds) {
-            return Ok(None);
+        if !mutated(Mutation::ClaimIgnoresNeeds)
+            && let Some(need) = task.spec.needs.iter().find(|n| {
+                !matches!(
+                    self.tasks.get(*n).map(|t| &t.phase),
+                    Some(Phase::Done { .. })
+                )
+            })
+        {
+            return Err(Rejection::Waiting(need.clone()));
         }
-        match task.spec.needs.iter().find(|need| {
-            !matches!(
-                self.tasks.get(*need).map(|need| &need.phase),
-                Some(Phase::Done { .. })
-            )
-        }) {
-            Some(need) => Err(Rejection::Waiting(need.clone())),
-            None => Ok(None),
-        }
+        Ok(None)
     }
 
     pub fn ready(&self, at_ms: u64) -> impl Iterator<Item = &TaskId> + '_ {
@@ -550,7 +574,7 @@ impl Fold {
     pub fn labelled<'a>(&'a self, key: &str, value: &str) -> impl Iterator<Item = &'a TaskId> + 'a {
         self.labelled
             .get(key)
-            .and_then(|values| values.get(value))
+            .and_then(|v| v.get(value))
             .into_iter()
             .flatten()
     }
@@ -565,25 +589,28 @@ impl Fold {
             .filter(move |id| self.claimable(id, at_ms).is_ok())
     }
 
+    fn remove_label_id(&mut self, key: &str, value: &str, id: &TaskId) {
+        if let Some(ids) = self.labelled.get_mut(key).and_then(|v| v.get_mut(value)) {
+            ids.remove(id);
+        }
+    }
+
     fn reindex(&mut self, id: &TaskId) {
         let Some(task) = self.tasks.get(id) else {
             return;
         };
         let live = !task.phase.terminal();
-        for (key, value) in &task.spec.labels {
+        let labels = task.spec.labels.clone();
+        for (key, value) in labels {
             if live {
                 self.labelled
-                    .entry(key.clone())
+                    .entry(key)
                     .or_default()
-                    .entry(value.clone())
+                    .entry(value)
                     .or_default()
                     .insert(id.clone());
-            } else if let Some(ids) = self
-                .labelled
-                .get_mut(key)
-                .and_then(|values| values.get_mut(value))
-            {
-                ids.remove(id);
+            } else {
+                self.remove_label_id(&key, &value, id);
             }
         }
         if live {
@@ -597,29 +624,25 @@ impl Fold {
         let Some(task) = self.tasks.get(id) else {
             return;
         };
-        for key in keys {
-            if let Some(value) = task.spec.labels.get(&key)
-                && let Some(ids) = self
-                    .labelled
-                    .get_mut(&key)
-                    .and_then(|values| values.get_mut(value))
-            {
-                ids.remove(id);
-            }
+        let pairs: Vec<_> = keys
+            .filter_map(|k| task.spec.labels.get(&k).map(|v| (k, v.clone())))
+            .collect();
+        for (key, value) in pairs {
+            self.remove_label_id(&key, &value, id);
         }
     }
 
     pub fn next_due(&self) -> Option<u64> {
         self.tasks
             .values()
-            .filter(|task| task.phase == Phase::Open)
-            .filter_map(|task| task.due_at_ms)
-            .filter(|due_at_ms| *due_at_ms > self.now_ms)
+            .filter(|t| t.phase == Phase::Open)
+            .filter_map(|t| t.due_at_ms)
+            .filter(|&due| due > self.now_ms)
             .min()
     }
 
     pub fn settled(&self) -> bool {
-        self.tasks.values().all(|task| task.finished())
+        self.tasks.values().all(|t| t.finished())
     }
 
     fn holder(&self, id: &TaskId, held: &ClaimId) -> Result<&Task, Rejection> {
@@ -638,13 +661,11 @@ impl Fold {
     pub fn check(&self, at_ms: u64, op: &Op) -> Result<(), Rejection> {
         match op {
             Op::Post { task } => {
-                if self.tasks.contains_key(&task.id)
+                if (self.tasks.contains_key(&task.id)
                     && !mutated(Mutation::PostOverwrites)
-                    && !self.reposted(task)
+                    && !self.reposted(task))
+                    || self.retention.gone(&task.id)
                 {
-                    return Err(Rejection::Exists);
-                }
-                if self.retention.gone(&task.id) {
                     return Err(Rejection::Exists);
                 }
                 if let Some(parent) = &task.parent
@@ -653,11 +674,7 @@ impl Fold {
                     return Err(Rejection::UnknownParent(parent.clone()));
                 }
                 task.terms.check()?;
-                match task
-                    .needs
-                    .iter()
-                    .find(|need| !self.tasks.contains_key(*need))
-                {
+                match task.needs.iter().find(|n| !self.tasks.contains_key(*n)) {
                     Some(need) => Err(Rejection::UnknownNeed(need.clone())),
                     None => Ok(()),
                 }
@@ -670,7 +687,7 @@ impl Fold {
                 self.room(task, cap.as_ref(), at_ms)
             }
             Op::Finish { task, .. } if mutated(Mutation::FinishIgnoresClaim) => {
-                match self.tasks.get(task).map(|task| &task.phase) {
+                match self.tasks.get(task).map(|t| &t.phase) {
                     None => Err(Rejection::UnknownTask),
                     Some(phase) if phase.terminal() => Err(Rejection::Terminal),
                     Some(Phase::Open) => Err(Rejection::NotHolder),
@@ -698,19 +715,26 @@ impl Fold {
                 }
             }
             Op::Release { task, claim, .. } => self.holds(task, claim, Act::Release).map(drop),
-            Op::Cancel { task, .. } => match self.tasks.get(task) {
-                None => Err(Rejection::UnknownTask),
-                Some(task) => task.may(Act::Cancel, self.now_ms.max(at_ms)).map(drop),
-            },
-            Op::Reply { task, .. } | Op::Relabel { task, .. } | Op::Rank { task, .. } => {
-                self.tasks.get(task).map(drop).ok_or(Rejection::UnknownTask)
-            }
+            Op::Cancel { task, .. } => self
+                .tasks
+                .get(task)
+                .ok_or(Rejection::UnknownTask)?
+                .may(Act::Cancel, self.now_ms.max(at_ms))
+                .map(drop),
+            Op::Reply { task, .. } | Op::Relabel { task, .. } | Op::Rank { task, .. } => self
+                .tasks
+                .contains_key(task)
+                .then_some(())
+                .ok_or(Rejection::UnknownTask),
             Op::Move { task, parent } => self.movable(task, parent.as_ref()),
             Op::Epoch { partition, epoch } => self.advances(*partition, *epoch),
-            Op::Grant { .. } | Op::Revoke { .. } | Op::Charter {} | Op::TextLimit { .. } => Ok(()),
+            Op::Grant { .. }
+            | Op::Revoke { .. }
+            | Op::Charter {}
+            | Op::TextLimit { .. }
+            | Op::Say { .. } => Ok(()),
             Op::Tasks(op) => self.check_tasks(at_ms, op),
             Op::Sync { sync } => self.check_sync(sync),
-            Op::Say { .. } => Ok(()),
             Op::Watch(step) => self.check_step(at_ms, step),
             Op::Steer(op) => self.check_steer(op),
         }
@@ -740,7 +764,7 @@ impl Fold {
         self.live
             .iter()
             .filter_map(|id| self.tasks.get(id))
-            .filter(|task| task.stage(now) == Stage::Held && cap.covers(task))
+            .filter(|t| t.stage(now) == Stage::Held && cap.covers(t))
             .count()
     }
 
@@ -755,8 +779,10 @@ impl Fold {
             .iter()
             .filter(|id| *id != task)
             .filter_map(|id| self.tasks.get(id))
-            .filter(|held| held.stage(now) == Stage::Held)
-            .filter(|held| cap.covers(held) || mutated(Mutation::ClaimCapIgnoresLabel))
+            .filter(|t| {
+                t.stage(now) == Stage::Held
+                    && (cap.covers(t) || mutated(Mutation::ClaimCapIgnoresLabel))
+            })
             .take(max)
             .count();
         if others < max || mutated(Mutation::ClaimCapIgnored) {
@@ -767,37 +793,40 @@ impl Fold {
     }
 
     fn advances(&self, partition: u32, epoch: u64) -> Result<(), Rejection> {
-        let epoch_held = self.access.epoch(partition);
-        if epoch > epoch_held {
+        let held = self.access.epoch(partition);
+        if epoch > held {
             Ok(())
         } else {
             Err(Rejection::Stale {
                 fence: Fence {
                     partition,
-                    epoch: epoch_held,
+                    epoch: held,
                 },
             })
         }
     }
 
     fn movable(&self, task: &TaskId, parent: Option<&TaskId>) -> Result<(), Rejection> {
-        match self.tasks.get(task) {
-            None => return Err(Rejection::UnknownTask),
-            Some(moving) if moving.finished() => return Err(Rejection::Terminal),
-            Some(_) => {}
+        if self
+            .tasks
+            .get(task)
+            .ok_or(Rejection::UnknownTask)?
+            .finished()
+        {
+            return Err(Rejection::Terminal);
         }
         let Some(parent) = parent else {
             return Ok(());
         };
-        match self.tasks.get(parent) {
-            None => return Err(Rejection::UnknownParent(parent.clone())),
-            Some(above) if above.finished() => return Err(Rejection::Terminal),
-            Some(_) => {}
+        if self
+            .tasks
+            .get(parent)
+            .ok_or_else(|| Rejection::UnknownParent(parent.clone()))?
+            .finished()
+        {
+            return Err(Rejection::Terminal);
         }
-        if mutated(Mutation::MoveAllowsCycle) {
-            return Ok(());
-        }
-        if watch::under(&self.tasks, parent, task) {
+        if !mutated(Mutation::MoveAllowsCycle) && watch::under(&self.tasks, parent, task) {
             return Err(Rejection::Tasks(Refusal::Cycle(task.0.clone())));
         }
         Ok(())
@@ -820,14 +849,14 @@ impl Fold {
     }
 
     pub fn restore_spread(snapshot: &[u8], spread: Spread) -> Result<Self, BoardError> {
-        let corrupt = |detail: String| BoardError::Corrupt {
+        let corrupt = |error: compact::Error| BoardError::Corrupt {
             seq: 0,
-            detail: format!("fold snapshot: {detail}"),
+            detail: format!("fold snapshot: {error}"),
         };
         let mut fold: Self = if snapshot.starts_with(compact::MAGIC) {
-            compact::restore(snapshot, spread).map_err(|error| corrupt(error.to_string()))?
+            compact::restore(snapshot, spread).map_err(corrupt)?
         } else {
-            compact::restore_json(snapshot).map_err(|error| corrupt(error.to_string()))?
+            compact::restore_json(snapshot).map_err(corrupt)?
         };
         fold.posted = fold.restored_posts();
         fold.restore_retention();
@@ -856,8 +885,9 @@ impl Fold {
             });
         }
         self.next = seq + 1;
-        let replayed = self.seen.contains_key(&event.id) && !mutated(Mutation::ReplaysApply);
-        if replayed || !access::owns(&event.by, &event.id) {
+        if (self.seen.contains_key(&event.id) && !mutated(Mutation::ReplaysApply))
+            || !access::owns(&event.by, &event.id)
+        {
             return Ok(());
         }
         self.now_ms = self.now_ms.max(event.at_ms);
@@ -912,23 +942,49 @@ impl Fold {
         }
     }
 
+    pub(crate) fn reply_task(
+        &mut self,
+        seq: u64,
+        event: &Event,
+        task: &TaskId,
+        by: String,
+        body: String,
+    ) {
+        if let Some(state) = self.tasks.get_mut(task) {
+            state.replies.push((by.clone(), body.clone()));
+        }
+        self.record(seq, event, task, Change::Replied { by, body });
+    }
+
+    pub(crate) fn cancel_if_doomed(
+        &mut self,
+        seq: u64,
+        event: &Event,
+        task: &NewTask,
+        guarded: bool,
+    ) {
+        let doomed = task
+            .parent
+            .iter()
+            .chain(&task.needs)
+            .find(|above| self.dooms(above))
+            .cloned();
+        if let Some(above) = doomed
+            && (!guarded || !mutated(Mutation::PostIgnoresDoomedNeeds))
+        {
+            self.cancel(seq, event, &task.id, format!("{above} did not finish"));
+        }
+    }
+
     fn transition(&mut self, seq: u64, event: &Event) {
         let now = self.now_ms;
-        if let Op::Sync { sync } = &event.op {
-            self.transition_sync(seq, event, sync);
-            return;
-        }
-        if let Op::Watch(step) = &event.op {
-            self.apply_step(seq, event, step);
-            return;
-        }
-        if let Op::Steer(op) = &event.op {
-            self.apply_steer(seq, event, op);
-            return;
-        }
-        if let Op::TextLimit { chars } = &event.op {
-            self.limit_text(*chars);
-            return;
+        match &event.op {
+            Op::Sync { sync } => return self.transition_sync(seq, event, sync),
+            Op::Watch(step) => return self.apply_step(seq, event, step),
+            Op::Steer(op) => return self.apply_steer(seq, event, op),
+            Op::TextLimit { chars } => return self.limit_text(*chars),
+            Op::Tasks(op) => return self.steer(seq, event, op),
+            _ => {}
         }
         let Some(id) = event.op.task().cloned() else {
             return;
@@ -936,17 +992,7 @@ impl Fold {
         let change = match &event.op {
             Op::Post { task } => {
                 self.place(seq, event, task, task.id.clone());
-                let doomed = task
-                    .parent
-                    .iter()
-                    .chain(&task.needs)
-                    .find(|above| self.dooms(above))
-                    .cloned();
-                if let Some(above) = doomed
-                    && !mutated(Mutation::PostIgnoresDoomedNeeds)
-                {
-                    self.cancel(seq, event, &id, format!("{above} did not finish"));
-                }
+                self.cancel_if_doomed(seq, event, task, true);
                 return;
             }
             Op::Claim { lease_ms, cap, .. } => {
@@ -1016,21 +1062,20 @@ impl Fold {
                 if let Ok(Some(due_at_ms)) = self.scheduled(&id, now, outcome)
                     && let Outcome::Failed(error) = outcome
                 {
-                    if !self.enter(&id, Phase::Open, Some(Some(due_at_ms)), now) {
-                        return;
+                    if self.enter(&id, Phase::Open, Some(Some(due_at_ms)), now) {
+                        self.record(
+                            seq,
+                            event,
+                            &id,
+                            Change::Tasks(Moved::Retrying {
+                                error: error.clone(),
+                                due_at_ms,
+                            }),
+                        );
                     }
-                    self.record(
-                        seq,
-                        event,
-                        &id,
-                        Change::Tasks(Moved::Retrying {
-                            error: error.clone(),
-                            due_at_ms,
-                        }),
-                    );
                     return;
                 }
-                let worker = match self.tasks.get(&id).map(|task| &task.phase) {
+                let worker = match self.tasks.get(&id).map(|t| &t.phase) {
                     Some(Phase::Claimed { worker, .. })
                         if !mutated(Mutation::FinishForgetsWorker) =>
                     {
@@ -1063,24 +1108,18 @@ impl Fold {
                 return;
             }
             Op::Reply { body, .. } => {
-                if let Some(task) = self.tasks.get_mut(&id) {
-                    task.replies.push((event.by.clone(), body.clone()));
-                }
-                Change::Replied {
-                    by: event.by.clone(),
-                    body: body.clone(),
-                }
+                self.reply_task(seq, event, &id, event.by.clone(), body.clone());
+                return;
             }
             Op::Relabel { set, unset, .. } => {
                 if !mutated(Mutation::LabelIndexStale) {
                     self.unlabel(&id, unset.iter().chain(set.keys()).cloned());
                 }
                 if let Some(task) = self.tasks.get_mut(&id) {
-                    let labels = &mut task.spec.labels;
                     if !mutated(Mutation::RelabelKeepsUnset) {
-                        labels.retain(|key, _| !unset.contains(key));
+                        task.spec.labels.retain(|k, _| !unset.contains(k));
                     }
-                    labels.extend(set.clone());
+                    task.spec.labels.extend(set.clone());
                 }
                 Change::Relabeled {
                     set: set.clone(),
@@ -1099,13 +1138,8 @@ impl Fold {
                 };
                 let from = std::mem::replace(&mut task.spec.parent, parent.clone());
                 if !mutated(Mutation::MoveKeepsChildren) {
-                    if let Some(old) = &from
-                        && let Some(below) = self.children.get_mut(old)
-                    {
-                        below.remove(&id);
-                        if below.is_empty() {
-                            self.children.remove(old);
-                        }
+                    if let Some(old) = &from {
+                        prune_set(&mut self.children, old, &id);
                     }
                     if let Some(new) = parent {
                         self.children
@@ -1119,29 +1153,23 @@ impl Fold {
                     to: parent.clone(),
                 }
             }
-            Op::Grant { .. }
-            | Op::Revoke { .. }
-            | Op::Epoch { .. }
-            | Op::Charter {}
-            | Op::TextLimit { .. }
-            | Op::Watch(_) => return,
-            Op::Tasks(op) => {
-                self.steer(seq, event, op);
-                return;
-            }
-            Op::Sync { .. } | Op::Say { .. } | Op::Steer(_) => return,
+            _ => return,
         };
         self.record(seq, event, &id, change);
     }
 
     pub(crate) fn cancel(&mut self, seq: u64, event: &Event, id: &TaskId, reason: String) {
-        if self.tasks.get(id).is_none_or(|task| task.finished()) {
+        if self.tasks.get(id).is_none_or(|t| t.finished()) {
             return;
         }
-        let cancelled = Phase::Cancelled {
-            reason: reason.clone(),
-        };
-        if !self.enter(id, cancelled, None, self.now_ms) {
+        if !self.enter(
+            id,
+            Phase::Cancelled {
+                reason: reason.clone(),
+            },
+            None,
+            self.now_ms,
+        ) {
             return;
         }
         self.drop_steers(seq, event, id);
@@ -1150,17 +1178,29 @@ impl Fold {
     }
 
     fn cascade(&mut self, seq: u64, event: &Event, id: &TaskId) {
-        let below = self
+        let below: BTreeSet<_> = self
             .children
             .get(id)
             .into_iter()
             .chain(self.dependents.get(id))
             .flatten()
             .cloned()
-            .collect::<BTreeSet<_>>();
+            .collect();
         for next in below {
             self.cancel(seq, event, &next, format!("{id} did not finish"));
         }
+    }
+
+    pub fn submit(&self, event: Event) -> Result<Pending, BoardError> {
+        let body = serde_json::to_string(&event).map_err(|error| BoardError::Corrupt {
+            seq: self.next,
+            detail: error.to_string(),
+        })?;
+        Ok(Pending {
+            event,
+            body,
+            attempt: Attempt::Fresh,
+        })
     }
 }
 
@@ -1181,20 +1221,6 @@ pub struct Pending {
     event: Event,
     body: String,
     attempt: Attempt,
-}
-
-impl Fold {
-    pub fn submit(&self, event: Event) -> Result<Pending, BoardError> {
-        let body = serde_json::to_string(&event).map_err(|error| BoardError::Corrupt {
-            seq: self.next,
-            detail: error.to_string(),
-        })?;
-        Ok(Pending {
-            event,
-            body,
-            attempt: Attempt::Fresh,
-        })
-    }
 }
 
 pub fn row_fits(scope: &str, body: &str, max: Option<u64>) -> Result<(), BoardError> {
@@ -1247,15 +1273,7 @@ impl Pending {
             fold.apply(seq, &body)?;
         }
         if let Some(verdict) = fold.outcome(&self.event.id) {
-            return verdict
-                .clone()
-                .map(|seq| {
-                    Step::Done(Applied {
-                        seq,
-                        event: self.event.id.clone(),
-                    })
-                })
-                .map_err(BoardError::Rejected);
+            return applied(&self.event.id, verdict).map(Step::Done);
         }
         if let Attempt::Appended { seq, result } = attempt {
             match result {
@@ -1268,17 +1286,7 @@ impl Pending {
                         ),
                     });
                 }
-                Err(StoreError::Fenced)
-                    if fold.next <= seq && !mutated(Mutation::FencedUnsettled) =>
-                {
-                    return Err(BoardError::Store(StoreError::Fenced));
-                }
-                Err(error) if fold.next <= seq => {
-                    return Err(BoardError::Unsettled {
-                        event: self.event.id.clone(),
-                        error,
-                    });
-                }
+                Err(error) if fold.next <= seq => return Err(unsettled(&self.event.id, error)),
                 Err(_) => {}
             }
         }
@@ -1332,15 +1340,7 @@ impl Pending {
                 ),
             });
         };
-        verdict
-            .clone()
-            .map(|seq| {
-                Some(Applied {
-                    seq,
-                    event: self.event.id.clone(),
-                })
-            })
-            .map_err(BoardError::Rejected)
+        applied(&self.event.id, verdict).map(Some)
     }
 
     pub fn appended(&mut self, seq: u64, result: Result<(), StoreError>) -> Result<(), BoardError> {
@@ -1354,25 +1354,25 @@ impl Pending {
     }
 }
 
-mod pairs {
+pub(crate) mod pairs {
     use std::collections::BTreeMap;
 
     use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
     pub fn serialize<K: Serialize, V: Serialize, S: Serializer>(
         map: &BTreeMap<K, V>,
-        serializer: S,
+        s: S,
     ) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(map)
+        s.collect_seq(map)
     }
 
-    pub fn deserialize<'de, K, V, D>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
+    pub fn deserialize<'de, K, V, D>(d: D) -> Result<BTreeMap<K, V>, D::Error>
     where
         K: Deserialize<'de> + Ord,
         V: Deserialize<'de>,
         D: Deserializer<'de>,
     {
-        Vec::<(K, V)>::deserialize(deserializer).map(|pairs| pairs.into_iter().collect())
+        Vec::<(K, V)>::deserialize(d).map(|pairs| pairs.into_iter().collect())
     }
 }
 
@@ -1403,8 +1403,10 @@ mod renew_cap_tests {
             self.fold
                 .apply(self.fold.next(), &body)
                 .expect("the row applies");
-            let outcome = self.fold.outcome(&id).cloned().expect("an outcome");
-            (id, outcome)
+            (
+                id.clone(),
+                self.fold.outcome(&id).cloned().expect("an outcome"),
+            )
         }
     }
 
@@ -1421,7 +1423,6 @@ mod renew_cap_tests {
         }
     }
 
-    /// A claim that lapsed while another worker filled the cap stays out on renew.
     #[test]
     fn renewing_a_lapsed_claim_respects_its_cap() {
         for cap in [
@@ -1452,17 +1453,20 @@ mod renew_cap_tests {
             };
             let (first, verdict) = board.write("agent:w0", 10, claim("a"));
             assert!(verdict.is_ok(), "{verdict:?}");
-            let (_, verdict) = board.write("agent:w1", 50, claim("b"));
-            assert_eq!(verdict, Err(Rejection::Full { cap: cap.clone() }));
-            let (_, verdict) = board.write("agent:w1", 200, claim("b"));
-            assert!(verdict.is_ok(), "the first claim lapsed: {verdict:?}");
+            assert_eq!(
+                board.write("agent:w1", 50, claim("b")).1,
+                Err(Rejection::Full { cap: cap.clone() })
+            );
+            assert!(board.write("agent:w1", 200, claim("b")).1.is_ok());
             let renew = Op::Renew {
                 task: TaskId("a".to_owned()),
                 claim: ClaimId(first.0),
                 lease_ms: 100,
             };
-            let (_, verdict) = board.write("agent:w0", 210, renew);
-            assert_eq!(verdict, Err(Rejection::Full { cap: cap.clone() }));
+            assert_eq!(
+                board.write("agent:w0", 210, renew).1,
+                Err(Rejection::Full { cap: cap.clone() })
+            );
             assert_eq!(board.fold.held(&cap, 210), 1);
         }
     }

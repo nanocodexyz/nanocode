@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use nanocode_digest::xxh64;
 use nanocode_durability_core::StoreError;
 use nanocode_sync::AtomMap;
@@ -17,7 +19,6 @@ const DELTA_LEVEL: i32 = 4;
 
 pub const KEYFRAME_EVERY: u64 = 128;
 const FAST_DELTA_MAX: usize = 240;
-
 const CHAIN_MAX: u64 = KEYFRAME_EVERY - 1;
 
 #[must_use]
@@ -34,6 +35,19 @@ pub(crate) struct Window {
 
 pub(crate) type Windows = AtomMap<u64, Window>;
 
+fn update_window(window: &mut Window, seq: u64, reset: bool, plain: &[u8]) {
+    if reset {
+        window.buf.clear();
+    }
+    let want = (window.buf.len() + plain.len()).min(DELTA_WINDOW_MAX);
+    if window.buf.capacity() < want {
+        window.buf.reserve_exact(want - window.buf.len());
+    }
+    push_window(&mut window.buf, plain);
+    window.seq = seq;
+    window.last_len = plain.len().min(DELTA_WINDOW_MAX);
+}
+
 pub(crate) fn encode_next(
     windows: &Windows,
     session_key: u64,
@@ -42,13 +56,13 @@ pub(crate) fn encode_next(
     record: &[u8],
     known_plain: Option<(u8, &[u8])>,
 ) -> Delta {
-    let held = if whole { None } else { windows.get(&session_key) };
+    let held = (!whole).then(|| windows.get(&session_key)).flatten();
     let previous = held
         .as_ref()
         .filter(|window| window.seq.checked_add(1) == Some(seq))
         .map(|window| {
             let tail = &window.buf[window.buf.len().saturating_sub(window.last_len)..];
-            (tail, &window.buf[..])
+            (tail, window.buf.as_slice())
         });
     encode(session_key, record, known_plain, previous)
 }
@@ -57,10 +71,7 @@ pub(crate) fn remember(windows: &Windows, session_key: u64, seq: u64, chained: b
     if !windows.contains_key(&session_key) {
         if !chained {
             let mut window = Window::default();
-            window.buf.reserve_exact(plain.len().min(DELTA_WINDOW_MAX));
-            push_window(&mut window.buf, plain);
-            window.seq = seq;
-            window.last_len = plain.len().min(DELTA_WINDOW_MAX);
+            update_window(&mut window, seq, false, plain);
             windows.insert(session_key, window);
         }
         return;
@@ -73,17 +84,7 @@ pub(crate) fn remember(windows: &Windows, session_key: u64, seq: u64, chained: b
             map.remove(&session_key);
             return;
         }
-        if !chained {
-            window.buf.clear();
-        }
-        let want = (window.buf.len() + plain.len()).min(DELTA_WINDOW_MAX);
-        if window.buf.capacity() < want {
-            let more = want - window.buf.len();
-            window.buf.reserve_exact(more);
-        }
-        push_window(&mut window.buf, plain);
-        window.seq = seq;
-        window.last_len = plain.len().min(DELTA_WINDOW_MAX);
+        update_window(window, seq, !chained, plain);
     });
 }
 
@@ -116,11 +117,6 @@ pub(crate) const fn keyframed(seq: u64) -> bool {
 
 std::thread_local! {
     static DICT_SCRATCH: std::cell::Cell<Vec<u8>> = const { std::cell::Cell::new(Vec::new()) };
-}
-
-fn joined(dictionary: u64, previous: &[u8]) -> Result<Vec<u8>, WireError> {
-    let dictionary = dictionary::shipped(dictionary).ok_or(WireError::Dictionary(dictionary))?;
-    Ok([dictionary.bytes(), previous].concat())
 }
 
 fn with_joined<T>(
@@ -214,25 +210,21 @@ pub fn encode(
     known_plain: Option<(u8, &[u8])>,
     previous: Option<(&[u8], &[u8])>,
 ) -> Delta {
+    let fallback = || Delta {
+        row: None,
+        plain: known_plain
+            .map(|(_, p)| p.to_vec())
+            .or_else(|| record_plain(session_key, record)),
+    };
     let Some((last_plain, window)) = previous else {
-        return Delta {
-            row: None,
-            plain: known_plain
-                .map(|(_, p)| p.to_vec())
-                .or_else(|| record_plain(session_key, record)),
-        };
+        return fallback();
     };
     let Some(gate) = known_plain
         .and_then(|(level, plain)| unwrap_compressed_gate_known(record, level, plain))
         .or_else(|| unwrap_compressed_gate(session_key, record))
         .or_else(|| unwrap_plain_gate(session_key, record))
     else {
-        return Delta {
-            row: None,
-            plain: known_plain
-                .map(|(_, p)| p.to_vec())
-                .or_else(|| record_plain(session_key, record)),
-        };
+        return fallback();
     };
     if crate::sim::sections_verified() {
         assert!(
@@ -246,50 +238,44 @@ pub fn encode(
             gate.seq
         );
     }
-    let use_window = crate::formats::gate_delta_default()
-        >= Some(crate::formats::GATE_DELTA_WINDOW_VERSION);
-    let build_row = |mark: u8, frame: Vec<u8>| -> Vec<u8> {
+    let try_delta = |mark: u8, dict: &[u8], level: i32| -> Option<Vec<u8>> {
+        let frame = with_joined(gate.dictionary, dict, |joined| {
+            nanocode_zstd::compress_with_dictionary(&gate.plain, joined, level)
+        })
+        .ok()?
+        .ok()?;
         let mut row = Vec::with_capacity(frame.len() + 56);
         row.extend_from_slice(&[mark, gate.version, gate.flags, gate.level]);
-        put_var(&mut row, gate.epoch);
-        put_var(&mut row, gate.seq);
-        put_var(&mut row, gate.turn);
-        put_var(&mut row, gate.dictionary);
-        put_var(&mut row, gate.plain.len() as u64);
-        put_var(&mut row, record.len() as u64);
-        put_var(&mut row, frame.len() as u64);
+        for v in [
+            gate.epoch,
+            gate.seq,
+            gate.turn,
+            gate.dictionary,
+            gate.plain.len() as u64,
+            record.len() as u64,
+            frame.len() as u64,
+        ] {
+            put_var(&mut row, v);
+        }
         row.extend_from_slice(&frame);
         row.extend_from_slice(&plain_check(session_key, &gate.plain).to_le_bytes());
         row.extend_from_slice(&record[record.len() - CHECK_BYTES..]);
-        row
+        (row.len() < record.len()).then_some(row)
     };
-    // Fast path: compress against only the previous gate at level 1 (~6 us).
-    // If it already compresses to <= FAST_DELTA_MAX bytes (repetitive sessions),
-    // skip priming the 64 KiB rolling window completely!
-    let fast = with_joined(gate.dictionary, last_plain, |dictionary| {
-        nanocode_zstd::compress_with_dictionary(&gate.plain, dictionary, 1)
-    })
-        .ok()
-        .and_then(Result::ok)
-        .map(|frame| build_row(DELTA_MARK, frame))
-        .filter(|row| row.len() < record.len());
-    let (row, used_dict) = if fast.as_ref().is_some_and(|r| r.len() <= FAST_DELTA_MAX) {
+    let fast = try_delta(DELTA_MARK, last_plain, 1);
+    let use_window =
+        crate::formats::gate_delta_default() >= Some(crate::formats::GATE_DELTA_WINDOW_VERSION);
+    let (row, used_dict) = if fast.as_ref().is_some_and(|r| r.len() <= FAST_DELTA_MAX)
+        || !use_window
+        || window.len() <= last_plain.len()
+    {
         (fast, last_plain)
-    } else if use_window && window.len() > last_plain.len() {
-        let deep = with_joined(gate.dictionary, window, |dictionary| {
-            nanocode_zstd::compress_with_dictionary(&gate.plain, dictionary, DELTA_LEVEL)
-        })
-        .ok()
-        .and_then(Result::ok)
-        .map(|frame| build_row(DELTA_WINDOW_MARK, frame))
-        .filter(|row| row.len() < record.len());
-        match (deep, fast) {
+    } else {
+        match (try_delta(DELTA_WINDOW_MARK, window, DELTA_LEVEL), fast) {
             (Some(d), Some(f)) if d.len() < f.len() => (Some(d), window),
             (Some(d), None) => (Some(d), window),
             (_, f) => (f, last_plain),
         }
-    } else {
-        (fast, last_plain)
     };
     if crate::sim::sections_verified()
         && let Some(row) = &row
@@ -338,12 +324,8 @@ pub(crate) fn decode(
     }
     let mut at = 4;
     let mut var = || take_var(row, &mut at).ok_or(WireError::Truncated);
-    let epoch = var()?;
-    let seq = var()?;
-    let turn = var()?;
-    let dictionary = var()?;
-    let plain_len = var()?;
-    let len = var()?;
+    let (epoch, seq, turn, dictionary, plain_len, len) =
+        (var()?, var()?, var()?, var()?, var()?, var()?);
     let frame_len = usize::try_from(var()?).map_err(|_| WireError::Truncated)?;
     let end = at.checked_add(frame_len).ok_or(WireError::Truncated)?;
     let frame = row.get(at..end).ok_or(WireError::Truncated)?;
@@ -351,20 +333,18 @@ pub(crate) fn decode(
     if checks.len() != 2 * CHECK_BYTES {
         return Err(WireError::Trailing(checks.len()));
     }
+    let dict = dictionary::shipped(dictionary).ok_or(WireError::Dictionary(dictionary))?;
     let plain = dictionary::decompress_bytes(
         frame,
-        std::borrow::Cow::Owned(joined(dictionary, previous)?),
+        Cow::Owned([dict.bytes(), previous].concat()),
         Some(plain_len),
     )?;
-    let mut stored = [0; CHECK_BYTES];
-    stored.copy_from_slice(&checks[..CHECK_BYTES]);
-    let stored = u64::from_le_bytes(stored);
+    let stored = u64::from_le_bytes(checks[..CHECK_BYTES].try_into().expect("check bytes"));
     let computed = plain_check(session_key, &plain);
     if stored != computed && !crate::sim::mutated(crate::sim::Mutation::DeltaCheckSkipped) {
         return Err(WireError::Checksum { stored, computed });
     }
-    let mut check = [0; CHECK_BYTES];
-    check.copy_from_slice(&checks[CHECK_BYTES..]);
+    let check: [u8; CHECK_BYTES] = checks[CHECK_BYTES..].try_into().expect("check bytes");
     Ok(PlainGate {
         session_key,
         gate: UnwrappedGate {

@@ -1,17 +1,9 @@
-//! Group commit: many pending events become one multi-row append at the fold's next seq.
-//!
-//! A writer that holds several events at once (concurrent submitters behind one partition's
-//! committer) appends them as rows `next..next + n` in one round trip. The host takes the rows
-//! all or nothing; the fold then judges each row in order, so two claims racing for one task in
-//! the same batch both land and the claim fence in the fold rejects the later one. Events whose
-//! precondition fails against the fold before the batch (a claim on a task posted earlier in the
-//! same batch) wait for the next round instead of being rejected early.
-
 use nanocode_durability_core::StoreError;
 
 use crate::{
-    Applied, BoardError, Event, Fold,
+    Applied, BoardError, Event, Fold, applied,
     sim::{Mutation, mutated},
+    unsettled,
 };
 
 struct Member {
@@ -35,16 +27,14 @@ pub struct Group {
 }
 
 pub enum GroupStep {
-    /// Every member is settled: take the verdicts with `Group::settled`.
     Done,
-    /// Append these rows, in one call, starting at `first`.
     Append {
         first: u64,
         rows: Vec<(u64, String)>,
     },
-    /// The fold may be behind the log and would refuse some writes: scan from `from` and hand
-    /// the rows to `Group::read` before refusing them.
-    Scan { from: u64 },
+    Scan {
+        from: u64,
+    },
 }
 
 impl Fold {
@@ -79,13 +69,9 @@ impl Fold {
 
 impl Group {
     pub fn bound(&mut self, scope: &str, max: Option<u64>) {
-        for member in self
-            .members
-            .iter_mut()
-            .filter(|member| member.verdict.is_none())
-        {
-            if let Err(error) = crate::row_fits(scope, &member.body, max) {
-                member.verdict = Some(Err(error));
+        for m in self.members.iter_mut().filter(|m| m.verdict.is_none()) {
+            if let Err(error) = crate::row_fits(scope, &m.body, max) {
+                m.verdict = Some(Err(error));
             }
         }
         assert!(self.planned.is_empty());
@@ -94,116 +80,81 @@ impl Group {
     pub const fn len(&self) -> usize {
         self.members.len()
     }
-
     pub const fn is_empty(&self) -> bool {
         self.members.is_empty()
     }
-
-    /// Appends this group made: one per round, plus retries after a lost race.
     pub const fn rounds(&self) -> u64 {
         self.rounds
     }
 
     fn settle_known(&mut self, fold: &Fold) {
-        for member in self
-            .members
-            .iter_mut()
-            .filter(|member| member.verdict.is_none())
-        {
-            if let Some(verdict) = fold.outcome(&member.event.id) {
-                member.verdict = Some(
-                    verdict
-                        .clone()
-                        .map(|seq| Applied {
-                            seq,
-                            event: member.event.id.clone(),
-                        })
-                        .map_err(BoardError::Rejected),
-                );
+        for m in self.members.iter_mut().filter(|m| m.verdict.is_none()) {
+            if let Some(verdict) = fold.outcome(&m.event.id) {
+                m.verdict = Some(applied(&m.event.id, verdict));
             }
         }
     }
 
-    /// The next step against the fold as it stands: the rows to append, or done.
     pub fn plan(&mut self, fold: &Fold) -> GroupStep {
         self.settle_known(fold);
-        let mut planned = Vec::new();
-        let mut waiting = Vec::new();
-        for (index, member) in self.members.iter().enumerate() {
-            if member.verdict.is_some() {
+        let (mut planned, mut waiting) = (Vec::new(), Vec::new());
+        for (i, m) in self.members.iter().enumerate() {
+            if m.verdict.is_some() {
                 continue;
             }
-            match fold.judge(&member.event) {
-                Ok(()) => planned.push(index),
-                Err(rejection) => waiting.push((index, rejection)),
+            match fold.judge(&m.event) {
+                Ok(()) => planned.push(i),
+                Err(r) => waiting.push((i, r)),
             }
         }
         if planned.is_empty() {
             if !self.fresh && !waiting.is_empty() {
                 return GroupStep::Scan { from: fold.next };
             }
-            for (index, rejection) in waiting {
-                self.members[index].verdict = Some(Err(BoardError::Rejected(rejection)));
+            for (i, r) in waiting {
+                self.members[i].verdict = Some(Err(BoardError::Rejected(r)));
             }
             self.planned.clear();
             return GroupStep::Done;
         }
         let first = fold.next;
-        let gap = u64::from(mutated(Mutation::GroupSkipsSeq));
+        let step = 1 + u64::from(mutated(Mutation::GroupSkipsSeq));
         let rows = planned
             .iter()
             .enumerate()
-            .map(|(offset, &index)| {
-                (
-                    first + offset as u64 * (1 + gap),
-                    self.members[index].body.clone(),
-                )
-            })
+            .map(|(off, &i)| (first + off as u64 * step, self.members[i].body.clone()))
             .collect();
         self.planned = planned;
         self.rounds += 1;
         GroupStep::Append { first, rows }
     }
 
-    /// The host took every row of the last plan: fold them and settle their members.
     pub fn acknowledged(&mut self, fold: &mut Fold, first: u64) -> Result<(), BoardError> {
         let planned = std::mem::take(&mut self.planned);
         self.fresh = true;
-        for (offset, &index) in planned.iter().enumerate() {
-            fold.apply_event(first + offset as u64, &self.members[index].event)?;
+        for (off, &i) in planned.iter().enumerate() {
+            fold.apply_event(first + off as u64, &self.members[i].event)?;
         }
-        for (offset, &index) in planned.iter().enumerate() {
-            let member = &mut self.members[index];
+        for (off, &i) in planned.iter().enumerate() {
+            let m = &mut self.members[i];
             if mutated(Mutation::GroupVerdictFromPlan) {
-                member.verdict = Some(Ok(Applied {
-                    seq: first + offset as u64,
-                    event: member.event.id.clone(),
+                m.verdict = Some(Ok(Applied {
+                    seq: first + off as u64,
+                    event: m.event.id.clone(),
                 }));
                 continue;
             }
-            let Some(verdict) = fold.outcome(&member.event.id) else {
+            let Some(verdict) = fold.outcome(&m.event.id) else {
                 return Err(BoardError::Corrupt {
-                    seq: first + offset as u64,
-                    detail: format!(
-                        "the store acknowledged {} but it did not fold",
-                        member.event.id
-                    ),
+                    seq: first + off as u64,
+                    detail: format!("the store acknowledged {} but it did not fold", m.event.id),
                 });
             };
-            member.verdict = Some(
-                verdict
-                    .clone()
-                    .map(|seq| Applied {
-                        seq,
-                        event: member.event.id.clone(),
-                    })
-                    .map_err(BoardError::Rejected),
-            );
+            m.verdict = Some(applied(&m.event.id, verdict));
         }
         Ok(())
     }
 
-    /// The host refused or lost the last plan's append: rescan before planning again.
     pub fn failed(&mut self, first: u64, error: StoreError) {
         let members = std::mem::take(&mut self.planned);
         self.landing = Some(Landing {
@@ -213,7 +164,6 @@ impl Group {
         });
     }
 
-    /// Rows scanned from the fold's next seq after a failed append.
     pub fn read(
         &mut self,
         fold: &mut Fold,
@@ -223,21 +173,22 @@ impl Group {
         let rows = match rows {
             Ok(rows) => rows,
             Err(error) => {
-                let landed: &[usize] = landing.as_ref().map_or(&[], |landing| &landing.members);
-                for (index, member) in self.members.iter_mut().enumerate() {
-                    if member.verdict.is_some() {
+                let landed: &[usize] = landing.as_ref().map_or(&[], |l| &l.members);
+                let fenced = landing
+                    .as_ref()
+                    .is_some_and(|l| matches!(l.error, StoreError::Fenced));
+                for (i, m) in self.members.iter_mut().enumerate() {
+                    if m.verdict.is_some() {
                         continue;
                     }
-                    let fenced = landing.as_ref().is_some_and(|landing| {
-                        matches!(landing.error, StoreError::Fenced)
-                            && !mutated(Mutation::FencedUnsettled)
-                    });
-                    member.verdict = Some(Err(if fenced && landed.contains(&index) {
-                        BoardError::Store(StoreError::Fenced)
-                    } else if landed.contains(&index) {
-                        BoardError::Unsettled {
-                            event: member.event.id.clone(),
-                            error: error.clone(),
+                    m.verdict = Some(Err(if landed.contains(&i) {
+                        if fenced {
+                            unsettled(&m.event.id, StoreError::Fenced)
+                        } else {
+                            BoardError::Unsettled {
+                                event: m.event.id.clone(),
+                                error: error.clone(),
+                            }
                         }
                     } else {
                         BoardError::Store(error.clone())
@@ -258,7 +209,7 @@ impl Group {
             .members
             .iter()
             .copied()
-            .filter(|&index| self.members[index].verdict.is_none())
+            .filter(|&i| self.members[i].verdict.is_none())
             .collect();
         if open.is_empty() {
             return Ok(());
@@ -274,29 +225,19 @@ impl Group {
             });
         }
         if fold.next <= landing.first {
-            let fenced =
-                matches!(landing.error, StoreError::Fenced) && !mutated(Mutation::FencedUnsettled);
-            for index in open {
-                let member = &mut self.members[index];
-                member.verdict = Some(Err(if fenced {
-                    BoardError::Store(StoreError::Fenced)
-                } else {
-                    BoardError::Unsettled {
-                        event: member.event.id.clone(),
-                        error: landing.error.clone(),
-                    }
-                }));
+            for i in open {
+                let m = &mut self.members[i];
+                m.verdict = Some(Err(unsettled(&m.event.id, landing.error.clone())));
             }
         }
         Ok(())
     }
 
-    /// Each member's verdict, in submission order.
     pub fn settled(self) -> Vec<Result<Applied, BoardError>> {
         self.members
             .into_iter()
-            .map(|member| {
-                member.verdict.unwrap_or_else(|| {
+            .map(|m| {
+                m.verdict.unwrap_or_else(|| {
                     Err(BoardError::Dropped(
                         "the group ended before this write settled".into(),
                     ))
@@ -304,19 +245,12 @@ impl Group {
             })
             .collect()
     }
-}
 
-impl Group {
-    /// Settles every open member with `error` after a fault the group can't recover from.
     pub fn fail_open(&mut self, error: &BoardError) {
         self.planned.clear();
         self.landing = None;
-        for member in self
-            .members
-            .iter_mut()
-            .filter(|member| member.verdict.is_none())
-        {
-            member.verdict = Some(Err(error.clone()));
+        for m in self.members.iter_mut().filter(|m| m.verdict.is_none()) {
+            m.verdict = Some(Err(error.clone()));
         }
     }
 }

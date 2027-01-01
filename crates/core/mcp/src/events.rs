@@ -1,11 +1,14 @@
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::{BTreeMap, HashSet},
+    fmt,
+};
 
 use nanocode_digest::{Sha256, blake3};
 use nanocode_sys::base64::STANDARD;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{jsonrpc::RpcError, protocol::JsonObject};
+use crate::{jsonrpc::RpcError, oauth::constant_time_equal, protocol::JsonObject};
 
 pub const WEBHOOK_SECRET_PREFIX: &str = "whsec_";
 pub const WEBHOOK_SECRET_MIN_BYTES: usize = 24;
@@ -77,9 +80,7 @@ impl fmt::Display for HeaderParamError {
             Self::InvalidHeaderName { property, header } => {
                 write!(f, "invalid x-mcp-header {header:?} on property {property}")
             }
-            Self::DuplicateHeaderName { header } => {
-                write!(f, "duplicate x-mcp-header {header:?}")
-            }
+            Self::DuplicateHeaderName { header } => write!(f, "duplicate x-mcp-header {header:?}"),
         }
     }
 }
@@ -94,7 +95,7 @@ impl EventDescriptor {
 
     pub fn header_params(&self) -> Result<BTreeMap<String, String>, HeaderParamError> {
         let mut mapped = BTreeMap::new();
-        let mut seen = BTreeMap::new();
+        let mut seen = HashSet::new();
         let Some(properties) = self
             .input_schema
             .get("properties")
@@ -106,32 +107,29 @@ impl EventDescriptor {
             let Some(header) = schema.get(HEADER_ANNOTATION_KEY).and_then(Value::as_str) else {
                 continue;
             };
-            if !valid_header_suffix(header) {
+            if header.is_empty()
+                || !header
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            {
                 return Err(HeaderParamError::InvalidHeaderName {
                     property: property.clone(),
                     header: header.to_owned(),
                 });
             }
             let normalized = header.to_ascii_lowercase();
-            if seen.insert(normalized, property.clone()).is_some() {
+            if !seen.insert(normalized.clone()) {
                 return Err(HeaderParamError::DuplicateHeaderName {
                     header: header.to_owned(),
                 });
             }
             mapped.insert(
                 property.clone(),
-                format!("{HEADER_PARAM_PREFIX}{}", header.to_ascii_lowercase()),
+                format!("{HEADER_PARAM_PREFIX}{normalized}"),
             );
         }
         Ok(mapped)
     }
-}
-
-fn valid_header_suffix(value: &str) -> bool {
-    !value.is_empty()
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -373,13 +371,13 @@ impl fmt::Display for WebhookError {
 impl std::error::Error for WebhookError {}
 
 pub fn validate_webhook_secret(secret: &str) -> Result<Vec<u8>, WebhookError> {
-    let Some(encoded) = secret.strip_prefix(WEBHOOK_SECRET_PREFIX) else {
-        return Err(WebhookError::InvalidSecret("missing whsec_ prefix"));
-    };
+    let encoded = secret
+        .strip_prefix(WEBHOOK_SECRET_PREFIX)
+        .ok_or(WebhookError::InvalidSecret("missing whsec_ prefix"))?;
     let decoded = STANDARD
         .decode(encoded)
         .map_err(|_| WebhookError::InvalidSecret("invalid base64"))?;
-    if decoded.len() < WEBHOOK_SECRET_MIN_BYTES || decoded.len() > WEBHOOK_SECRET_MAX_BYTES {
+    if !(WEBHOOK_SECRET_MIN_BYTES..=WEBHOOK_SECRET_MAX_BYTES).contains(&decoded.len()) {
         return Err(WebhookError::InvalidSecret(
             "decoded key must be 24 to 64 bytes",
         ));
@@ -388,7 +386,7 @@ pub fn validate_webhook_secret(secret: &str) -> Result<Vec<u8>, WebhookError> {
 }
 
 pub fn format_webhook_secret(raw: &[u8]) -> Result<String, WebhookError> {
-    if raw.len() < WEBHOOK_SECRET_MIN_BYTES || raw.len() > WEBHOOK_SECRET_MAX_BYTES {
+    if !(WEBHOOK_SECRET_MIN_BYTES..=WEBHOOK_SECRET_MAX_BYTES).contains(&raw.len()) {
         return Err(WebhookError::InvalidSecret(
             "raw key must be 24 to 64 bytes",
         ));
@@ -425,7 +423,16 @@ pub fn verify_webhook(
             max: WEBHOOK_MAX_BODY_BYTES,
         });
     }
-    check_headers(headers)?;
+    for (value, name) in [
+        (headers.webhook_id, HEADER_WEBHOOK_ID),
+        (headers.webhook_timestamp, HEADER_WEBHOOK_TIMESTAMP),
+        (headers.webhook_signature, HEADER_WEBHOOK_SIGNATURE),
+        (headers.subscription_id, HEADER_SUBSCRIPTION_ID),
+    ] {
+        if value.is_empty() {
+            return Err(WebhookError::MissingHeader(name));
+        }
+    }
     let timestamp = headers
         .webhook_timestamp
         .parse::<i64>()
@@ -436,65 +443,42 @@ pub fn verify_webhook(
             now: now_secs,
         });
     }
-    if !verify_any_signature(secrets, headers, body)? {
+    let decoded_keys: Vec<_> = secrets
+        .iter()
+        .map(|s| validate_webhook_secret(s))
+        .collect::<Result<_, _>>()?;
+    let verified = headers.webhook_signature.split_whitespace().any(|token| {
+        token
+            .strip_prefix(SIGNATURE_V1_PREFIX)
+            .and_then(|enc| STANDARD.decode(enc).ok())
+            .is_some_and(|candidate| {
+                decoded_keys.iter().any(|key| {
+                    let expected = hmac_sha256_webhook(
+                        key,
+                        headers.webhook_id,
+                        headers.webhook_timestamp,
+                        body,
+                    );
+                    constant_time_equal(&expected, &candidate)
+                })
+            })
+    });
+    if !verified {
         return Err(WebhookError::InvalidSignature);
     }
     parse_webhook_body(body)
 }
 
-const fn check_headers(headers: &WebhookHeaders<'_>) -> Result<(), WebhookError> {
-    if headers.webhook_id.is_empty() {
-        return Err(WebhookError::MissingHeader(HEADER_WEBHOOK_ID));
-    }
-    if headers.webhook_timestamp.is_empty() {
-        return Err(WebhookError::MissingHeader(HEADER_WEBHOOK_TIMESTAMP));
-    }
-    if headers.webhook_signature.is_empty() {
-        return Err(WebhookError::MissingHeader(HEADER_WEBHOOK_SIGNATURE));
-    }
-    if headers.subscription_id.is_empty() {
-        return Err(WebhookError::MissingHeader(HEADER_SUBSCRIPTION_ID));
-    }
-    Ok(())
-}
-
-fn verify_any_signature(
-    secrets: &[&str],
-    headers: &WebhookHeaders<'_>,
-    body: &[u8],
-) -> Result<bool, WebhookError> {
-    let mut decoded_keys = Vec::with_capacity(secrets.len());
-    for secret in secrets {
-        decoded_keys.push(validate_webhook_secret(secret)?);
-    }
-    for token in headers.webhook_signature.split_whitespace() {
-        let Some(encoded) = token.strip_prefix(SIGNATURE_V1_PREFIX) else {
-            continue;
-        };
-        let Ok(candidate) = STANDARD.decode(encoded) else {
-            continue;
-        };
-        for key in &decoded_keys {
-            let expected =
-                hmac_sha256_webhook(key, headers.webhook_id, headers.webhook_timestamp, body);
-            if constant_time_eq(&expected, &candidate) {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
-}
-
 fn parse_webhook_body(body: &[u8]) -> Result<WebhookBody, WebhookError> {
-    let value: Value = serde_json::from_slice(body)
-        .map_err(|error| WebhookError::InvalidBody(error.to_string()))?;
-    let Some(object) = value.as_object() else {
-        return Err(WebhookError::InvalidBody("expected JSON object".to_owned()));
-    };
+    let invalid = |error: &dyn fmt::Display| WebhookError::InvalidBody(error.to_string());
+    let value: Value = serde_json::from_slice(body).map_err(|e| invalid(&e))?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| invalid(&"expected JSON object"))?;
     match object.get("type").and_then(Value::as_str) {
-        None => serde_json::from_value::<EventOccurrence>(value)
+        None => serde_json::from_value(value)
             .map(WebhookBody::Event)
-            .map_err(|error| WebhookError::InvalidBody(error.to_string())),
+            .map_err(|e| invalid(&e)),
         Some("gap") => Ok(WebhookBody::Gap {
             cursor: object
                 .get("cursor")
@@ -502,22 +486,20 @@ fn parse_webhook_body(body: &[u8]) -> Result<WebhookBody, WebhookError> {
                 .map(str::to_owned),
         }),
         Some("terminated") => {
-            let error_value = object
+            let error = object
                 .get("error")
                 .cloned()
-                .ok_or_else(|| WebhookError::InvalidBody("terminated missing error".to_owned()))?;
-            let error = serde_json::from_value::<RpcError>(error_value)
-                .map_err(|error| WebhookError::InvalidBody(error.to_string()))?;
-            Ok(WebhookBody::Terminated { error })
+                .ok_or_else(|| invalid(&"terminated missing error"))?;
+            Ok(WebhookBody::Terminated {
+                error: serde_json::from_value(error).map_err(|e| invalid(&e))?,
+            })
         }
         Some("verification") => {
             let challenge = object
                 .get("challenge")
                 .and_then(Value::as_str)
-                .filter(|value| !value.is_empty())
-                .ok_or_else(|| {
-                    WebhookError::InvalidBody("verification missing challenge".to_owned())
-                })?;
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| invalid(&"verification missing challenge"))?;
             Ok(WebhookBody::Verification {
                 challenge: challenge.to_owned(),
             })
@@ -531,40 +513,31 @@ fn parse_webhook_body(body: &[u8]) -> Result<WebhookBody, WebhookError> {
 fn hmac_sha256_webhook(key: &[u8], webhook_id: &str, timestamp: &str, body: &[u8]) -> [u8; 32] {
     let mut block = [0_u8; SHA256_BLOCK_BYTES];
     if key.len() > SHA256_BLOCK_BYTES {
-        let hashed = Sha256::digest(key);
-        block[..32].copy_from_slice(&hashed);
+        block[..32].copy_from_slice(&Sha256::digest(key));
     } else {
         block[..key.len()].copy_from_slice(key);
     }
     let mut inner_pad = [0x36_u8; SHA256_BLOCK_BYTES];
     let mut outer_pad = [0x5c_u8; SHA256_BLOCK_BYTES];
-    for index in 0..SHA256_BLOCK_BYTES {
-        inner_pad[index] ^= block[index];
-        outer_pad[index] ^= block[index];
+    for i in 0..SHA256_BLOCK_BYTES {
+        inner_pad[i] ^= block[i];
+        outer_pad[i] ^= block[i];
     }
     let mut inner = Sha256::new();
-    inner.update(&inner_pad);
-    inner.update(webhook_id.as_bytes());
-    inner.update(b".");
-    inner.update(timestamp.as_bytes());
-    inner.update(b".");
-    inner.update(body);
-    let inner_hash = inner.finalize();
+    for part in [
+        &inner_pad[..],
+        webhook_id.as_bytes(),
+        b".",
+        timestamp.as_bytes(),
+        b".",
+        body,
+    ] {
+        inner.update(part);
+    }
     let mut outer = Sha256::new();
     outer.update(&outer_pad);
-    outer.update(&inner_hash);
+    outer.update(&inner.finalize());
     outer.finalize()
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let mut diff = 0_u8;
-    for (&a, &b) in left.iter().zip(right.iter()) {
-        diff |= a ^ b;
-    }
-    diff == 0
 }
 
 #[must_use]
@@ -575,53 +548,39 @@ pub fn canonical_json(value: &Value) -> String {
 }
 
 fn write_canonical(value: &Value, out: &mut String) {
-    let mut stack = vec![CanonicalStep::Value(value)];
-    while let Some(step) = stack.pop() {
-        match step {
-            CanonicalStep::Text(text) => out.push_str(text),
-            CanonicalStep::Key(key) => {
+    match value {
+        Value::Array(items) => {
+            out.push('[');
+            for (i, item) in items.iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
+                write_canonical(item, out);
+            }
+            out.push(']');
+        }
+        Value::Object(map) => {
+            out.push('{');
+            let mut entries: Vec<_> = map.iter().collect();
+            entries.sort_by_key(|(k, _)| k.as_str());
+            for (i, (key, val)) in entries.into_iter().enumerate() {
+                if i > 0 {
+                    out.push(',');
+                }
                 if let Ok(encoded) = serde_json::to_string(key) {
                     out.push_str(&encoded);
                 }
                 out.push(':');
+                write_canonical(val, out);
             }
-            CanonicalStep::Value(Value::Array(items)) => {
-                out.push('[');
-                stack.push(CanonicalStep::Text("]"));
-                for (index, item) in items.iter().enumerate().rev() {
-                    stack.push(CanonicalStep::Value(item));
-                    if index > 0 {
-                        stack.push(CanonicalStep::Text(","));
-                    }
-                }
-            }
-            CanonicalStep::Value(Value::Object(map)) => {
-                out.push('{');
-                stack.push(CanonicalStep::Text("}"));
-                let mut entries: Vec<(&str, &Value)> =
-                    map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-                entries.sort_by_key(|(k, _)| *k);
-                for (index, (key, val)) in entries.into_iter().enumerate().rev() {
-                    stack.push(CanonicalStep::Value(val));
-                    stack.push(CanonicalStep::Key(key));
-                    if index > 0 {
-                        stack.push(CanonicalStep::Text(","));
-                    }
-                }
-            }
-            CanonicalStep::Value(scalar) => {
-                if let Ok(encoded) = serde_json::to_string(scalar) {
-                    out.push_str(&encoded);
-                }
+            out.push('}');
+        }
+        scalar => {
+            if let Ok(encoded) = serde_json::to_string(scalar) {
+                out.push_str(&encoded);
             }
         }
     }
-}
-
-enum CanonicalStep<'a> {
-    Value(&'a Value),
-    Key(&'a str),
-    Text(&'static str),
 }
 
 #[must_use]
@@ -632,14 +591,9 @@ pub fn subscription_key(
     arguments: &JsonObject,
 ) -> String {
     let canonical_args = canonical_json(&Value::Object(arguments.clone()));
-    let mut material =
-        Vec::with_capacity(server.len() + principal.len() + name.len() + canonical_args.len() + 4);
-    material.extend_from_slice(server.as_bytes());
-    material.push(0);
-    material.extend_from_slice(principal.as_bytes());
-    material.push(0);
-    material.extend_from_slice(name.as_bytes());
-    material.push(0);
-    material.extend_from_slice(canonical_args.as_bytes());
-    format!("sub_{}", &blake3(&material).to_hex().as_str()[..24])
+    let material = [server, principal, name, &canonical_args].join("\0");
+    format!(
+        "sub_{}",
+        &blake3(material.as_bytes()).to_hex().as_str()[..24]
+    )
 }

@@ -61,7 +61,7 @@ impl Outbox {
                     .insert(delivery.key.clone(), Row::Pending(delivery));
                 Ok(())
             }
-            Some(Row::Pending(held) | Row::Delivered(held)) if *held == delivery => Ok(()),
+            Some(Row::Pending(h) | Row::Delivered(h)) if *h == delivery => Ok(()),
             Some(_) => Err(Refusal::Exists),
         }
     }
@@ -69,17 +69,17 @@ impl Outbox {
     pub fn undelivered(&self, part: u32, max: NonZeroUsize) -> Vec<&Delivery> {
         self.rows
             .values()
-            .filter_map(|row| match row {
-                Row::Pending(delivery) if delivery.part == part => Some(delivery),
-                Row::Pending(_) | Row::Delivered(_) => None,
+            .filter_map(|r| match r {
+                Row::Pending(d) if d.part == part => Some(d),
+                _ => None,
             })
             .take(max.get())
             .collect()
     }
 
     pub fn next(&self) -> Option<&Delivery> {
-        self.rows.values().find_map(|row| match row {
-            Row::Pending(delivery) => Some(delivery),
+        self.rows.values().find_map(|r| match r {
+            Row::Pending(d) => Some(d),
             Row::Delivered(_) => None,
         })
     }
@@ -89,39 +89,32 @@ impl Outbox {
         source: &'a str,
         seq: u64,
     ) -> impl Iterator<Item = &'a Key> + 'a {
-        self.rows.iter().filter_map(move |(key, row)| {
-            (matches!(row, Row::Pending(_)) && key.source == source && key.seq == seq)
-                .then_some(key)
+        self.rows.iter().filter_map(move |(k, r)| {
+            (matches!(r, Row::Pending(_)) && k.source == source && k.seq == seq).then_some(k)
         })
     }
 
     pub fn ingest(&mut self, key: &Key) -> Result<Ingest, Refusal> {
         let row = self.rows.get_mut(key).ok_or(Refusal::Unknown)?;
-        let first = match row {
-            Row::Pending(delivery) => Some(delivery.clone()),
-            Row::Delivered(_) => None,
-        };
-        match first {
-            Some(delivery) => {
-                *row = Row::Delivered(delivery);
+        match row {
+            Row::Pending(d) => {
+                *row = Row::Delivered(d.clone());
                 Ok(Ingest::First)
             }
-            None if mutated(Mutation::DeliveryIngestedTwice) => Ok(Ingest::First),
-            None => Ok(Ingest::Again),
+            Row::Delivered(_) if mutated(Mutation::DeliveryIngestedTwice) => Ok(Ingest::First),
+            Row::Delivered(_) => Ok(Ingest::Again),
         }
     }
 
     pub fn pending(&self) -> usize {
         self.rows
             .values()
-            .filter(|row| matches!(row, Row::Pending(_)))
+            .filter(|r| matches!(r, Row::Pending(_)))
             .count()
     }
-
     pub fn len(&self) -> usize {
         self.rows.len()
     }
-
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
     }
@@ -130,28 +123,20 @@ impl Outbox {
 mod rows {
     use std::collections::BTreeMap;
 
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use serde::{Deserialize, Deserializer, Serializer};
 
     use super::{Key, Row};
 
-    pub fn serialize<S: Serializer>(
-        rows: &BTreeMap<Key, Row>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        rows.values().collect::<Vec<_>>().serialize(serializer)
+    pub fn serialize<S: Serializer>(rows: &BTreeMap<Key, Row>, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(rows.values())
     }
 
-    pub fn deserialize<'de, D: Deserializer<'de>>(
-        deserializer: D,
-    ) -> Result<BTreeMap<Key, Row>, D::Error> {
-        let rows = Vec::<Row>::deserialize(deserializer)?;
-        Ok(rows
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<BTreeMap<Key, Row>, D::Error> {
+        Ok(Vec::<Row>::deserialize(d)?
             .into_iter()
-            .map(|row| {
-                let key = match &row {
-                    Row::Pending(delivery) | Row::Delivered(delivery) => delivery.key.clone(),
-                };
-                (key, row)
+            .map(|r| {
+                let (Row::Pending(d) | Row::Delivered(d)) = &r;
+                (d.key.clone(), r)
             })
             .collect())
     }

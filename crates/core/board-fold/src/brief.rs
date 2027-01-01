@@ -1,7 +1,9 @@
+use std::fmt::Write;
+
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Fold, Phase, Task, TaskId,
+    Fold, Phase, Task, TaskId, ensure,
     sim::{Mutation, mutated},
 };
 
@@ -15,7 +17,6 @@ impl BriefPolicy {
     pub const fn tokens(&self, bytes: usize) -> u64 {
         (bytes as u64).div_ceil(self.bytes_per_token)
     }
-
     pub const fn bytes_max(&self) -> u64 {
         self.tokens_max.saturating_mul(self.bytes_per_token)
     }
@@ -46,6 +47,10 @@ struct Draft {
     omitted_bytes: u64,
 }
 
+fn omitted(bytes: usize) -> String {
+    format!("\n[{bytes:020} bytes omitted]\n")
+}
+
 impl Draft {
     fn optional(&mut self, section: &str) {
         let remaining = self.bytes_max.saturating_sub(self.text.len());
@@ -53,8 +58,7 @@ impl Draft {
             self.text.push_str(section);
             return;
         }
-        let marker_bytes = omitted(section.len()).len();
-        let Some(mut cut) = remaining.checked_sub(marker_bytes) else {
+        let Some(mut cut) = remaining.checked_sub(omitted(section.len()).len()) else {
             self.omitted_bytes += section.len() as u64;
             return;
         };
@@ -68,57 +72,49 @@ impl Draft {
     }
 }
 
-fn omitted(bytes: usize) -> String {
-    format!("\n[{bytes:020} bytes omitted]\n")
-}
-
 fn outcome(task: &Task) -> Option<(&'static str, &str)> {
     match &task.phase {
         Phase::Done { result, .. } => Some(("done", result)),
         Phase::Failed { error, .. } => Some(("failed", error)),
         Phase::Cancelled { reason } => Some(("cancelled", reason)),
-        Phase::Open | Phase::Claimed { .. } | Phase::Blocked { .. } => None,
+        _ => None,
     }
 }
 
 impl Fold {
     pub fn brief(&self, id: &TaskId, policy: &BriefPolicy) -> Result<Brief, BriefError> {
-        if policy.tokens_max == 0 || policy.bytes_per_token == 0 {
-            return Err(BriefError::PolicyEmpty);
-        }
+        ensure(
+            policy.tokens_max > 0 && policy.bytes_per_token > 0,
+            BriefError::PolicyEmpty,
+        )?;
         let task = self.task(id).ok_or(BriefError::UnknownTask)?;
         let (text, steers) = self.required(id, task);
         let tokens_required = policy.tokens(text.len());
-        if tokens_required > policy.tokens_max {
-            return Err(BriefError::OverBudget {
+        ensure(
+            tokens_required <= policy.tokens_max,
+            BriefError::OverBudget {
                 tokens_required,
                 tokens_max: policy.tokens_max,
-            });
-        }
+            },
+        )?;
         let mut draft = Draft {
             text,
             bytes_max: usize::try_from(policy.bytes_max()).unwrap_or(usize::MAX),
             omitted_bytes: 0,
         };
-        if let Some(parent) = task
-            .spec
-            .parent
-            .as_ref()
-            .and_then(|parent| self.task(parent))
-        {
+        if let Some(parent) = task.spec.parent.as_ref().and_then(|p| self.task(p)) {
             draft.optional(&format!(
                 "\n# Parent goal {}\n{}\n",
                 parent.spec.id.0, parent.spec.spec
             ));
             if mutated(Mutation::BriefLeaksParentHistory) {
                 for (by, body) in &parent.replies {
-                    draft.text.push_str(&format!("{by}: {body}\n"));
+                    let _ = writeln!(draft.text, "{by}: {body}");
                 }
             }
         }
-        let prior = task.spec.needs.iter().chain(self.children(id));
-        for (prior, task) in prior.filter_map(|prior| self.task(prior).map(|task| (prior, task))) {
-            if let Some((kind, body)) = outcome(task) {
+        for prior in task.spec.needs.iter().chain(self.children(id)) {
+            if let Some((kind, body)) = self.task(prior).and_then(outcome) {
                 draft.optional(&format!("\n# Prior result {} ({kind})\n{body}\n", prior.0));
             }
         }
@@ -137,27 +133,24 @@ impl Fold {
         let mut text = format!("# Task {}\n{}\n", id.0, task.spec.spec);
         if !task.spec.labels.is_empty() {
             text.push_str("\n# Labels\n");
-            for (key, value) in &task.spec.labels {
-                text.push_str(&format!("{key}={value}\n"));
+            for (k, v) in &task.spec.labels {
+                let _ = writeln!(text, "{k}={v}");
             }
         }
         if !task.spec.terms.is_default() {
-            text.push_str(&format!("\n# Terms\n{:?}\n", task.spec.terms));
+            let _ = writeln!(text, "\n# Terms\n{:?}", task.spec.terms);
         }
         let pending: Vec<_> = self.steers(id).collect();
-        let kept = if mutated(Mutation::BriefDropsSteer) {
-            pending.len().saturating_sub(1)
-        } else {
-            pending.len()
-        };
-        let mut steers = Vec::with_capacity(kept);
-        for steer in &pending[..kept] {
-            text.push_str(&format!(
-                "\n# Steer {} from {}\n{}\n",
-                steer.seq, steer.by, steer.body
-            ));
-            steers.push(steer.seq);
-        }
+        let kept = pending
+            .len()
+            .saturating_sub(usize::from(mutated(Mutation::BriefDropsSteer)));
+        let steers = pending[..kept]
+            .iter()
+            .map(|s| {
+                let _ = writeln!(text, "\n# Steer {} from {}\n{}", s.seq, s.by, s.body);
+                s.seq
+            })
+            .collect();
         (text, steers)
     }
 }

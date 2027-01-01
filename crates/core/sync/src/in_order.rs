@@ -5,7 +5,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll, Waker},
+    task::{Context, Poll, Wake, Waker},
 };
 
 use crate::{Stream, StreamExt};
@@ -13,13 +13,7 @@ use nanocode_sys::AtomicWaker;
 
 pub struct InOrder<F> {
     parent: Arc<AtomicWaker>,
-    entries: Vec<Entry<F>>,
-}
-
-struct Entry<F> {
-    future: Pin<Box<F>>,
-    woken: Arc<Woken>,
-    waker: Waker,
+    entries: Vec<(Pin<Box<F>>, Arc<Woken>, Waker)>,
 }
 
 struct Woken {
@@ -27,7 +21,7 @@ struct Woken {
     parent: Arc<AtomicWaker>,
 }
 
-impl std::task::Wake for Woken {
+impl Wake for Woken {
     fn wake(self: Arc<Self>) {
         self.wake_by_ref();
     }
@@ -59,11 +53,7 @@ impl<F: Future> InOrder<F> {
             parent: Arc::clone(&self.parent),
         });
         let waker = Waker::from(Arc::clone(&woken));
-        self.entries.push(Entry {
-            future: Box::pin(future),
-            woken,
-            waker,
-        });
+        self.entries.push((Box::pin(future), woken, waker));
     }
 
     #[must_use]
@@ -79,14 +69,10 @@ impl<F: Future> InOrder<F> {
     pub fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Option<F::Output>> {
         self.parent.register(context.waker());
         for at in 0..self.entries.len() {
-            let entry = &mut self.entries[at];
-            if !entry.woken.flagged.load(Ordering::Acquire)
-                || !entry.woken.flagged.swap(false, Ordering::AcqRel)
+            let (future, woken, waker) = &mut self.entries[at];
+            if woken.flagged.swap(false, Ordering::AcqRel)
+                && let Poll::Ready(output) = future.as_mut().poll(&mut Context::from_waker(waker))
             {
-                continue;
-            }
-            let mut own = Context::from_waker(&entry.waker);
-            if let Poll::Ready(output) = entry.future.as_mut().poll(&mut own) {
                 drop(self.entries.remove(at));
                 return Poll::Ready(Some(output));
             }
@@ -124,7 +110,7 @@ pub async fn join_in_order<F: Future>(futures: impl IntoIterator<Item = F>) -> V
     }
     outputs
         .into_iter()
-        .map(|output| output.expect("every joined future finished"))
+        .map(|output| output.expect("joined future produced no output"))
         .collect()
 }
 
@@ -136,14 +122,12 @@ where
     for (at, future) in futures.into_iter().enumerate() {
         pending.push(async move { (at, future.await) });
     }
-    let mut outputs = std::iter::repeat_with(|| None)
-        .take(pending.len())
-        .collect::<Vec<_>>();
+    let mut outputs: Vec<Option<T>> = (0..pending.len()).map(|_| None).collect();
     while let Some((at, output)) = pending.next().await {
         outputs[at] = Some(output?);
     }
     Ok(outputs
         .into_iter()
-        .map(|output| output.expect("every joined future finished"))
+        .map(|o| o.expect("every joined future finished"))
         .collect())
 }

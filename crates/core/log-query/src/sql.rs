@@ -3,43 +3,20 @@ use nanocode_durability_core::{SqlDialect, StoreFuture};
 use serde::{Deserialize, Serialize};
 use std::time::Duration;
 
-const DEFAULT_STATEMENT_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_LOCK_TIMEOUT_MS: u64 = 500;
-const DEFAULT_IDLE_IN_TX_TIMEOUT_MS: u64 = 5_000;
-const DEFAULT_WORK_MEM_KB: u32 = 16_384;
-const DEFAULT_MAX_ROWS: u32 = 200;
-const DEFAULT_MAX_BYTES: u32 = 131_072;
 const IDENTIFIER_MAX_LEN: usize = 63;
-
 const ALLOWED_LEADS: [&str; 5] = ["SELECT", "WITH", "VALUES", "TABLE", "EXPLAIN"];
-const FORBIDDEN_KEYWORDS: [&str; 26] = [
-    "INSERT",
-    "UPDATE",
-    "DELETE",
-    "MERGE",
-    "CREATE",
-    "ALTER",
-    "DROP",
-    "TRUNCATE",
-    "GRANT",
-    "REVOKE",
-    "COPY",
-    "CALL",
-    "DO",
-    "SET",
-    "RESET",
-    "LOCK",
-    "VACUUM",
-    "CLUSTER",
-    "REINDEX",
-    "LISTEN",
-    "NOTIFY",
-    "PREPARE",
-    "EXECUTE",
-    "DEALLOCATE",
-    "BEGIN",
-    "COMMIT",
-];
+const FORBIDDEN_KEYWORDS: &str = concat!(
+    "INSERT UPDATE DELETE MERGE CREATE ALTER DROP TRUNCATE GRANT REVOKE COPY CALL DO ",
+    "SET RESET LOCK VACUUM CLUSTER REINDEX LISTEN NOTIFY PREPARE EXECUTE DEALLOCATE BEGIN COMMIT"
+);
+
+fn invalid_setup(msg: impl Into<String>) -> LogQueryError {
+    LogQueryError::InvalidSetup(msg.into())
+}
+
+fn rejected(msg: impl Into<String>) -> LogQueryError {
+    LogQueryError::Rejected(msg.into())
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct QueryBounds {
@@ -54,42 +31,36 @@ pub struct QueryBounds {
 impl Default for QueryBounds {
     fn default() -> Self {
         Self {
-            statement_timeout: Duration::from_millis(DEFAULT_STATEMENT_TIMEOUT_MS),
-            lock_timeout: Duration::from_millis(DEFAULT_LOCK_TIMEOUT_MS),
-            idle_in_transaction: Duration::from_millis(DEFAULT_IDLE_IN_TX_TIMEOUT_MS),
-            work_mem_kb: Some(DEFAULT_WORK_MEM_KB),
-            max_rows: DEFAULT_MAX_ROWS,
-            max_bytes: DEFAULT_MAX_BYTES,
+            statement_timeout: Duration::from_millis(5_000),
+            lock_timeout: Duration::from_millis(500),
+            idle_in_transaction: Duration::from_millis(5_000),
+            work_mem_kb: Some(16_384),
+            max_rows: 200,
+            max_bytes: 131_072,
         }
     }
 }
 
 impl QueryBounds {
     pub fn validate(&self) -> Result<(), LogQueryError> {
-        if self.statement_timeout.as_millis() == 0 {
-            return Err(LogQueryError::InvalidSetup(
-                "statement_timeout must be at least 1 ms".to_owned(),
-            ));
-        }
-        if self.lock_timeout.as_millis() == 0 {
-            return Err(LogQueryError::InvalidSetup(
-                "lock_timeout must be at least 1 ms".to_owned(),
-            ));
-        }
-        if self.idle_in_transaction.as_millis() == 0 {
-            return Err(LogQueryError::InvalidSetup(
-                "idle_in_transaction must be at least 1 ms".to_owned(),
-            ));
-        }
-        if self.max_rows == 0 {
-            return Err(LogQueryError::InvalidSetup(
-                "max_rows must be at least 1".to_owned(),
-            ));
-        }
-        if self.max_bytes == 0 {
-            return Err(LogQueryError::InvalidSetup(
-                "max_bytes must be at least 1".to_owned(),
-            ));
+        for (val, label, suffix) in [
+            (
+                self.statement_timeout.as_millis(),
+                "statement_timeout",
+                " ms",
+            ),
+            (self.lock_timeout.as_millis(), "lock_timeout", " ms"),
+            (
+                self.idle_in_transaction.as_millis(),
+                "idle_in_transaction",
+                " ms",
+            ),
+            (u128::from(self.max_rows), "max_rows", ""),
+            (u128::from(self.max_bytes), "max_bytes", ""),
+        ] {
+            if val == 0 {
+                return Err(invalid_setup(format!("{label} must be at least 1{suffix}")));
+            }
         }
         Ok(())
     }
@@ -122,18 +93,13 @@ impl SessionSetup {
     }
 
     pub fn validate(&self) -> Result<(), LogQueryError> {
-        if let Some(role) = &self.role {
-            validate_identifier(role)?;
-        }
-        for schema in &self.search_path {
-            validate_identifier(schema)?;
+        for ident in self.role.iter().chain(&self.search_path) {
+            validate_identifier(ident)?;
         }
         for (key, value) in &self.settings {
             validate_setting_key(key)?;
             if value.contains('\0') {
-                return Err(LogQueryError::InvalidSetup(
-                    "session setting value contains NUL byte".to_owned(),
-                ));
+                return Err(invalid_setup("session setting value contains NUL byte"));
             }
         }
         Ok(())
@@ -264,22 +230,22 @@ pub trait ReadOnlySql: Send + Sync {
 }
 
 pub fn validate_identifier(ident: &str) -> Result<(), LogQueryError> {
-    if ident.is_empty() || ident.len() > IDENTIFIER_MAX_LEN {
-        return Err(LogQueryError::InvalidSetup(format!(
+    let bytes = ident.as_bytes();
+    if bytes.is_empty() || bytes.len() > IDENTIFIER_MAX_LEN {
+        return Err(invalid_setup(format!(
             "identifier length out of range: {ident:?}"
         )));
     }
-    let mut chars = ident.chars();
-    let Some(first) = chars.next() else {
-        return Err(LogQueryError::InvalidSetup("empty identifier".to_owned()));
-    };
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return Err(LogQueryError::InvalidSetup(format!(
+    if !(bytes[0].is_ascii_alphabetic() || bytes[0] == b'_') {
+        return Err(invalid_setup(format!(
             "identifier must start with ascii letter or underscore: {ident:?}"
         )));
     }
-    if !chars.all(|ch| ch.is_ascii_alphanumeric() || ch == '_') {
-        return Err(LogQueryError::InvalidSetup(format!(
+    if !bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_alphanumeric() || *b == b'_')
+    {
+        return Err(invalid_setup(format!(
             "identifier contains invalid character: {ident:?}"
         )));
     }
@@ -293,19 +259,11 @@ pub fn quote_identifier(ident: &str) -> Result<String, LogQueryError> {
 
 fn validate_setting_key(key: &str) -> Result<(), LogQueryError> {
     if key.is_empty() || key.len() > IDENTIFIER_MAX_LEN * 2 {
-        return Err(LogQueryError::InvalidSetup(format!(
+        return Err(invalid_setup(format!(
             "setting key length out of range: {key:?}"
         )));
     }
-    for segment in key.split('.') {
-        validate_identifier(segment)?;
-    }
-    Ok(())
-}
-
-struct ScannedToken {
-    text: String,
-    quoted: bool,
+    key.split('.').try_for_each(validate_identifier)
 }
 
 pub fn validate_readonly_sql(sql: &str) -> Result<(), LogQueryError> {
@@ -313,72 +271,68 @@ pub fn validate_readonly_sql(sql: &str) -> Result<(), LogQueryError> {
         return Ok(());
     }
     if sql.contains('\0') {
-        return Err(LogQueryError::Rejected("sql contains NUL byte".to_owned()));
+        return Err(rejected("sql contains NUL byte"));
     }
     let tokens = scan_tokens(sql)?;
-    let Some(first) = tokens.first() else {
-        return Err(LogQueryError::Rejected("empty sql statement".to_owned()));
+    let Some((first_text, first_quoted)) = tokens.first() else {
+        return Err(rejected("empty sql statement"));
     };
-    let lead = first.text.to_ascii_uppercase();
-    if first.quoted || !ALLOWED_LEADS.contains(&lead.as_str()) {
-        return Err(LogQueryError::Rejected(format!(
+    let lead = first_text.to_ascii_uppercase();
+    if *first_quoted || !ALLOWED_LEADS.contains(&lead.as_str()) {
+        return Err(rejected(format!(
             "statement must start with SELECT, WITH, VALUES, TABLE, or EXPLAIN, got {lead}"
         )));
     }
     if lead == "EXPLAIN" && explain_has_analyze(&tokens) {
-        return Err(LogQueryError::Rejected(
-            "EXPLAIN ANALYZE is not allowed in read-only query mode".to_owned(),
+        return Err(rejected(
+            "EXPLAIN ANALYZE is not allowed in read-only query mode",
         ));
     }
-    for token in &tokens {
-        if token.text.eq_ignore_ascii_case("set_config") {
-            return Err(LogQueryError::Rejected(
-                "set_config is not allowed in read-only queries".to_owned(),
-            ));
+    for (text, quoted) in &tokens {
+        if text.eq_ignore_ascii_case("set_config") {
+            return Err(rejected("set_config is not allowed in read-only queries"));
         }
-        if token.quoted {
-            continue;
-        }
-        let upper = token.text.to_ascii_uppercase();
-        if FORBIDDEN_KEYWORDS.contains(&upper.as_str()) {
-            return Err(LogQueryError::Rejected(format!(
-                "keyword {upper} is not allowed in read-only queries"
-            )));
+        if !*quoted {
+            let upper = text.to_ascii_uppercase();
+            if FORBIDDEN_KEYWORDS.split(' ').any(|kw| kw == upper) {
+                return Err(rejected(format!(
+                    "keyword {upper} is not allowed in read-only queries"
+                )));
+            }
         }
     }
     Ok(())
 }
 
-fn explain_has_analyze(tokens: &[ScannedToken]) -> bool {
-    for token in tokens.iter().skip(1) {
-        if !token.quoted
-            && (token.text.eq_ignore_ascii_case("SELECT")
-                || token.text.eq_ignore_ascii_case("WITH")
-                || token.text.eq_ignore_ascii_case("VALUES")
-                || token.text.eq_ignore_ascii_case("TABLE"))
+fn explain_has_analyze(tokens: &[(String, bool)]) -> bool {
+    for (text, quoted) in tokens.iter().skip(1) {
+        if !*quoted
+            && ALLOWED_LEADS[..4]
+                .iter()
+                .any(|kw| text.eq_ignore_ascii_case(kw))
         {
             break;
         }
-        if token.text.eq_ignore_ascii_case("ANALYZE") || token.text.eq_ignore_ascii_case("ANALYSE")
-        {
+        if text.eq_ignore_ascii_case("ANALYZE") || text.eq_ignore_ascii_case("ANALYSE") {
             return true;
         }
     }
     false
 }
 
-fn scan_tokens(sql: &str) -> Result<Vec<ScannedToken>, LogQueryError> {
+fn scan_tokens(sql: &str) -> Result<Vec<(String, bool)>, LogQueryError> {
     let bytes = sql.as_bytes();
-    let mut index = 0usize;
-    let mut tokens = Vec::new();
-    let mut saw_semicolon = false;
+    let (mut index, mut tokens, mut saw_semicolon) = (0usize, Vec::new(), false);
     while let Some(&byte) = bytes.get(index) {
         if byte.is_ascii_whitespace() {
             index += 1;
             continue;
         }
         if byte == b'-' && bytes.get(index + 1) == Some(&b'-') {
-            index = skip_line_comment(bytes, index + 2);
+            index = bytes[index + 2..]
+                .iter()
+                .position(|&b| b == b'\n')
+                .map_or(bytes.len(), |pos| index + 3 + pos);
             continue;
         }
         if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
@@ -386,179 +340,106 @@ fn scan_tokens(sql: &str) -> Result<Vec<ScannedToken>, LogQueryError> {
             continue;
         }
         if saw_semicolon {
-            return Err(LogQueryError::Rejected(
-                "multiple sql statements are not allowed".to_owned(),
-            ));
+            return Err(rejected("multiple sql statements are not allowed"));
         }
-        if byte == b';' {
-            saw_semicolon = true;
-            index += 1;
-            continue;
-        }
-        if (byte == b'e' || byte == b'E') && bytes.get(index + 1) == Some(&b'\'') {
-            index = skip_escape_string(bytes, index + 1)?;
-            continue;
-        }
-        if byte == b'\'' {
-            index = skip_quoted(bytes, index, b'\'')?;
-            continue;
-        }
-        if byte == b'"' {
-            let (ident, next) = read_quoted_ident(bytes, index)?;
-            tokens.push(ScannedToken {
-                text: ident,
-                quoted: true,
-            });
-            index = next;
-            continue;
-        }
-        if byte == b'$'
-            && let Some(next) = skip_dollar_quoted(bytes, index)?
-        {
-            index = next;
-            continue;
-        }
-        if byte.is_ascii_alphabetic() || byte == b'_' {
-            let (tok, next) = read_bare_ident(sql, bytes, index);
-            if let Some(tok) = tok {
-                tokens.push(tok);
+        match byte {
+            b';' => {
+                saw_semicolon = true;
+                index += 1;
             }
-            index = next;
-            continue;
+            b'e' | b'E' if bytes.get(index + 1) == Some(&b'\'') => {
+                index = scan_quoted(bytes, index + 1, b'\'', true, None)?;
+            }
+            b'\'' => index = scan_quoted(bytes, index, b'\'', false, None)?,
+            b'"' => {
+                let mut text = String::new();
+                index = scan_quoted(bytes, index, b'"', false, Some(&mut text))?;
+                tokens.push((text, true));
+            }
+            b'$' if let Some(next) = skip_dollar_quoted(bytes, index)? => index = next,
+            b if b.is_ascii_alphabetic() || b == b'_' => {
+                let end = bytes[index..]
+                    .iter()
+                    .position(|ch| !(ch.is_ascii_alphanumeric() || *ch == b'_'))
+                    .map_or(bytes.len(), |pos| index + pos);
+                if let Some(word) = sql.get(index..end) {
+                    tokens.push((word.to_owned(), false));
+                }
+                index = end;
+            }
+            _ => index += 1,
         }
-        index += 1;
     }
     Ok(tokens)
-}
-
-fn read_bare_ident(sql: &str, bytes: &[u8], start: usize) -> (Option<ScannedToken>, usize) {
-    let mut index = start;
-    while let Some(&ch) = bytes.get(index) {
-        if ch.is_ascii_alphanumeric() || ch == b'_' {
-            index += 1;
-        } else {
-            break;
-        }
-    }
-    let tok = sql.get(start..index).map(|word| ScannedToken {
-        text: word.to_owned(),
-        quoted: false,
-    });
-    (tok, index)
-}
-
-fn skip_line_comment(bytes: &[u8], mut index: usize) -> usize {
-    while let Some(&byte) = bytes.get(index) {
-        index += 1;
-        if byte == b'\n' {
-            break;
-        }
-    }
-    index
 }
 
 fn skip_block_comment(bytes: &[u8], mut index: usize) -> Result<usize, LogQueryError> {
     let mut depth = 1u32;
     while let Some(&byte) = bytes.get(index) {
-        if byte == b'/' && bytes.get(index + 1) == Some(&b'*') {
-            depth += 1;
-            index += 2;
-        } else if byte == b'*' && bytes.get(index + 1) == Some(&b'/') {
-            depth -= 1;
-            index += 2;
-            if depth == 0 {
-                return Ok(index);
-            }
-        } else {
-            index += 1;
-        }
-    }
-    Err(LogQueryError::Rejected(
-        "unterminated block comment".to_owned(),
-    ))
-}
-
-fn skip_quoted(bytes: &[u8], start: usize, quote: u8) -> Result<usize, LogQueryError> {
-    let mut index = start + 1;
-    while let Some(&byte) = bytes.get(index) {
-        if byte == quote {
-            if bytes.get(index + 1) == Some(&quote) {
+        match (byte, bytes.get(index + 1)) {
+            (b'/', Some(&b'*')) => {
+                depth += 1;
                 index += 2;
-                continue;
             }
-            return Ok(index + 1);
+            (b'*', Some(&b'/')) => {
+                depth -= 1;
+                index += 2;
+                if depth == 0 {
+                    return Ok(index);
+                }
+            }
+            _ => index += 1,
         }
-        index += 1;
     }
-    Err(LogQueryError::Rejected(
-        "unterminated quoted literal".to_owned(),
-    ))
+    Err(rejected("unterminated block comment"))
 }
 
-fn skip_escape_string(bytes: &[u8], start: usize) -> Result<usize, LogQueryError> {
+fn scan_quoted(
+    bytes: &[u8],
+    start: usize,
+    quote: u8,
+    escape: bool,
+    mut out: Option<&mut String>,
+) -> Result<usize, LogQueryError> {
     let mut index = start + 1;
     while let Some(&byte) = bytes.get(index) {
-        if byte == b'\\' && bytes.get(index + 1).is_some() {
+        if escape && byte == b'\\' && bytes.get(index + 1).is_some() {
             index += 2;
             continue;
         }
-        if byte == b'\'' {
-            if bytes.get(index + 1) == Some(&b'\'') {
+        if byte == quote {
+            if bytes.get(index + 1) == Some(&quote) {
+                if let Some(buf) = out.as_deref_mut() {
+                    buf.push(char::from(quote));
+                }
                 index += 2;
                 continue;
             }
             return Ok(index + 1);
         }
-        index += 1;
-    }
-    Err(LogQueryError::Rejected(
-        "unterminated quoted literal".to_owned(),
-    ))
-}
-
-fn read_quoted_ident(bytes: &[u8], start: usize) -> Result<(String, usize), LogQueryError> {
-    let mut index = start + 1;
-    let mut ident = String::new();
-    while let Some(&byte) = bytes.get(index) {
-        if byte == b'"' {
-            if bytes.get(index + 1) == Some(&b'"') {
-                ident.push('"');
-                index += 2;
-                continue;
-            }
-            return Ok((ident, index + 1));
+        if let Some(buf) = out.as_deref_mut() {
+            buf.push(char::from(byte));
         }
-        ident.push(char::from(byte));
         index += 1;
     }
-    Err(LogQueryError::Rejected(
-        "unterminated quoted literal".to_owned(),
-    ))
+    Err(rejected("unterminated quoted literal"))
 }
 
 fn skip_dollar_quoted(bytes: &[u8], start: usize) -> Result<Option<usize>, LogQueryError> {
     let mut end = start + 1;
     while let Some(&byte) = bytes.get(end) {
         if byte == b'$' {
-            let tag = bytes
-                .get(start..=end)
-                .ok_or_else(|| LogQueryError::Rejected("invalid dollar-quoted tag".to_owned()))?;
-            let mut cursor = end + 1;
-            while cursor + tag.len() <= bytes.len() {
-                if bytes.get(cursor..cursor + tag.len()) == Some(tag) {
-                    return Ok(Some(cursor + tag.len()));
-                }
-                cursor += 1;
-            }
-            return Err(LogQueryError::Rejected(
-                "unterminated dollar-quoted literal".to_owned(),
-            ));
+            let tag = &bytes[start..=end];
+            return bytes[end + 1..]
+                .windows(tag.len())
+                .position(|window| window == tag)
+                .map(|pos| Some(end + 1 + pos + tag.len()))
+                .ok_or_else(|| rejected("unterminated dollar-quoted literal"));
         }
-        if byte.is_ascii_alphanumeric() || byte == b'_' {
-            end += 1;
-        } else {
+        if !(byte.is_ascii_alphanumeric() || byte == b'_') {
             return Ok(None);
         }
+        end += 1;
     }
     Ok(None)
 }

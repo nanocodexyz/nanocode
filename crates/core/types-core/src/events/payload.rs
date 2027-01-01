@@ -7,23 +7,8 @@ use std::{
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 
-struct Counted(usize);
+use crate::preview::CountingWriter;
 
-impl std::io::Write for Counted {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 += bytes.len();
-        Ok(bytes.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-/// An event's JSON. A spliced payload holds its JSON as a head, a slice of text it shares
-/// with its owner (a recorded model response holding a tool call's input, say) and a tail, so
-/// publishing a large call does not copy its arguments; it joins them once, on the first read
-/// of the whole JSON, and keeps the join while the payload lives.
 #[derive(Clone)]
 pub struct EventPayload(Arc<Repr>);
 
@@ -78,7 +63,6 @@ impl EventPayload {
         }
     }
 
-    /// The JSON's length in bytes, without joining a spliced payload.
     #[must_use]
     pub fn len(&self) -> usize {
         match &*self.0 {
@@ -96,10 +80,6 @@ impl EventPayload {
         exact_raw_value(value).map(Self::from)
     }
 
-    /// The JSON head, then the bytes of range within shared, then tail, sharing shared rather
-    /// than copying it. It refuses a range off shared's char boundaries, a slice that is not one
-    /// JSON value, and a head and tail that do not hold a value between them (outside any
-    /// string, since two adjacent strings never parse), so the pieces always join into JSON.
     pub fn spliced(
         head: Box<str>,
         shared: Arc<str>,
@@ -130,10 +110,8 @@ impl EventPayload {
     }
 }
 
-/// A value's JSON in a buffer of exactly its length: measured first, then written once, so a
-/// large value never holds a doubling buffer's slack or a second copy while it is encoded.
 pub fn exact_json<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_json::Error> {
-    let mut counted = Counted(0);
+    let mut counted = CountingWriter(0);
     serde_json::to_writer(&mut counted, value)?;
     let mut json = Vec::with_capacity(counted.0);
     serde_json::to_writer(&mut json, value)?;
@@ -147,7 +125,6 @@ pub fn exact_json<T: Serialize + ?Sized>(value: &T) -> Result<String, serde_json
     Ok(json)
 }
 
-/// [`exact_json`] as a raw value, which keeps the buffer.
 pub fn exact_raw_value<T: Serialize + ?Sized>(
     value: &T,
 ) -> Result<Box<RawValue>, serde_json::Error> {
@@ -174,7 +151,6 @@ impl From<Arc<RawValue>> for EventPayload {
 
 impl Deref for EventPayload {
     type Target = RawValue;
-
     fn deref(&self) -> &RawValue {
         self.raw()
     }

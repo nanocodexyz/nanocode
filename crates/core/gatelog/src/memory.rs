@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::future::ready;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_sync::{Atom, OrdMap};
@@ -58,10 +59,26 @@ struct Memory {
     meter: Meter,
 }
 
+impl Memory {
+    fn put_template_inner(&mut self, digest: &Hash, body: &[u8]) {
+        if !self.templates.contains_key(digest) {
+            self.templates.insert(*digest, Arc::from(body));
+            self.meter.templates += 1;
+            self.meter.template_bytes += body.len() as u64;
+        }
+    }
+
+    fn session_rows(&self, id: &str) -> impl Iterator<Item = (&(String, Vec<u8>), &Arc<[u8]>)> {
+        self.snapshot_rows
+            .range((id.to_owned(), Vec::new())..)
+            .take_while(move |((owner, _), _)| owner == id)
+    }
+}
+
 #[derive(Default)]
 pub struct MemoryGates {
     memory: Arc<Atom<Memory>>,
-    rows: std::sync::OnceLock<Arc<nanocode_sync::Rows>>,
+    rows: OnceLock<Arc<nanocode_sync::Rows>>,
     fault: AtomicU8,
     read_gates: AtomicU64,
     read_gate_bytes: AtomicU64,
@@ -91,7 +108,7 @@ impl MemoryGates {
 
     #[must_use]
     pub fn meter(&self) -> Meter {
-        self.memory.read(|memory| memory.meter)
+        self.memory.read(|m| m.meter)
     }
 
     #[must_use]
@@ -122,12 +139,12 @@ impl MemoryGates {
 
     fn rows_lost(&self, id: &str) {
         let prefix = row_prefix(id);
-        let lost = self.memory.read(|memory| {
-            self.rows().unretired().iter().any(|key| {
-                key.starts_with(&prefix)
-                    && !memory
+        let lost = self.memory.read(|m| {
+            self.rows().unretired().iter().any(|k| {
+                k.starts_with(&prefix)
+                    && !m
                         .snapshot_rows
-                        .contains_key(&(id.to_owned(), key[prefix.len()..].to_vec()))
+                        .contains_key(&(id.to_owned(), k[prefix.len()..].to_vec()))
             })
         });
         if lost {
@@ -137,38 +154,12 @@ impl MemoryGates {
 
     fn take_fault(&self) -> Fault {
         match self.fault.swap(Fault::None as u8, Ordering::SeqCst) {
-            byte if byte == Fault::Before as u8 => Fault::Before,
-            byte if byte == Fault::After as u8 => Fault::After,
+            b if b == Fault::Before as u8 => Fault::Before,
+            b if b == Fault::After as u8 => Fault::After,
             _ => Fault::None,
         }
     }
 
-    fn claim_now(&self, session: &Session) -> Head {
-        self.memory.update(|memory| {
-            let tip = memory.heads.get(&session.key()).copied().unwrap_or(Tip {
-                head: Head::default(),
-                check: None,
-            });
-            let head = Head {
-                epoch: tip.head.epoch + 1,
-                ..tip.head
-            };
-            memory.names.insert(session.key(), session.id().to_owned());
-            memory.heads.insert(
-                session.key(),
-                Tip {
-                    head,
-                    check: tip.check,
-                },
-            );
-            head
-        })
-    }
-
-    /// Appends `gate` at `head`.  With `claimed`, the session's tip must
-    /// still be exactly the head the writer read, and the claim that bumps
-    /// its epoch lands with the gate, so a writer that read an older head
-    /// is refused without fencing the writer that moved it.
     fn append_now(
         &self,
         session: &Session,
@@ -180,11 +171,13 @@ impl MemoryGates {
         if fault == Fault::Before {
             return Err(GateError::Uncertain);
         }
-        let seq = gate.header.seq;
-        let key = session.key();
-        let next = head.after(gate.header.kind, seq);
-        let committed = self.memory.modify(|memory| {
-            let tip = match (memory.heads.get(&key).copied(), claimed) {
+        let (seq, key, next) = (
+            gate.header.seq,
+            session.key(),
+            head.after(gate.header.kind, gate.header.seq),
+        );
+        let committed = self.memory.modify(|m| {
+            let tip = match (m.heads.get(&key).copied(), claimed) {
                 (Some(tip), _) => tip,
                 (None, Some(_)) => Tip {
                     head: Head::default(),
@@ -196,46 +189,42 @@ impl MemoryGates {
                     )));
                 }
             };
-            let epoch = claimed.map_or(head.epoch, |read| read.epoch);
-            if claimed.is_some_and(|read| tip.head.root != read.root)
+            let epoch = claimed.map_or(head.epoch, |r| r.epoch);
+            if claimed.is_some_and(|r| tip.head.root != r.root)
                 || tip.head.epoch != epoch
                 || tip.head.last != head.last
                 || seq != head.next()
+                || gate.header.epoch != head.epoch
             {
                 return Err(GateError::Fenced { head: tip.head });
             }
             if claimed.is_some() {
-                memory.names.insert(key, session.id().to_owned());
+                m.names.insert(key, session.id().to_owned());
             }
-            if gate.header.epoch != head.epoch {
-                return Err(GateError::Fenced { head: tip.head });
-            }
-            memory
-                .gates
-                .insert((key, seq), Arc::from(gate.bytes.as_slice()));
+            m.gates.insert((key, seq), Arc::from(gate.bytes.as_slice()));
             for (ord, row) in gate.chunks.iter().enumerate() {
                 let ord = u32::try_from(ord).map_err(|_| {
                     GateError::Backend(StoreError::Backend("too many chunk rows".to_owned()))
                 })?;
-                memory.chunks.insert(
+                m.chunks.insert(
                     (key, seq, ord),
                     Stored {
                         hash: row.hash,
                         body: Arc::from(row.body.as_slice()),
                     },
                 );
-                memory.meter.chunk_rows += 1;
-                memory.meter.chunk_bytes += row.body.len() as u64;
+                m.meter.chunk_rows += 1;
+                m.meter.chunk_bytes += row.body.len() as u64;
             }
-            memory.heads.insert(
+            m.heads.insert(
                 key,
                 Tip {
                     head: next,
                     check: check(&gate.bytes),
                 },
             );
-            memory.meter.appends += 1;
-            memory.meter.gate_bytes += gate.bytes.len() as u64;
+            m.meter.appends += 1;
+            m.meter.gate_bytes += gate.bytes.len() as u64;
             Ok(next)
         })?;
         if fault == Fault::After {
@@ -252,76 +241,26 @@ impl MemoryGates {
         include_history: bool,
         sink: &mut dyn LiveSink,
     ) -> Result<Head, StoreError> {
-        let key = session.key();
-        let memory = self.memory.get();
+        let (key, m) = (session.key(), self.memory.get());
         let tip =
-            memory.heads.get(&key).copied().ok_or_else(|| {
+            m.heads.get(&key).copied().ok_or_else(|| {
                 StoreError::NotCommitted("the session was never claimed".to_owned())
             })?;
         sink.head(tip.head)?;
-        let first = if include_history {
-            after.saturating_add(1)
-        } else {
-            tip.head.first().max(after.saturating_add(1))
-        };
-        let last = tip.head.last.min(until);
-        if first > last {
-            return Ok(tip.head);
+        let mut first = after.saturating_add(1);
+        if !include_history {
+            first = first.max(tip.head.first());
         }
-        for ((_, seq), record) in memory.gates.range((key, first)..=(key, last)) {
-            self.read_gates.fetch_add(1, Ordering::Relaxed);
-            self.read_gate_bytes
-                .fetch_add(record.len() as u64, Ordering::Relaxed);
-            sink.gate(*seq, record)?;
+        let last = tip.head.last.min(until);
+        if first <= last {
+            for ((_, seq), record) in m.gates.range((key, first)..=(key, last)) {
+                self.read_gates.fetch_add(1, Ordering::Relaxed);
+                self.read_gate_bytes
+                    .fetch_add(record.len() as u64, Ordering::Relaxed);
+                sink.gate(*seq, record)?;
+            }
         }
         Ok(tip.head)
-    }
-
-    fn chunks_now(
-        &self,
-        session: &Session,
-        keys: &[ChunkKey],
-        sink: &mut dyn ChunkSink,
-    ) -> Result<(), StoreError> {
-        let memory = self.memory.get();
-        let missing = || StoreError::NotCommitted("a chunk row is missing".to_owned());
-        let mut framed: BTreeMap<u64, GateChunks<'_>> = BTreeMap::new();
-        for chunk in keys {
-            let first = memory
-                .chunks
-                .get(&(session.key(), chunk.seq, 0))
-                .ok_or_else(missing)?;
-            let (hash, body) = if first.hash == FRAME_HASH {
-                if !framed.contains_key(&chunk.seq) {
-                    self.read_chunks.fetch_add(1, Ordering::Relaxed);
-                    self.read_chunk_bytes
-                        .fetch_add(first.body.len() as u64, Ordering::Relaxed);
-                    let gate = GateChunks::framed(&first.body)
-                        .map_err(|error| StoreError::Backend(error.to_string()))?;
-                    framed.insert(chunk.seq, gate);
-                }
-                framed
-                    .get(&chunk.seq)
-                    .and_then(|gate| gate.get(usize::try_from(chunk.ord).ok()?))
-                    .ok_or_else(missing)?
-            } else {
-                let stored = memory
-                    .chunks
-                    .get(&(session.key(), chunk.seq, chunk.ord))
-                    .ok_or_else(missing)?;
-                self.read_chunks.fetch_add(1, Ordering::Relaxed);
-                self.read_chunk_bytes
-                    .fetch_add(stored.body.len() as u64, Ordering::Relaxed);
-                (stored.hash, &stored.body[..])
-            };
-            if hash != chunk.hash {
-                return Err(StoreError::Backend(
-                    "a chunk row holds another hash".to_owned(),
-                ));
-            }
-            sink.chunk(*chunk, body)?;
-        }
-        Ok(())
     }
 }
 
@@ -332,57 +271,39 @@ impl GateStore for MemoryGates {
 
     fn put_record<'a>(
         &'a self,
-        session: &'a Session,
-        body: &'a [u8],
+        s: &'a Session,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            self.memory.update(|memory| {
-                memory
-                    .records
-                    .insert(session.id().to_owned(), Arc::from(body));
-            });
-            Ok(())
-        })
+        self.memory.update(|m| {
+            m.records.insert(s.id().to_owned(), Arc::from(b));
+        });
+        Box::pin(ready(Ok(())))
     }
 
     fn put_record_fenced<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         epoch: u64,
-        body: &'a [u8],
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            let current_epoch = self.memory.read(|memory| {
-                memory
-                    .heads
-                    .get(&session.key())
-                    .map(|h| h.head.epoch)
-                    .unwrap_or(0)
-            });
-            if current_epoch != 0 && current_epoch != epoch {
-                return Err(StoreError::NotCommitted(format!(
-                    "record write fenced: epoch {epoch} != current {current_epoch}"
-                )));
-            }
-            self.memory.update(|memory| {
-                memory
-                    .records
-                    .insert(session.id().to_owned(), Arc::from(body));
-            });
-            Ok(())
-        })
+        let cur = self
+            .memory
+            .read(|m| m.heads.get(&s.key()).map_or(0, |h| h.head.epoch));
+        if cur != 0 && cur != epoch {
+            return Box::pin(ready(Err(StoreError::NotCommitted(format!(
+                "record write fenced: epoch {epoch} != current {cur}"
+            )))));
+        }
+        self.put_record(s, b)
     }
 
     fn records(&self) -> StoreFuture<'_, Result<Vec<(String, Vec<u8>)>, StoreError>> {
-        Box::pin(async move {
-            Ok(self.memory.read(|memory| {
-                memory
-                    .records
-                    .iter()
-                    .map(|(id, body)| (id.clone(), body.to_vec()))
-                    .collect()
-            }))
-        })
+        Box::pin(ready(Ok(self.memory.read(|m| {
+            m.records
+                .iter()
+                .map(|(k, v)| (k.clone(), v.to_vec()))
+                .collect()
+        }))))
     }
 
     fn keeps_snapshots(&self) -> bool {
@@ -391,99 +312,78 @@ impl GateStore for MemoryGates {
 
     fn put_snapshot<'a>(
         &'a self,
-        session: &'a Session,
-        body: &'a [u8],
+        s: &'a Session,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            self.memory.update(|memory| {
-                memory
-                    .snapshots
-                    .insert(session.id().to_owned(), Arc::from(body));
-            });
-            Ok(())
-        })
+        self.memory.update(|m| {
+            m.snapshots.insert(s.id().to_owned(), Arc::from(b));
+        });
+        Box::pin(ready(Ok(())))
     }
 
     fn snapshot<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        Box::pin(async move {
-            Ok(self
-                .memory
-                .read(|memory| memory.snapshots.get(session.id()).map(|body| body.to_vec())))
-        })
+        Box::pin(ready(Ok(self
+            .memory
+            .read(|m| m.snapshots.get(s.id()).map(|b| b.to_vec())))))
     }
 
     fn put_snapshot_rows<'a>(
         &'a self,
-        session: &'a Session,
-        write: SnapshotRows<'a>,
+        s: &'a Session,
+        w: SnapshotRows<'a>,
     ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        Box::pin(async move {
-            if self.unkept {
-                return Ok(false);
+        if self.unkept {
+            return Box::pin(ready(Ok(false)));
+        }
+        let id = s.id().to_owned();
+        if crate::sim::retires_rows() {
+            let (rows, prefix) = (self.rows(), row_prefix(&id));
+            if w.cleared {
+                rows.retire_prefix(&prefix);
             }
-            let id = session.id().to_owned();
-            if crate::sim::retires_rows() {
-                let rows = self.rows();
-                let prefix = row_prefix(&id);
-                if write.cleared {
-                    rows.retire_prefix(&prefix);
-                }
-                for suffix in write
-                    .dropped
-                    .iter()
-                    .chain(write.rows.iter().map(|(suffix, _)| suffix))
-                {
-                    rows.retire(&[prefix.as_slice(), suffix].concat());
+            for suffix in w.dropped.iter().chain(w.rows.iter().map(|(k, _)| k)) {
+                rows.retire(&[prefix.as_slice(), suffix].concat());
+            }
+        }
+        self.memory.update(|m| {
+            if w.cleared {
+                let held: Vec<_> = m.session_rows(&id).map(|(k, _)| k.clone()).collect();
+                for k in held {
+                    m.snapshot_rows.remove(&k);
                 }
             }
-            self.memory.update(|memory| {
-                if write.cleared {
-                    let held: Vec<_> = memory
-                        .snapshot_rows
-                        .range((id.clone(), Vec::new())..)
-                        .take_while(|((owner, _), _)| *owner == id)
-                        .map(|(key, _)| key.clone())
-                        .collect();
-                    for key in held {
-                        memory.snapshot_rows.remove(&key);
-                    }
-                }
-                for suffix in write.dropped {
-                    memory.snapshot_rows.remove(&(id.clone(), suffix.clone()));
-                }
-                memory.snapshots.insert(id.clone(), Arc::from(write.head));
-                for (suffix, body) in write.rows {
-                    memory.snapshot_rows.insert(
-                        (id.clone(), suffix.clone()),
-                        Arc::from(body.read().as_ref()),
-                    );
-                }
-            });
-            self.rows_lost(&id);
-            Ok(true)
-        })
+            for suffix in w.dropped {
+                m.snapshot_rows.remove(&(id.clone(), suffix.clone()));
+            }
+            m.snapshots.insert(id.clone(), Arc::from(w.head));
+            for (suffix, body) in w.rows {
+                m.snapshot_rows.insert(
+                    (id.clone(), suffix.clone()),
+                    Arc::from(body.read().as_ref()),
+                );
+            }
+        });
+        self.rows_lost(&id);
+        Box::pin(ready(Ok(true)))
     }
 
     fn snapshot_rows<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         sink: &'a mut dyn SnapshotSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            let id = session.id().to_owned();
-            let (head, rows) = self.memory.read(|memory| {
-                let head = memory.snapshots.get(&id).cloned();
-                let rows: Vec<_> = memory
-                    .snapshot_rows
-                    .range((id.clone(), Vec::new())..)
-                    .take_while(|((owner, _), _)| *owner == id)
-                    .map(|((_, suffix), body)| (suffix.clone(), Arc::clone(body)))
-                    .collect();
-                (head, rows)
-            });
+        let id = s.id().to_owned();
+        let (head, rows) = self.memory.read(|m| {
+            let rows: Vec<_> = m
+                .session_rows(&id)
+                .map(|((_, suffix), body)| (suffix.clone(), Arc::clone(body)))
+                .collect();
+            (m.snapshots.get(&id).cloned(), rows)
+        });
+        let res = (|| {
             if let Some(head) = head {
                 sink.row(&[], &head)?;
             }
@@ -492,7 +392,8 @@ impl GateStore for MemoryGates {
                 sink.row(&suffix, &body)?;
             }
             Ok(())
-        })
+        })();
+        Box::pin(ready(res))
     }
 
     fn keeps_cells(&self) -> bool {
@@ -501,82 +402,84 @@ impl GateStore for MemoryGates {
 
     fn put_cells<'a>(
         &'a self,
-        session: &'a Session,
-        body: &'a [u8],
+        s: &'a Session,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            self.memory.update(|memory| {
-                memory
-                    .cells
-                    .insert(session.id().to_owned(), Arc::from(body));
-            });
-            Ok(())
-        })
+        self.memory.update(|m| {
+            m.cells.insert(s.id().to_owned(), Arc::from(b));
+        });
+        Box::pin(ready(Ok(())))
     }
 
     fn put_cells_many<'a>(
         &'a self,
         entries: &'a [(&'a Session, &'a [u8])],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            if !entries.is_empty() {
-                self.memory.update(|memory| {
-                    for (session, body) in entries {
-                        memory
-                            .cells
-                            .insert(session.id().to_owned(), Arc::from(*body));
-                    }
-                });
-            }
-            Ok(())
-        })
+        if !entries.is_empty() {
+            self.memory.update(|m| {
+                for (s, b) in entries {
+                    m.cells.insert(s.id().to_owned(), Arc::from(*b));
+                }
+            });
+        }
+        Box::pin(ready(Ok(())))
     }
 
-    fn cells<'a>(
-        &'a self,
-        session: &'a Session,
-    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        Box::pin(async move {
-            Ok(self
-                .memory
-                .read(|memory| memory.cells.get(session.id()).map(|body| body.to_vec())))
-        })
+    fn cells<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(ready(Ok(self
+            .memory
+            .read(|m| m.cells.get(s.id()).map(|b| b.to_vec())))))
     }
 
     fn cells_many<'a>(
         &'a self,
         sessions: &'a [Session],
     ) -> StoreFuture<'a, Result<Vec<Option<Vec<u8>>>, StoreError>> {
-        Box::pin(async move {
-            Ok(self.memory.read(|memory| {
-                sessions
-                    .iter()
-                    .map(|session| memory.cells.get(session.id()).map(|body| body.to_vec()))
-                    .collect()
-            }))
-        })
+        Box::pin(ready(Ok(self.memory.read(|m| {
+            sessions
+                .iter()
+                .map(|s| m.cells.get(s.id()).map(|b| b.to_vec()))
+                .collect()
+        }))))
     }
 
-    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
-        Box::pin(async move { Ok(self.claim_now(session)) })
+    fn claim<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+        let head = self.memory.update(|m| {
+            let tip = m.heads.get(&s.key()).copied().unwrap_or(Tip {
+                head: Head::default(),
+                check: None,
+            });
+            let head = Head {
+                epoch: tip.head.epoch + 1,
+                ..tip.head
+            };
+            m.names.insert(s.key(), s.id().to_owned());
+            m.heads.insert(
+                s.key(),
+                Tip {
+                    head,
+                    check: tip.check,
+                },
+            );
+            head
+        });
+        Box::pin(ready(Ok(head)))
     }
 
-    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
-        Box::pin(async move {
-            self.read_tips.fetch_add(1, Ordering::Relaxed);
-            Ok(self
-                .memory
-                .read(|memory| memory.heads.get(&session.key()).copied()))
-        })
+    fn tip<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+        self.read_tips.fetch_add(1, Ordering::Relaxed);
+        Box::pin(ready(Ok(self
+            .memory
+            .read(|m| m.heads.get(&s.key()).copied()))))
     }
 
     fn append<'a>(
         &'a self,
-        session: &'a Session,
-        head: Head,
-        gate: &'a Encoded,
+        s: &'a Session,
+        h: Head,
+        g: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
-        Box::pin(async move { self.append_now(session, head, gate, None) })
+        Box::pin(ready(self.append_now(s, h, g, None)))
     }
 
     fn next_epoch(&self, current: u64) -> Option<u64> {
@@ -585,105 +488,125 @@ impl GateStore for MemoryGates {
 
     fn claim_and_append<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         expected: Head,
-        gate: &'a Encoded,
+        g: &'a Encoded,
         _templates: &'a [Hash],
         uploads: &'a [(Hash, &'a [u8])],
     ) -> StoreFuture<'a, Result<Head, GateError>> {
-        Box::pin(async move {
+        let res = (|| {
             let epoch = expected.epoch.checked_add(1).ok_or_else(|| {
                 GateError::Backend(StoreError::Backend("session epoch overflowed".to_owned()))
             })?;
-            for (digest, body) in uploads {
-                self.put_template(digest, body)
-                    .await
-                    .map_err(GateError::Backend)?;
+            if !uploads.is_empty() {
+                self.memory.update(|m| {
+                    for (digest, body) in uploads {
+                        m.put_template_inner(digest, body);
+                    }
+                });
             }
-            let head = Head { epoch, ..expected };
-            self.append_now(session, head, gate, Some(expected))
-        })
+            self.append_now(s, Head { epoch, ..expected }, g, Some(expected))
+        })();
+        Box::pin(ready(res))
     }
 
     fn live<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        Box::pin(async move { self.live_now(session, 0, u64::MAX, false, sink) })
+        Box::pin(ready(self.live_now(s, 0, u64::MAX, false, sink)))
     }
 
     fn live_range<'a>(
         &'a self,
-        session: &'a Session,
-        after: u64,
-        until: u64,
+        s: &'a Session,
+        a: u64,
+        u: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        Box::pin(async move { self.live_now(session, after, until, false, sink) })
+        Box::pin(ready(self.live_now(s, a, u, false, sink)))
     }
 
     fn gates_after<'a>(
         &'a self,
-        session: &'a Session,
-        after: u64,
-        limit: u64,
+        s: &'a Session,
+        a: u64,
+        l: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
-        let until = after.saturating_add(limit);
-        Box::pin(async move { self.live_now(session, after, until, true, sink) })
+        Box::pin(ready(self.live_now(s, a, a.saturating_add(l), true, sink)))
     }
 
     fn session_tips(&self) -> StoreFuture<'_, Result<Option<Vec<(String, u64)>>, StoreError>> {
-        Box::pin(async move {
-            let tips = self.memory.read(|memory| {
-                memory
-                    .heads
-                    .iter()
-                    .filter_map(|(key, tip)| {
-                        memory.names.get(key).map(|id| (id.clone(), tip.head.last))
-                    })
-                    .collect()
-            });
-            Ok(Some(tips))
-        })
+        Box::pin(ready(Ok(Some(self.memory.read(|m| {
+            m.heads
+                .iter()
+                .filter_map(|(k, t)| m.names.get(k).map(|id| (id.clone(), t.head.last)))
+                .collect()
+        })))))
     }
 
     fn chunks<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         keys: &'a [ChunkKey],
         sink: &'a mut dyn ChunkSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move { self.chunks_now(session, keys, sink) })
+        let res = (|| {
+            let m = self.memory.get();
+            let missing = || StoreError::NotCommitted("a chunk row is missing".to_owned());
+            let mut framed: BTreeMap<u64, GateChunks<'_>> = BTreeMap::new();
+            for chunk in keys {
+                let first = m.chunks.get(&(s.key(), chunk.seq, 0)).ok_or_else(missing)?;
+                let (hash, body) = if first.hash == FRAME_HASH {
+                    if !framed.contains_key(&chunk.seq) {
+                        self.read_chunks.fetch_add(1, Ordering::Relaxed);
+                        self.read_chunk_bytes
+                            .fetch_add(first.body.len() as u64, Ordering::Relaxed);
+                        let gate = GateChunks::framed(&first.body)
+                            .map_err(|e| StoreError::Backend(e.to_string()))?;
+                        framed.insert(chunk.seq, gate);
+                    }
+                    framed
+                        .get(&chunk.seq)
+                        .and_then(|g| g.get(usize::try_from(chunk.ord).ok()?))
+                        .ok_or_else(missing)?
+                } else {
+                    let stored = m
+                        .chunks
+                        .get(&(s.key(), chunk.seq, chunk.ord))
+                        .ok_or_else(missing)?;
+                    self.read_chunks.fetch_add(1, Ordering::Relaxed);
+                    self.read_chunk_bytes
+                        .fetch_add(stored.body.len() as u64, Ordering::Relaxed);
+                    (stored.hash, &stored.body[..])
+                };
+                if hash != chunk.hash {
+                    return Err(StoreError::Backend(
+                        "a chunk row holds another hash".to_owned(),
+                    ));
+                }
+                sink.chunk(*chunk, body)?;
+            }
+            Ok(())
+        })();
+        Box::pin(ready(res))
     }
 
-    fn template<'a>(
-        &'a self,
-        digest: &'a Hash,
-    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
-        Box::pin(async move {
-            Ok(self
-                .memory
-                .read(|memory| memory.templates.get(digest).map(|body| body.to_vec())))
-        })
+    fn template<'a>(&'a self, d: &'a Hash) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+        Box::pin(ready(Ok(self
+            .memory
+            .read(|m| m.templates.get(d).map(|b| b.to_vec())))))
     }
 
     fn put_template<'a>(
         &'a self,
-        digest: &'a Hash,
-        body: &'a [u8],
+        d: &'a Hash,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async move {
-            self.memory.update(|memory| {
-                if !memory.templates.contains_key(digest) {
-                    memory.templates.insert(*digest, Arc::from(body));
-                    memory.meter.templates += 1;
-                    memory.meter.template_bytes += body.len() as u64;
-                }
-            });
-            Ok(())
-        })
+        self.memory.update(|m| m.put_template_inner(d, b));
+        Box::pin(ready(Ok(())))
     }
 }
 
@@ -695,21 +618,22 @@ struct MemoryRows(Arc<Atom<Memory>>);
 
 impl nanocode_sync::RowSource for MemoryRows {
     fn read(&self, key: &[u8], out: &mut [u8]) -> bool {
-        let Some(split) = key.iter().position(|byte| *byte == 0xff) else {
+        let Some(split) = key.iter().position(|&b| b == 0xff) else {
             return false;
         };
         let Ok(id) = std::str::from_utf8(&key[..split]) else {
             return false;
         };
         let suffix = key[split + 1..].to_vec();
-        self.0.read(
-            |memory| match memory.snapshot_rows.get(&(id.to_owned(), suffix)) {
-                Some(body) if body.len() == out.len() => {
-                    out.copy_from_slice(body);
-                    true
-                }
-                _ => false,
-            },
-        )
+        self.0.read(|m| {
+            m.snapshot_rows
+                .get(&(id.to_owned(), suffix))
+                .is_some_and(|body| {
+                    body.len() == out.len() && {
+                        out.copy_from_slice(body);
+                        true
+                    }
+                })
+        })
     }
 }

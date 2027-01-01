@@ -75,19 +75,17 @@ pub enum HoldError {
 }
 
 impl std::fmt::Display for HoldError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Unknown { key } => write!(formatter, "no call is held under `{key}`"),
+            Self::Unknown { key } => write!(f, "no call is held under `{key}`"),
             Self::Answered { key, answered } => write!(
-                formatter,
+                f,
                 "the call held under `{key}` was already answered: {}",
                 answered.as_str()
             ),
-            Self::Taken { key, call_id } => {
-                write!(formatter, "`{key}` already holds call {call_id}")
-            }
+            Self::Taken { key, call_id } => write!(f, "`{key}` already holds call {call_id}"),
             Self::NotRunning { key } => {
-                write!(formatter, "the call held under `{key}` is not running")
+                write!(f, "the call held under `{key}` is not running")
             }
         }
     }
@@ -184,20 +182,20 @@ impl Hold {
         key: &str,
         answer: Answer,
     ) -> Result<(Self, Resumption), HoldError> {
-        let Some(existing) = existing else {
-            return Err(HoldError::Unknown {
-                key: key.to_owned(),
-            });
-        };
         let (call_id, input, tool, turn) = match existing {
-            Self::Waiting {
+            None => {
+                return Err(HoldError::Unknown {
+                    key: key.to_owned(),
+                });
+            }
+            Some(Self::Waiting {
                 call_id,
                 input,
                 tool,
                 turn,
                 ..
-            } => (call_id, input, tool, turn),
-            Self::Running { answered, .. } | Self::Settled { answered, .. } => {
+            }) => (call_id, input, tool, turn),
+            Some(Self::Running { answered, .. } | Self::Settled { answered, .. }) => {
                 return Err(HoldError::Answered {
                     key: key.to_owned(),
                     answered: *answered,
@@ -206,35 +204,37 @@ impl Hold {
         };
         let answered = answer.answered();
         if !answered.runs() {
-            let settled = Self::Settled {
-                answered,
-                call_id: call_id.clone(),
-                turn: turn.clone(),
-            };
-            let resumption = Resumption::Answered {
-                answer,
-                call_id: call_id.clone(),
-                tool: tool.clone(),
-            };
-            return Ok((settled, resumption));
+            return Ok((
+                Self::Settled {
+                    answered,
+                    call_id: call_id.clone(),
+                    turn: turn.clone(),
+                },
+                Resumption::Answered {
+                    answer,
+                    call_id: call_id.clone(),
+                    tool: tool.clone(),
+                },
+            ));
         }
         let input = match answer {
             Answer::Edited { input } => input,
             _ => input.clone(),
         };
-        let running = Self::Running {
-            answered,
-            call_id: call_id.clone(),
-            input: input.clone(),
-            tool: tool.clone(),
-            turn: turn.clone(),
-        };
-        let resumption = Resumption::Run {
-            call_id: call_id.clone(),
-            input,
-            tool: tool.clone(),
-        };
-        Ok((running, resumption))
+        Ok((
+            Self::Running {
+                answered,
+                call_id: call_id.clone(),
+                input: input.clone(),
+                tool: tool.clone(),
+                turn: turn.clone(),
+            },
+            Resumption::Run {
+                call_id: call_id.clone(),
+                input,
+                tool: tool.clone(),
+            },
+        ))
     }
 
     pub fn release(existing: Option<&Self>, key: &str) -> Result<Self, HoldError> {

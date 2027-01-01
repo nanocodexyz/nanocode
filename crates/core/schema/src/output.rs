@@ -1,6 +1,6 @@
 use std::{
     borrow::Cow,
-    fmt::{Display, Formatter, Write},
+    fmt::{Display, Formatter},
 };
 
 use serde::{
@@ -12,16 +12,15 @@ use crate::{ErrorKind, InstanceLocation, ValidationError, util::*};
 
 impl<'s> ValidationError<'s, '_> {
     const fn absolute_keyword_location(&self) -> AbsoluteKeywordLocation<'s> {
-        if let ErrorKind::Reference { url, .. } = &self.kind {
-            AbsoluteKeywordLocation {
+        match &self.kind {
+            ErrorKind::Reference { url, .. } => AbsoluteKeywordLocation {
                 schema_url: url,
                 keyword_path: None,
-            }
-        } else {
-            AbsoluteKeywordLocation {
+            },
+            _ => AbsoluteKeywordLocation {
                 schema_url: self.schema_url,
                 keyword_path: self.kind.keyword_path(),
-            }
+            },
         }
     }
 
@@ -34,41 +33,9 @@ impl<'s> ValidationError<'s, '_> {
     }
 
     pub fn basic_output(&self) -> OutputUnit<'_, '_, '_> {
-        let mut outputs = vec![];
-
-        let mut in_ref = InRef::default();
+        let mut outputs = Vec::new();
         let mut kw_loc = KeywordLocation::default();
-        for node in DfsIterator::new(self) {
-            match node {
-                DfsItem::Pre(e) => {
-                    in_ref.pre(e);
-                    kw_loc.pre(e);
-                    if e.skip() || matches!(e.kind, ErrorKind::Schema { .. }) {
-                        continue;
-                    }
-                    let absolute_keyword_location = if in_ref.get() {
-                        Some(e.absolute_keyword_location())
-                    } else {
-                        None
-                    };
-                    outputs.push(OutputUnit {
-                        valid: false,
-                        keyword_location: kw_loc.get(e),
-                        absolute_keyword_location,
-                        instance_location: &e.instance_location,
-                        error: OutputError::Leaf(&e.kind),
-                    });
-                }
-                DfsItem::Post(e) => {
-                    in_ref.post();
-                    kw_loc.post();
-                    if e.skip() || matches!(e.kind, ErrorKind::Schema { .. }) {
-                        continue;
-                    }
-                }
-            }
-        }
-
+        collect_basic(self, false, &mut kw_loc, &mut outputs);
         let error = if outputs.is_empty() {
             OutputError::Leaf(&self.kind)
         } else {
@@ -84,224 +51,121 @@ impl<'s> ValidationError<'s, '_> {
     }
 
     pub fn detailed_output(&self) -> OutputUnit<'_, '_, '_> {
-        let mut root = None;
-        let mut stack: Vec<OutputUnit> = vec![];
-
-        let mut in_ref = InRef::default();
+        let mut root = Vec::new();
         let mut kw_loc = KeywordLocation::default();
-        for node in DfsIterator::new(self) {
-            match node {
-                DfsItem::Pre(e) => {
-                    in_ref.pre(e);
-                    kw_loc.pre(e);
-                    if e.skip() {
-                        continue;
-                    }
-                    let absolute_keyword_location = if in_ref.get() {
-                        Some(e.absolute_keyword_location())
-                    } else {
-                        None
-                    };
-                    stack.push(OutputUnit {
-                        valid: false,
-                        keyword_location: kw_loc.get(e),
-                        absolute_keyword_location,
-                        instance_location: &e.instance_location,
-                        error: OutputError::Leaf(&e.kind),
-                    });
-                }
-                DfsItem::Post(e) => {
-                    in_ref.post();
-                    kw_loc.post();
-                    if e.skip() {
-                        continue;
-                    }
-                    let output = stack.pop().unwrap();
-                    if let Some(parent) = stack.last_mut() {
-                        match &mut parent.error {
-                            OutputError::Leaf(_) => {
-                                parent.error = OutputError::Branch(vec![output]);
-                            }
-                            OutputError::Branch(v) => v.push(output),
-                        }
-                    } else {
-                        root.replace(output);
-                    }
-                }
-            }
-        }
-        root.unwrap()
+        build_detailed(self, false, &mut kw_loc, &mut root);
+        root.pop().unwrap()
     }
+}
+
+fn collect_basic<'e, 's, 'v>(
+    e: &'e ValidationError<'s, 'v>,
+    in_ref: bool,
+    kw_loc: &mut KeywordLocation<'s>,
+    outputs: &mut Vec<OutputUnit<'e, 's, 'v>>,
+) {
+    let in_ref = in_ref || matches!(e.kind, ErrorKind::Reference { .. });
+    kw_loc.pre(e);
+    if !e.skip() && !matches!(e.kind, ErrorKind::Schema { .. }) {
+        outputs.push(OutputUnit {
+            valid: false,
+            keyword_location: kw_loc.get(e),
+            absolute_keyword_location: in_ref.then(|| e.absolute_keyword_location()),
+            instance_location: &e.instance_location,
+            error: OutputError::Leaf(&e.kind),
+        });
+    }
+    for cause in &e.causes {
+        collect_basic(cause, in_ref, kw_loc, outputs);
+    }
+    kw_loc.post();
+}
+
+fn build_detailed<'e, 's, 'v>(
+    e: &'e ValidationError<'s, 'v>,
+    in_ref: bool,
+    kw_loc: &mut KeywordLocation<'s>,
+    out: &mut Vec<OutputUnit<'e, 's, 'v>>,
+) {
+    let in_ref = in_ref || matches!(e.kind, ErrorKind::Reference { .. });
+    kw_loc.pre(e);
+    if e.skip() {
+        for cause in &e.causes {
+            build_detailed(cause, in_ref, kw_loc, out);
+        }
+    } else {
+        let kw_location = kw_loc.get(e);
+        let mut children = Vec::new();
+        for cause in &e.causes {
+            build_detailed(cause, in_ref, kw_loc, &mut children);
+        }
+        let error = if children.is_empty() {
+            OutputError::Leaf(&e.kind)
+        } else {
+            OutputError::Branch(children)
+        };
+        out.push(OutputUnit {
+            valid: false,
+            keyword_location: kw_location,
+            absolute_keyword_location: in_ref.then(|| e.absolute_keyword_location()),
+            instance_location: &e.instance_location,
+            error,
+        });
+    }
+    kw_loc.post();
 }
 
 impl Display for ValidationError<'_, '_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut indent = Indent::default();
-        let mut sloc = SchemaLocation::default();
-
-        for node in DfsIterator::new(self) {
-            match node {
-                DfsItem::Pre(e) => {
-                    if e.skip() {
-                        continue;
-                    }
-                    indent.pre(f)?;
-                    if f.alternate() {
-                        sloc.pre(e);
-                    }
-                    if let ErrorKind::Schema { .. } = &e.kind {
-                        write!(f, "jsonschema {}", e.kind)?;
-                    } else {
-                        write!(f, "at {}", quote(&e.instance_location.to_string()))?;
-                        if f.alternate() {
-                            write!(f, " [{}]", sloc)?;
-                        }
-                        write!(f, ": {}", e.kind)?;
-                    }
-                }
-                DfsItem::Post(e) => {
-                    if e.skip() {
-                        continue;
-                    }
-                    indent.post();
-                    sloc.post();
-                }
-            }
-        }
-        Ok(())
-    }
-}
-
-struct DfsIterator<'a, 'v, 's> {
-    root: Option<&'a ValidationError<'v, 's>>,
-    stack: Vec<Frame<'a, 'v, 's>>,
-}
-
-impl<'a, 'v, 's> DfsIterator<'a, 'v, 's> {
-    const fn new(err: &'a ValidationError<'v, 's>) -> Self {
-        DfsIterator {
-            root: Some(err),
-            stack: vec![],
-        }
-    }
-}
-
-impl<'a, 'v, 's> Iterator for DfsIterator<'a, 'v, 's> {
-    type Item = DfsItem<&'a ValidationError<'v, 's>>;
-
-    fn next(&mut self) -> Option<Self::Item> {
-        let Some(mut frame) = self.stack.pop() else {
-            {
-                let err = self.root.take()?;
-                self.stack.push(Frame::from(err));
-                return Some(DfsItem::Pre(err));
-            }
-        };
-
-        if frame.causes.is_empty() {
-            return Some(DfsItem::Post(frame.err));
-        }
-
-        let err = &frame.causes[0];
-        frame.causes = &frame.causes[1..];
-        self.stack.push(frame);
-        self.stack.push(Frame::from(err));
-        Some(DfsItem::Pre(err))
-    }
-}
-
-struct Frame<'a, 'v, 's> {
-    err: &'a ValidationError<'v, 's>,
-    causes: &'a [ValidationError<'v, 's>],
-}
-
-impl<'a, 'v, 's> Frame<'a, 'v, 's> {
-    fn from(err: &'a ValidationError<'v, 's>) -> Self {
-        Self {
-            err,
-            causes: &err.causes,
-        }
-    }
-}
-
-enum DfsItem<T> {
-    Pre(T),
-    Post(T),
-}
-
-#[derive(Default)]
-struct Indent {
-    n: usize,
-}
-
-impl Indent {
-    fn pre(&mut self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        if self.n > 0 {
-            writeln!(f)?;
-            for _ in 0..self.n - 1 {
-                write!(f, "  ")?;
-            }
-            write!(f, "- ")?;
-        }
-        self.n += 1;
-        Ok(())
-    }
-
-    const fn post(&mut self) {
-        self.n -= 1;
-    }
-}
-
-#[derive(Default)]
-struct SchemaLocation<'a, 's, 'v> {
-    stack: Vec<&'a ValidationError<'s, 'v>>,
-}
-
-impl<'a, 's, 'v> SchemaLocation<'a, 's, 'v> {
-    fn pre(&mut self, e: &'a ValidationError<'s, 'v>) {
-        self.stack.push(e);
-    }
-
-    fn post(&mut self) {
-        self.stack.pop();
-    }
-}
-
-impl Display for SchemaLocation<'_, '_, '_> {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let mut iter = self.stack.iter().cloned();
-        let cur = iter.next_back().unwrap();
-        let cur: Cow<'_, str> = match &cur.kind {
-            ErrorKind::Schema { url } => Cow::Borrowed(url),
-            ErrorKind::Reference { url, .. } => Cow::Borrowed(url),
-            _ => Cow::Owned(cur.absolute_keyword_location().to_string()),
-        };
-
-        let Some(prev) = iter.next_back() else {
-            return write!(f, "{cur}");
-        };
-
-        let p = match &prev.kind {
-            ErrorKind::Schema { url } => {
-                let (p, _) = split(url);
-                p
-            }
-            ErrorKind::Reference { url, .. } => {
-                let (p, _) = split(url);
-                p
-            }
-            _ => {
-                let (p, _) = split(prev.schema_url);
-                p
-            }
-        };
-        let (c, frag) = split(cur.as_ref());
-        if c == p {
-            write!(f, "S#{frag}")
-        } else {
-            write!(f, "{cur}")
-        }
+        fmt_error(self, 0, None, f)
     }
+}
+
+fn fmt_error(
+    e: &ValidationError<'_, '_>,
+    depth: usize,
+    prev_base: Option<&str>,
+    f: &mut Formatter<'_>,
+) -> std::fmt::Result {
+    if e.skip() {
+        for cause in &e.causes {
+            fmt_error(cause, depth, prev_base, f)?;
+        }
+        return Ok(());
+    }
+    if depth > 0 {
+        writeln!(f)?;
+        for _ in 0..depth - 1 {
+            f.write_str("  ")?;
+        }
+        f.write_str("- ")?;
+    }
+    if matches!(e.kind, ErrorKind::Schema { .. }) {
+        write!(f, "jsonschema {}", e.kind)?;
+    } else {
+        write!(f, "at {}", quote(&e.instance_location.to_string()))?;
+        if f.alternate() {
+            let cur: Cow<'_, str> = match &e.kind {
+                ErrorKind::Schema { url } | ErrorKind::Reference { url, .. } => Cow::Borrowed(url),
+                _ => Cow::Owned(e.absolute_keyword_location().to_string()),
+            };
+            let (c, frag) = split(&cur);
+            if prev_base == Some(c) {
+                write!(f, " [S#{frag}]")?;
+            } else {
+                write!(f, " [{cur}]")?;
+            }
+        }
+        write!(f, ": {}", e.kind)?;
+    }
+    let this_base = match &e.kind {
+        ErrorKind::Schema { url } | ErrorKind::Reference { url, .. } => split(url).0,
+        _ => split(e.schema_url).0,
+    };
+    for cause in &e.causes {
+        fmt_error(cause, depth + 1, Some(this_base), f)?;
+    }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -311,13 +175,11 @@ struct KeywordLocation<'a> {
 }
 
 impl<'a> KeywordLocation<'a> {
-    fn pre(&mut self, e: &'a ValidationError) {
+    fn pre(&mut self, e: &ValidationError<'a, '_>) {
         let cur = match &e.kind {
-            ErrorKind::Schema { url } => url,
-            ErrorKind::Reference { url, .. } => url,
+            ErrorKind::Schema { url } | ErrorKind::Reference { url, .. } => url,
             _ => e.schema_url,
         };
-
         if let Some((prev, _)) = self.stack.last() {
             self.loc.push_str(&e.schema_url[prev.len()..]);
             if let ErrorKind::Reference { kw, .. } = &e.kind {
@@ -335,39 +197,13 @@ impl<'a> KeywordLocation<'a> {
         }
     }
 
-    fn get(&mut self, cur: &'a ValidationError) -> String {
-        if let ErrorKind::Reference { .. } = &cur.kind {
-            self.loc.clone()
-        } else if let Some(kw_path) = &cur.kind.keyword_path() {
-            let len = self.loc.len();
-            self.loc.push('/');
-            write!(self.loc, "{}", kw_path).expect("write kw_path to String should not fail");
-            let loc = self.loc.clone();
-            self.loc.truncate(len);
-            loc
-        } else {
-            self.loc.clone()
+    fn get(&mut self, cur: &ValidationError) -> String {
+        if !matches!(cur.kind, ErrorKind::Reference { .. })
+            && let Some(kw_path) = cur.kind.keyword_path()
+        {
+            return format!("{}/{kw_path}", self.loc);
         }
-    }
-}
-
-#[derive(Default)]
-struct InRef {
-    stack: Vec<bool>,
-}
-
-impl InRef {
-    fn pre(&mut self, e: &ValidationError) {
-        let in_ref: bool = self.get() || matches!(e.kind, ErrorKind::Reference { .. });
-        self.stack.push(in_ref);
-    }
-
-    fn post(&mut self) {
-        self.stack.pop();
-    }
-
-    fn get(&self) -> bool {
-        self.stack.last().cloned().unwrap_or_default()
+        self.loc.clone()
     }
 }
 
@@ -376,10 +212,7 @@ pub struct FlagOutput {
 }
 
 impl Serialize for FlagOutput {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let mut map = serializer.serialize_map(Some(1))?;
         map.serialize_entry("valid", &self.valid)?;
         map.end()
@@ -395,31 +228,26 @@ impl Display for FlagOutput {
 pub struct OutputUnit<'e, 's, 'v> {
     pub valid: bool,
     pub keyword_location: String,
-
     pub absolute_keyword_location: Option<AbsoluteKeywordLocation<'s>>,
-
     pub instance_location: &'e InstanceLocation<'v>,
     pub error: OutputError<'e, 's, 'v>,
 }
 
 impl Serialize for OutputUnit<'_, '_, '_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let n = 4 + self.absolute_keyword_location.as_ref().map_or(0, |_| 1);
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let n = 4 + usize::from(self.absolute_keyword_location.is_some());
         let mut map = serializer.serialize_map(Some(n))?;
         map.serialize_entry("valid", &self.valid)?;
-        map.serialize_entry("keywordLocation", &self.keyword_location.to_string())?;
+        map.serialize_entry("keywordLocation", &self.keyword_location)?;
         if let Some(s) = &self.absolute_keyword_location {
             map.serialize_entry("absoluteKeywordLocation", &s.to_string())?;
         }
         map.serialize_entry("instanceLocation", &self.instance_location.to_string())?;
-        let pname = match self.error {
+        let key = match self.error {
             OutputError::Leaf(_) => "error",
             OutputError::Branch(_) => "errors",
         };
-        map.serialize_entry(pname, &self.error)?;
+        map.serialize_entry(key, &self.error)?;
         map.end()
     }
 }
@@ -432,15 +260,11 @@ impl Display for OutputUnit<'_, '_, '_> {
 
 pub enum OutputError<'e, 's, 'v> {
     Leaf(&'e ErrorKind<'s, 'v>),
-
     Branch(Vec<OutputUnit<'e, 's, 'v>>),
 }
 
 impl Serialize for OutputError<'_, '_, '_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         match self {
             OutputError::Leaf(kind) => serializer.serialize_str(&kind.to_string()),
             OutputError::Branch(units) => {
@@ -456,105 +280,75 @@ impl Serialize for OutputError<'_, '_, '_> {
 
 impl<'s> ErrorKind<'s, '_> {
     pub const fn keyword_path(&self) -> Option<KeywordPath<'s>> {
-        #[inline(always)]
-        const fn kw(kw: &'static str) -> Option<KeywordPath<'static>> {
-            Some(KeywordPath {
-                keyword: kw,
-                token: None,
-            })
-        }
-
-        #[inline(always)]
-        const fn kw_prop<'s>(kw: &'static str, prop: &'s str) -> Option<KeywordPath<'s>> {
-            Some(KeywordPath {
-                keyword: kw,
-                token: Some(SchemaToken::Prop(prop)),
-            })
-        }
-
         use ErrorKind::*;
-        match self {
-            Group => None,
-            Schema { .. } => None,
-            ContentSchema => kw("contentSchema"),
-            PropertyName { .. } => kw("propertyNames"),
-            Reference { kw: kword, .. } => kw(kword),
-            RefCycle { .. } => None,
-            FalseSchema => None,
-            Type { .. } => kw("type"),
-            Enum { .. } => kw("enum"),
-            Const { .. } => kw("const"),
-            Format { .. } => kw("format"),
-            MinProperties { .. } => kw("minProperties"),
-            MaxProperties { .. } => kw("maxProperties"),
-            AdditionalProperties { .. } => kw("additionalProperty"),
-            Required { .. } => kw("required"),
-            Dependency { prop, .. } => kw_prop("dependencies", prop),
-            DependentRequired { prop, .. } => kw_prop("dependentRequired", prop),
-            MinItems { .. } => kw("minItems"),
-            MaxItems { .. } => kw("maxItems"),
-            Contains => kw("contains"),
-            MinContains { .. } => kw("minContains"),
-            MaxContains { .. } => kw("maxContains"),
-            UniqueItems { .. } => kw("uniqueItems"),
-            AdditionalItems { .. } => kw("additionalItems"),
-            MinLength { .. } => kw("minLength"),
-            MaxLength { .. } => kw("maxLength"),
-            Pattern { .. } => kw("pattern"),
-            ContentEncoding { .. } => kw("contentEncoding"),
-            ContentMediaType { .. } => kw("contentMediaType"),
-            Minimum { .. } => kw("minimum"),
-            Maximum { .. } => kw("maximum"),
-            ExclusiveMinimum { .. } => kw("exclusiveMinimum"),
-            ExclusiveMaximum { .. } => kw("exclusiveMaximum"),
-            MultipleOf { .. } => kw("multipleOf"),
-            Not => kw("not"),
-            AllOf => kw("allOf"),
-            AnyOf => kw("anyOf"),
-            OneOf(_) => kw("oneOf"),
-        }
+        let (keyword, token) = match self {
+            Group | Schema { .. } | RefCycle { .. } | FalseSchema => return None,
+            ContentSchema => ("contentSchema", None),
+            PropertyName { .. } => ("propertyNames", None),
+            Reference { kw, .. } => (*kw, None),
+            Type { .. } => ("type", None),
+            Enum { .. } => ("enum", None),
+            Const { .. } => ("const", None),
+            Format { .. } => ("format", None),
+            MinProperties { .. } => ("minProperties", None),
+            MaxProperties { .. } => ("maxProperties", None),
+            AdditionalProperties { .. } => ("additionalProperty", None),
+            Required { .. } => ("required", None),
+            Dependency { prop, .. } => ("dependencies", Some(SchemaToken::Prop(prop))),
+            DependentRequired { prop, .. } => ("dependentRequired", Some(SchemaToken::Prop(prop))),
+            MinItems { .. } => ("minItems", None),
+            MaxItems { .. } => ("maxItems", None),
+            Contains => ("contains", None),
+            MinContains { .. } => ("minContains", None),
+            MaxContains { .. } => ("maxContains", None),
+            UniqueItems { .. } => ("uniqueItems", None),
+            AdditionalItems { .. } => ("additionalItems", None),
+            MinLength { .. } => ("minLength", None),
+            MaxLength { .. } => ("maxLength", None),
+            Pattern { .. } => ("pattern", None),
+            ContentEncoding { .. } => ("contentEncoding", None),
+            ContentMediaType { .. } => ("contentMediaType", None),
+            Minimum { .. } => ("minimum", None),
+            Maximum { .. } => ("maximum", None),
+            ExclusiveMinimum { .. } => ("exclusiveMinimum", None),
+            ExclusiveMaximum { .. } => ("exclusiveMaximum", None),
+            MultipleOf { .. } => ("multipleOf", None),
+            Not => ("not", None),
+            AllOf => ("allOf", None),
+            AnyOf => ("anyOf", None),
+            OneOf(_) => ("oneOf", None),
+        };
+        Some(KeywordPath { keyword, token })
     }
 }
 
 #[derive(Debug, Clone)]
 pub struct AbsoluteKeywordLocation<'s> {
     pub schema_url: &'s str,
-
     pub keyword_path: Option<KeywordPath<'s>>,
 }
 
 impl Display for AbsoluteKeywordLocation<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         self.schema_url.fmt(f)?;
         if let Some(path) = &self.keyword_path {
-            f.write_str("/")?;
-            path.keyword.fmt(f)?;
-            if let Some(token) = &path.token {
-                f.write_str("/")?;
-                match token {
-                    SchemaToken::Prop(p) => write!(f, "{}", escape(p))?,
-                    SchemaToken::Item(i) => write!(f, "{i}")?,
-                }
-            }
+            write!(f, "/{path}")?;
         }
         Ok(())
     }
 }
 
 #[derive(Debug, Clone)]
-
 pub struct KeywordPath<'s> {
     pub keyword: &'static str,
-
     pub token: Option<SchemaToken<'s>>,
 }
 
 impl Display for KeywordPath<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         self.keyword.fmt(f)?;
         if let Some(token) = &self.token {
-            f.write_str("/")?;
-            token.fmt(f)?;
+            write!(f, "/{token}")?;
         }
         Ok(())
     }
@@ -563,28 +357,24 @@ impl Display for KeywordPath<'_> {
 #[derive(Debug, Clone)]
 pub enum SchemaToken<'s> {
     Prop(&'s str),
-
     Item(usize),
 }
 
 impl Display for SchemaToken<'_> {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            SchemaToken::Prop(p) => write!(f, "{}", escape(p)),
+            SchemaToken::Prop(p) => f.write_str(&escape(p)),
             SchemaToken::Item(i) => write!(f, "{i}"),
         }
     }
 }
 
-fn write_json_to_fmt<T>(f: &mut std::fmt::Formatter, value: &T) -> Result<(), std::fmt::Error>
-where
-    T: ?Sized + Serialize,
-{
+fn write_json_to_fmt<T: ?Sized + Serialize>(f: &mut Formatter<'_>, value: &T) -> std::fmt::Result {
     let s = if f.alternate() {
         serde_json::to_string_pretty(value)
     } else {
         serde_json::to_string(value)
-    };
-    let s = s.map_err(|_| std::fmt::Error)?;
+    }
+    .map_err(|_| std::fmt::Error)?;
     f.write_str(&s)
 }

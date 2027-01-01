@@ -4,31 +4,37 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use nanocode_durability_core::{FoldError, SectionSource};
 
-use super::{Cold, ColdGate, Gates, LiveContext, LiveError, Segment, Tally};
+use super::{Cold, ColdGate, Gates, LiveContext, LiveError, Segment, SegmentMeta, Tally};
 use crate::content::{At, ContentIndex, DigestMap, DigestSet, HashBuildHasher};
 use crate::dictionary::{self, Level};
+use crate::sections::Region;
+use crate::sim::{Mutation, mutated};
 use crate::store::{ChunkKey, Head};
 use crate::wire::{
-    ClientId, Entry, HASH_BYTES, Hash, Header, ID_BYTES, Kind, Outcome, VARINT_MAX, WireError,
-    kept_gates_each, put_kept_gate, put_kept_header, put_var,
+    ClientId, Entry, HASH_BYTES, Hash, ID_BYTES, Kind, Outcome, WireError, kept_gates_each,
+    put_var, read_var,
 };
 
 const STATE_VERSION: u8 = 2;
 const COLD_VERSION: u8 = 2;
 const INDEX_VERSION: u8 = 2;
+const RUNS_VERSION: u8 = 3;
 const COLD_HEAD: usize = 32;
 const SEGMENT_RECORD: usize = 24;
 const INDEX_HEAD: usize = 24;
 const WHOLE_RECORD: usize = HASH_BYTES + 2;
 const KEY_RECORD: usize = HASH_BYTES + 2;
+const RUN_RECORD: usize = 20;
+const RUN_FANOUT: usize = 8;
+const RUN_BASE: u32 = 64;
 
 #[derive(Default)]
 pub(super) struct RawKinds([AtomicU64; 3]);
 
 impl Clone for RawKinds {
     fn clone(&self) -> Self {
-        Self(std::array::from_fn(|kind| {
-            AtomicU64::new(self.0[kind].load(Ordering::Relaxed))
+        Self(std::array::from_fn(|k| {
+            AtomicU64::new(self.0[k].load(Ordering::Relaxed))
         }))
     }
 }
@@ -44,11 +50,6 @@ fn raw_slot(kind: u8) -> Option<usize> {
         .contains(&kind)
         .then(|| usize::from(kind - crate::sections::GATELOG_COLD))
 }
-
-const RUNS_VERSION: u8 = 3;
-const RUN_RECORD: usize = 20;
-const RUN_FANOUT: usize = 8;
-const RUN_BASE: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct IndexRun {
@@ -110,12 +111,12 @@ pub struct LiveColdSource {
     segments: Vec<ColdFrameSource>,
     ids: Vec<u8>,
     total_len: u64,
-    regions: Vec<crate::sections::Region>,
+    regions: Vec<Region>,
 }
 
 impl LiveColdSource {
     #[must_use]
-    pub fn cold_regions(&self) -> Vec<crate::sections::Region> {
+    pub fn cold_regions(&self) -> Vec<Region> {
         self.regions.clone()
     }
 
@@ -152,34 +153,27 @@ impl SectionSource for LiveColdSource {
         let mut scratch = Vec::new();
         for seg in &self.segments {
             match seg {
-                ColdFrameSource::Inline(bytes) => {
-                    if !bytes.is_empty() {
-                        write(bytes)?;
+                ColdFrameSource::Inline(bytes) if !bytes.is_empty() => write(bytes)?,
+                ColdFrameSource::External { blob, start, len } if *len > 0 => {
+                    scratch.resize(*len, 0);
+                    if !blob.read_at(*start, &mut scratch) {
+                        return Err(FoldError::Encode(
+                            "external cold segment frame unreadable".to_owned(),
+                        ));
                     }
-                }
-                ColdFrameSource::External { blob, start, len } => {
-                    if *len > 0 {
-                        scratch.resize(*len, 0);
-                        if !blob.read_at(*start, &mut scratch) {
-                            return Err(FoldError::Encode(
-                                "external cold segment frame unreadable".to_owned(),
-                            ));
-                        }
-                        write(&scratch)?;
-                    }
+                    write(&scratch)?;
                 }
                 ColdFrameSource::Paged {
                     section,
                     start,
                     len,
-                } => {
-                    if *len > 0 {
-                        let bytes = section.read(*start..*start + *len).ok_or_else(|| {
-                            FoldError::Encode("paged cold segment frame unreadable".to_owned())
-                        })?;
-                        write(&bytes)?;
-                    }
+                } if *len > 0 => {
+                    let bytes = section.read(*start..*start + *len).ok_or_else(|| {
+                        FoldError::Encode("paged cold segment frame unreadable".to_owned())
+                    })?;
+                    write(&bytes)?;
                 }
+                _ => {}
             }
         }
         if !self.ids.is_empty() {
@@ -213,65 +207,85 @@ impl Default for StreamingLiveSections {
 
 impl StreamingLiveSections {
     #[must_use]
-    pub fn cold_regions(&self) -> Vec<crate::sections::Region> {
+    pub fn cold_regions(&self) -> Vec<Region> {
         self.cold.cold_regions()
     }
 
     #[must_use]
-    pub fn index_regions(&self) -> Vec<crate::sections::Region> {
+    pub fn index_regions(&self) -> Vec<Region> {
         index_regions_of(&self.index)
     }
 }
 
-fn index_regions_of(index: &[u8]) -> Vec<crate::sections::Region> {
-    let u32_at = |at: usize| {
-        index
-            .get(at..at + 4)
-            .and_then(|bytes| bytes.try_into().ok())
-            .map(|bytes: [u8; 4]| u32::from_le_bytes(bytes) as usize)
-    };
+fn u32_at(bytes: &[u8], at: usize) -> Option<usize> {
+    Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?) as usize)
+}
+
+fn u64_at(bytes: &[u8], at: usize) -> Option<usize> {
+    usize::try_from(u64::from_le_bytes(bytes.get(at..at + 8)?.try_into().ok()?)).ok()
+}
+
+fn index_regions_of(index: &[u8]) -> Vec<Region> {
     let front = (|| {
         if index.first() != Some(&RUNS_VERSION) {
             return None;
         }
         let front = INDEX_HEAD
-            .checked_add(u32_at(4)?.checked_mul(ID_BYTES)?)?
-            .checked_add(u32_at(8)?.checked_mul(HASH_BYTES)?)?
-            .checked_add(u32_at(12)?.checked_mul(RUN_RECORD)?)?;
+            .checked_add(u32_at(index, 4)?.checked_mul(ID_BYTES)?)?
+            .checked_add(u32_at(index, 8)?.checked_mul(HASH_BYTES)?)?
+            .checked_add(u32_at(index, 12)?.checked_mul(RUN_RECORD)?)?;
         (front <= index.len()).then_some(front)
     })();
     front
-        .map(|start| vec![crate::sections::Region { start, cut: None }])
+        .map(|start| vec![Region { start, cut: None }])
         .unwrap_or_default()
+}
+
+fn build_cold_regions(
+    segments: usize,
+    gates_at: usize,
+    frames_at: usize,
+    ids_at: usize,
+    frame_cut: Option<usize>,
+    ids_cut: Option<usize>,
+) -> Vec<Region> {
+    let last = segments.checked_sub(1);
+    vec![
+        Region {
+            start: COLD_HEAD,
+            cut: last.map(|i| COLD_HEAD + i * SEGMENT_RECORD),
+        },
+        Region {
+            start: gates_at,
+            cut: None,
+        },
+        Region {
+            start: frames_at,
+            cut: frame_cut,
+        },
+        Region {
+            start: ids_at,
+            cut: ids_cut,
+        },
+    ]
 }
 
 impl LiveSections {
     #[must_use]
-    pub fn cold_regions(&self) -> Vec<crate::sections::Region> {
+    pub fn cold_regions(&self) -> Vec<Region> {
         self.regions().unwrap_or_default()
     }
 
     #[must_use]
-    pub fn index_regions(&self) -> Vec<crate::sections::Region> {
+    pub fn index_regions(&self) -> Vec<Region> {
         index_regions_of(&self.index)
     }
 
-    fn regions(&self) -> Option<Vec<crate::sections::Region>> {
+    fn regions(&self) -> Option<Vec<Region>> {
         let cold = &self.cold;
-        let u32_at = |at: usize| {
-            cold.get(at..at + 4)
-                .and_then(|bytes| bytes.try_into().ok())
-                .map(|bytes: [u8; 4]| u32::from_le_bytes(bytes) as usize)
-        };
-        let u64_at = |at: usize| {
-            cold.get(at..at + 8)
-                .and_then(|bytes| bytes.try_into().ok())
-                .map(u64::from_le_bytes)
-                .and_then(|value| usize::try_from(value).ok())
-        };
-        let segments = u32_at(8)?;
-        let frames = u64_at(16)?;
-        let table = u64_at(24)?;
+        let segments = u32_at(cold, 8)?;
+        let frames = u64_at(cold, 16)?;
+        let table = u64_at(cold, 24)?;
         let gates_at = COLD_HEAD.checked_add(segments.checked_mul(SEGMENT_RECORD)?)?;
         let frames_at = gates_at.checked_add(table)?;
         let ids_at = frames_at.checked_add(frames)?;
@@ -279,39 +293,24 @@ impl LiveSections {
             return None;
         }
         let last = segments.checked_sub(1);
-        let record = |index: usize| COLD_HEAD + index * SEGMENT_RECORD;
+        let record = |i: usize| COLD_HEAD + i * SEGMENT_RECORD;
         let frame_cut = match last {
-            Some(last) => Some(frames_at.checked_add(u64_at(record(last))?)?),
+            Some(last) => Some(frames_at.checked_add(u64_at(cold, record(last))?)?),
             None => None,
         };
         let ids_cut = match last {
             Some(last) => {
                 let mut held = 0_usize;
-                for index in 0..last {
-                    held = held.checked_add(u32_at(record(index) + 16)?)?;
+                for i in 0..last {
+                    held = held.checked_add(u32_at(cold, record(i) + 16)?)?;
                 }
                 Some(ids_at.checked_add(held.checked_mul(ID_BYTES)?)?)
             }
             None => None,
         };
-        Some(vec![
-            crate::sections::Region {
-                start: COLD_HEAD,
-                cut: last.map(record),
-            },
-            crate::sections::Region {
-                start: gates_at,
-                cut: None,
-            },
-            crate::sections::Region {
-                start: frames_at,
-                cut: frame_cut,
-            },
-            crate::sections::Region {
-                start: ids_at,
-                cut: ids_cut,
-            },
-        ])
+        Some(build_cold_regions(
+            segments, gates_at, frames_at, ids_at, frame_cut, ids_cut,
+        ))
     }
 }
 
@@ -350,19 +349,12 @@ impl<'a> Fixed<'a> {
         self.array().map(u64::from_le_bytes)
     }
 
+    fn usize_u64(&mut self) -> Result<usize, WireError> {
+        usize::try_from(self.u64()?).map_err(|_| WireError::Truncated)
+    }
+
     fn var(&mut self) -> Result<u64, WireError> {
-        let mut value = 0_u64;
-        for index in 0..VARINT_MAX {
-            let byte = self.u8()?;
-            value |= u64::from(byte & 0x7f) << (index * 7);
-            if byte & 0x80 == 0 {
-                return Ok(value);
-            }
-        }
-        Err(WireError::Tag {
-            what: "live varint",
-            byte: 0x80,
-        })
+        read_var("live varint", || self.u8())
     }
 
     fn signed(&mut self) -> Result<i64, WireError> {
@@ -386,6 +378,17 @@ impl<'a> Fixed<'a> {
                 what: "live state flag",
                 byte,
             }),
+        }
+    }
+
+    fn opt<T>(
+        &mut self,
+        read: impl FnOnce(&mut Self) -> Result<T, WireError>,
+    ) -> Result<Option<T>, WireError> {
+        if self.flag()? {
+            Ok(Some(read(self)?))
+        } else {
+            Ok(None)
         }
     }
 
@@ -423,15 +426,21 @@ fn put_u64(out: &mut Vec<u8>, value: u64) {
     out.extend_from_slice(&value.to_le_bytes());
 }
 
-fn put_text(out: &mut Vec<u8>, text: &str) {
-    put_u32(out, text.len());
-    out.extend_from_slice(text.as_bytes());
+fn put_opt<T>(out: &mut Vec<u8>, value: Option<T>, write: impl FnOnce(&mut Vec<u8>, T)) {
+    match value {
+        None => out.push(0),
+        Some(v) => {
+            out.push(1);
+            write(out, v);
+        }
+    }
 }
 
 fn put_names(out: &mut Vec<u8>, names: &[String]) {
     put_u32(out, names.len());
     for name in names {
-        put_text(out, name);
+        put_u32(out, name.len());
+        out.extend_from_slice(name.as_bytes());
     }
 }
 
@@ -477,6 +486,75 @@ fn read_runs(fixed: &mut Fixed<'_>, below: usize) -> Result<Vec<(usize, u64)>, W
     Ok(runs)
 }
 
+fn read_whole_entries(
+    fixed: &mut Fixed<'_>,
+    hashes: Vec<Hash>,
+    bounds: Option<(u64, u64)>,
+    wholes: &mut DigestMap<At>,
+) -> Result<(), WireError> {
+    for hash in hashes {
+        let at = At {
+            seq: fixed.var()?,
+            entry: fixed.var()?,
+        };
+        let dup = wholes.insert(hash, at).is_some();
+        if let Some((floor, last)) = bounds
+            && (!(at.seq > floor && at.seq <= last) || dup)
+        {
+            return Err(WireError::Tag {
+                what: "live index run records in its gates",
+                byte: 0,
+            });
+        }
+    }
+    Ok(())
+}
+
+fn read_key_entries(
+    fixed: &mut Fixed<'_>,
+    key_hashes: Vec<Hash>,
+    bounds: Option<(u64, u64)>,
+    hashes: &mut DigestSet,
+    placed: &mut DigestMap<ChunkKey>,
+) -> Result<(), WireError> {
+    for hash in key_hashes {
+        let seq = fixed.var()?;
+        let ord = u32::try_from(fixed.var()?).map_err(|_| WireError::Tag {
+            what: "live chunk key ord",
+            byte: 0,
+        })?;
+        let dup = placed.insert(hash, ChunkKey { seq, ord, hash }).is_some();
+        if let Some((floor, last)) = bounds
+            && (!(seq > floor && seq <= last) || dup)
+        {
+            return Err(WireError::Tag {
+                what: "live index run records in its gates",
+                byte: 0,
+            });
+        }
+        if !mutated(Mutation::SnapshotChunkKeysUnindexed) {
+            hashes.insert(hash);
+        }
+    }
+    Ok(())
+}
+
+fn sorted_hashes(
+    fixed: &mut Fixed<'_>,
+    count: usize,
+    what: &'static str,
+) -> Result<Vec<Hash>, WireError> {
+    let mut hashes: Vec<Hash> = Vec::with_capacity(count.min(fixed.rest() / HASH_BYTES));
+    for _ in 0..count {
+        let hash = fixed.array::<HASH_BYTES>()?;
+        if hashes.last().is_some_and(|last| *last >= hash) {
+            return Err(WireError::Tag { what, byte: 0 });
+        }
+        hashes.push(hash);
+    }
+    Ok(hashes)
+}
+
 impl LiveContext {
     #[must_use]
     pub fn stays_raw(&self, kind: u8, len: usize) -> bool {
@@ -494,18 +572,16 @@ impl LiveContext {
 
     pub fn stored_section(&self, kind: u8, raw: Option<usize>) {
         if let Some(slot) = raw_slot(kind) {
-            let stored = raw.map_or(0, |len| len as u64 + 1);
-            self.raw.0[slot].store(stored, Ordering::Relaxed);
+            self.raw.0[slot].store(raw.map_or(0, |len| len as u64 + 1), Ordering::Relaxed);
         }
     }
 
     #[must_use]
     pub fn sections(&self) -> Option<LiveSections> {
         let streaming = self.sections_streaming()?;
-        let cold = streaming.cold.to_vec();
         Some(LiveSections {
             state: streaming.state,
-            cold,
+            cold: streaming.cold.to_vec(),
             index: streaming.index,
         })
     }
@@ -521,14 +597,10 @@ impl LiveContext {
         let tally = &self.tally;
         put_u64(&mut state, tally.turn_entries as u64);
         put_u64(&mut state, tally.summaries as u64);
-        match tally.last_close {
-            None => state.push(0),
-            Some((at, outcome)) => {
-                state.push(1);
-                put_u64(&mut state, at as u64);
-                state.push(outcome.byte());
-            }
-        }
+        put_opt(&mut state, tally.last_close, |s, (at, outcome)| {
+            put_u64(s, at as u64);
+            s.push(outcome.byte());
+        });
         put_u32(&mut state, tally.templates.len());
         for template in &tally.templates {
             state.extend_from_slice(template);
@@ -539,20 +611,10 @@ impl LiveContext {
         }
         state.push(u8::from(tally.unordered));
         put_u64(&mut state, tally.tool_bound);
-        match &self.template {
-            None => state.push(0),
-            Some(template) => {
-                state.push(1);
-                state.extend_from_slice(template);
-            }
-        }
-        match &self.tools {
-            None => state.push(0),
-            Some(tools) => {
-                state.push(1);
-                put_names(&mut state, tools);
-            }
-        }
+        put_opt(&mut state, self.template.as_ref(), |s, t| {
+            s.extend_from_slice(t)
+        });
+        put_opt(&mut state, self.tools.as_deref(), put_names);
         put_u64(&mut state, self.resident as u64);
         put_u64(&mut state, self.stored);
         let gates = &self.gates;
@@ -560,8 +622,7 @@ impl LiveContext {
         put_u32(&mut state, cold_gates);
         gates.kinds.write_bytes(cold_gates, &mut state);
         put_runs(&mut state, &gates.epochs, cold_gates);
-        let turns = gates.turns.to_runs(cold_gates);
-        put_runs(&mut state, &turns, cold_gates);
+        put_runs(&mut state, &gates.turns.to_runs(cold_gates), cold_gates);
         let compressed: Vec<_> = gates
             .compressed
             .iter()
@@ -570,56 +631,22 @@ impl LiveContext {
         put_u32(&mut state, compressed.len());
         for (at, value) in compressed {
             put_u32(&mut state, *at);
-            match value {
-                None => {
-                    state.push(0);
-                    put_u64(&mut state, 0);
-                }
-                Some(value) => {
-                    state.push(1);
-                    put_u64(&mut state, *value);
-                }
-            }
+            state.push(u8::from(value.is_some()));
+            put_u64(&mut state, value.unwrap_or(0));
         }
-        match gates
-            .compaction
-            .filter(|seq| *seq < gates.first + cold_gates as u64)
-        {
-            None => state.push(0),
-            Some(seq) => {
-                state.push(1);
-                put_u64(&mut state, seq);
-            }
-        }
+        put_opt(
+            &mut state,
+            gates
+                .compaction
+                .filter(|seq| *seq < gates.first + cold_gates as u64),
+            put_u64,
+        );
         put_u64(&mut state, self.cold.entries as u64);
         put_u64(&mut state, self.cold.bytes as u64);
         let mut kept = Vec::new();
-        put_kept_header(&mut kept, self.indexed.as_deref());
-        let (mut body, mut scratch) = (Vec::new(), Vec::new());
-        let mut rest = self.entries.as_slice();
-        for gate in self.gates.iter().skip(cold_gates) {
-            let count = rest
-                .iter()
-                .take_while(|live| live.at.seq == gate.seq)
-                .count();
-            let (entries, after) = rest.split_at(count);
-            rest = after;
-            let header = Header {
-                kind: gate.kind,
-                epoch: gate.epoch,
-                seq: gate.seq,
-                turn: gate.turn,
-            };
-            put_kept_gate(
-                &mut kept,
-                &mut body,
-                &mut scratch,
-                &header,
-                gate.compressed,
-                entries.iter().map(|live| &live.entry),
-            );
-        }
-        assert!(rest.is_empty(), "a kept live context writes every entry");
+        let _ = self.write_kept_from(cold_gates, &mut kept, &mut |_| {
+            Ok::<(), std::convert::Infallible>(())
+        });
         put_u64(&mut state, kept.len() as u64);
         state.extend_from_slice(&kept);
         let (cold, mut held) = self.cold.section_source();
@@ -634,12 +661,11 @@ impl LiveContext {
         }
         let index = self.index_section(&held);
         if crate::sim::sections_verified() {
-            let materialized = LiveSections {
+            self.restores_lookups(&LiveSections {
                 state: state.clone(),
                 cold: cold.to_vec(),
                 index: index.clone(),
-            };
-            self.restores_lookups(&materialized);
+            });
         }
         Some(StreamingLiveSections {
             state,
@@ -653,7 +679,7 @@ impl LiveContext {
             whole
                 .iter()
                 .map(|(_, at)| at.seq)
-                .chain(keys.iter().map(|key| key.seq))
+                .chain(keys.iter().map(|k| k.seq))
         };
         let last = seqs().max().unwrap_or(0).max(self.head.last);
         let mut runs = self.runs.0.get().as_ref().clone();
@@ -676,9 +702,7 @@ impl LiveContext {
             }
             let merged = IndexRun {
                 last: tail[RUN_FANOUT - 1].last,
-                records: tail
-                    .iter()
-                    .fold(0_u32, |sum, run| sum.saturating_add(run.records)),
+                records: tail.iter().fold(0_u32, |s, r| s.saturating_add(r.records)),
             };
             runs.truncate(runs.len() - RUN_FANOUT);
             runs.push(merged);
@@ -695,58 +719,56 @@ impl LiveContext {
         keys: &[ChunkKey],
     ) -> Vec<u8> {
         let runs = self.planned_runs(whole, keys);
-        let bounds: Vec<u64> = runs.iter().map(|run| run.last).collect();
+        let bounds: Vec<u64> = runs.iter().map(|r| r.last).collect();
         let place = |seq: u64| bounds.partition_point(|last| *last < seq);
-        let mut wholes: Vec<Vec<&(Hash, At)>> = vec![Vec::new(); runs.len()];
+        let mut wholes = vec![Vec::new(); runs.len()];
         for record in whole {
             wholes[place(record.1.seq)].push(record);
         }
-        let mut placed: Vec<Vec<&ChunkKey>> = vec![Vec::new(); runs.len()];
+        let mut placed = vec![Vec::new(); runs.len()];
         for key in keys {
             placed[place(key.seq)].push(key);
         }
-        let mut bodies = Vec::with_capacity(runs.len());
-        for (wholes, keys) in wholes.iter().zip(&placed) {
-            let mut body =
-                Vec::with_capacity(wholes.len() * WHOLE_RECORD + keys.len() * KEY_RECORD);
-            for (hash, _) in wholes {
-                body.extend_from_slice(hash);
-            }
-            for key in keys {
-                body.extend_from_slice(&key.hash);
-            }
-            for (_, at) in wholes {
-                put_var(&mut body, at.seq);
-                put_var(&mut body, at.entry);
-            }
-            for key in keys {
-                put_var(&mut body, key.seq);
-                put_var(&mut body, u64::from(key.ord));
-            }
-            bodies.push(body);
-        }
+        let bodies: Vec<Vec<u8>> = wholes
+            .iter()
+            .zip(&placed)
+            .map(|(ws, ks)| {
+                let mut body = Vec::with_capacity(ws.len() * WHOLE_RECORD + ks.len() * KEY_RECORD);
+                for (hash, _) in ws {
+                    body.extend_from_slice(hash);
+                }
+                for key in ks {
+                    body.extend_from_slice(&key.hash);
+                }
+                for (_, at) in ws {
+                    put_var(&mut body, at.seq);
+                    put_var(&mut body, at.entry);
+                }
+                for key in ks {
+                    put_var(&mut body, key.seq);
+                    put_var(&mut body, u64::from(key.ord));
+                }
+                body
+            })
+            .collect();
         let front = INDEX_HEAD
             + seen.len() * ID_BYTES
             + chunks.len() * HASH_BYTES
             + runs.len() * RUN_RECORD;
         let mut out = Vec::with_capacity(front + bodies.iter().map(Vec::len).sum::<usize>());
         out.extend_from_slice(&[RUNS_VERSION, 0, 0, 0]);
-        put_u32(&mut out, seen.len());
-        put_u32(&mut out, chunks.len());
-        put_u32(&mut out, runs.len());
-        put_u32(&mut out, 0);
-        put_u32(&mut out, 0);
+        for n in [seen.len(), chunks.len(), runs.len(), 0, 0] {
+            put_u32(&mut out, n);
+        }
         for id in seen {
             out.extend_from_slice(id);
         }
         for hash in chunks {
             out.extend_from_slice(hash);
         }
-        for ((run, body), (wholes, keys)) in
-            runs.iter().zip(&bodies).zip(wholes.iter().zip(&placed))
-        {
-            put_u32(&mut out, wholes.len());
-            put_u32(&mut out, keys.len());
+        for ((run, body), (ws, ks)) in runs.iter().zip(&bodies).zip(wholes.iter().zip(&placed)) {
+            put_u32(&mut out, ws.len());
+            put_u32(&mut out, ks.len());
             put_u32(&mut out, body.len());
             put_u64(&mut out, run.last);
         }
@@ -777,19 +799,13 @@ impl LiveContext {
                     && restored.index.whole_sorted() == self.index.whole_sorted(),
                 "gates_snapshot_chunk_keys_unindexed: a sectioned snapshot restores another content index than it wrote"
             );
-            let runs = |index: Vec<u8>| {
-                let start = LiveSections {
-                    index: index.clone(),
-                    ..LiveSections::default()
-                }
-                .index_regions()
-                .first()
-                .map(|region| region.start);
-                start.map(|start| index[start..].to_vec())
-            };
-            if let Some(written) = runs(sections.index.clone()) {
+            fn run_tail(index: &[u8]) -> Option<&[u8]> {
+                index_regions_of(index).first().map(|r| &index[r.start..])
+            }
+            if let Some(written) = run_tail(&sections.index) {
+                let rewritten = restored.index_section(&HashSet::new());
                 assert!(
-                    runs(restored.index_section(&HashSet::new())) == Some(written),
+                    run_tail(&rewritten) == Some(written),
                     "gates_snapshot_index_runs_unstable: a restored context writes its index runs with other bytes than it read"
                 );
             }
@@ -833,16 +849,15 @@ impl LiveContext {
             ),
             ("live index", index, RUNS_VERSION),
         ] {
-            match bytes.first() {
-                Some(&found) if found == INDEX_VERSION && reads == RUNS_VERSION => {}
-                Some(&found) if found != reads => {
-                    return Err(LiveError::Version {
-                        section,
-                        found,
-                        reads,
-                    });
-                }
-                _ => {}
+            if let Some(&found) = bytes.first()
+                && !(found == INDEX_VERSION && reads == RUNS_VERSION)
+                && found != reads
+            {
+                return Err(LiveError::Version {
+                    section,
+                    found,
+                    reads,
+                });
             }
         }
         let mut fixed = Fixed::new(state);
@@ -853,20 +868,17 @@ impl LiveContext {
             }
             .into());
         }
-        let turn_entries = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
-        let summaries = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
-        let last_close = match fixed.flag()? {
-            false => None,
-            true => {
-                let at = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
-                let byte = fixed.u8()?;
-                let outcome = Outcome::from_byte(byte).ok_or(WireError::Tag {
-                    what: "live close outcome",
-                    byte,
-                })?;
-                Some((at, outcome))
-            }
-        };
+        let turn_entries = fixed.usize_u64()?;
+        let summaries = fixed.usize_u64()?;
+        let last_close = fixed.opt(|f| {
+            let at = f.usize_u64()?;
+            let byte = f.u8()?;
+            let outcome = Outcome::from_byte(byte).ok_or(WireError::Tag {
+                what: "live close outcome",
+                byte,
+            })?;
+            Ok((at, outcome))
+        })?;
         let count = fixed.count(HASH_BYTES)?;
         let templates = (0..count)
             .map(|_| fixed.array::<HASH_BYTES>())
@@ -875,40 +887,33 @@ impl LiveContext {
         let logged = (0..count)
             .map(|_| fixed.names())
             .collect::<Result<Vec<_>, _>>()?;
-        let unordered = fixed.flag()?;
-        let tool_bound = fixed.u64()?;
         let tally = Tally {
             turn_entries,
             summaries,
             last_close,
             templates,
             logged,
-            unordered,
-            tool_bound,
+            unordered: fixed.flag()?,
+            tool_bound: fixed.u64()?,
         };
-        let template = match fixed.flag()? {
-            false => None,
-            true => Some(fixed.array::<HASH_BYTES>()?),
-        };
-        let tools = match fixed.flag()? {
-            false => None,
-            true => Some(fixed.names()?),
-        };
-        let resident = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
+        let template = fixed.opt(|f| f.array::<HASH_BYTES>())?;
+        let tools = fixed.opt(Fixed::names)?;
+        let resident = fixed.usize_u64()?;
         let stored = fixed.u64()?;
         let first = fixed.u64()?;
         let cold_gates = fixed.count(1)?;
-        let kinds = fixed
-            .take(cold_gates)?
-            .iter()
-            .map(|&byte| {
-                Kind::from_byte(byte).ok_or(WireError::Tag {
-                    what: "live gate kind",
-                    byte,
+        let kinds = super::GateKinds::from_vec(
+            fixed
+                .take(cold_gates)?
+                .iter()
+                .map(|&byte| {
+                    Kind::from_byte(byte).ok_or(WireError::Tag {
+                        what: "live gate kind",
+                        byte,
+                    })
                 })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        let kinds = super::GateKinds::from_vec(kinds);
+                .collect::<Result<Vec<_>, _>>()?,
+        );
         let epochs = read_runs(&mut fixed, cold_gates)?;
         let turns = super::GateTurns::from_runs(read_runs(&mut fixed, cold_gates)?);
         let count = fixed.count(13)?;
@@ -917,10 +922,7 @@ impl LiveContext {
             let at = fixed.u32()? as usize;
             let some = fixed.flag()?;
             let value = fixed.u64()?;
-            let ordered = match compressed.last() {
-                None => at == 0,
-                Some((last, _)) => *last < at,
-            };
+            let ordered = compressed.last().map_or(at == 0, |(last, _)| *last < at);
             if !ordered || at >= cold_gates {
                 return Err(WireError::Tag {
                     what: "live gate codec run",
@@ -933,13 +935,10 @@ impl LiveContext {
         if cold_gates > 0 && compressed.is_empty() {
             return Err(WireError::Truncated.into());
         }
-        let compaction = match fixed.flag()? {
-            false => None,
-            true => Some(fixed.u64()?),
-        };
-        let cold_entries = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
-        let cold_bytes = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
-        let kept_len = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
+        let compaction = fixed.opt(Fixed::u64)?;
+        let cold_entries = fixed.usize_u64()?;
+        let cold_bytes = fixed.usize_u64()?;
+        let kept_len = fixed.usize_u64()?;
         let kept = fixed.take(kept_len)?;
         fixed.end()?;
 
@@ -964,13 +963,39 @@ impl LiveContext {
         live.kept_from(head, indexed)
     }
 
+    fn read_seen_ids(
+        &self,
+        fixed: &mut Fixed<'_>,
+        count: usize,
+    ) -> Result<Vec<ClientId>, WireError> {
+        let mut ids = Vec::with_capacity(count + 64);
+        if !mutated(Mutation::SnapshotLiftedIdsUnseen) {
+            self.cold.for_each_sealed_id(|id| ids.push(id));
+        }
+        let mut last: Option<ClientId> = None;
+        for _ in 0..count {
+            let id = fixed.array::<ID_BYTES>()?;
+            if last.is_some_and(|prev| prev >= id) {
+                return Err(WireError::Tag {
+                    what: "live seen ids in order",
+                    byte: 0,
+                });
+            }
+            last = Some(id);
+            ids.push(id);
+        }
+        Ok(ids)
+    }
+
     fn restore_runs(&mut self, index: &[u8]) -> Result<(), WireError> {
         let mut fixed = Fixed::new(index);
-        let [_, _, _, _] = fixed.array::<4>()?;
-        let seen = fixed.u32()? as usize;
-        let unplaced = fixed.u32()? as usize;
-        let runs = fixed.u32()? as usize;
-        let _reserved = (fixed.u32()?, fixed.u32()?);
+        let _ = fixed.array::<4>()?;
+        let (seen, unplaced, runs) = (
+            fixed.u32()? as usize,
+            fixed.u32()? as usize,
+            fixed.u32()? as usize,
+        );
+        let _ = (fixed.u32()?, fixed.u32()?);
         let front = seen
             .saturating_mul(ID_BYTES)
             .saturating_add(unplaced.saturating_mul(HASH_BYTES))
@@ -981,70 +1006,45 @@ impl LiveContext {
                 actual: fixed.rest() as u64,
             });
         }
-        let stale = |what: &'static str| WireError::Tag { what, byte: 0 };
-        let mut ids = Vec::with_capacity(seen + 64);
-        if !crate::sim::mutated(crate::sim::Mutation::SnapshotLiftedIdsUnseen) {
-            self.cold.for_each_sealed_id(|id| ids.push(id));
-        }
-        let mut last: Option<ClientId> = None;
-        for _ in 0..seen {
-            let id = fixed.array::<ID_BYTES>()?;
-            if last.is_some_and(|last| last >= id) {
-                return Err(stale("live seen ids in order"));
-            }
-            last = Some(id);
-            ids.push(id);
-        }
+        let ids = self.read_seen_ids(&mut fixed, seen)?;
         let unplaced = sorted_hashes(&mut fixed, unplaced, "live chunk hashes in order")?;
-        let mut directory = Vec::with_capacity(runs);
+        let mut directory: Vec<(usize, usize, usize, u64)> = Vec::with_capacity(runs);
         for _ in 0..runs {
-            let whole = fixed.u32()? as usize;
-            let keys = fixed.u32()? as usize;
-            let bytes = fixed.u32()? as usize;
-            let last = fixed.u64()?;
-            if directory
-                .last()
-                .is_some_and(|(_, _, _, before): &(usize, usize, usize, u64)| *before >= last)
-            {
-                return Err(stale("live index runs in gate order"));
+            let row = (
+                fixed.u32()? as usize,
+                fixed.u32()? as usize,
+                fixed.u32()? as usize,
+                fixed.u64()?,
+            );
+            if directory.last().is_some_and(|prev| prev.3 >= row.3) {
+                return Err(WireError::Tag {
+                    what: "live index runs in gate order",
+                    byte: 0,
+                });
             }
-            directory.push((whole, keys, bytes, last));
+            directory.push(row);
         }
-        let total_whole: usize = directory.iter().map(|(w, _, _, _)| *w).sum();
-        let total_keys: usize = directory.iter().map(|(_, k, _, _)| *k).sum();
-        let mut wholes: DigestMap<At> =
-            HashMap::with_capacity_and_hasher(total_whole, HashBuildHasher);
-        let mut hashes: DigestSet =
+        let total_whole: usize = directory.iter().map(|r| r.0).sum();
+        let total_keys: usize = directory.iter().map(|r| r.1).sum();
+        let mut wholes = HashMap::with_capacity_and_hasher(total_whole, HashBuildHasher);
+        let mut hashes =
             HashSet::with_capacity_and_hasher(unplaced.len() + total_keys, HashBuildHasher);
         hashes.extend(unplaced);
-        let mut placed: DigestMap<ChunkKey> =
-            HashMap::with_capacity_and_hasher(total_keys, HashBuildHasher);
+        let mut placed = HashMap::with_capacity_and_hasher(total_keys, HashBuildHasher);
         let mut kept = Vec::with_capacity(runs);
         let mut floor = 0_u64;
         for (whole, keys, bytes, last) in directory {
             let mut run = Fixed::new(fixed.take(bytes)?);
             let whole_hashes = sorted_hashes(&mut run, whole, "live whole contents in order")?;
             let key_hashes = sorted_hashes(&mut run, keys, "live chunk keys in order")?;
-            let within = |seq: u64| seq > floor && seq <= last;
-            for hash in whole_hashes {
-                let at = At {
-                    seq: run.var()?,
-                    entry: run.var()?,
-                };
-                if !within(at.seq) || wholes.insert(hash, at).is_some() {
-                    return Err(stale("live index run records in its gates"));
-                }
-            }
-            for hash in key_hashes {
-                let seq = run.var()?;
-                let ord = u32::try_from(run.var()?).map_err(|_| stale("live chunk key ord"))?;
-                if !within(seq) || placed.insert(hash, ChunkKey { seq, ord, hash }).is_some() {
-                    return Err(stale("live index run records in its gates"));
-                }
-                if !crate::sim::mutated(crate::sim::Mutation::SnapshotChunkKeysUnindexed) {
-                    hashes.insert(hash);
-                }
-            }
+            read_whole_entries(&mut run, whole_hashes, Some((floor, last)), &mut wholes)?;
+            read_key_entries(
+                &mut run,
+                key_hashes,
+                Some((floor, last)),
+                &mut hashes,
+                &mut placed,
+            )?;
             run.end()?;
             kept.push(IndexRun {
                 last,
@@ -1053,9 +1053,7 @@ impl LiveContext {
             floor = last;
         }
         fixed.end()?;
-        self.seen = super::SeenSet::from_unsorted(ids);
-        self.index = ContentIndex::restored(wholes, hashes);
-        self.chunks = placed;
+        self.finish_restore_index(ids, wholes, hashes, placed);
         self.runs.0.set(kept);
         Ok(())
     }
@@ -1072,11 +1070,13 @@ impl LiveContext {
                 byte: version,
             });
         }
-        let seen = fixed.u32()? as usize;
-        let whole = fixed.u32()? as usize;
-        let chunks = fixed.u32()? as usize;
-        let keys = fixed.u32()? as usize;
-        let _reserved = fixed.u32()?;
+        let (seen, whole, chunks, keys) = (
+            fixed.u32()? as usize,
+            fixed.u32()? as usize,
+            fixed.u32()? as usize,
+            fixed.u32()? as usize,
+        );
+        let _ = fixed.u32()?;
         let wanted = seen
             .saturating_mul(ID_BYTES)
             .saturating_add(whole.saturating_mul(WHOLE_RECORD))
@@ -1088,65 +1088,32 @@ impl LiveContext {
                 actual: fixed.rest() as u64,
             });
         }
-        let unsorted = |what: &'static str| WireError::Tag { what, byte: 0 };
-        let mut ids = Vec::with_capacity(seen + 64);
-        if !crate::sim::mutated(crate::sim::Mutation::SnapshotLiftedIdsUnseen) {
-            self.cold.for_each_sealed_id(|id| ids.push(id));
-        }
-        let mut last: Option<ClientId> = None;
-        for _ in 0..seen {
-            let id = fixed.array::<ID_BYTES>()?;
-            if last.is_some_and(|last| last >= id) {
-                return Err(unsorted("live seen ids in order"));
-            }
-            last = Some(id);
-            ids.push(id);
-        }
+        let ids = self.read_seen_ids(&mut fixed, seen)?;
         let whole_hashes = sorted_hashes(&mut fixed, whole, "live whole contents in order")?;
-        let mut wholes: DigestMap<At> =
-            HashMap::with_capacity_and_hasher(whole, HashBuildHasher);
-        for hash in whole_hashes {
-            let seq = fixed.var()?;
-            let entry = fixed.var()?;
-            wholes.insert(hash, At { seq, entry });
-        }
+        let mut wholes = HashMap::with_capacity_and_hasher(whole, HashBuildHasher);
+        read_whole_entries(&mut fixed, whole_hashes, None, &mut wholes)?;
         let unplaced = sorted_hashes(&mut fixed, chunks, "live chunk hashes in order")?;
         let key_hashes = sorted_hashes(&mut fixed, keys, "live chunk keys in order")?;
-        let mut hashes: DigestSet =
-            HashSet::with_capacity_and_hasher(chunks + keys, HashBuildHasher);
+        let mut hashes = HashSet::with_capacity_and_hasher(chunks + keys, HashBuildHasher);
         hashes.extend(unplaced);
-        let mut placed: DigestMap<ChunkKey> =
-            HashMap::with_capacity_and_hasher(keys, HashBuildHasher);
-        for hash in key_hashes {
-            let seq = fixed.var()?;
-            let ord = u32::try_from(fixed.var()?).map_err(|_| unsorted("live chunk key ord"))?;
-            if !crate::sim::mutated(crate::sim::Mutation::SnapshotChunkKeysUnindexed) {
-                hashes.insert(hash);
-            }
-            placed.insert(hash, ChunkKey { seq, ord, hash });
-        }
+        let mut placed = HashMap::with_capacity_and_hasher(keys, HashBuildHasher);
+        read_key_entries(&mut fixed, key_hashes, None, &mut hashes, &mut placed)?;
         fixed.end()?;
+        self.finish_restore_index(ids, wholes, hashes, placed);
+        Ok(())
+    }
+
+    fn finish_restore_index(
+        &mut self,
+        ids: Vec<ClientId>,
+        wholes: DigestMap<At>,
+        hashes: DigestSet,
+        placed: DigestMap<ChunkKey>,
+    ) {
         self.seen = super::SeenSet::from_unsorted(ids);
         self.index = ContentIndex::restored(wholes, hashes);
         self.chunks = placed;
-        Ok(())
     }
-}
-
-fn sorted_hashes(
-    fixed: &mut Fixed<'_>,
-    count: usize,
-    what: &'static str,
-) -> Result<Vec<Hash>, WireError> {
-    let mut hashes: Vec<Hash> = Vec::with_capacity(count.min(fixed.rest() / HASH_BYTES));
-    for _ in 0..count {
-        let hash = fixed.array::<HASH_BYTES>()?;
-        if hashes.last().is_some_and(|last| *last >= hash) {
-            return Err(WireError::Tag { what, byte: 0 });
-        }
-        hashes.push(hash);
-    }
-    Ok(hashes)
 }
 
 fn push_gate_table(out: &mut Vec<u8>, previous: &mut Option<ColdGate>, gates: &[ColdGate]) {
@@ -1167,13 +1134,6 @@ fn push_gate_table(out: &mut Vec<u8>, previous: &mut Option<ColdGate>, gates: &[
     }
 }
 
-fn gate_table(gates: &[ColdGate]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(gates.len() * 8);
-    let mut previous = None;
-    push_gate_table(&mut out, &mut previous, gates);
-    out
-}
-
 fn read_gates(fixed: &mut Fixed<'_>, gates: usize) -> Result<Vec<ColdGate>, WireError> {
     let word = |base: u32, delta: i64| {
         u32::try_from(i64::from(base) + delta).map_err(|_| WireError::Tag {
@@ -1183,15 +1143,10 @@ fn read_gates(fixed: &mut Fixed<'_>, gates: usize) -> Result<Vec<ColdGate>, Wire
     };
     let mut out: Vec<ColdGate> = Vec::with_capacity(gates.min(fixed.rest()));
     for _ in 0..gates {
-        let first = word(out.last().map_or(0, |before| before.first), fixed.signed()?)?;
-        let segment = word(
-            out.last().map_or(0, |before| before.segment),
-            fixed.signed()?,
-        )?;
-        let expected = match out.last() {
-            Some(before) if before.segment == segment => before.end,
-            _ => 0,
-        };
+        let prev = out.last();
+        let first = word(prev.map_or(0, |b| b.first), fixed.signed()?)?;
+        let segment = word(prev.map_or(0, |b| b.segment), fixed.signed()?)?;
+        let expected = prev.filter(|b| b.segment == segment).map_or(0, |b| b.end);
         let start = word(expected, fixed.signed()?)?;
         let end = word(start, fixed.signed()?)?;
         let inline = fixed.var()?;
@@ -1207,47 +1162,42 @@ fn read_gates(fixed: &mut Fixed<'_>, gates: usize) -> Result<Vec<ColdGate>, Wire
     Ok(out)
 }
 
+fn inline_segment(frame: &[u8], plain: usize, seg_ids: &[ClientId], open_cap: usize) -> Segment {
+    match plain {
+        0 => {
+            let mut open = Vec::with_capacity(open_cap.max(frame.len()));
+            open.extend_from_slice(frame);
+            Segment::Open(open)
+        }
+        plain => Segment::Sealed {
+            frame: frame.into(),
+            plain,
+            ids: seg_ids.into(),
+        },
+    }
+}
+
 impl Cold {
-    fn all_gates(&self) -> Vec<ColdGate> {
-        let mut all = Vec::with_capacity(self.gate_count());
+    fn for_each_gates(&self, mut visit: impl FnMut(&[ColdGate])) {
         let mut buf = Vec::new();
         for segment in &self.segments {
-            match segment {
-                Segment::External {
-                    blob, gate_count, ..
-                } => {
-                    let count = *gate_count as usize;
-                    let header_len = count * super::EXTERNAL_COLD_GATE_BYTES;
-                    buf.resize(header_len, 0);
-                    assert!(
-                        blob.read_at(0, &mut buf),
-                        "an external cold segment's gates are readable"
-                    );
-                    all.extend(super::unpack_external_gates(&buf, count));
-                }
-                Segment::Paged {
+            let (blob, off, count) = match segment {
+                Segment::External { blob, meta } => (blob, 0, meta.gate_count as usize),
+                Segment::Paged { gates, meta, .. } => (
                     gates,
-                    first_gate,
-                    gate_count,
-                    ..
-                } => {
-                    let count = *gate_count as usize;
-                    let header_len = count * super::EXTERNAL_COLD_GATE_BYTES;
-                    buf.resize(header_len, 0);
-                    assert!(
-                        gates.read_at(
-                            *first_gate as usize * super::EXTERNAL_COLD_GATE_BYTES,
-                            &mut buf,
-                        ),
-                        "a paged cold segment's gates are readable"
-                    );
-                    all.extend(super::unpack_external_gates(&buf, count));
-                }
-                _ => {}
-            }
+                    meta.first_gate as usize * super::EXTERNAL_COLD_GATE_BYTES,
+                    meta.gate_count as usize,
+                ),
+                _ => continue,
+            };
+            buf.resize(count * super::EXTERNAL_COLD_GATE_BYTES, 0);
+            assert!(
+                blob.read_at(off, &mut buf),
+                "external cold segment gates are readable"
+            );
+            visit(&super::unpack_external_gates(&buf, count));
         }
-        all.extend_from_slice(&self.gates);
-        all
+        visit(&self.gates);
     }
 
     fn section_source(&self) -> (LiveColdSource, HashSet<ClientId>) {
@@ -1255,91 +1205,23 @@ impl Cold {
             Some(Segment::Open(bytes)) if !bytes.is_empty() => {
                 let mut lifted = bytes.clone();
                 let ids = super::lift_ids(&mut lifted);
-                match dictionary::compress(&lifted, super::SEGMENT_DICTIONARY, Level::MIN) {
-                    Ok(frame) if frame.len() < bytes.len() - bytes.len() / 8 => {
-                        Some((frame, bytes.len(), ids))
-                    }
-                    _ => None,
-                }
+                dictionary::compress(&lifted, super::SEGMENT_DICTIONARY, Level::MIN)
+                    .ok()
+                    .filter(|frame| frame.len() < bytes.len() - bytes.len() / 8)
+                    .map(|frame| (frame, bytes.len(), ids))
             }
             _ => None,
         };
         let total_gates = self.gate_count();
         let last_idx = self.segments.len().saturating_sub(1);
-        let mut frames: usize = 0;
-        let mut lifted: usize = 0;
-        for (idx, segment) in self.segments.iter().enumerate() {
-            match segment {
-                Segment::Sealed { frame, ids, .. } => {
-                    frames += frame.len();
-                    lifted += ids.len();
-                }
-                Segment::External {
-                    frame_len,
-                    id_count,
-                    ..
-                }
-                | Segment::Paged {
-                    frame_len,
-                    id_count,
-                    ..
-                } => {
-                    frames += *frame_len as usize;
-                    lifted += *id_count as usize;
-                }
-                Segment::Open(bytes) => {
-                    if idx == last_idx
-                        && let Some((frame, _, ids)) = &open_tail
-                    {
-                        frames += frame.len();
-                        lifted += ids.len();
-                    } else {
-                        frames += bytes.len();
-                    }
-                }
-            }
-        }
         let mut table = Vec::with_capacity(total_gates * 8);
         let mut previous = None;
-        let mut gate_buf = Vec::new();
-        for segment in &self.segments {
-            match segment {
-                Segment::External {
-                    blob, gate_count, ..
-                } => {
-                    let count = *gate_count as usize;
-                    let header_len = count * super::EXTERNAL_COLD_GATE_BYTES;
-                    gate_buf.resize(header_len, 0);
-                    assert!(
-                        blob.read_at(0, &mut gate_buf),
-                        "an external cold segment's gates are readable"
-                    );
-                    let gates = super::unpack_external_gates(&gate_buf, count);
-                    push_gate_table(&mut table, &mut previous, &gates);
-                }
-                Segment::Paged {
-                    gates,
-                    first_gate,
-                    gate_count,
-                    ..
-                } => {
-                    let count = *gate_count as usize;
-                    let header_len = count * super::EXTERNAL_COLD_GATE_BYTES;
-                    gate_buf.resize(header_len, 0);
-                    assert!(
-                        gates.read_at(
-                            *first_gate as usize * super::EXTERNAL_COLD_GATE_BYTES,
-                            &mut gate_buf,
-                        ),
-                        "a paged cold segment's gates are readable"
-                    );
-                    let seg_gates = super::unpack_external_gates(&gate_buf, count);
-                    push_gate_table(&mut table, &mut previous, &seg_gates);
-                }
-                _ => {}
-            }
-        }
-        push_gate_table(&mut table, &mut previous, &self.gates);
+        self.for_each_gates(|gates| push_gate_table(&mut table, &mut previous, gates));
+
+        let mut seg_sources = Vec::with_capacity(self.segments.len());
+        let mut ids_out = Vec::new();
+        let mut held = HashSet::new();
+        let mut id_buf = Vec::new();
         let mut front =
             Vec::with_capacity(COLD_HEAD + self.segments.len() * SEGMENT_RECORD + table.len());
         front.extend_from_slice(&[COLD_VERSION, 0, 0, 0]);
@@ -1350,38 +1232,83 @@ impl Cold {
         );
         put_u32(&mut front, self.segments.len());
         put_u32(&mut front, total_gates);
-        put_u64(&mut front, frames as u64);
+        let frames_pos = front.len();
+        put_u64(&mut front, 0);
         put_u64(&mut front, table.len() as u64);
+
         let mut at = 0_u64;
         let mut last_frame_at = 0_usize;
         let mut last_ids_before = 0_usize;
         for (idx, segment) in self.segments.iter().enumerate() {
             let (len, plain, ids_len) = match segment {
-                Segment::Sealed { frame, plain, ids } => (frame.len(), *plain, ids.len()),
-                Segment::External {
-                    frame_len,
-                    plain,
-                    compressed,
-                    id_count,
-                    ..
+                Segment::Sealed { frame, plain, ids } => {
+                    seg_sources.push(ColdFrameSource::Inline(Arc::from(frame.as_ref())));
+                    for id in ids.iter() {
+                        ids_out.extend_from_slice(id);
+                        held.insert(*id);
+                    }
+                    (frame.len(), *plain, ids.len())
                 }
-                | Segment::Paged {
-                    frame_len,
-                    plain,
-                    compressed,
-                    id_count,
+                Segment::External { blob, meta } => {
+                    let id_start = meta.gate_count as usize * super::EXTERNAL_COLD_GATE_BYTES;
+                    let id_bytes = meta.id_count as usize * ID_BYTES;
+                    if meta.id_count > 0 {
+                        id_buf.resize(id_bytes, 0);
+                        assert!(
+                            blob.read_at(id_start, &mut id_buf),
+                            "an external cold segment's ids are readable"
+                        );
+                        ids_out.extend_from_slice(&id_buf);
+                        held.extend(id_buf.as_chunks::<ID_BYTES>().0.iter().copied());
+                    }
+                    seg_sources.push(ColdFrameSource::External {
+                        blob: Arc::clone(blob),
+                        start: id_start + id_bytes,
+                        len: meta.frame_len as usize,
+                    });
+                    (
+                        meta.frame_len as usize,
+                        if meta.compressed { meta.plain } else { 0 },
+                        meta.id_count as usize,
+                    )
+                }
+                Segment::Paged {
+                    section,
+                    frame_at,
+                    ids_at,
+                    meta,
                     ..
-                } => (
-                    *frame_len as usize,
-                    if *compressed { *plain } else { 0 },
-                    *id_count as usize,
-                ),
+                } => {
+                    if meta.id_count > 0 {
+                        let raw = section
+                            .read(*ids_at..*ids_at + meta.id_count as usize * ID_BYTES)
+                            .expect("a paged cold segment's ids are readable");
+                        ids_out.extend_from_slice(&raw);
+                        held.extend(raw.as_chunks::<ID_BYTES>().0.iter().copied());
+                    }
+                    seg_sources.push(ColdFrameSource::Paged {
+                        section: section.clone(),
+                        start: *frame_at,
+                        len: meta.frame_len as usize,
+                    });
+                    (
+                        meta.frame_len as usize,
+                        if meta.compressed { meta.plain } else { 0 },
+                        meta.id_count as usize,
+                    )
+                }
                 Segment::Open(bytes) => {
                     if idx == last_idx
                         && let Some((frame, plain, ids)) = &open_tail
                     {
+                        seg_sources.push(ColdFrameSource::Inline(Arc::from(frame.as_slice())));
+                        for id in ids {
+                            ids_out.extend_from_slice(id);
+                            held.insert(*id);
+                        }
                         (frame.len(), *plain, ids.len())
                     } else {
+                        seg_sources.push(ColdFrameSource::Inline(Arc::from(bytes.as_slice())));
                         (bytes.len(), 0, 0)
                     }
                 }
@@ -1398,137 +1325,27 @@ impl Cold {
             put_u32(&mut front, 0);
             at += len as u64;
         }
+        let frames = at as usize;
+        front[frames_pos..frames_pos + 8].copy_from_slice(&at.to_le_bytes());
         front.extend_from_slice(&table);
-        let mut seg_sources = Vec::with_capacity(self.segments.len());
-        for (idx, segment) in self.segments.iter().enumerate() {
-            match segment {
-                Segment::Sealed { frame, .. } => {
-                    seg_sources.push(ColdFrameSource::Inline(Arc::from(frame.as_ref())));
-                }
-                Segment::External {
-                    blob,
-                    gate_count,
-                    id_count,
-                    frame_len,
-                    ..
-                } => {
-                    let start = *gate_count as usize * super::EXTERNAL_COLD_GATE_BYTES
-                        + *id_count as usize * ID_BYTES;
-                    seg_sources.push(ColdFrameSource::External {
-                        blob: Arc::clone(blob),
-                        start,
-                        len: *frame_len as usize,
-                    });
-                }
-                Segment::Paged {
-                    section,
-                    frame_at,
-                    frame_len,
-                    ..
-                } => {
-                    seg_sources.push(ColdFrameSource::Paged {
-                        section: section.clone(),
-                        start: *frame_at,
-                        len: *frame_len as usize,
-                    });
-                }
-                Segment::Open(bytes) => {
-                    if idx == last_idx
-                        && let Some((frame, _, _)) = &open_tail
-                    {
-                        seg_sources.push(ColdFrameSource::Inline(Arc::from(frame.as_slice())));
-                    } else {
-                        seg_sources.push(ColdFrameSource::Inline(Arc::from(bytes.as_slice())));
-                    }
-                }
-            }
-        }
-        let mut ids_out = Vec::with_capacity(lifted * ID_BYTES);
-        let mut held = HashSet::with_capacity(lifted);
-        let mut id_buf = Vec::new();
-        for (idx, segment) in self.segments.iter().enumerate() {
-            match segment {
-                Segment::Sealed { ids, .. } => {
-                    for id in ids.iter() {
-                        ids_out.extend_from_slice(id);
-                        held.insert(*id);
-                    }
-                }
-                Segment::External {
-                    blob,
-                    gate_count,
-                    id_count,
-                    ..
-                } if *id_count > 0 => {
-                    let start = *gate_count as usize * super::EXTERNAL_COLD_GATE_BYTES;
-                    let len = *id_count as usize * ID_BYTES;
-                    id_buf.resize(len, 0);
-                    assert!(
-                        blob.read_at(start, &mut id_buf),
-                        "an external cold segment's ids are readable"
-                    );
-                    ids_out.extend_from_slice(&id_buf);
-                    for id in id_buf.as_chunks::<ID_BYTES>().0 {
-                        held.insert(*id);
-                    }
-                }
-                Segment::Paged {
-                    section,
-                    ids_at,
-                    id_count,
-                    ..
-                } if *id_count > 0 => {
-                    let len = *id_count as usize * ID_BYTES;
-                    let raw = section
-                        .read(*ids_at..*ids_at + len)
-                        .expect("a paged cold segment's ids are readable");
-                    ids_out.extend_from_slice(&raw);
-                    for id in raw.as_chunks::<ID_BYTES>().0 {
-                        held.insert(*id);
-                    }
-                }
-                Segment::External { .. } | Segment::Paged { .. } => {}
-                Segment::Open(_) => {
-                    if idx == last_idx
-                        && let Some((_, _, ids)) = &open_tail
-                    {
-                        for id in ids {
-                            ids_out.extend_from_slice(id);
-                            held.insert(*id);
-                        }
-                    }
-                }
-            }
-        }
+
         let gates_at = COLD_HEAD + self.segments.len() * SEGMENT_RECORD;
         let frames_at = gates_at + table.len();
         let ids_at = frames_at + frames;
         let last = self.segments.len().checked_sub(1);
-        let record = |index: usize| COLD_HEAD + index * SEGMENT_RECORD;
-        let regions = vec![
-            crate::sections::Region {
-                start: COLD_HEAD,
-                cut: last.map(record),
-            },
-            crate::sections::Region {
-                start: gates_at,
-                cut: None,
-            },
-            crate::sections::Region {
-                start: frames_at,
-                cut: last.map(|_| frames_at + last_frame_at),
-            },
-            crate::sections::Region {
-                start: ids_at,
-                cut: last.map(|_| ids_at + last_ids_before * ID_BYTES),
-            },
-        ];
-        let total_len = (front.len() + frames + ids_out.len()) as u64;
+        let regions = build_cold_regions(
+            self.segments.len(),
+            gates_at,
+            frames_at,
+            ids_at,
+            last.map(|_| frames_at + last_frame_at),
+            last.map(|_| ids_at + last_ids_before * ID_BYTES),
+        );
         let source = LiveColdSource {
+            total_len: (front.len() + frames + ids_out.len()) as u64,
             front,
             segments: seg_sources,
             ids: ids_out,
-            total_len,
             regions,
         };
         if crate::sim::sections_verified() {
@@ -1538,7 +1355,8 @@ impl Cold {
     }
 
     fn refuses_stale(&self, section: &[u8], table: usize) {
-        let mut gates = self.all_gates();
+        let mut gates = Vec::with_capacity(self.gate_count());
+        self.for_each_gates(|slice| gates.extend_from_slice(slice));
         let Some(gate) = gates
             .windows(2)
             .position(|pair| pair[0].segment == pair[1].segment && pair[1].end > pair[1].start)
@@ -1546,26 +1364,19 @@ impl Cold {
             return;
         };
         gates[gate].end = gates[gate + 1].end;
-        let stale_table = gate_table(&gates);
+        let mut stale_table = Vec::with_capacity(gates.len() * 8);
+        let mut previous = None;
+        push_gate_table(&mut stale_table, &mut previous, &gates);
         let base = COLD_HEAD + self.segments.len() * SEGMENT_RECORD;
         let mut stale = section[..base].to_vec();
         stale[24..32].copy_from_slice(&(stale_table.len() as u64).to_le_bytes());
         stale.extend_from_slice(&stale_table);
         stale.extend_from_slice(&section[base + table..]);
+        let whole = nanocode_sync::SectionBytes::Whole(Arc::from(stale.as_slice()));
         assert!(
-            Self::from_section(&stale, gates.len(), self.entries, self.bytes).is_err(),
+            Self::from_section_bytes(&whole, gates.len(), self.entries, self.bytes).is_err(),
             "gates_snapshot_cold_unchecked: a sectioned snapshot's cold gate that runs over the next gate's bytes restores"
         );
-    }
-
-    fn from_section(
-        section: &[u8],
-        gates: usize,
-        entries: usize,
-        bytes: usize,
-    ) -> Result<Self, WireError> {
-        let whole = nanocode_sync::SectionBytes::Whole(Arc::from(section));
-        Self::from_section_bytes(&whole, gates, entries, bytes)
     }
 
     fn from_section_bytes(
@@ -1591,8 +1402,8 @@ impl Cold {
         }
         let segments = fixed.u32()? as usize;
         let records = fixed.u32()? as usize;
-        let frames = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
-        let gate_bytes = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
+        let frames = fixed.usize_u64()?;
+        let gate_bytes = fixed.usize_u64()?;
         let remaining_after_head = section.len().saturating_sub(COLD_HEAD);
         let wanted = segments
             .saturating_mul(SEGMENT_RECORD)
@@ -1616,17 +1427,17 @@ impl Cold {
             .read(COLD_HEAD..front_len)
             .ok_or(WireError::Truncated)?;
         let mut fixed = Fixed::new(&front_bytes);
-        let checked = !crate::sim::mutated(crate::sim::Mutation::SnapshotColdUnchecked);
         let stale = |what: &'static str| WireError::Tag { what, byte: 0 };
         let mut table = Vec::with_capacity(segments);
-        let mut next = 0_usize;
-        let mut lifted = 0_usize;
+        let (mut next, mut lifted) = (0_usize, 0_usize);
         for _ in 0..segments {
-            let at = usize::try_from(fixed.u64()?).map_err(|_| WireError::Truncated)?;
-            let len = fixed.u32()? as usize;
-            let plain = fixed.u32()? as usize;
-            let ids = fixed.u32()? as usize;
-            let _reserved = fixed.u32()?;
+            let at = fixed.usize_u64()?;
+            let (len, plain, ids, _reserved) = (
+                fixed.u32()? as usize,
+                fixed.u32()? as usize,
+                fixed.u32()? as usize,
+                fixed.u32()?,
+            );
             if at != next || at.saturating_add(len) > frames || (plain == 0 && ids != 0) {
                 return Err(stale("live cold segments in order"));
             }
@@ -1644,16 +1455,15 @@ impl Cold {
             .ok_or(WireError::Truncated)?;
         if total_expected != section.len() {
             return Err(WireError::Length {
-                declared: (total_expected.saturating_sub(COLD_HEAD)) as u64,
+                declared: total_expected.saturating_sub(COLD_HEAD) as u64,
                 actual: remaining_after_head as u64,
             });
         }
         let mut cold_gates = read_gates(&mut Fixed::new(fixed.take(gate_bytes)?), gates)?;
         fixed.end()?;
-        let plain_of = |(_, len, plain, _, _): (usize, usize, usize, usize, usize)| {
-            if plain == 0 { len } else { plain }
-        };
-        if checked {
+        let plain_of =
+            |row: (usize, usize, usize, usize, usize)| if row.2 == 0 { row.1 } else { row.2 };
+        if !mutated(Mutation::SnapshotColdUnchecked) {
             let mut previous: Option<&ColdGate> = None;
             for gate in &cold_gates {
                 let segment = gate.segment as usize;
@@ -1691,175 +1501,131 @@ impl Cold {
         }
         let last = table.len().saturating_sub(1);
         let can_externalize = nanocode_sync::external_store().is_some();
-        let is_paged = section.whole().is_none() && can_externalize;
-        let mut external_gates = 0usize;
         let mut gate_cursor = 0usize;
-        let mut segments = Vec::with_capacity(table.len());
-        if is_paged {
-            let mut paged_gate_count = 0usize;
-            let mut seg_ranges = Vec::with_capacity(table.len());
-            for (index, (_, _, plain, _, _)) in table.iter().enumerate() {
-                let seg_start = gate_cursor;
-                while gate_cursor < cold_gates.len()
-                    && cold_gates[gate_cursor].segment as usize == index
-                {
-                    gate_cursor += 1;
-                }
-                let sealed_last =
-                    *plain != 0 && !crate::sim::mutated(crate::sim::Mutation::ColdSealTakesAll);
-                let keep_paged = index < last || sealed_last;
-                if keep_paged {
-                    paged_gate_count = gate_cursor;
-                }
-                seg_ranges.push((seg_start, gate_cursor, keep_paged));
-            }
-            let gates_blob = if paged_gate_count > 0 {
-                let mut packed =
-                    Vec::with_capacity(paged_gate_count * super::EXTERNAL_COLD_GATE_BYTES);
-                for gate in &cold_gates[..paged_gate_count] {
-                    packed.extend_from_slice(&gate.first.to_le_bytes());
-                    packed.extend_from_slice(&gate.segment.to_le_bytes());
-                    packed.extend_from_slice(&gate.start.to_le_bytes());
-                    packed.extend_from_slice(&gate.end.to_le_bytes());
-                    packed.extend_from_slice(&gate.inline.to_le_bytes());
-                }
-                nanocode_sync::external_put_uncompressed(&packed)
-            } else {
-                None
-            };
-            if let Some(gates_blob) = gates_blob {
-                for ((at, len, plain, from, count), (seg_start, seg_end, keep_paged)) in
-                    table.into_iter().zip(seg_ranges)
-                {
-                    if keep_paged {
-                        let compressed = plain != 0;
-                        segments.push(Segment::Paged {
-                            section: section.clone(),
-                            gates: Arc::clone(&gates_blob),
-                            frame_at: frames_at + at,
-                            frame_len: u32::try_from(len).expect("frame fits u32"),
-                            ids_at: ids_at + from * ID_BYTES,
-                            id_count: u32::try_from(if compressed { count } else { 0 })
-                                .expect("segment ids fit u32"),
-                            first_gate: u32::try_from(seg_start).expect("gates fit u32"),
-                            gate_count: u32::try_from(seg_end - seg_start)
-                                .expect("segment gates fit u32"),
-                            first_entry: cold_gates[seg_start..seg_end]
-                                .first()
-                                .map_or(0, |g| g.first),
-                            plain: if compressed { plain } else { len },
-                            compressed,
-                        });
-                        external_gates = seg_end;
-                    } else {
-                        let frame = section
-                            .read(frames_at + at..frames_at + at + len)
-                            .ok_or(WireError::Truncated)?;
-                        segments.push(match plain {
-                            0 => {
-                                let mut open = Vec::with_capacity(super::segment_bytes().max(len));
-                                open.extend_from_slice(&frame);
-                                Segment::Open(open)
-                            }
-                            plain => {
-                                let ids_raw = section
-                                    .read(
-                                        ids_at + from * ID_BYTES
-                                            ..ids_at + (from + count) * ID_BYTES,
-                                    )
-                                    .ok_or(WireError::Truncated)?;
-                                let seg_ids = ids_raw.as_chunks::<ID_BYTES>().0;
-                                Segment::Sealed {
-                                    frame: frame.into_owned().into_boxed_slice(),
-                                    plain,
-                                    ids: seg_ids.into(),
-                                }
-                            }
-                        });
-                    }
-                }
-                let remaining_gates = if external_gates > 0 {
-                    cold_gates.split_off(external_gates)
-                } else {
-                    cold_gates
-                };
-                return Ok(Self {
-                    segments,
-                    gates: remaining_gates,
-                    external_gates,
-                    entries,
-                    bytes,
-                    last: super::LastRead::default(),
-                });
-            }
-            gate_cursor = 0;
-        }
-        let area = section
-            .read(frames_at..ids_at)
-            .ok_or(WireError::Truncated)?;
-        let held = section
-            .read(ids_at..total_expected)
-            .ok_or(WireError::Truncated)?;
-        for (index, (at, len, plain, from, count)) in table.into_iter().enumerate() {
-            let frame = &area[at..at + len];
-            let seg_ids = if plain != 0 {
-                held[from * ID_BYTES..(from + count) * ID_BYTES]
-                    .as_chunks::<ID_BYTES>()
-                    .0
-            } else {
-                &[]
-            };
+        let mut paged_gate_count = 0usize;
+        let mut seg_ranges = Vec::with_capacity(table.len());
+        for (index, &(_, _, plain, _, _)) in table.iter().enumerate() {
             let seg_start = gate_cursor;
             while gate_cursor < cold_gates.len()
                 && cold_gates[gate_cursor].segment as usize == index
             {
                 gate_cursor += 1;
             }
-            let seg_gates = &cold_gates[seg_start..gate_cursor];
-            let sealed_last =
-                plain != 0 && !crate::sim::mutated(crate::sim::Mutation::ColdSealTakesAll);
-            if (index < last || sealed_last) && can_externalize {
-                let packed = super::pack_external_segment(seg_gates, seg_ids, frame);
-                if let Some(blob) = nanocode_sync::external_put_uncompressed(&packed) {
-                    let compressed = plain != 0;
-                    segments.push(Segment::External {
-                        blob,
-                        first_gate: u32::try_from(seg_start).expect("gates fit u32"),
-                        gate_count: u32::try_from(seg_gates.len()).expect("segment gates fit u32"),
-                        first_entry: seg_gates.first().map_or(0, |g| g.first),
-                        id_count: u32::try_from(seg_ids.len()).expect("segment ids fit u32"),
-                        frame_len: u32::try_from(frame.len()).expect("frame fits u32"),
-                        plain: if compressed { plain } else { frame.len() },
-                        compressed,
+            let keep_ext = index < last || (plain != 0 && !mutated(Mutation::ColdSealTakesAll));
+            if keep_ext {
+                paged_gate_count = gate_cursor;
+            }
+            seg_ranges.push((seg_start, gate_cursor, keep_ext));
+        }
+
+        let mut external_gates = 0usize;
+        let mut built = Vec::with_capacity(table.len());
+        let paged_blob = (section.whole().is_none() && can_externalize && paged_gate_count > 0)
+            .then(|| {
+                let mut packed =
+                    Vec::with_capacity(paged_gate_count * super::EXTERNAL_COLD_GATE_BYTES);
+                super::pack_cold_gates(&cold_gates[..paged_gate_count], &mut packed);
+                nanocode_sync::external_put_uncompressed(&packed)
+            })
+            .flatten();
+
+        if let Some(gates_blob) = paged_blob {
+            for ((at, len, plain, from, count), (seg_start, seg_end, keep_paged)) in
+                table.into_iter().zip(seg_ranges)
+            {
+                let compressed = plain != 0;
+                if keep_paged {
+                    built.push(Segment::Paged {
+                        section: section.clone(),
+                        gates: Arc::clone(&gates_blob),
+                        frame_at: frames_at + at,
+                        ids_at: ids_at + from * ID_BYTES,
+                        meta: SegmentMeta::build(
+                            seg_start,
+                            &cold_gates[seg_start..seg_end],
+                            if compressed { count } else { 0 },
+                            len,
+                            plain,
+                            compressed,
+                        ),
                     });
-                    external_gates = gate_cursor;
-                    continue;
+                    external_gates = seg_end;
+                } else {
+                    let frame = section
+                        .read(frames_at + at..frames_at + at + len)
+                        .ok_or(WireError::Truncated)?;
+                    let ids_raw = compressed
+                        .then(|| {
+                            section
+                                .read(ids_at + from * ID_BYTES..ids_at + (from + count) * ID_BYTES)
+                                .ok_or(WireError::Truncated)
+                        })
+                        .transpose()?;
+                    let seg_ids = ids_raw
+                        .as_deref()
+                        .map_or(&[][..], |raw| raw.as_chunks::<ID_BYTES>().0);
+                    built.push(inline_segment(
+                        &frame,
+                        plain,
+                        seg_ids,
+                        super::segment_bytes(),
+                    ));
                 }
             }
-            segments.push(match plain {
-                0 => {
-                    let mut open = Vec::with_capacity(if index == last {
-                        super::segment_bytes().max(len)
-                    } else {
-                        len
-                    });
-                    open.extend_from_slice(frame);
-                    Segment::Open(open)
+        } else {
+            let area = section
+                .read(frames_at..ids_at)
+                .ok_or(WireError::Truncated)?;
+            let held = section
+                .read(ids_at..total_expected)
+                .ok_or(WireError::Truncated)?;
+            for (index, ((at, len, plain, from, count), (seg_start, seg_end, keep_ext))) in
+                table.into_iter().zip(seg_ranges).enumerate()
+            {
+                let frame = &area[at..at + len];
+                let compressed = plain != 0;
+                let seg_ids = if compressed {
+                    held[from * ID_BYTES..(from + count) * ID_BYTES]
+                        .as_chunks::<ID_BYTES>()
+                        .0
+                } else {
+                    &[]
+                };
+                let seg_gates = &cold_gates[seg_start..seg_end];
+                if keep_ext && can_externalize {
+                    let packed = super::pack_external_segment(seg_gates, seg_ids, frame);
+                    if let Some(blob) = nanocode_sync::external_put_uncompressed(&packed) {
+                        built.push(Segment::External {
+                            blob,
+                            meta: SegmentMeta::build(
+                                seg_start,
+                                seg_gates,
+                                seg_ids.len(),
+                                frame.len(),
+                                plain,
+                                compressed,
+                            ),
+                        });
+                        external_gates = seg_end;
+                        continue;
+                    }
                 }
-                plain => Segment::Sealed {
-                    frame: frame.into(),
-                    plain,
-                    ids: seg_ids.into(),
-                },
-            });
+                let open_cap = if index == last {
+                    super::segment_bytes()
+                } else {
+                    len
+                };
+                built.push(inline_segment(frame, plain, seg_ids, open_cap));
+            }
         }
+
         let remaining_gates = if external_gates > 0 {
             cold_gates.split_off(external_gates)
         } else {
             cold_gates
         };
         Ok(Self {
-            segments,
+            segments: built,
             gates: remaining_gates,
             external_gates,
             entries,

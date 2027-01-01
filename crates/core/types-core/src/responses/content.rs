@@ -2,15 +2,14 @@ use std::{collections::HashMap, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 
+use super::image_reference::{ImageReference, decode_image};
 use crate::ImageDetail;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum MessageRole {
     Developer,
-
     User,
-
     Assistant,
 }
 
@@ -18,7 +17,6 @@ pub enum MessageRole {
 #[serde(rename_all = "snake_case")]
 pub enum MessagePhase {
     Commentary,
-
     FinalAnswer,
 }
 
@@ -26,11 +24,8 @@ pub enum MessagePhase {
 #[serde(rename_all = "snake_case")]
 pub enum ItemStatus {
     InProgress,
-
     Completed,
-
     Incomplete,
-
     Failed,
 }
 
@@ -46,13 +41,11 @@ pub enum ContentItem {
     InputText {
         text: Box<str>,
     },
-
     InputImage {
         image_url: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
     },
-
     #[serde(rename = "input_image")]
     InputImageFile {
         #[serde(serialize_with = "crate::responses::image_reference::serialize_file_id")]
@@ -60,17 +53,14 @@ pub enum ContentItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
     },
-
     InputAudio {
         audio_url: Box<str>,
     },
-
     InputFile {
         file_data: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<Box<str>>,
     },
-
     OutputText {
         text: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -78,7 +68,6 @@ pub enum ContentItem {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         logprobs: Option<Vec<OutputTextLogprob>>,
     },
-
     Refusal {
         refusal: Box<str>,
     },
@@ -134,9 +123,7 @@ impl ContentItem {
 #[serde(rename_all = "snake_case")]
 pub enum LocalShellStatus {
     Completed,
-
     InProgress,
-
     Incomplete,
 }
 
@@ -149,13 +136,9 @@ pub enum LocalShellAction {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LocalShellExecAction {
     pub command: Vec<String>,
-
     pub timeout_ms: Option<u64>,
-
     pub working_directory: Option<Box<str>>,
-
     pub env: Option<HashMap<Box<str>, Box<str>>>,
-
     pub user: Option<Box<str>>,
 }
 
@@ -168,19 +151,16 @@ pub enum WebSearchAction {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         queries: Option<Vec<Box<str>>>,
     },
-
     OpenPage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<Box<str>>,
     },
-
     FindInPage {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         url: Option<Box<str>>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pattern: Option<Box<str>>,
     },
-
     #[serde(other)]
     Other,
 }
@@ -215,20 +195,15 @@ pub enum OutputTextAnnotation {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OutputTextLogprob {
     pub token: Box<str>,
-
     pub bytes: Vec<u8>,
-
     pub logprob: f64,
-
     pub top_logprobs: Vec<OutputTextTopLogprob>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct OutputTextTopLogprob {
     pub token: Box<str>,
-
     pub bytes: Vec<u8>,
-
     pub logprob: f64,
 }
 
@@ -236,7 +211,6 @@ pub struct OutputTextTopLogprob {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ToolCaller {
     Direct,
-
     Program { caller_id: Box<str> },
 }
 
@@ -244,7 +218,6 @@ pub enum ToolCaller {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum AgentMessageContent {
     InputText { text: Box<str> },
-
     EncryptedContent { encrypted_content: Box<str> },
 }
 
@@ -258,7 +231,6 @@ pub enum ReasoningSummary {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ReasoningContent {
     ReasoningText { text: Box<str> },
-
     Text { text: Box<str> },
 }
 
@@ -266,7 +238,6 @@ pub enum ReasoningContent {
 #[serde(untagged)]
 pub enum FunctionOutputBody {
     Text(Arc<str>),
-
     Content(Vec<FunctionOutputContent>),
 }
 
@@ -276,13 +247,11 @@ pub enum FunctionOutputContent {
     InputText {
         text: Box<str>,
     },
-
     InputImage {
         image_url: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
     },
-
     #[serde(rename = "input_image")]
     InputImageFile {
         #[serde(serialize_with = "crate::responses::image_reference::serialize_file_id")]
@@ -290,17 +259,14 @@ pub enum FunctionOutputContent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail: Option<ImageDetail>,
     },
-
     InputAudio {
         audio_url: Box<str>,
     },
-
     InputFile {
         file_data: Box<str>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<Box<str>>,
     },
-
     EncryptedContent {
         encrypted_content: Box<str>,
     },
@@ -312,62 +278,43 @@ enum ContentItemFields {
     InputText {
         text: Box<str>,
     },
-
     InputImage {
         image_url: Box<str>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         detail: Option<ImageDetail>,
     },
-
     InputAudio {
         audio_url: Box<str>,
     },
-
     InputFile {
         file_data: Box<str>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         filename: Option<Box<str>>,
     },
-
     OutputText {
         text: Box<str>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         annotations: Option<Vec<OutputTextAnnotation>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         logprobs: Option<Vec<OutputTextLogprob>>,
     },
-
     Refusal {
         refusal: Box<str>,
     },
-}
-
-fn input_image(
-    value: serde_json::Value,
-) -> Result<(crate::responses::ImageReference, Option<ImageDetail>), String> {
-    let serde_json::Value::Object(mut object) = value else {
-        return Err("expected image object".to_owned());
-    };
-    object.remove("type");
-    let detail = object.remove("detail");
-    let reference = serde_json::from_value(serde_json::Value::Object(object))
-        .map_err(|error| error.to_string())?;
-    let detail = serde_json::from_value(detail.unwrap_or(serde_json::Value::Null))
-        .map_err(|error| error.to_string())?;
-    Ok((reference, detail))
 }
 
 impl<'de> Deserialize<'de> for ContentItem {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
         if value.get("type").and_then(serde_json::Value::as_str) == Some("input_image") {
-            let (reference, detail) = input_image(value).map_err(serde::de::Error::custom)?;
+            let (reference, detail) =
+                decode_image(value, false).map_err(serde::de::Error::custom)?;
             return Ok(match reference {
-                crate::responses::ImageReference::Inline { image_url } => Self::InputImage {
+                ImageReference::Inline { image_url } => Self::InputImage {
                     image_url: image_url.into(),
                     detail,
                 },
-                crate::responses::ImageReference::File { file_id } => Self::InputImageFile {
+                ImageReference::File { file_id } => Self::InputImageFile {
                     file_id: file_id.into(),
                     detail,
                 },
@@ -387,23 +334,19 @@ enum FunctionOutputContentFields {
     InputText {
         text: Box<str>,
     },
-
     InputImage {
         image_url: Box<str>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         detail: Option<ImageDetail>,
     },
-
     InputAudio {
         audio_url: Box<str>,
     },
-
     InputFile {
         file_data: Box<str>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default)]
         filename: Option<Box<str>>,
     },
-
     EncryptedContent {
         encrypted_content: Box<str>,
     },
@@ -413,13 +356,14 @@ impl<'de> Deserialize<'de> for FunctionOutputContent {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let value = serde_json::Value::deserialize(deserializer)?;
         if value.get("type").and_then(serde_json::Value::as_str) == Some("input_image") {
-            let (reference, detail) = input_image(value).map_err(serde::de::Error::custom)?;
+            let (reference, detail) =
+                decode_image(value, false).map_err(serde::de::Error::custom)?;
             return Ok(match reference {
-                crate::responses::ImageReference::Inline { image_url } => Self::InputImage {
+                ImageReference::Inline { image_url } => Self::InputImage {
                     image_url: image_url.into(),
                     detail,
                 },
-                crate::responses::ImageReference::File { file_id } => Self::InputImageFile {
+                ImageReference::File { file_id } => Self::InputImageFile {
                     file_id: file_id.into(),
                     detail,
                 },

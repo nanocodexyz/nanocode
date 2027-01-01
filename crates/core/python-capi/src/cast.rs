@@ -58,8 +58,7 @@ impl Word for c_int {
 
 const WIDEST: usize = 4;
 
-unsafe fn widened<R>(function: usize, count: usize, words: [usize; WIDEST]) -> R {
-    let [a, b, c, d] = words;
+unsafe fn widened<R>(function: usize, count: usize, [a, b, c, d]: [usize; WIDEST]) -> R {
     unsafe {
         match count {
             0 => transmute_copy::<usize, unsafe extern "C" fn() -> R>(&function)(),
@@ -77,53 +76,21 @@ unsafe fn widened<R>(function: usize, count: usize, words: [usize; WIDEST]) -> R
     }
 }
 
-pub unsafe fn call1<A: Word, R>(function: unsafe extern "C" fn(A) -> R, a: A) -> R {
-    match declared(function as usize, 1) {
-        Some(count) => unsafe { widened(function as usize, count, [a.word(), 0, 0, 0]) },
-        None => unsafe { function(a) },
-    }
+macro_rules! define_call {
+    ($name:ident, $arity:literal, [$($arg:ident: $ty:ident),+], [$($pad:expr),*]) => {
+        pub unsafe fn $name<$($ty: Word,)+ R>(
+            function: unsafe extern "C" fn($($ty),+) -> R,
+            $($arg: $ty),+
+        ) -> R {
+            match declared(function as usize, $arity) {
+                Some(count) => unsafe { widened(function as usize, count, [$($arg.word(),)+ $($pad),*]) },
+                None => unsafe { function($($arg),+) },
+            }
+        }
+    };
 }
 
-pub unsafe fn call2<A: Word, B: Word, R>(
-    function: unsafe extern "C" fn(A, B) -> R,
-    a: A,
-    b: B,
-) -> R {
-    match declared(function as usize, 2) {
-        Some(count) => unsafe { widened(function as usize, count, [a.word(), b.word(), 0, 0]) },
-        None => unsafe { function(a, b) },
-    }
-}
-
-pub unsafe fn call3<A: Word, B: Word, C: Word, R>(
-    function: unsafe extern "C" fn(A, B, C) -> R,
-    a: A,
-    b: B,
-    c: C,
-) -> R {
-    match declared(function as usize, 3) {
-        Some(count) => unsafe {
-            widened(function as usize, count, [a.word(), b.word(), c.word(), 0])
-        },
-        None => unsafe { function(a, b, c) },
-    }
-}
-
-pub unsafe fn call4<A: Word, B: Word, C: Word, D: Word, R>(
-    function: unsafe extern "C" fn(A, B, C, D) -> R,
-    a: A,
-    b: B,
-    c: C,
-    d: D,
-) -> R {
-    match declared(function as usize, 4) {
-        Some(count) => unsafe {
-            widened(
-                function as usize,
-                count,
-                [a.word(), b.word(), c.word(), d.word()],
-            )
-        },
-        None => unsafe { function(a, b, c, d) },
-    }
-}
+define_call!(call1, 1, [a: A], [0, 0, 0]);
+define_call!(call2, 2, [a: A, b: B], [0, 0]);
+define_call!(call3, 3, [a: A, b: B, c: C], [0]);
+define_call!(call4, 4, [a: A, b: B, c: C, d: D], []);

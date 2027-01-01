@@ -98,11 +98,17 @@ impl Store for MemStore {
         let release = self.release;
         let result = self.held.modify(|held| {
             let mut head = held.heads.get(workspace).cloned().unwrap_or_default();
-            if head.version() != change.base && mutated(Mutation::LostUpdate) {
-                let mut entries: BTreeMap<String, _> = head
+            if head.version() != change.base {
+                if !mutated(Mutation::LostUpdate) {
+                    return Err(Failure::Refused(Refusal::Stale {
+                        base: change.base,
+                        head: head.version(),
+                    }));
+                }
+                let mut entries: BTreeMap<_, _> = head
                     .entries()
                     .iter()
-                    .map(|(path, entry)| (path.clone(), entry.clone()))
+                    .map(|(p, e)| (p.clone(), e.clone()))
                     .collect();
                 for (path, entry) in &change.entries {
                     match entry {
@@ -117,17 +123,14 @@ impl Store for MemStore {
                 held.heads.insert(workspace.to_owned(), head);
                 return Ok(change.version);
             }
-            if head.version() != change.base {
-                return Err(Failure::Refused(Refusal::Stale {
-                    base: change.base,
-                    head: head.version(),
-                }));
-            }
             head.advance(change);
             held.commits += 1;
             let at = held.commits;
-            let torn = usize::from(mutated(Mutation::TornCommit));
-            for blob in batch.blobs().iter().skip(torn) {
+            for blob in batch
+                .blobs()
+                .iter()
+                .skip(usize::from(mutated(Mutation::TornCommit)))
+            {
                 held.add(blob);
             }
             for digest in &change.dropped {

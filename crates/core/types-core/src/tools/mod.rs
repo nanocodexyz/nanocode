@@ -1,6 +1,3 @@
-mod image_validation;
-pub use image_validation::valid_tool_image_data_url;
-
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -11,15 +8,68 @@ use serde_json::{
 
 pub use crate::{json_schema, lazy_json_schema, responses::ToolDefinition};
 
-use crate::ImageDetail;
+use crate::{
+    ImageDetail,
+    responses::image_reference::{ImageReference, decode_image, valid_image_file_id},
+};
 
 pub const DEFAULT_TOOL_OUTPUT_TOKENS: usize = usize::MAX;
+
+#[must_use]
+pub fn valid_tool_image_data_url(url: &str) -> bool {
+    let Some((header, encoded)) = url.split_once(',') else {
+        return false;
+    };
+    let header = header.to_ascii_lowercase();
+    let Some(subtype) = header
+        .strip_prefix("data:image/")
+        .and_then(|v| v.strip_suffix(";base64"))
+    else {
+        return false;
+    };
+    if subtype.is_empty()
+        || !subtype
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"!#$&^_.+%-".contains(&c))
+    {
+        return false;
+    }
+    let bytes = encoded.as_bytes();
+    if bytes.is_empty() || bytes.len() % 4 != 0 {
+        return false;
+    }
+    let padding = if encoded.ends_with("==") {
+        2
+    } else {
+        usize::from(encoded.ends_with('='))
+    };
+    let payload = &bytes[..bytes.len() - padding];
+    if !payload
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(*c, b'+' | b'/'))
+    {
+        return false;
+    }
+    let last = payload[payload.len() - 1];
+    let sextet = match last {
+        b'A'..=b'Z' => last - b'A',
+        b'a'..=b'z' => last - b'a' + 26,
+        b'0'..=b'9' => last - b'0' + 52,
+        b'+' => 62,
+        b'/' => 63,
+        _ => return false,
+    };
+    match padding {
+        2 => sextet & 15 == 0,
+        1 => sextet & 3 == 0,
+        _ => true,
+    }
+}
 
 #[derive(Clone, Debug, Serialize)]
 #[serde(untagged)]
 pub enum ToolOutputBody {
     Text(String),
-
     Content(Vec<ToolOutputContent>),
 }
 
@@ -64,25 +114,22 @@ impl ToolOutputBody {
             return;
         };
         for item in content {
-            let invalid = match item {
-                ToolOutputContent::InputImage { image_url, .. } => {
-                    !valid_tool_image_data_url(image_url)
-                }
-                ToolOutputContent::InputImageFile { file_id, .. } => {
-                    !crate::responses::valid_image_file_id(file_id)
-                }
-                _ => false,
-            };
-            if invalid {
-                let text = if matches!(item, ToolOutputContent::InputImageFile { .. }) {
-                    "image content omitted because its file ID was malformed"
-                } else {
+            let omitted = match item {
+                ToolOutputContent::InputImage { image_url, .. }
+                    if !valid_tool_image_data_url(image_url) =>
+                {
                     "image content omitted because its data URL was malformed"
-                };
-                *item = ToolOutputContent::InputText {
-                    text: text.to_owned(),
-                };
-            }
+                }
+                ToolOutputContent::InputImageFile { file_id, .. }
+                    if !valid_image_file_id(file_id) =>
+                {
+                    "image content omitted because its file ID was malformed"
+                }
+                _ => continue,
+            };
+            *item = ToolOutputContent::InputText {
+                text: omitted.to_owned(),
+            };
         }
     }
 
@@ -101,32 +148,24 @@ pub enum ToolOutputContent {
     InputText {
         text: String,
     },
-
     InputImage {
         image_url: String,
-
         detail: ImageDetail,
     },
-
     #[serde(rename = "input_image")]
     InputImageFile {
         #[serde(serialize_with = "crate::responses::image_reference::serialize_file_id")]
         file_id: String,
-
         detail: ImageDetail,
     },
-
     InputAudio {
         audio_url: String,
     },
-
     InputFile {
         file_data: String,
-
         #[serde(default, skip_serializing_if = "Option::is_none")]
         filename: Option<String>,
     },
-
     EncryptedContent {
         encrypted_content: String,
     },
@@ -134,9 +173,7 @@ pub enum ToolOutputContent {
 
 pub struct ToolOutput {
     pub output: ToolOutputBody,
-
     pub success: bool,
-
     pub metadata: Option<Box<RawValue>>,
     structured_result: Option<Value>,
     process_trace: Option<ToolProcessTrace>,
@@ -163,7 +200,7 @@ pub struct ToolOutputWire {
 }
 
 #[doc(hidden)]
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
 pub struct ToolProcessTrace {
     pub exit_code: Option<i32>,
     pub session_id: Option<i64>,
@@ -173,25 +210,16 @@ pub struct ToolProcessTrace {
 }
 
 #[doc(hidden)]
-#[derive(Deserialize, Serialize)]
-pub struct ToolProcessTraceWire {
-    pub exit_code: Option<i32>,
-    pub session_id: Option<i64>,
-    pub original_token_count: Option<usize>,
-    pub output_bytes: usize,
-    pub wall_time_seconds: f64,
-}
+pub type ToolProcessTraceWire = ToolProcessTrace;
 
 pub type ToolError = Box<dyn std::error::Error + Send + Sync + 'static>;
-
 pub type ToolResult = std::result::Result<ToolOutput, ToolError>;
 
 impl ToolOutput {
-    #[must_use]
-    pub fn text(output: impl Into<String>) -> Self {
+    const fn new(output: ToolOutputBody, success: bool) -> Self {
         Self {
-            output: ToolOutputBody::Text(output.into()),
-            success: true,
+            output,
+            success,
             metadata: None,
             structured_result: None,
             process_trace: None,
@@ -201,16 +229,13 @@ impl ToolOutput {
     }
 
     #[must_use]
+    pub fn text(output: impl Into<String>) -> Self {
+        Self::new(ToolOutputBody::Text(output.into()), true)
+    }
+
+    #[must_use]
     pub fn error(error: impl Into<String>) -> Self {
-        Self {
-            output: ToolOutputBody::Text(error.into()),
-            success: false,
-            metadata: None,
-            structured_result: None,
-            process_trace: None,
-            receipts: Vec::new(),
-            json_text: None,
-        }
+        Self::new(ToolOutputBody::Text(error.into()), false)
     }
 
     #[must_use]
@@ -226,12 +251,8 @@ impl ToolOutput {
         match serde_json::to_string(&output) {
             Ok(encoded) => Self {
                 json_text: Some((encoded.as_ptr() as usize, encoded.len())),
-                output: ToolOutputBody::Text(encoded),
-                success,
-                metadata: None,
                 structured_result: Some(output),
-                process_trace: None,
-                receipts: Vec::new(),
+                ..Self::new(ToolOutputBody::Text(encoded), success)
             },
             Err(error) => Self::error(format!("failed to encode tool result: {error}")),
         }
@@ -239,15 +260,7 @@ impl ToolOutput {
 
     #[must_use]
     pub const fn content(output: Vec<ToolOutputContent>) -> Self {
-        Self {
-            output: ToolOutputBody::Content(output),
-            success: true,
-            metadata: None,
-            structured_result: None,
-            process_trace: None,
-            receipts: Vec::new(),
-            json_text: None,
-        }
+        Self::new(ToolOutputBody::Content(output), true)
     }
 
     #[must_use]
@@ -265,10 +278,9 @@ impl ToolOutput {
 
     #[must_use]
     pub fn structured_result(&self) -> Value {
-        if let Some(value) = &self.structured_result {
-            return value.clone();
-        }
-        self.output.structured_result()
+        self.structured_result
+            .clone()
+            .unwrap_or_else(|| self.output.structured_result())
     }
 
     #[doc(hidden)]
@@ -345,114 +357,58 @@ impl ToolOutput {
                 .map(|value| to_raw_value(&value))
                 .transpose()?,
             metadata: self.metadata,
-            process_trace: self.process_trace.map(Into::into),
+            process_trace: self.process_trace,
         })
     }
 
     #[doc(hidden)]
     pub fn from_wire(wire: ToolOutputWire) -> Result<Self, serde_json::Error> {
         Ok(Self {
-            output: wire.output,
-            success: wire.success,
             metadata: wire.metadata,
             structured_result: wire
                 .structured_result
                 .map(|value| serde_json::from_str(value.get()))
                 .transpose()?,
-            process_trace: wire.process_trace.map(Into::into),
-            receipts: Vec::new(),
-            json_text: None,
+            process_trace: wire.process_trace,
+            ..Self::new(wire.output, wire.success)
         })
     }
 }
 
-impl From<ToolProcessTrace> for ToolProcessTraceWire {
-    fn from(trace: ToolProcessTrace) -> Self {
-        Self {
-            exit_code: trace.exit_code,
-            session_id: trace.session_id,
-            original_token_count: trace.original_token_count,
-            output_bytes: trace.output_bytes,
-            wall_time_seconds: trace.wall_time_seconds,
-        }
-    }
-}
-
-impl From<ToolProcessTraceWire> for ToolProcessTrace {
-    fn from(trace: ToolProcessTraceWire) -> Self {
-        Self {
-            exit_code: trace.exit_code,
-            session_id: trace.session_id,
-            original_token_count: trace.original_token_count,
-            output_bytes: trace.output_bytes,
-            wall_time_seconds: trace.wall_time_seconds,
-        }
-    }
+#[derive(Deserialize)]
+#[serde(remote = "ToolOutputContent", tag = "type", rename_all = "snake_case")]
+enum ToolOutputContentFields {
+    InputText {
+        text: String,
+    },
+    InputImage {
+        image_url: String,
+        detail: ImageDetail,
+    },
+    InputAudio {
+        audio_url: String,
+    },
+    InputFile {
+        file_data: String,
+        #[serde(default)]
+        filename: Option<String>,
+    },
+    EncryptedContent {
+        encrypted_content: String,
+    },
 }
 
 impl<'de> Deserialize<'de> for ToolOutputContent {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = serde_json::Value::deserialize(deserializer)?;
-        if value.get("type").and_then(serde_json::Value::as_str) == Some("input_image") {
-            let serde_json::Value::Object(mut object) = value else {
-                return Err(serde::de::Error::custom("expected image object"));
-            };
-            object.remove("type");
-
-            let detail = object.remove("detail");
-            if object.contains_key("image_url")
-                && object.get("encoded_bytes").is_some_and(Value::is_u64)
-            {
-                object.remove("encoded_bytes");
-            }
-            let reference: crate::responses::ImageReference =
-                serde_json::from_value(serde_json::Value::Object(object))
-                    .map_err(serde::de::Error::custom)?;
-            let detail: ImageDetail =
-                serde_json::from_value(detail.unwrap_or(serde_json::Value::Null))
-                    .map_err(serde::de::Error::custom)?;
+        let value = Value::deserialize(deserializer)?;
+        if value.get("type").and_then(Value::as_str) == Some("input_image") {
+            let (reference, detail) =
+                decode_image(value, true).map_err(serde::de::Error::custom)?;
             return Ok(match reference {
-                crate::responses::ImageReference::Inline { image_url } => {
-                    Self::InputImage { image_url, detail }
-                }
-                crate::responses::ImageReference::File { file_id } => {
-                    Self::InputImageFile { file_id, detail }
-                }
+                ImageReference::Inline { image_url } => Self::InputImage { image_url, detail },
+                ImageReference::File { file_id } => Self::InputImageFile { file_id, detail },
             });
         }
-        Self::from_fields(value).map_err(serde::de::Error::custom)
-    }
-}
-
-impl ToolOutputContent {
-    fn from_fields(value: Value) -> Result<Self, serde_json::Error> {
-        let mut fields =
-            crate::fields::Fields::new(value, "internally tagged enum ToolOutputContent")?;
-        let tag = fields.tag()?;
-        match tag.as_str() {
-            "input_text" => Ok(Self::InputText {
-                text: fields.take("text")?,
-            }),
-            "input_audio" => Ok(Self::InputAudio {
-                audio_url: fields.take("audio_url")?,
-            }),
-            "input_file" => Ok(Self::InputFile {
-                file_data: fields.take("file_data")?,
-                filename: fields.optional("filename")?,
-            }),
-            "encrypted_content" => Ok(Self::EncryptedContent {
-                encrypted_content: fields.take("encrypted_content")?,
-            }),
-            _ => Err(serde::de::Error::unknown_variant(
-                &tag,
-                &[
-                    "input_text",
-                    "input_image",
-                    "input_audio",
-                    "input_file",
-                    "encrypted_content",
-                ],
-            )),
-        }
+        ToolOutputContentFields::deserialize(value).map_err(serde::de::Error::custom)
     }
 }

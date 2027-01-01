@@ -2,11 +2,11 @@ use std::{fmt, ops::Deref};
 
 use serde::{Deserialize, Serialize};
 
-use super::FunctionOutputContent;
 use super::{
-    AgentMessageContent, ContentItem, FunctionOutputBody, InternalMessageMetadata, ItemStatus,
-    JsonValue, LocalShellAction, LocalShellStatus, MessagePhase, MessageRole, ReasoningContent,
-    ReasoningSummary, ToolCaller, ToolDefinition, WebSearchAction,
+    AgentMessageContent, ContentItem, FunctionOutputBody, FunctionOutputContent,
+    InternalMessageMetadata, ItemStatus, JsonValue, LocalShellAction, LocalShellStatus,
+    MessagePhase, MessageRole, ReasoningContent, ReasoningSummary, ToolCaller, ToolDefinition,
+    WebSearchAction, is_false,
 };
 use crate::Thinking;
 
@@ -67,7 +67,6 @@ impl ResponseItemId {
 
 impl Deref for ResponseItemId {
     type Target = str;
-
     fn deref(&self) -> &Self::Target {
         self.as_str()
     }
@@ -290,10 +289,6 @@ pub enum ResponseItem {
     Other(JsonValue),
 }
 
-const fn is_false(value: &bool) -> bool {
-    !*value
-}
-
 impl ResponseItem {
     #[doc(hidden)]
     pub fn strip_image_details(&mut self) {
@@ -307,14 +302,19 @@ impl ResponseItem {
                     }
                 }
             }
-            Self::FunctionCallOutput { output, .. } | Self::CustomToolCallOutput { output, .. } => {
-                if let FunctionOutputBody::Content(content) = output {
-                    for item in content {
-                        if let FunctionOutputContent::InputImage { detail, .. }
-                        | FunctionOutputContent::InputImageFile { detail, .. } = item
-                        {
-                            *detail = None;
-                        }
+            Self::FunctionCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            }
+            | Self::CustomToolCallOutput {
+                output: FunctionOutputBody::Content(content),
+                ..
+            } => {
+                for item in content {
+                    if let FunctionOutputContent::InputImage { detail, .. }
+                    | FunctionOutputContent::InputImageFile { detail, .. } = item
+                    {
+                        *detail = None;
                     }
                 }
             }
@@ -442,23 +442,25 @@ impl ResponseItem {
 
     #[must_use]
     pub const fn id_prefix(&self) -> Option<&'static str> {
-        match self {
-            Self::AdditionalTools { .. } => Some("at"),
-            Self::Message { .. } => Some("msg"),
-            Self::AgentMessage { .. } => Some("amsg"),
-            Self::Reasoning { .. } => Some("rs"),
-            Self::LocalShellCall { .. } => Some("lsh"),
-            Self::FunctionCall { .. } => Some("fc"),
-            Self::FunctionCallOutput { .. } => Some("fco"),
-            Self::ToolSearchCall { .. } => Some("tsc"),
-            Self::CustomToolCall { .. } => Some("ctc"),
-            Self::CustomToolCallOutput { .. } => Some("ctco"),
-            Self::ToolSearchOutput { .. } => Some("tso"),
-            Self::WebSearchCall { .. } => Some("ws"),
-            Self::ImageGenerationCall { .. } => Some("ig"),
-            Self::Compaction { .. } | Self::ContextCompaction { .. } => Some("cmp"),
-            Self::CompactionTrigger {} | Self::ConfigurationUpdate { .. } | Self::Other(_) => None,
-        }
+        Some(match self {
+            Self::AdditionalTools { .. } => "at",
+            Self::Message { .. } => "msg",
+            Self::AgentMessage { .. } => "amsg",
+            Self::Reasoning { .. } => "rs",
+            Self::LocalShellCall { .. } => "lsh",
+            Self::FunctionCall { .. } => "fc",
+            Self::FunctionCallOutput { .. } => "fco",
+            Self::ToolSearchCall { .. } => "tsc",
+            Self::CustomToolCall { .. } => "ctc",
+            Self::CustomToolCallOutput { .. } => "ctco",
+            Self::ToolSearchOutput { .. } => "tso",
+            Self::WebSearchCall { .. } => "ws",
+            Self::ImageGenerationCall { .. } => "ig",
+            Self::Compaction { .. } | Self::ContextCompaction { .. } => "cmp",
+            Self::CompactionTrigger {} | Self::ConfigurationUpdate { .. } | Self::Other(_) => {
+                return None;
+            }
+        })
     }
 
     pub fn strip_id(&mut self) {

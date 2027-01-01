@@ -7,11 +7,6 @@ use super::properties::{
 };
 use super::set::{CodePointSet, Interval};
 
-#[cfg(feature = "unicode-regex")]
-const WORD_BYTES: u32 = 4;
-#[cfg(feature = "unicode-regex")]
-const PAIR_BYTES: usize = 8;
-
 pub(super) const WORD_CHARACTERS: [Interval; 4] = [
     Interval::new('0' as u32, '9' as u32),
     Interval::new('A' as u32, 'Z' as u32),
@@ -39,9 +34,6 @@ pub(super) const LINE_TERMINATORS: [Interval; 3] = [
     Interval::new(0x2028, 0x2029),
 ];
 
-const LONG_S: u32 = 0x017F;
-const KELVIN_SIGN: u32 = 0x212A;
-
 #[derive(Clone, Copy, Debug)]
 pub(super) enum PropertyName {
     GeneralCategory,
@@ -66,7 +58,19 @@ pub(super) fn property(value: &str, name: Option<PropertyName>) -> Option<CodePo
         Some(PropertyName::ScriptExtensions) => script(value)?.1,
         None => binary_property(value).or_else(|| general_category(value))?,
     };
-    Some(table_set(table))
+    let (first, end) = (
+        TABLE_OFFSETS[table] as usize,
+        TABLE_OFFSETS[table + 1] as usize,
+    );
+    let intervals = (first..end)
+        .map(|p| {
+            Interval::new(
+                read_word(&PROPERTY_RANGES, p * 2),
+                read_word(&PROPERTY_RANGES, p * 2 + 1),
+            )
+        })
+        .collect();
+    Some(CodePointSet::from_sorted(intervals))
 }
 
 #[cfg(not(feature = "unicode-regex"))]
@@ -76,80 +80,59 @@ pub(super) fn property(_value: &str, _name: Option<PropertyName>) -> Option<Code
 
 #[cfg(feature = "unicode-regex")]
 fn read_word(bytes: &[u8], index: usize) -> u32 {
-    let start = index * WORD_BYTES as usize;
-    let word: [u8; WORD_BYTES as usize] = bytes[start..start + WORD_BYTES as usize]
-        .try_into()
-        .expect("embedded Unicode tables hold whole words");
-    u32::from_le_bytes(word)
+    let start = index * 4;
+    u32::from_le_bytes(bytes[start..start + 4].try_into().expect("whole word"))
 }
 
 #[cfg(feature = "unicode-regex")]
-fn table_set(table: usize) -> CodePointSet {
-    let first = TABLE_OFFSETS[table] as usize;
-    let end = TABLE_OFFSETS[table + 1] as usize;
-    let intervals: Vec<Interval> = (first..end)
-        .map(|pair| {
-            Interval::new(
-                read_word(&PROPERTY_RANGES, pair * 2),
-                read_word(&PROPERTY_RANGES, pair * 2 + 1),
-            )
-        })
-        .collect();
-    CodePointSet::from_sorted(intervals)
-}
-
-#[cfg(feature = "unicode-regex")]
-pub(super) fn is_identifier_start(code_point: u32) -> bool {
-    table_contains(identifier_table("ID_Start"), code_point)
-}
-
-#[cfg(not(feature = "unicode-regex"))]
-pub(super) const fn is_identifier_start(code_point: u32) -> bool {
-    matches!(code_point, 0x41..=0x5A | 0x61..=0x7A)
-}
-
-#[cfg(feature = "unicode-regex")]
-pub(super) fn is_identifier_continue(code_point: u32) -> bool {
-    table_contains(identifier_table("ID_Continue"), code_point)
-}
-
-#[cfg(not(feature = "unicode-regex"))]
-pub(super) const fn is_identifier_continue(code_point: u32) -> bool {
-    is_word_character(code_point)
-}
-
-#[cfg(feature = "unicode-regex")]
-fn identifier_table(name: &str) -> usize {
-    binary_property(name).expect("ID_Start and ID_Continue are binary properties")
-}
-
-#[cfg(feature = "unicode-regex")]
-fn table_contains(table: usize, code_point: u32) -> bool {
-    let mut low = TABLE_OFFSETS[table] as usize;
-    let mut high = TABLE_OFFSETS[table + 1] as usize;
+fn table_contains(name: &str, cp: u32) -> bool {
+    let table = binary_property(name).expect("binary property");
+    let (mut low, mut high) = (
+        TABLE_OFFSETS[table] as usize,
+        TABLE_OFFSETS[table + 1] as usize,
+    );
+    let end = high;
     while low < high {
-        let middle = low + (high - low) / 2;
-        if read_word(&PROPERTY_RANGES, middle * 2 + 1) < code_point {
-            low = middle + 1;
+        let mid = low + (high - low) / 2;
+        if read_word(&PROPERTY_RANGES, mid * 2 + 1) < cp {
+            low = mid + 1;
         } else {
-            high = middle;
+            high = mid;
         }
     }
-    low < TABLE_OFFSETS[table + 1] as usize && read_word(&PROPERTY_RANGES, low * 2) <= code_point
+    low < end && read_word(&PROPERTY_RANGES, low * 2) <= cp
+}
+
+#[cfg(feature = "unicode-regex")]
+pub(super) fn is_identifier_start(cp: u32) -> bool {
+    table_contains("ID_Start", cp)
+}
+
+#[cfg(not(feature = "unicode-regex"))]
+pub(super) const fn is_identifier_start(cp: u32) -> bool {
+    matches!(cp, 0x41..=0x5A | 0x61..=0x7A)
+}
+
+#[cfg(feature = "unicode-regex")]
+pub(super) fn is_identifier_continue(cp: u32) -> bool {
+    table_contains("ID_Continue", cp)
+}
+
+#[cfg(not(feature = "unicode-regex"))]
+pub(super) const fn is_identifier_continue(cp: u32) -> bool {
+    is_word_character(cp)
 }
 
 #[cfg(feature = "unicode-regex")]
 fn decode_folds(source_first: bool) -> Box<[(u32, u32)]> {
-    assert_eq!(CASE_FOLDS.len() % PAIR_BYTES, 0);
-    let mut pairs: Vec<(u32, u32)> = (0..CASE_FOLDS.len() / PAIR_BYTES)
-        .map(|index| {
-            let source = read_word(CASE_FOLDS, index * 2);
-            let target = read_word(CASE_FOLDS, index * 2 + 1);
-            if source_first {
-                (source, target)
-            } else {
-                (target, source)
-            }
+    assert_eq!(CASE_FOLDS.len() % 8, 0);
+    let mut pairs: Vec<(u32, u32)> = (0..CASE_FOLDS.len() / 8)
+        .map(|i| {
+            let (s, t) = (
+                read_word(CASE_FOLDS, i * 2),
+                read_word(CASE_FOLDS, i * 2 + 1),
+            );
+            if source_first { (s, t) } else { (t, s) }
         })
         .collect();
     pairs.sort_unstable();
@@ -163,85 +146,80 @@ static FOLDS_BY_TARGET: LazyLock<Box<[(u32, u32)]>> = LazyLock::new(|| decode_fo
 
 #[cfg(feature = "unicode-regex")]
 fn keyed_between(pairs: &[(u32, u32)], first: u32, last: u32) -> &[(u32, u32)] {
-    let start = pairs.partition_point(|&(key, _)| key < first);
-    let end = pairs.partition_point(|&(key, _)| key <= last);
+    let start = pairs.partition_point(|&(k, _)| k < first);
+    let end = pairs.partition_point(|&(k, _)| k <= last);
     &pairs[start..end]
 }
 
 #[cfg(feature = "unicode-regex")]
-fn sources_folding_into(first: u32, last: u32) -> impl Iterator<Item = u32> {
-    keyed_between(&FOLDS_BY_TARGET, first, last)
-        .iter()
-        .map(|&(_, source)| source)
-}
-
-#[cfg(feature = "unicode-regex")]
-fn singletons(mut code_points: Vec<u32>) -> CodePointSet {
-    code_points.sort_unstable();
-    code_points.dedup();
-    let intervals: Vec<Interval> = code_points
-        .into_iter()
-        .map(|code_point| Interval::new(code_point, code_point))
-        .collect();
+fn singletons(mut cps: Vec<u32>) -> CodePointSet {
+    cps.sort_unstable();
+    cps.dedup();
+    let intervals: Vec<Interval> = cps.into_iter().map(|c| Interval::new(c, c)).collect();
     CodePointSet::from_intervals(&intervals)
 }
 
 #[cfg(feature = "unicode-regex")]
-pub(super) fn fold(code_point: u32) -> u32 {
-    match keyed_between(&FOLDS_BY_SOURCE, code_point, code_point) {
-        [] => code_point,
+pub(super) fn fold(cp: u32) -> u32 {
+    match keyed_between(&FOLDS_BY_SOURCE, cp, cp) {
+        [] => cp,
         [(_, target)] => *target,
-        _ => unreachable!("a code point folds to one target"),
+        _ => unreachable!("one fold target"),
     }
 }
 
 #[cfg(not(feature = "unicode-regex"))]
-pub(super) const fn fold(code_point: u32) -> u32 {
-    if code_point >= 0x41 && code_point <= 0x5A {
-        code_point + 32
+pub(super) const fn fold(cp: u32) -> u32 {
+    if cp >= 0x41 && cp <= 0x5A {
+        cp + 32
     } else {
-        code_point
+        cp
     }
 }
 
 #[cfg(feature = "unicode-regex")]
-pub(super) fn unfold(code_point: u32) -> Vec<u32> {
-    let folded = fold(code_point);
-    let mut unfolded = vec![code_point, folded];
-    unfolded.extend(sources_folding_into(folded, folded));
-    unfolded.sort_unstable();
-    unfolded.dedup();
-    unfolded
+pub(super) fn unfold(cp: u32) -> Vec<u32> {
+    let folded = fold(cp);
+    let mut out = vec![cp, folded];
+    out.extend(
+        keyed_between(&FOLDS_BY_TARGET, folded, folded)
+            .iter()
+            .map(|&(_, s)| s),
+    );
+    out.sort_unstable();
+    out.dedup();
+    out
 }
 
 #[cfg(not(feature = "unicode-regex"))]
-pub(super) fn unfold(code_point: u32) -> Vec<u32> {
-    if (0x41..=0x5A).contains(&code_point) {
-        vec![code_point, code_point + 32]
-    } else if (0x61..=0x7A).contains(&code_point) {
-        vec![code_point - 32, code_point]
-    } else {
-        vec![code_point]
+pub(super) fn unfold(cp: u32) -> Vec<u32> {
+    match cp {
+        0x41..=0x5A => vec![cp, cp + 32],
+        0x61..=0x7A => vec![cp - 32, cp],
+        _ => vec![cp],
     }
 }
 
 #[cfg(feature = "unicode-regex")]
 pub(super) fn add_case_variants(set: &CodePointSet) -> CodePointSet {
     let mut targets = Vec::new();
-    for interval in set.intervals() {
+    for i in set.intervals() {
         targets.extend(
-            keyed_between(&FOLDS_BY_SOURCE, interval.first, interval.last)
+            keyed_between(&FOLDS_BY_SOURCE, i.first, i.last)
                 .iter()
-                .map(|&(_, target)| target),
+                .map(|&(_, t)| t),
         );
     }
-    let mut folded = set.clone();
-    folded.add_set(&singletons(targets));
+    let mut result = set.clone();
+    result.add_set(&singletons(targets));
     let mut sources = Vec::new();
-    for interval in folded.intervals() {
-        sources.extend(sources_folding_into(interval.first, interval.last));
+    for i in result.intervals() {
+        sources.extend(
+            keyed_between(&FOLDS_BY_TARGET, i.first, i.last)
+                .iter()
+                .map(|&(_, s)| s),
+        );
     }
-    let mut result = folded;
     result.add_set(&singletons(sources));
     result
 }
@@ -249,34 +227,31 @@ pub(super) fn add_case_variants(set: &CodePointSet) -> CodePointSet {
 #[cfg(not(feature = "unicode-regex"))]
 pub(super) fn add_case_variants(set: &CodePointSet) -> CodePointSet {
     let mut extra = Vec::new();
-    for interval in set.intervals() {
-        let up_start = interval.first.max(0x41);
-        let up_end = interval.last.min(0x5A);
-        if up_start <= up_end {
-            extra.push(Interval::new(up_start + 32, up_end + 32));
+    for i in set.intervals() {
+        let (us, ue) = (i.first.max(0x41), i.last.min(0x5A));
+        if us <= ue {
+            extra.push(Interval::new(us + 32, ue + 32));
         }
-        let lo_start = interval.first.max(0x61);
-        let lo_end = interval.last.min(0x7A);
-        if lo_start <= lo_end {
-            extra.push(Interval::new(lo_start - 32, lo_end - 32));
+        let (ls, le) = (i.first.max(0x61), i.last.min(0x7A));
+        if ls <= le {
+            extra.push(Interval::new(ls - 32, le - 32));
         }
-    }
-    if extra.is_empty() {
-        return set.clone();
     }
     let mut result = set.clone();
-    result.add_set(&CodePointSet::from_intervals(&extra));
+    if !extra.is_empty() {
+        result.add_set(&CodePointSet::from_intervals(&extra));
+    }
     result
 }
 
-pub(super) const fn is_word_character(code_point: u32) -> bool {
-    matches!(code_point, 0x30..=0x39 | 0x41..=0x5A | 0x5F | 0x61..=0x7A)
+pub(super) const fn is_word_character(cp: u32) -> bool {
+    matches!(cp, 0x30..=0x39 | 0x41..=0x5A | 0x5F | 0x61..=0x7A)
 }
 
-pub(super) const fn is_word_character_ignoring_case(code_point: u32) -> bool {
-    is_word_character(code_point) || code_point == LONG_S || code_point == KELVIN_SIGN
+pub(super) const fn is_word_character_ignoring_case(cp: u32) -> bool {
+    is_word_character(cp) || cp == 0x017F || cp == 0x212A
 }
 
-pub(super) const fn is_line_terminator(code_point: u32) -> bool {
-    matches!(code_point, 0x000A | 0x000D | 0x2028 | 0x2029)
+pub(super) const fn is_line_terminator(cp: u32) -> bool {
+    matches!(cp, 0x000A | 0x000D | 0x2028 | 0x2029)
 }

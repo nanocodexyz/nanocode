@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, VecDeque};
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    Change, ClaimId, Event, EventId, Fold, Rejection, TaskId,
+    Change, ClaimId, Event, EventId, Fold, Rejection, TaskId, ensure,
     sim::{Mutation, mutated},
 };
 
@@ -76,7 +76,6 @@ impl Steers {
     pub(crate) fn holds(&self, task: &TaskId) -> bool {
         self.queues.contains_key(task)
     }
-
     pub const fn new() -> Self {
         Self {
             queues: BTreeMap::new(),
@@ -99,13 +98,13 @@ impl Fold {
             Some(Ok(seq)) if mutated(Mutation::SteerLostOnMove) => *seq,
             _ => 0,
         };
-        Ok(self.steers(task).filter(move |steer| steer.seq > since))
+        Ok(self.steers(task).filter(move |s| s.seq > since))
     }
 
     pub(crate) fn unheeded(&self, task: &TaskId) -> Result<(), Rejection> {
         match self.steers(task).last() {
-            Some(steer) if !mutated(Mutation::FinishIgnoresSteers) => {
-                Err(Rejection::Steer(Refusal::Unheeded { upto: steer.seq }))
+            Some(s) if !mutated(Mutation::FinishIgnoresSteers) => {
+                Err(Rejection::Steer(Refusal::Unheeded { upto: s.seq }))
             }
             _ => Ok(()),
         }
@@ -117,26 +116,26 @@ impl Fold {
             SteerOp::Send { .. } if task.finished() && !mutated(Mutation::SteerToTerminal) => {
                 Err(Rejection::Terminal)
             }
-            SteerOp::Send {
-                task,
-                claim: Some(claim),
-                body,
-            } => {
-                if !mutated(Mutation::SteerByClaimFollows) {
+            SteerOp::Send { task, claim, body } => {
+                if let Some(claim) = claim
+                    && !mutated(Mutation::SteerByClaimFollows)
+                {
                     self.holder(task, claim)?;
                 }
-                self.steer_text(body)
+                ensure(!body.is_empty(), Rejection::Steer(Refusal::Empty))?;
+                match self.over_limit(body) {
+                    Some((chars, max)) => Err(Rejection::Steer(Refusal::Text { chars, max })),
+                    None => Ok(()),
+                }
             }
-            SteerOp::Send { body, .. } => self.steer_text(body),
             SteerOp::Heed { task, claim, upto } => {
                 if !mutated(Mutation::HeedFromStaleClaim) {
                     self.holder(task, claim)?;
                 }
-                if self.steers(task).any(|steer| steer.seq == *upto) {
-                    Ok(())
-                } else {
-                    Err(Rejection::Steer(Refusal::NotPending { upto: *upto }))
-                }
+                ensure(
+                    self.steers(task).any(|s| s.seq == *upto),
+                    Rejection::Steer(Refusal::NotPending { upto: *upto }),
+                )
             }
         }
     }
@@ -145,33 +144,30 @@ impl Fold {
         let id = op.task().clone();
         let change = match op {
             SteerOp::Send { claim, body, .. } => {
+                let (by, to, body) = (event.by.clone(), claim.clone(), body.clone());
                 self.steers
                     .queues
                     .entry(id.clone())
                     .or_default()
                     .push_back(Steer {
                         seq,
-                        by: event.by.clone(),
+                        by: by.clone(),
                         at_ms: self.now_ms,
-                        to: claim.clone(),
+                        to: to.clone(),
                         body: body.clone(),
                     });
-                Steered::Sent {
-                    by: event.by.clone(),
-                    to: claim.clone(),
-                    body: body.clone(),
-                }
+                Steered::Sent { by, to, body }
             }
             SteerOp::Heed { claim, upto, .. } => {
-                let Some(queue) = self.steers.queues.get_mut(&id) else {
+                let Some(q) = self.steers.queues.get_mut(&id) else {
                     return;
                 };
-                let before = queue.len();
+                let before = q.len();
                 if !mutated(Mutation::SteerRedeliveredAfterHeed) {
-                    queue.retain(|steer| steer.seq > *upto);
+                    q.retain(|s| s.seq > *upto);
                 }
-                let count = (before - queue.len()) as u64;
-                if queue.is_empty() {
+                let count = (before - q.len()) as u64;
+                if q.is_empty() {
                     self.steers.queues.remove(&id);
                 }
                 Steered::Heeded {
@@ -183,37 +179,25 @@ impl Fold {
         };
         self.record(seq, event, &id, Change::Steered(change));
     }
-}
 
-impl Fold {
-    /// Cancelling a task drops the steers no holder heeded and records how many, so
-    /// whoever watches it learns they were never acted on instead of waiting forever.
     pub(crate) fn drop_steers(&mut self, seq: u64, event: &Event, id: &TaskId) {
         if mutated(Mutation::SteerKeptOnCancel) {
             return;
         }
-        let Some(queue) = self.steers.queues.remove(id) else {
+        let Some(q) = self.steers.queues.remove(id) else {
             return;
         };
-        let Some(upto) = queue.back().map(|steer| steer.seq) else {
+        let Some(upto) = q.back().map(|s| s.seq) else {
             return;
         };
-        let change = Steered::Dropped {
-            upto,
-            count: queue.len() as u64,
-        };
-        self.record(seq, event, id, Change::Steered(change));
-    }
-}
-
-impl Fold {
-    fn steer_text(&self, body: &str) -> Result<(), Rejection> {
-        if body.is_empty() {
-            return Err(Rejection::Steer(Refusal::Empty));
-        }
-        match self.over_limit(body) {
-            Some((chars, max)) => Err(Rejection::Steer(Refusal::Text { chars, max })),
-            None => Ok(()),
-        }
+        self.record(
+            seq,
+            event,
+            id,
+            Change::Steered(Steered::Dropped {
+                upto,
+                count: q.len() as u64,
+            }),
+        );
     }
 }

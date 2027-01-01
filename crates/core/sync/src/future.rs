@@ -1,13 +1,12 @@
 use std::{
-    collections::BTreeMap,
     fmt,
     panic::{AssertUnwindSafe, UnwindSafe},
     pin::{Pin, pin},
     sync::{
         Arc, OnceLock,
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll, Wake, Waker, ready},
 };
 
 pub use std::future::{Future, PollFn, Ready, poll_fn, ready};
@@ -15,8 +14,8 @@ pub use std::future::{Future, PollFn, Ready, poll_fn, ready};
 use nanocode_sys::{AtomicBox, AtomicWaker};
 
 use crate::{
-    Atom,
     stream::{Collect, FuturesOrdered, StreamExt},
+    waiters::Waiters,
 };
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -28,11 +27,7 @@ pub enum Either<A, B> {
     Right(B),
 }
 
-impl<A, B> Future for Either<A, B>
-where
-    A: Future + Unpin,
-    B: Future<Output = A::Output> + Unpin,
-{
+impl<A: Future + Unpin, B: Future<Output = A::Output> + Unpin> Future for Either<A, B> {
     type Output = A::Output;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<A::Output> {
@@ -44,9 +39,8 @@ where
 }
 
 pub trait FutureExt: Future {
-    fn map<U, F>(self, change: F) -> Map<Self, F>
+    fn map<U, F: FnOnce(Self::Output) -> U>(self, change: F) -> Map<Self, F>
     where
-        F: FnOnce(Self::Output) -> U,
         Self: Sized,
     {
         Map {
@@ -126,11 +120,7 @@ pub struct Map<Fut, F> {
     change: Option<F>,
 }
 
-impl<Fut, F, U> Future for Map<Fut, F>
-where
-    Fut: Future,
-    F: FnOnce(Fut::Output) -> U,
-{
+impl<Fut: Future, F: FnOnce(Fut::Output) -> U, U> Future for Map<Fut, F> {
     type Output = U;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<U> {
@@ -139,11 +129,8 @@ where
             this.change.is_some(),
             "Map must not be polled after it returned `Poll::Ready`"
         );
-        let Poll::Ready(output) = this.future.as_mut().poll(context) else {
-            return Poll::Pending;
-        };
-        let change = this.change.take().expect("the change is there until Ready");
-        Poll::Ready(change(output))
+        let output = ready!(this.future.as_mut().poll(context));
+        Poll::Ready(this.change.take().expect("change present")(output))
     }
 }
 
@@ -168,33 +155,23 @@ pub struct Select<A, B> {
     inner: Option<(A, B)>,
 }
 
-pub const fn select<A, B>(first: A, second: B) -> Select<A, B>
-where
-    A: Future + Unpin,
-    B: Future + Unpin,
-{
+pub const fn select<A: Future + Unpin, B: Future + Unpin>(first: A, second: B) -> Select<A, B> {
     Select {
         inner: Some((first, second)),
     }
 }
 
-impl<A, B> Future for Select<A, B>
-where
-    A: Future + Unpin,
-    B: Future + Unpin,
-{
+impl<A: Future + Unpin, B: Future + Unpin> Future for Select<A, B> {
     type Output = Either<(A::Output, B), (B::Output, A)>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let (first, second) = this.inner.as_mut().expect("cannot poll Select twice");
         if let Poll::Ready(output) = Pin::new(first).poll(context) {
-            let (_, second) = this.inner.take().expect("Select holds both until Ready");
-            return Poll::Ready(Either::Left((output, second)));
+            return Poll::Ready(Either::Left((output, this.inner.take().expect("pair").1)));
         }
         if let Poll::Ready(output) = Pin::new(second).poll(context) {
-            let (first, _) = this.inner.take().expect("Select holds both until Ready");
-            return Poll::Ready(Either::Right((output, first)));
+            return Poll::Ready(Either::Right((output, this.inner.take().expect("pair").0)));
         }
         Poll::Pending
     }
@@ -224,9 +201,7 @@ impl<F: Future> MaybeDone<F> {
     fn take_output(&mut self) -> F::Output {
         match std::mem::replace(self, Self::Gone) {
             Self::Done(output) => output,
-            Self::Future(_) | Self::Gone => {
-                panic!("a joined future's output is taken once, after it finished")
-            }
+            _ => panic!("a joined future's output is taken once, after it finished"),
         }
     }
 }
@@ -248,9 +223,7 @@ impl<A: Future, B: Future> Future for Join<A, B> {
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let first = this.first.poll_done(context);
-        let second = this.second.poll_done(context);
-        if first && second {
+        if this.first.poll_done(context) & this.second.poll_done(context) {
             Poll::Ready((this.first.take_output(), this.second.take_output()))
         } else {
             Poll::Pending
@@ -269,18 +242,15 @@ enum JoinAllKind<F: Future> {
     Big(Collect<FuturesOrdered<F>, Vec<F::Output>>),
 }
 
-pub fn join_all<I>(futures: I) -> JoinAll<I::Item>
+pub fn join_all<I: IntoIterator>(futures: I) -> JoinAll<I::Item>
 where
-    I: IntoIterator,
     I::Item: Future,
 {
     let futures = futures.into_iter();
     let kind = match futures.size_hint().1 {
-        Some(most) if most <= JOIN_ALL_POLLED_TOGETHER => JoinAllKind::Small(
-            futures
-                .map(|future| MaybeDone::Future(Box::pin(future)))
-                .collect(),
-        ),
+        Some(most) if most <= JOIN_ALL_POLLED_TOGETHER => {
+            JoinAllKind::Small(futures.map(|f| MaybeDone::Future(Box::pin(f))).collect())
+        }
         _ => JoinAllKind::Big(futures.collect::<FuturesOrdered<_>>().collect()),
     };
     JoinAll { kind }
@@ -292,21 +262,19 @@ impl<F: Future> Future for JoinAll<F> {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         match &mut self.get_mut().kind {
             JoinAllKind::Small(futures) => {
-                let mut done = true;
-                for future in futures.iter_mut() {
-                    if !future.poll_done(context) {
-                        done = false;
-                    }
+                if futures
+                    .iter_mut()
+                    .fold(true, |done, f| f.poll_done(context) && done)
+                {
+                    Poll::Ready(
+                        std::mem::take(futures)
+                            .iter_mut()
+                            .map(MaybeDone::take_output)
+                            .collect(),
+                    )
+                } else {
+                    Poll::Pending
                 }
-                if !done {
-                    return Poll::Pending;
-                }
-                Poll::Ready(
-                    std::mem::take(futures)
-                        .iter_mut()
-                        .map(MaybeDone::take_output)
-                        .collect(),
-                )
             }
             JoinAllKind::Big(collect) => Pin::new(collect).poll(context),
         }
@@ -323,12 +291,11 @@ pub struct SelectAll<Fut> {
     inner: Vec<Fut>,
 }
 
-pub fn select_all<I>(futures: I) -> SelectAll<I::Item>
+pub fn select_all<I: IntoIterator>(futures: I) -> SelectAll<I::Item>
 where
-    I: IntoIterator,
     I::Item: Future + Unpin,
 {
-    let inner: Vec<I::Item> = futures.into_iter().collect();
+    let inner: Vec<_> = futures.into_iter().collect();
     assert!(!inner.is_empty(), "select_all needs at least one future");
     SelectAll { inner }
 }
@@ -345,13 +312,12 @@ impl<Fut: Future + Unpin> Future for SelectAll<Fut> {
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let found = this.inner.iter_mut().enumerate().find_map(|(at, future)| {
+        let Some((at, output)) = this.inner.iter_mut().enumerate().find_map(|(at, future)| {
             match Pin::new(future).poll(context) {
-                Poll::Pending => None,
                 Poll::Ready(output) => Some((at, output)),
+                Poll::Pending => None,
             }
-        });
-        let Some((at, output)) = found else {
+        }) else {
             return Poll::Pending;
         };
         drop(this.inner.swap_remove(at));
@@ -444,7 +410,7 @@ impl<T> Abortable<T> {
     fn try_poll<I>(
         &mut self,
         context: &mut Context<'_>,
-        poll: impl Fn(Pin<&mut T>, &mut Context<'_>) -> Poll<I>,
+        poll: fn(Pin<&mut T>, &mut Context<'_>) -> Poll<I>,
     ) -> Poll<Result<I, Aborted>> {
         if self.is_aborted() {
             return Poll::Ready(Err(Aborted));
@@ -454,9 +420,10 @@ impl<T> Abortable<T> {
         }
         self.inner.waker.register(context.waker());
         if self.is_aborted() {
-            return Poll::Ready(Err(Aborted));
+            Poll::Ready(Err(Aborted))
+        } else {
+            Poll::Pending
         }
-        Poll::Pending
     }
 }
 
@@ -478,27 +445,16 @@ impl<St: crate::stream::Stream> crate::stream::Stream for Abortable<St> {
     }
 }
 
-type SharedWakers = Atom<BTreeMap<u64, Arc<AtomicWaker>>>;
-
-struct Notifier {
-    wakers: SharedWakers,
-}
-
-impl Notifier {
-    fn wake_all(&self) {
-        for waker in self.wakers.get().values() {
-            waker.wake();
-        }
-    }
-}
+#[derive(Default)]
+struct Notifier(Waiters);
 
 impl Wake for Notifier {
     fn wake(self: Arc<Self>) {
-        self.wake_all();
+        self.0.wake_all();
     }
 
     fn wake_by_ref(self: &Arc<Self>) {
-        self.wake_all();
+        self.0.wake_all();
     }
 }
 
@@ -508,56 +464,45 @@ struct SharedInner<F: Future> {
     poisoned: AtomicBool,
     notifier: Arc<Notifier>,
     waker: Waker,
-    next_key: AtomicU64,
 }
 
 pub struct Shared<F: Future> {
     inner: Option<Arc<SharedInner<F>>>,
-    key: u64,
-    waker: Arc<AtomicWaker>,
+    ticket: Option<u64>,
 }
 
-struct Poisoner<'a> {
-    poisoned: &'a AtomicBool,
-    notifier: &'a Notifier,
-}
+struct Poisoner<'a>(&'a AtomicBool, &'a Waiters);
 
 impl Drop for Poisoner<'_> {
     fn drop(&mut self) {
         if std::thread::panicking() {
-            self.poisoned.store(true, Ordering::SeqCst);
-            self.notifier.wake_all();
+            self.0.store(true, Ordering::SeqCst);
+            self.1.wake_all();
         }
     }
 }
 
 impl<F: Future> Shared<F> {
     fn new(future: F) -> Self {
-        let waker = Arc::new(AtomicWaker::new());
-        let notifier = Arc::new(Notifier {
-            wakers: Atom::new(BTreeMap::from([(0, Arc::clone(&waker))])),
-        });
-        let inner = Arc::new(SharedInner {
-            future: AtomicBox::new(Some(Box::new(Box::pin(future)))),
-            output: OnceLock::new(),
-            poisoned: AtomicBool::new(false),
-            waker: Waker::from(Arc::clone(&notifier)),
-            notifier,
-            next_key: AtomicU64::new(1),
-        });
+        let notifier = Arc::new(Notifier::default());
         Self {
-            inner: Some(inner),
-            key: 0,
-            waker,
+            inner: Some(Arc::new(SharedInner {
+                future: AtomicBox::new(Some(Box::new(Box::pin(future)))),
+                output: OnceLock::new(),
+                poisoned: AtomicBool::new(false),
+                waker: Waker::from(Arc::clone(&notifier)),
+                notifier,
+            })),
+            ticket: None,
         }
     }
 
     #[must_use]
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        match (self.inner.as_ref(), other.inner.as_ref()) {
-            (Some(this), Some(other)) => Arc::ptr_eq(this, other),
-            _ => false,
-        }
+        self.inner
+            .as_ref()
+            .zip(other.inner.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
     }
 
     #[must_use]
@@ -576,61 +521,30 @@ where
     F::Output: Clone,
 {
     fn take_or_clone(&mut self) -> F::Output {
-        let inner = self
-            .inner
-            .take()
-            .expect("the handle holds its inner until Ready");
-        self.forget(&inner);
-        match Arc::try_unwrap(inner) {
-            Ok(inner) => inner
-                .output
-                .into_inner()
-                .expect("the output is set before it is taken"),
-            Err(inner) => inner
-                .output
-                .get()
-                .expect("the output is set before it is taken")
-                .clone(),
+        let inner = self.inner.take().expect("shared inner present");
+        if let Some(ticket) = self.ticket.take() {
+            inner.notifier.0.remove(ticket);
         }
-    }
-
-    fn forget(&self, inner: &SharedInner<F>) {
-        let key = self.key;
-        inner.notifier.wakers.update(|wakers| {
-            wakers.remove(&key);
-        });
+        match Arc::try_unwrap(inner) {
+            Ok(inner) => inner.output.into_inner().expect("output set"),
+            Err(inner) => inner.output.get().expect("output set").clone(),
+        }
     }
 }
 
 impl<F: Future> Clone for Shared<F> {
     fn clone(&self) -> Self {
-        let waker = Arc::new(AtomicWaker::new());
-        let Some(inner) = self.inner.as_ref() else {
-            return Self {
-                inner: None,
-                key: u64::MAX,
-                waker,
-            };
-        };
-        let key = inner.next_key.fetch_add(1, Ordering::Relaxed);
-        inner.notifier.wakers.update(|wakers| {
-            wakers.insert(key, Arc::clone(&waker));
-        });
         Self {
-            inner: Some(Arc::clone(inner)),
-            key,
-            waker,
+            inner: self.inner.clone(),
+            ticket: None,
         }
     }
 }
 
 impl<F: Future> Drop for Shared<F> {
     fn drop(&mut self) {
-        if let Some(inner) = self.inner.as_ref() {
-            let key = self.key;
-            inner.notifier.wakers.update(|wakers| {
-                wakers.remove(&key);
-            });
+        if let (Some(inner), Some(ticket)) = (self.inner.as_ref(), self.ticket.take()) {
+            inner.notifier.0.remove(ticket);
         }
     }
 }
@@ -651,23 +565,22 @@ where
         if inner.output.get().is_some() {
             return Poll::Ready(this.take_or_clone());
         }
-        this.waker.register(context.waker());
+        this.ticket = Some(inner.notifier.0.register(this.ticket, context.waker()));
         let Some(mut future) = inner.future.take() else {
             assert!(
                 !inner.poisoned.load(Ordering::SeqCst),
                 "inner future panicked during poll"
             );
-            if inner.output.get().is_some() {
-                return Poll::Ready(this.take_or_clone());
-            }
-            return Poll::Pending;
+            return if inner.output.get().is_some() {
+                Poll::Ready(this.take_or_clone())
+            } else {
+                Poll::Pending
+            };
         };
-        let poisoner = Poisoner {
-            poisoned: &inner.poisoned,
-            notifier: &inner.notifier,
-        };
-        let mut own = Context::from_waker(&inner.waker);
-        let polled = (*future).as_mut().poll(&mut own);
+        let poisoner = Poisoner(&inner.poisoned, &inner.notifier.0);
+        let polled = (*future)
+            .as_mut()
+            .poll(&mut Context::from_waker(&inner.waker));
         drop(poisoner);
         match polled {
             Poll::Pending => {
@@ -676,11 +589,8 @@ where
             }
             Poll::Ready(output) => {
                 drop(future);
-                assert!(
-                    inner.output.set(output).is_ok(),
-                    "one poller sets the shared output"
-                );
-                inner.notifier.wake_all();
+                assert!(inner.output.set(output).is_ok(), "one poller sets output");
+                inner.notifier.0.wake_all();
                 drop(inner);
                 Poll::Ready(this.take_or_clone())
             }

@@ -1,7 +1,13 @@
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use nanocode_platform::{MaybeSend, MaybeSync};
-
 use serde::ser::SerializeSeq;
 
 use crate::{
@@ -17,12 +23,12 @@ pub struct SqlStatement<'a> {
 
 impl serde::Serialize for SqlStatement<'_> {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut sequence = serializer.serialize_seq(Some(self.params.len() + 1))?;
-        sequence.serialize_element(self.sql)?;
+        let mut seq = serializer.serialize_seq(Some(self.params.len() + 1))?;
+        seq.serialize_element(self.sql)?;
         for param in &self.params {
-            sequence.serialize_element(param)?;
+            seq.serialize_element(param)?;
         }
-        sequence.end()
+        seq.end()
     }
 }
 
@@ -64,9 +70,10 @@ fn hex_into(text: &mut String, bytes: &[u8]) {
 
 impl SqlParam<'_> {
     fn text(&self, dialect: SqlDialect) -> String {
-        let hex_prefix = match dialect {
-            SqlDialect::Postgres => "\\x",
-            SqlDialect::Sqlite => "",
+        let hex_prefix = if dialect == SqlDialect::Postgres {
+            "\\x"
+        } else {
+            ""
         };
         match *self {
             Self::Text(text) => text.to_owned(),
@@ -138,21 +145,19 @@ pub trait Sql: MaybeSend + MaybeSync {
 
     fn run<'a>(
         &'a self,
-        access: SqlAccess,
+        _access: SqlAccess,
         operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        let _ = access;
         self.transaction(operation, statements)
     }
 
     fn write<'a>(
         &'a self,
-        settle: Settle,
+        _settle: Settle,
         operation: &'static str,
         statements: &'a [SqlStatement<'a>],
     ) -> StoreFuture<'a, Result<Vec<Vec<SqlRow>>, StoreError>> {
-        let _ = settle;
         self.run(SqlAccess::Write, operation, statements)
     }
 
@@ -188,35 +193,24 @@ pub trait Sql: MaybeSend + MaybeSync {
             let dialect = self.dialect();
             let texts: Vec<Vec<String>> = statements
                 .iter()
-                .map(|statement| {
-                    statement
-                        .params
-                        .iter()
-                        .map(|param| param.text(dialect))
-                        .collect()
-                })
+                .map(|s| s.params.iter().map(|p| p.text(dialect)).collect())
                 .collect();
             let bound: Vec<SqlStatement<'_>> = statements
                 .iter()
                 .zip(&texts)
-                .map(|(statement, params)| SqlStatement {
-                    sql: statement.sql,
-                    params: params.iter().map(String::as_str).collect(),
-                })
+                .map(|(s, p)| stmt(s.sql, p.iter().map(String::as_str).collect()))
                 .collect();
             let results = match access {
                 SqlAccess::Write => self.write(settle, operation, &bound).await?,
-                SqlAccess::Read | SqlAccess::Schema | SqlAccess::Autocommit => {
-                    self.run(access, operation, &bound).await?
-                }
+                _ => self.run(access, operation, &bound).await?,
             };
-            for (statement, rows) in results.iter().enumerate() {
+            for (idx, rows) in results.iter().enumerate() {
                 for row in rows {
-                    let columns: Vec<Option<&[u8]>> = row
+                    let cols: Vec<Option<&[u8]>> = row
                         .iter()
-                        .map(|column| column.as_deref().map(str::as_bytes))
+                        .map(|c| c.as_deref().map(str::as_bytes))
                         .collect();
-                    sink.row(statement, &columns)?;
+                    sink.row(idx, &cols)?;
                 }
             }
             Ok(())
@@ -227,6 +221,9 @@ pub trait Sql: MaybeSend + MaybeSync {
 type Dialects = [&'static str; 2];
 
 const READ_PART_KEYS: usize = 1024;
+const MIGRATE_LOCK_TIMEOUT_MS: u64 = 2_000;
+const MIGRATE_LOCK_TRIES: u32 = 3;
+const LOCK_NOT_AVAILABLE: &str = "55P03";
 
 #[derive(Clone, Copy, Debug)]
 pub struct MissingColumn {
@@ -240,20 +237,84 @@ pub struct Migration {
     pub adopt: Option<MissingColumn>,
 }
 
-/// One component's SQL schema: the `nanocode_formats` component it records and its migrations,
-/// in the order every database ran them. A migration is never edited, removed or reordered once
-/// it lands: a later one changes the schema (docs/FORMATS.md).
 #[derive(Clone, Copy, Debug)]
 pub struct Schema {
     pub component: &'static str,
     pub migrations: &'static [Migration],
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ConcurrentIndex {
+    pub name: &'static str,
+    pub create: &'static str,
+    pub drop: &'static str,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Migrated {
+    component: &'static str,
+    version: u32,
+}
+
+impl Migrated {
+    fn known(migrations: &[Migration]) -> u32 {
+        let version =
+            u32::try_from(migrations.len()).expect("a component's migrations count in u32");
+        assert!(version > 0, "a component has at least one migration");
+        version
+    }
+
+    pub async fn migrate<H: Sql + ?Sized>(
+        host: &H,
+        component: &'static str,
+        migrations: &[Migration],
+    ) -> Result<Self, StoreError> {
+        let version = Self::known(migrations);
+        migrate_format(host, component, migrations).await?;
+        Ok(Self { component, version })
+    }
+
+    pub async fn check<H: Sql + ?Sized>(
+        host: &H,
+        component: &'static str,
+        migrations: &[Migration],
+    ) -> Result<Self, StoreError> {
+        let version = Self::known(migrations);
+        check_format(host, component, version).await?;
+        Ok(Self { component, version })
+    }
+
+    #[must_use]
+    pub const fn component(&self) -> &'static str {
+        self.component
+    }
+
+    #[must_use]
+    pub const fn version(&self) -> u32 {
+        self.version
+    }
+
+    pub fn assert_opens(&self, component: &'static str, migrations: &[Migration]) {
+        assert_eq!(
+            self.component, component,
+            "a store opens with the Migrated of its own component"
+        );
+        assert_eq!(
+            self.version,
+            Self::known(migrations),
+            "a store opens with the Migrated of its current format"
+        );
+    }
+}
+
 const CREATE_FORMATS: Dialects = [
     "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version INTEGER NOT NULL) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS nanocode_formats (component TEXT PRIMARY KEY, version BIGINT NOT NULL)",
 ];
-const FORMAT_ABSENT_SQLITE: &str = "SELECT json(CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = ?1) THEN 'the component has a format' ELSE 'null' END)";
+const FORMAT_ABSENT: Dialects = [
+    "SELECT json(CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = ?1) THEN 'the component has a format' ELSE 'null' END)",
+    "SELECT 1 / CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = $1::text) THEN 0 ELSE 1 END",
+];
 const READ_FORMAT: Dialects = [
     "SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = ?1",
     "SELECT CAST(version AS TEXT) FROM nanocode_formats WHERE component = $1::text",
@@ -262,9 +323,6 @@ const FORMATS_PRESENT: Dialects = [
     "SELECT CAST(count(*) AS TEXT) FROM sqlite_master WHERE type = 'table' AND name = 'nanocode_formats'",
     "SELECT CAST(CASE WHEN to_regclass('nanocode_formats') IS NULL THEN 0 ELSE 1 END AS TEXT)",
 ];
-const MIGRATE_LOCK_TIMEOUT_MS: u64 = 2_000;
-const MIGRATE_LOCK_TRIES: u32 = 3;
-const LOCK_NOT_AVAILABLE: &str = "55P03";
 const LOCK_TIMEOUT_PG: &str = "SELECT set_config('lock_timeout', $1::text, true)";
 const SESSION_LOCK_TIMEOUT_PG: &str = "SELECT set_config('lock_timeout', $1::text, false)";
 const INDEX_VALID_PG: &str =
@@ -273,23 +331,25 @@ const WRITE_FORMAT: Dialects = [
     "INSERT INTO nanocode_formats (component, version) VALUES (?1, CAST(?2 AS INTEGER)) ON CONFLICT (component) DO UPDATE SET version = excluded.version",
     "INSERT INTO nanocode_formats (component, version) VALUES ($1::text, CAST($2::text AS BIGINT)) ON CONFLICT (component) DO UPDATE SET version = excluded.version",
 ];
+const CREATED_CONCURRENTLY: [&str; 6] = [
+    "pg_type_typname_nsp_index",
+    "pg_class_relname_nsp_index",
+    "pg_proc_proname_args_nsp_index",
+    "(ERROR 42710)",
+    "(ERROR 42P07)",
+    "convert_to(bytea",
+];
 
-pub(crate) async fn run_checked<H: Sql + ?Sized>(
-    host: &H,
-    access: SqlAccess,
-    operation: &'static str,
-    statements: &[SqlStatement<'_>],
-) -> Result<Vec<Vec<SqlRow>>, StoreError> {
-    answered(host.run(access, operation, statements).await?, statements)
+const fn stmt<'a>(sql: &'static str, params: Vec<&'a str>) -> SqlStatement<'a> {
+    SqlStatement { sql, params }
 }
 
-pub(crate) async fn written<H: Sql + ?Sized>(
-    host: &H,
-    settle: Settle,
-    operation: &'static str,
-    statements: &[SqlStatement<'_>],
-) -> Result<Vec<Vec<SqlRow>>, StoreError> {
-    answered(host.write(settle, operation, statements).await?, statements)
+const fn statement<'a>(
+    dialect: SqlDialect,
+    sql: &Dialects,
+    params: Vec<&'a str>,
+) -> SqlStatement<'a> {
+    stmt(dialect.pick(sql), params)
 }
 
 fn answered(
@@ -306,12 +366,39 @@ fn answered(
     Ok(results)
 }
 
+async fn run_checked<H: Sql + ?Sized>(
+    host: &H,
+    access: SqlAccess,
+    operation: &'static str,
+    statements: &[SqlStatement<'_>],
+) -> Result<Vec<Vec<SqlRow>>, StoreError> {
+    answered(host.run(access, operation, statements).await?, statements)
+}
+
 fn lock_timed_out(error: &StoreError) -> bool {
     match error {
         StoreError::Busy | StoreError::NotCommitted(_) => true,
         StoreError::Backend(message) => message.contains(LOCK_NOT_AVAILABLE),
         _ => false,
     }
+}
+
+async fn run_lock_retried<H: Sql + ?Sized>(
+    host: &H,
+    access: SqlAccess,
+    operation: &'static str,
+    statements: &[SqlStatement<'_>],
+) -> Result<Vec<Vec<SqlRow>>, StoreError> {
+    for attempt in 1..=MIGRATE_LOCK_TRIES {
+        match run_checked(host, access, operation, statements).await {
+            Ok(results) => return Ok(results),
+            Err(error) if attempt < MIGRATE_LOCK_TRIES && lock_timed_out(&error) => {
+                nanocode_platform::sleep(Duration::from_millis(MIGRATE_LOCK_TIMEOUT_MS)).await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    unreachable!("the last attempt returns its answer")
 }
 
 async fn schema_batch<H: Sql + ?Sized>(
@@ -322,33 +409,20 @@ async fn schema_batch<H: Sql + ?Sized>(
         return run_checked(host, SqlAccess::Schema, "format", statements).await;
     }
     let timeout = MIGRATE_LOCK_TIMEOUT_MS.to_string();
-    let bounded: Vec<SqlStatement<'_>> = std::iter::once(SqlStatement {
-        sql: LOCK_TIMEOUT_PG,
-        params: vec![timeout.as_str()],
-    })
-    .chain(statements.iter().cloned())
-    .collect();
-    let mut tries = 1;
-    loop {
-        match run_checked(host, SqlAccess::Schema, "format", &bounded).await {
-            Ok(mut results) => {
-                results.remove(0);
-                return Ok(results);
-            }
-            Err(error) if tries < MIGRATE_LOCK_TRIES && lock_timed_out(&error) => {
-                tries += 1;
-                nanocode_platform::sleep(Duration::from_millis(MIGRATE_LOCK_TIMEOUT_MS)).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
+    let bounded: Vec<_> = std::iter::once(stmt(LOCK_TIMEOUT_PG, vec![timeout.as_str()]))
+        .chain(statements.iter().cloned())
+        .collect();
+    let mut results = run_lock_retried(host, SqlAccess::Schema, "format", &bounded).await?;
+    results.remove(0);
+    Ok(results)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub struct ConcurrentIndex {
-    pub name: &'static str,
-    pub create: &'static str,
-    pub drop: &'static str,
+fn lock_bounded<'a>(timeout: &'a str, sql: &'static str) -> Vec<SqlStatement<'a>> {
+    let s = stmt(sql, Vec::new());
+    if crate::sim::mutated(crate::sim::Mutation::ConcurrentSkipsLockTimeout) {
+        return vec![s];
+    }
+    vec![stmt(SESSION_LOCK_TIMEOUT_PG, vec![timeout]), s]
 }
 
 pub async fn build_index_concurrently<H: Sql + ?Sized>(
@@ -362,9 +436,15 @@ pub async fn build_index_concurrently<H: Sql + ?Sized>(
         )));
     }
     let timeout = MIGRATE_LOCK_TIMEOUT_MS.to_string();
-    let bounded = |sql| lock_bounded(&timeout, sql);
     for build in 1..=MIGRATE_LOCK_TRIES {
-        match run_checked(host, SqlAccess::Autocommit, "index", &bounded(index.create)).await {
+        match run_checked(
+            host,
+            SqlAccess::Autocommit,
+            "index",
+            &lock_bounded(&timeout, index.create),
+        )
+        .await
+        {
             Ok(_) => {}
             Err(error) if build < MIGRATE_LOCK_TRIES && lock_timed_out(&error) => {
                 nanocode_platform::sleep(Duration::from_millis(MIGRATE_LOCK_TIMEOUT_MS)).await;
@@ -372,15 +452,23 @@ pub async fn build_index_concurrently<H: Sql + ?Sized>(
             }
             Err(error) => return Err(error),
         }
-        let read = [SqlStatement {
-            sql: INDEX_VALID_PG,
-            params: vec![index.name],
-        }];
-        let valid = run_checked(host, SqlAccess::Schema, "index", &read).await?;
+        let valid = run_checked(
+            host,
+            SqlAccess::Schema,
+            "index",
+            &[stmt(INDEX_VALID_PG, vec![index.name])],
+        )
+        .await?;
         match single(&valid[0])?.map(|row| text(row, 0)).transpose()? {
             Some("true") => return Ok(()),
             Some(_) => {
-                run_checked(host, SqlAccess::Autocommit, "index", &bounded(index.drop)).await?;
+                run_checked(
+                    host,
+                    SqlAccess::Autocommit,
+                    "index",
+                    &lock_bounded(&timeout, index.drop),
+                )
+                .await?;
             }
             None => {
                 return Err(StoreError::Backend(format!(
@@ -396,21 +484,6 @@ pub async fn build_index_concurrently<H: Sql + ?Sized>(
     )))
 }
 
-fn lock_bounded<'a>(timeout: &'a str, sql: &'static str) -> Vec<SqlStatement<'a>> {
-    let bound = SqlStatement {
-        sql: SESSION_LOCK_TIMEOUT_PG,
-        params: vec![timeout],
-    };
-    let statement = SqlStatement {
-        sql,
-        params: Vec::new(),
-    };
-    if crate::sim::mutated(crate::sim::Mutation::ConcurrentSkipsLockTimeout) {
-        return vec![statement];
-    }
-    vec![bound, statement]
-}
-
 pub async fn drop_index_concurrently<H: Sql + ?Sized>(
     host: &H,
     drop: &'static str,
@@ -421,23 +494,14 @@ pub async fn drop_index_concurrently<H: Sql + ?Sized>(
         )));
     }
     let timeout = MIGRATE_LOCK_TIMEOUT_MS.to_string();
-    for attempt in 1..=MIGRATE_LOCK_TRIES {
-        match run_checked(
-            host,
-            SqlAccess::Autocommit,
-            "index",
-            &lock_bounded(&timeout, drop),
-        )
-        .await
-        {
-            Ok(_) => return Ok(()),
-            Err(error) if attempt < MIGRATE_LOCK_TRIES && lock_timed_out(&error) => {
-                nanocode_platform::sleep(Duration::from_millis(MIGRATE_LOCK_TIMEOUT_MS)).await;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    unreachable!("the last attempt returns its answer")
+    run_lock_retried(
+        host,
+        SqlAccess::Autocommit,
+        "index",
+        &lock_bounded(&timeout, drop),
+    )
+    .await
+    .map(std::mem::drop)
 }
 
 pub async fn migrate_format<H: Sql + ?Sized>(
@@ -457,7 +521,9 @@ pub async fn migrate_format_after_miss<H: Sql + ?Sized>(
 ) -> Result<bool, StoreError> {
     assert!(!migrations.is_empty(), "a format has at least one version");
     if !crate::sim::mutated(crate::sim::Mutation::MigrationReordered)
-        && create_fresh(host, component, migrations, &[]).await.is_some()
+        && create_fresh(host, component, migrations, &[])
+            .await
+            .is_some()
     {
         return Ok(true);
     }
@@ -471,56 +537,43 @@ pub async fn migrate_format_then<H: Sql + ?Sized>(
     migrations: &[Migration],
     then: &[SqlStatement<'_>],
 ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
-    migrate_probed(host, component, migrations, &[], then)
-        .await
-        .map(|(_, then)| then)
-}
-
-pub(crate) async fn migrate_probed<H: Sql + ?Sized>(
-    host: &H,
-    component: &'static str,
-    migrations: &[Migration],
-    probe: &[SqlStatement<'_>],
-    then: &[SqlStatement<'_>],
-) -> Result<(Vec<Vec<SqlRow>>, Vec<Vec<SqlRow>>), StoreError> {
     let mut last: Option<String> = None;
     loop {
-        let mut probed = Vec::with_capacity(probe.len());
-        match migrate_once(host, component, migrations, probe, then, &mut probed).await {
+        match migrate_once(host, component, migrations, then).await {
             Err(StoreError::Backend(text))
-                if created_concurrently(&text) && last.as_deref() != Some(text.as_str()) =>
+                if CREATED_CONCURRENTLY.iter().any(|m| text.contains(m))
+                    && last.as_deref() != Some(text.as_str()) =>
             {
                 last = Some(text);
             }
-            answer => {
-                let answer = answer?;
-                assert_eq!(probed.len(), probe.len(), "each probe answers in the check");
-                return Ok((probed, answer));
-            }
+            answer => return answer,
         }
     }
 }
 
-const CREATED_CONCURRENTLY: [&str; 6] = [
-    "pg_type_typname_nsp_index",
-    "pg_class_relname_nsp_index",
-    "pg_proc_proname_args_nsp_index",
-    "(ERROR 42710)",
-    "(ERROR 42P07)",
-    "convert_to(bytea",
-];
+fn version_of(rows: &[SqlRow]) -> Result<u64, StoreError> {
+    Ok(match single(rows)? {
+        Some(row) => counter(row, 0)?,
+        None => 0,
+    })
+}
 
-fn created_concurrently(text: &str) -> bool {
-    CREATED_CONCURRENTLY.iter().any(|mark| text.contains(mark))
+async fn run_then<H: Sql + ?Sized>(
+    host: &H,
+    then: &[SqlStatement<'_>],
+) -> Result<Vec<Vec<SqlRow>>, StoreError> {
+    if then.is_empty() {
+        Ok(Vec::new())
+    } else {
+        schema_batch(host, then).await
+    }
 }
 
 async fn migrate_once<H: Sql + ?Sized>(
     host: &H,
     component: &'static str,
     migrations: &[Migration],
-    probe: &[SqlStatement<'_>],
     then: &[SqlStatement<'_>],
-    probed: &mut Vec<Vec<SqlRow>>,
 ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
     let reordered: Vec<Migration>;
     let migrations =
@@ -532,36 +585,45 @@ async fn migrate_once<H: Sql + ?Sized>(
         };
     let dialect = host.dialect();
     let known = u32::try_from(migrations.len()).unwrap_or(u32::MAX);
-    if let Some(read) = read_current(host, component, known, probe).await? {
-        *probed = read;
-        return if then.is_empty() {
-            Ok(Vec::new())
-        } else {
-            schema_batch(host, then).await
-        };
+    if let Ok(results) = run_checked(
+        host,
+        SqlAccess::Read,
+        "format",
+        &[statement(dialect, &READ_FORMAT, vec![component])],
+    )
+    .await
+    {
+        let stored = results
+            .first()
+            .map(|rows| version_of(rows))
+            .transpose()?
+            .unwrap_or(0);
+        if stored > u64::from(known) && !crate::sim::mutated(crate::sim::Mutation::ReadServesAhead)
+        {
+            return Err(StoreError::UnsupportedFormat {
+                component,
+                stored,
+                known,
+            });
+        }
+        if stored >= u64::from(known) {
+            return run_then(host, then).await;
+        }
     }
     if dialect == SqlDialect::Sqlite
-        && probe.is_empty()
         && let Some(created) = create_fresh(host, component, migrations, then).await
     {
         return Ok(created);
     }
-    let check: Vec<_> = [
-        statement(dialect, &CREATE_FORMATS, Vec::new()),
-        statement(dialect, &READ_FORMAT, vec![component]),
-    ]
-    .into_iter()
-    .chain(probe.iter().cloned())
-    .collect();
-    let current = |results: &[Vec<SqlRow>]| -> Result<u64, StoreError> {
-        Ok(match single(&results[1])? {
-            Some(row) => counter(row, 0)?,
-            None => 0,
-        })
-    };
-    let mut checked = schema_batch(host, &check).await?;
-    let stored = current(&checked)?;
-    *probed = checked.split_off(2);
+    let checked = schema_batch(
+        host,
+        &[
+            statement(dialect, &CREATE_FORMATS, Vec::new()),
+            statement(dialect, &READ_FORMAT, vec![component]),
+        ],
+    )
+    .await?;
+    let stored = version_of(&checked[1])?;
     if stored > u64::from(known) {
         return Err(StoreError::UnsupportedFormat {
             component,
@@ -570,11 +632,7 @@ async fn migrate_once<H: Sql + ?Sized>(
         });
     }
     if stored == u64::from(known) {
-        return if then.is_empty() {
-            Ok(Vec::new())
-        } else {
-            schema_batch(host, then).await
-        };
+        return run_then(host, then).await;
     }
     let last = migrations.len() - 1;
     for (index, migration) in migrations.iter().enumerate().skip(stored as usize) {
@@ -583,10 +641,7 @@ async fn migrate_once<H: Sql + ?Sized>(
         let trailing: &[SqlStatement<'_>] = if index == last { then } else { &[] };
         let schema = migration.statements[dialect as usize]
             .iter()
-            .map(|sql| SqlStatement {
-                sql,
-                params: Vec::new(),
-            });
+            .map(|sql| stmt(sql, Vec::new()));
         let Some(adopt) = migration.adopt else {
             let statements: Vec<_> = schema
                 .chain([write])
@@ -621,112 +676,31 @@ async fn migrate_once<H: Sql + ?Sized>(
     Ok(Vec::new())
 }
 
-async fn read_current<H: Sql + ?Sized>(
-    host: &H,
-    component: &'static str,
-    known: u32,
-    probe: &[SqlStatement<'_>],
-) -> Result<Option<Vec<Vec<SqlRow>>>, StoreError> {
-    let read: Vec<_> = std::iter::once(statement(host.dialect(), &READ_FORMAT, vec![component]))
-        .chain(probe.iter().cloned())
-        .collect();
-    let Ok(mut results) = run_checked(host, SqlAccess::Read, "format", &read).await else {
-        return Ok(None);
-    };
-    let probed = results.split_off(1);
-    let stored = match results
-        .first()
-        .map(|rows| single(rows))
-        .transpose()?
-        .flatten()
-    {
-        Some(row) => counter(row, 0)?,
-        None => 0,
-    };
-    if stored > u64::from(known) && !crate::sim::mutated(crate::sim::Mutation::ReadServesAhead) {
-        return Err(StoreError::UnsupportedFormat {
-            component,
-            stored,
-            known,
-        });
-    }
-    if stored < u64::from(known) {
-        return Ok(None);
-    }
-    assert_eq!(probed.len(), probe.len(), "each probe answers in the read");
-    Ok(Some(probed))
-}
-
-const FORMAT_ABSENT_POSTGRES: &str =
-    "SELECT 1 / CASE WHEN EXISTS (SELECT 1 FROM nanocode_formats WHERE component = $1::text) THEN 0 ELSE 1 END";
-
 async fn create_fresh<H: Sql + ?Sized>(
     host: &H,
     component: &'static str,
     migrations: &[Migration],
     then: &[SqlStatement<'_>],
 ) -> Option<Vec<Vec<SqlRow>>> {
-    if migrations.iter().any(|migration| migration.adopt.is_some()) {
+    if migrations.iter().any(|m| m.adopt.is_some()) {
         return None;
     }
     let dialect = host.dialect();
-    let final_version = migrations.len().to_string();
     let versions: Vec<String> = (1..=migrations.len()).map(|at| at.to_string()).collect();
-    let statements: Vec<_> = match dialect {
-        SqlDialect::Sqlite => {
-            let schema =
-                migrations
-                    .iter()
-                    .zip(&versions)
-                    .flat_map(|(migration, version)| {
-                        migration.statements[dialect as usize]
-                            .iter()
-                            .map(|sql| SqlStatement {
-                                sql,
-                                params: Vec::new(),
-                            })
-                            .chain([statement(dialect, &WRITE_FORMAT, vec![component, version])])
-                    });
-            [
-                statement(dialect, &CREATE_FORMATS, Vec::new()),
-                SqlStatement {
-                    sql: FORMAT_ABSENT_SQLITE,
-                    params: vec![component],
-                },
-            ]
-            .into_iter()
-            .chain(schema)
-            .chain(then.iter().cloned())
-            .collect()
-        }
-        SqlDialect::Postgres => {
-            let _ = &final_version;
-            let schema =
-                migrations
-                    .iter()
-                    .zip(&versions)
-                    .flat_map(|(migration, version)| {
-                        migration.statements[dialect as usize]
-                            .iter()
-                            .map(|sql| SqlStatement {
-                                sql,
-                                params: Vec::new(),
-                            })
-                            .chain([statement(dialect, &WRITE_FORMAT, vec![component, version])])
-                    });
-            [
-                statement(dialect, &CREATE_FORMATS, Vec::new()),
-                SqlStatement {
-                    sql: FORMAT_ABSENT_POSTGRES,
-                    params: vec![component],
-                },
-            ]
-            .into_iter()
-            .chain(schema)
-            .chain(then.iter().cloned())
-            .collect()
-        }
-    };
+    let schema = migrations.iter().zip(&versions).flat_map(|(m, version)| {
+        m.statements[dialect as usize]
+            .iter()
+            .map(|sql| stmt(sql, Vec::new()))
+            .chain([statement(dialect, &WRITE_FORMAT, vec![component, version])])
+    });
+    let statements: Vec<_> = [
+        statement(dialect, &CREATE_FORMATS, Vec::new()),
+        statement(dialect, &FORMAT_ABSENT, vec![component]),
+    ]
+    .into_iter()
+    .chain(schema)
+    .chain(then.iter().cloned())
+    .collect();
     let mut results = schema_batch(host, &statements).await.ok()?;
     assert_eq!(
         results.len(),
@@ -746,19 +720,20 @@ async fn create_fresh<H: Sql + ?Sized>(
     Some(results.split_off(statements.len() - then.len()))
 }
 
-pub(crate) async fn check_format<H: Sql + ?Sized>(
+async fn check_format<H: Sql + ?Sized>(
     host: &H,
     component: &'static str,
     known: u32,
 ) -> Result<(), StoreError> {
     let read = [statement(host.dialect(), &READ_FORMAT, vec![component])];
     let stored = match run_checked(host, SqlAccess::Read, "format", &read).await {
-        Ok(results) => match single(&results[0])? {
-            Some(row) => counter(row, 0)?,
-            None => 0,
-        },
+        Ok(results) => version_of(&results[0])?,
         Err(error) => {
-            if !formats_absent(host).await? {
+            if crate::sim::mutated(crate::sim::Mutation::CheckMissesFormats) {
+                return Err(error);
+            }
+            let probe = [statement(host.dialect(), &FORMATS_PRESENT, Vec::new())];
+            if column_present(&run_checked(host, SqlAccess::Read, "format", &probe).await?[0])? {
                 return Err(error);
             }
             0
@@ -781,20 +756,8 @@ pub(crate) async fn check_format<H: Sql + ?Sized>(
     Ok(())
 }
 
-async fn formats_absent<H: Sql + ?Sized>(host: &H) -> Result<bool, StoreError> {
-    if crate::sim::mutated(crate::sim::Mutation::CheckMissesFormats) {
-        return Ok(false);
-    }
-    let probe = [statement(host.dialect(), &FORMATS_PRESENT, Vec::new())];
-    let results = run_checked(host, SqlAccess::Read, "format", &probe).await?;
-    Ok(!column_present(&results[0])?)
-}
-
 fn column_present(rows: &[SqlRow]) -> Result<bool, StoreError> {
-    match single(rows)? {
-        Some(row) => Ok(counter(row, 0)? > 0),
-        None => Ok(false),
-    }
+    Ok(version_of(rows)? > 0)
 }
 
 const SCHEMA: [&[&str]; 2] = [
@@ -944,80 +907,43 @@ const PURGE: Dialects = [
 ];
 const PURGE_DEADLINE_PG: &str = "SELECT set_config('statement_timeout', $1::text, true)";
 
-struct Text<T>(T);
-
-impl<T: AsRef<str>> serde::Serialize for Text<T> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(self.0.as_ref())
-    }
-}
-
-struct Each<I>(std::cell::Cell<Option<I>>);
-
-impl<I: Iterator<Item = T>, T: serde::Serialize> serde::Serialize for Each<I> {
-    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.0.take().into_iter().flatten())
-    }
-}
-
-pub(crate) fn keys_json(keys: impl Iterator<Item = impl AsRef<str>>) -> Result<String, StoreError> {
-    serde_json::to_string(&Each(std::cell::Cell::new(Some(keys.map(Text)))))
+fn keys_json(keys: impl Iterator<Item = impl AsRef<str>>) -> Result<String, StoreError> {
+    let list: Vec<String> = keys.map(|k| k.as_ref().to_owned()).collect();
+    serde_json::to_string(&list)
         .map_err(|error| StoreError::NotCommitted(format!("record keys: {error}")))
 }
 
-pub(crate) const fn statement<'a>(
-    dialect: SqlDialect,
-    sql: &Dialects,
-    params: Vec<&'a str>,
-) -> SqlStatement<'a> {
-    SqlStatement {
-        sql: dialect.pick(sql),
-        params,
-    }
-}
-
-pub(crate) fn invalid(detail: impl std::fmt::Display) -> StoreError {
+fn invalid(detail: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(format!("SQL host answered an invalid row: {detail}"))
 }
 
-pub(crate) fn text(row: &SqlRow, column: usize) -> Result<&str, StoreError> {
+fn text(row: &SqlRow, column: usize) -> Result<&str, StoreError> {
     row.get(column)
         .and_then(Option::as_deref)
         .ok_or_else(|| invalid(format!("column {column} is missing")))
 }
 
-pub(crate) fn counter(row: &SqlRow, column: usize) -> Result<u64, StoreError> {
+fn counter(row: &SqlRow, column: usize) -> Result<u64, StoreError> {
     let value = text(row, column)?;
     value
         .parse()
         .map_err(|error| invalid(format!("counter `{value}`: {error}")))
 }
 
-pub(crate) fn limit_param(limit: usize) -> String {
+fn limit_param(limit: usize) -> String {
     u64::try_from(limit)
         .unwrap_or(u64::MAX)
         .min(i64::MAX as u64)
         .to_string()
 }
 
-pub(crate) fn names(rows: &[SqlRow]) -> Result<Vec<String>, StoreError> {
+fn names(rows: &[SqlRow]) -> Result<Vec<String>, StoreError> {
     rows.iter()
         .map(|row| text(row, 0).map(str::to_owned))
         .collect()
 }
 
-pub(crate) fn owner_token(rows: &[SqlRow]) -> Result<Option<OwnerToken>, StoreError> {
-    single(rows)?
-        .map(|row| {
-            Ok(OwnerToken::new(
-                OwnerId::from(text(row, 0)?.to_owned()),
-                counter(row, 1)?,
-            ))
-        })
-        .transpose()
-}
-
-pub(crate) fn single(rows: &[SqlRow]) -> Result<Option<&SqlRow>, StoreError> {
+fn single(rows: &[SqlRow]) -> Result<Option<&SqlRow>, StoreError> {
     match rows {
         [] => Ok(None),
         [row] => Ok(Some(row)),
@@ -1056,58 +982,6 @@ pub struct Purged {
 pub struct Collected {
     pub released: u64,
     pub deleted: u64,
-}
-
-pub(crate) async fn unreachable_in(
-    store: &mut dyn StateStore,
-    state_id: &str,
-) -> Result<Unreachable, StoreError> {
-    let head = store.peek(state_id).await?;
-    let held = store.list_records(state_id).await?;
-    let mut unreachable = Unreachable {
-        revision: head.revision,
-        keys: Vec::new(),
-        reachable: held.len(),
-    };
-    if !held.iter().all(|key| EncodedPayload::is_layout_key(key)) {
-        return Ok(unreachable);
-    }
-    let holds: HashSet<&str> = held.iter().map(String::as_str).collect();
-    let mut reached = HashSet::new();
-    let mut level = Vec::new();
-    let follow = |json: &str, reached: &mut HashSet<String>, level: &mut Vec<_>| {
-        for key in EncodedPayload::references(json) {
-            if holds.contains(key) && reached.insert(key.to_owned()) {
-                level.push(EncodedPayload::by_key(key));
-            }
-        }
-    };
-    follow(
-        head.payload.as_deref().unwrap_or_default(),
-        &mut reached,
-        &mut level,
-    );
-    while !level.is_empty() {
-        let loaded = EncodedPayload::load_many_noting(&level, &mut *store, state_id, &mut reached)
-            .await
-            .map_err(|error| {
-                StoreError::Backend(format!("state {state_id} is not whole: {error}"))
-            })?;
-        level.clear();
-        for payload in &loaded {
-            let json = payload
-                .json()
-                .map_err(|error| StoreError::Backend(error.to_string()))?;
-            follow(json, &mut reached, &mut level);
-        }
-    }
-    unreachable.keys = held
-        .iter()
-        .filter(|key| !reached.contains(*key))
-        .cloned()
-        .collect();
-    unreachable.reachable = held.len() - unreachable.keys.len();
-    Ok(unreachable)
 }
 
 struct Replacement<'a> {
@@ -1152,7 +1026,43 @@ struct Counters {
     staged: String,
 }
 
-impl Replacement<'_> {
+fn dedup_values(records: &[StoreRecord]) -> Vec<GroupValue<'_>> {
+    let mut values: Vec<_> = records
+        .iter()
+        .map(|r| GroupValue {
+            key: &r.key,
+            value: &r.value,
+        })
+        .collect();
+    values.sort_by(|a, b| a.key.cmp(b.key));
+    values.dedup_by(|a, b| a.key == b.key);
+    values
+}
+
+fn next_revision(expected: u64) -> Result<u64, StoreError> {
+    expected
+        .checked_add(1)
+        .ok_or_else(|| StoreError::NotCommitted("SQL durability revision overflow".to_owned()))
+}
+
+impl<'a> Replacement<'a> {
+    fn next(
+        state_id: &'a str,
+        owner: &'a OwnerToken,
+        expected_revision: u64,
+        payload: &'a str,
+        records: &'a [StoreRecord],
+    ) -> Result<Self, StoreError> {
+        Ok(Self {
+            state_id,
+            owner,
+            expected_revision,
+            revision: next_revision(expected_revision)?,
+            payload,
+            records,
+        })
+    }
+
     fn counters(&self) -> Result<Counters, StoreError> {
         if self.revision <= self.expected_revision {
             return Err(StoreError::NotCommitted(format!(
@@ -1169,35 +1079,17 @@ impl Replacement<'_> {
     }
 
     fn keys(&self) -> Vec<&str> {
-        let mut keys: Vec<&str> = self
-            .records
-            .iter()
-            .map(|record| record.key.as_str())
-            .collect();
+        let mut keys: Vec<&str> = self.records.iter().map(|r| r.key.as_str()).collect();
         keys.sort_unstable();
         keys.dedup();
         keys
     }
 
-    fn values(&self) -> Vec<GroupValue<'_>> {
-        let mut values: Vec<GroupValue<'_>> = self
-            .records
-            .iter()
-            .map(|record| GroupValue {
-                key: &record.key,
-                value: &record.value,
-            })
-            .collect();
-        values.sort_by(|left, right| left.key.cmp(right.key));
-        values.dedup_by(|left, right| left.key == right.key);
-        values
-    }
-
-    fn sqlite<'a>(
-        &'a self,
-        counters: &'a Counters,
-        ttl: &'a str,
-        statements: &mut Vec<SqlStatement<'a>>,
+    fn sqlite<'b>(
+        &'b self,
+        counters: &'b Counters,
+        ttl: &'b str,
+        statements: &mut Vec<SqlStatement<'b>>,
     ) -> usize {
         let owner = self.owner.owner_id().as_str();
         let gate = [
@@ -1206,9 +1098,9 @@ impl Replacement<'_> {
             counters.fence.as_str(),
             counters.expected.as_str(),
         ];
-        statements.push(SqlStatement {
-            sql: STATE_ONE,
-            params: vec![
+        statements.push(stmt(
+            STATE_ONE,
+            vec![
                 self.state_id,
                 &counters.revision,
                 self.payload,
@@ -1216,25 +1108,26 @@ impl Replacement<'_> {
                 &counters.fence,
                 &counters.expected,
             ],
-        });
+        ));
         let landed = statements.len() - 1;
         if !self.records.is_empty() {
-            statements.push(SqlStatement {
-                sql: REVIVE_ONE,
-                params: [&gate[..], &[counters.staged.as_str()]].concat(),
-            });
-            statements.extend(self.values().into_iter().map(|record| SqlStatement {
-                sql: RECORD_ONE,
-                params: [&gate[..], &[record.key, record.value]].concat(),
-            }));
-            statements.push(SqlStatement {
-                sql: HOLD_ONE,
-                params: [&gate[..], &[counters.staged.as_str()]].concat(),
-            });
+            statements.push(stmt(
+                REVIVE_ONE,
+                [&gate[..], &[counters.staged.as_str()]].concat(),
+            ));
+            statements.extend(
+                dedup_values(self.records)
+                    .into_iter()
+                    .map(|r| stmt(RECORD_ONE, [&gate[..], &[r.key, r.value]].concat())),
+            );
+            statements.push(stmt(
+                HOLD_ONE,
+                [&gate[..], &[counters.staged.as_str()]].concat(),
+            ));
         }
-        statements.push(SqlStatement {
-            sql: HEAD_ONE,
-            params: vec![
+        statements.push(stmt(
+            HEAD_ONE,
+            vec![
                 self.state_id,
                 &counters.revision,
                 owner,
@@ -1242,7 +1135,7 @@ impl Replacement<'_> {
                 ttl,
                 &counters.expected,
             ],
-        });
+        ));
         landed
     }
 
@@ -1272,27 +1165,27 @@ impl Replacement<'_> {
 fn group_documents(
     committing: &[(&Replacement<'_>, &Counters)],
 ) -> Result<[String; 2], StoreError> {
-    let heads: Vec<GroupHead<'_>> = committing
+    let heads: Vec<_> = committing
         .iter()
-        .map(|(replacement, counters)| GroupHead {
-            state: replacement.state_id,
-            owner: replacement.owner.owner_id().as_str(),
-            fence: &counters.fence,
-            expected: &counters.expected,
-            revision: &counters.revision,
-            payload: replacement.payload,
+        .map(|(r, c)| GroupHead {
+            state: r.state_id,
+            owner: r.owner.owner_id().as_str(),
+            fence: &c.fence,
+            expected: &c.expected,
+            revision: &c.revision,
+            payload: r.payload,
         })
         .collect();
-    let records: Vec<GroupRecords<'_>> = committing
+    let records: Vec<_> = committing
         .iter()
-        .filter(|(replacement, _)| !replacement.records.is_empty())
-        .map(|(replacement, counters)| GroupRecords {
-            state: replacement.state_id,
-            owner: replacement.owner.owner_id().as_str(),
-            fence: &counters.fence,
-            revision: &counters.revision,
-            keys: replacement.keys(),
-            records: replacement.values(),
+        .filter(|(r, _)| !r.records.is_empty())
+        .map(|(r, c)| GroupRecords {
+            state: r.state_id,
+            owner: r.owner.owner_id().as_str(),
+            fence: &c.fence,
+            revision: &c.revision,
+            keys: r.keys(),
+            records: dedup_values(r.records),
         })
         .collect();
     let encode = |error: serde_json::Error| StoreError::NotCommitted(format!("records: {error}"));
@@ -1304,26 +1197,6 @@ fn group_documents(
             serde_json::to_string(&records).map_err(encode)?
         },
     ])
-}
-
-fn group_statements<'a>(
-    documents: &'a [String; 2],
-    ttl: &'a str,
-    statements: &mut Vec<SqlStatement<'a>>,
-) {
-    statements.push(SqlStatement {
-        sql: GROUP_HEADS_PG,
-        params: vec![&documents[0], ttl],
-    });
-    if documents[1].is_empty() {
-        return;
-    }
-    for sql in [GROUP_REVIVE_PG, GROUP_RECORDS_PG, GROUP_HOLDS_PG] {
-        statements.push(SqlStatement {
-            sql,
-            params: vec![&documents[1]],
-        });
-    }
 }
 
 const MIGRATIONS: [Migration; 4] = [
@@ -1347,7 +1220,7 @@ const MIGRATIONS: [Migration; 4] = [
 
 pub struct SqlStore<H: ?Sized> {
     host: Arc<H>,
-    ready: Arc<std::sync::atomic::AtomicBool>,
+    ready: Arc<AtomicBool>,
     lease: Option<Lease>,
 }
 
@@ -1362,7 +1235,7 @@ impl<H: Sql + ?Sized> SqlStore<H> {
     pub fn shared(host: Arc<H>) -> Self {
         Self {
             host,
-            ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            ready: Arc::new(AtomicBool::new(false)),
             lease: None,
         }
     }
@@ -1376,7 +1249,7 @@ impl<H: Sql + ?Sized> SqlStore<H> {
 
     #[must_use]
     pub fn migrated(self) -> Self {
-        self.ready.store(true, std::sync::atomic::Ordering::Release);
+        self.ready.store(true, Ordering::Release);
         self
     }
 
@@ -1388,7 +1261,7 @@ impl<H: Sql + ?Sized> SqlStore<H> {
 
     pub async fn migrate(&mut self) -> Result<(), StoreError> {
         migrate_format(&*self.host, "records", &MIGRATIONS).await?;
-        self.ready.store(true, std::sync::atomic::Ordering::Release);
+        self.ready.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1407,16 +1280,16 @@ impl<H: Sql + ?Sized> SqlStore<H> {
     fn lease_params(&self) -> (String, String) {
         self.lease.map_or_else(
             || (String::new(), String::new()),
-            |lease| (lease.ttl_ms.to_string(), lease.grace_ms.to_string()),
+            |l| (l.ttl_ms.to_string(), l.grace_ms.to_string()),
         )
     }
 
     async fn checked(&self) -> Result<(), StoreError> {
-        if self.ready.load(std::sync::atomic::Ordering::Acquire) {
+        if self.ready.load(Ordering::Acquire) {
             return Ok(());
         }
         check_format(&*self.host, "records", Self::FORMAT).await?;
-        self.ready.store(true, std::sync::atomic::Ordering::Release);
+        self.ready.store(true, Ordering::Release);
         Ok(())
     }
 
@@ -1425,27 +1298,8 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         operation: &'static str,
         statements: Vec<SqlStatement<'_>>,
     ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
-        self.run(SqlAccess::Write, operation, statements).await
-    }
-
-    async fn run(
-        &mut self,
-        access: SqlAccess,
-        operation: &'static str,
-        statements: Vec<SqlStatement<'_>>,
-    ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
         self.checked().await?;
-        run_checked(&*self.host, access, operation, &statements).await
-    }
-
-    async fn settled(
-        &mut self,
-        settle: Settle,
-        operation: &'static str,
-        statements: Vec<SqlStatement<'_>>,
-    ) -> Result<Vec<Vec<SqlRow>>, StoreError> {
-        self.checked().await?;
-        written(&*self.host, settle, operation, &statements).await
+        run_checked(&*self.host, SqlAccess::Write, operation, &statements).await
     }
 
     async fn query(
@@ -1454,23 +1308,16 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         sql: &Dialects,
         params: Vec<&str>,
     ) -> Result<Vec<SqlRow>, StoreError> {
+        self.checked().await?;
         let dialect = self.host.dialect();
-        let mut results = self
-            .run(
-                SqlAccess::Read,
-                operation,
-                vec![statement(dialect, sql, params)],
-            )
-            .await?;
+        let mut results = run_checked(
+            &*self.host,
+            SqlAccess::Read,
+            operation,
+            &[statement(dialect, sql, params)],
+        )
+        .await?;
         Ok(results.pop().unwrap_or_default())
-    }
-
-    async fn record(&mut self, key: &str) -> Result<Option<String>, StoreError> {
-        Ok(self
-            .records(std::slice::from_ref(&key.to_owned()))
-            .await?
-            .pop()
-            .flatten())
     }
 
     async fn records(&mut self, keys: &[String]) -> Result<Vec<Option<String>>, StoreError> {
@@ -1487,23 +1334,23 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         } else {
             self.checked().await?;
             let dialect = self.host.dialect();
-            let encoded = keys
+            let encoded: Vec<_> = keys
                 .chunks(keys.len().div_ceil(parts))
                 .map(|chunk| keys_json(chunk.iter()))
-                .collect::<Result<Vec<_>, _>>()?;
-            let statements = encoded
+                .collect::<Result<_, _>>()?;
+            let statements: Vec<_> = encoded
                 .iter()
-                .map(|encoded| [statement(dialect, &RECORDS, vec![encoded])])
-                .collect::<Vec<_>>();
+                .map(|enc| [statement(dialect, &RECORDS, vec![enc])])
+                .collect();
             let host = &*self.host;
             nanocode_sync::try_join_in_order(
                 statements
                     .iter()
-                    .map(|statement| run_checked(host, SqlAccess::Read, "read_records", statement)),
+                    .map(|s| run_checked(host, SqlAccess::Read, "read_records", s)),
             )
             .await?
             .into_iter()
-            .flat_map(|mut results| results.pop().unwrap_or_default())
+            .flat_map(|mut r| r.pop().unwrap_or_default())
             .collect()
         };
         if rows.len() != keys.len() {
@@ -1521,42 +1368,20 @@ impl<H: Sql + ?Sized> SqlStore<H> {
             .collect()
     }
 
-    async fn state(&mut self, state_id: &str) -> Result<StoredState, StoreError> {
-        stored(&self.query("peek", &PEEK, vec![state_id]).await?)
-    }
-
-    async fn state_ids(&mut self, limit: usize) -> Result<Vec<String>, StoreError> {
-        let limit = limit_param(limit);
-        names(&self.query("list_states", &STATES, vec![&limit]).await?)
-    }
-
-    async fn record_keys(&mut self, state_id: &str) -> Result<Vec<String>, StoreError> {
-        names(
-            &self
-                .query("list_records", &RECORD_KEYS, vec![state_id])
-                .await?,
-        )
-    }
-
-    async fn current_owner(&mut self, state_id: &str) -> Result<Option<OwnerToken>, StoreError> {
-        owner_token(&self.query("owner", &OWNER, vec![state_id]).await?)
-    }
-
     async fn claim_refused(&mut self, state_id: &str) -> StoreError {
         let head = match self.query("head", &HEAD, vec![state_id]).await {
             Ok(head) => head,
             Err(error) => return error,
         };
-        let fence = match single(&head) {
-            Ok(Some(row)) => counter(row, 1),
-            Ok(None) => return invalid(format!("claim of {state_id} refused without a row")),
-            Err(error) => return error,
-        };
-        match fence {
-            Ok(fence) if fence >= i64::MAX as u64 => {
-                StoreError::NotCommitted("SQL durability owner fence overflow".to_owned())
-            }
-            Ok(_) => StoreError::Busy,
+        match single(&head) {
+            Ok(Some(row)) => match counter(row, 1) {
+                Ok(fence) if fence >= i64::MAX as u64 => {
+                    StoreError::NotCommitted("SQL durability owner fence overflow".to_owned())
+                }
+                Ok(_) => StoreError::Busy,
+                Err(error) => error,
+            },
+            Ok(None) => invalid(format!("claim of {state_id} refused without a row")),
             Err(error) => error,
         }
     }
@@ -1567,7 +1392,9 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         owner_id: OwnerId,
     ) -> Result<OwnedState, StoreError> {
         if owner_id.as_str().is_empty() {
-            return Err(unnamed_owner());
+            return Err(StoreError::NotCommitted(
+                "a SQL durability owner needs a non-empty id".to_owned(),
+            ));
         }
         let dialect = self.host.dialect();
         let (ttl, grace) = self.lease_params();
@@ -1587,9 +1414,8 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         let Some(acquired) = single(&results[0])? else {
             return Err(self.claim_refused(state_id).await);
         };
-        let fence = counter(acquired, 0)?;
         Ok(OwnedState {
-            owner: OwnerToken::new(owner_id, fence),
+            owner: OwnerToken::new(owner_id, counter(acquired, 0)?),
             state: stored(&results[1])?,
         })
     }
@@ -1598,14 +1424,12 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         &mut self,
         acquisitions: Vec<(String, OwnerId)>,
     ) -> Vec<Result<OwnedState, StoreError>> {
-        let mut order = acquisitions.iter().collect::<Vec<_>>();
-        order.sort_unstable_by_key(|(state_id, _)| state_id.as_str());
-        order.dedup_by_key(|(state_id, _)| state_id.as_str());
+        let mut order: Vec<_> = acquisitions.iter().collect();
+        order.sort_unstable_by_key(|(id, _)| id.as_str());
+        order.dedup_by_key(|(id, _)| id.as_str());
         if order.len() != acquisitions.len()
             || acquisitions.len() == 1
-            || order
-                .iter()
-                .any(|(_, owner_id)| owner_id.as_str().is_empty())
+            || order.iter().any(|(_, owner)| owner.as_str().is_empty())
         {
             let mut results = Vec::with_capacity(acquisitions.len());
             for (state_id, owner_id) in acquisitions {
@@ -1618,16 +1442,11 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         let documents = serde_json::to_string(
             &order
                 .iter()
-                .map(|(state_id, owner_id)| [state_id.as_str(), owner_id.as_str()])
+                .map(|(id, owner)| [id.as_str(), owner.as_str()])
                 .collect::<Vec<_>>(),
         )
         .map_err(|error| StoreError::NotCommitted(format!("owners: {error}")))
-        .and_then(|owners| {
-            Ok((
-                owners,
-                keys_json(order.iter().map(|(state_id, _)| state_id))?,
-            ))
-        });
+        .and_then(|owners| Ok((owners, keys_json(order.iter().map(|(id, _)| id))?)));
         let acquired = match documents {
             Ok((owners, ids)) => {
                 self.transaction(
@@ -1642,11 +1461,11 @@ impl<H: Sql + ?Sized> SqlStore<H> {
             Err(error) => Err(error),
         }
         .and_then(|results| {
-            let fences = results[0]
+            let fences: HashMap<_, _> = results[0]
                 .iter()
                 .map(|row| Ok((text(row, 0)?.to_owned(), counter(row, 1)?)))
-                .collect::<Result<std::collections::HashMap<_, _>, StoreError>>()?;
-            let heads = results[1]
+                .collect::<Result<_, StoreError>>()?;
+            let heads: HashMap<_, _> = results[1]
                 .iter()
                 .map(|row| {
                     Ok((
@@ -1657,7 +1476,7 @@ impl<H: Sql + ?Sized> SqlStore<H> {
                         },
                     ))
                 })
-                .collect::<Result<std::collections::HashMap<_, _>, StoreError>>()?;
+                .collect::<Result<_, StoreError>>()?;
             Ok((fences, heads))
         });
         let (fences, mut heads) = match acquired {
@@ -1667,8 +1486,8 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         let mut results = Vec::with_capacity(acquisitions.len());
         for (state_id, owner_id) in acquisitions {
             results.push(match fences.get(&state_id) {
-                Some(fence) => Ok(OwnedState {
-                    owner: OwnerToken::new(owner_id, *fence),
+                Some(&fence) => Ok(OwnedState {
+                    owner: OwnerToken::new(owner_id, fence),
                     state: heads.remove(&state_id).unwrap_or_default(),
                 }),
                 None => Err(self.claim_refused(&state_id).await),
@@ -1677,26 +1496,19 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         results
     }
 
-    async fn release_owner(
+    async fn commit_one(
         &mut self,
-        state_id: &str,
-        owner: &OwnerToken,
-    ) -> Result<bool, StoreError> {
-        let dialect = self.host.dialect();
-        let fence = owner.fence().to_string();
-        let results = self
-            .transaction(
-                "release",
-                vec![statement(
-                    dialect,
-                    &RELEASE,
-                    vec![state_id, owner.owner_id().as_str(), &fence],
-                )],
-            )
+        replacement: &Replacement<'_>,
+        counters: &Counters,
+        settle: Settle,
+        operation: &'static str,
+    ) -> Result<u64, StoreError> {
+        let landed = self
+            .write_group(&[(replacement, counters)], settle, operation)
             .await?;
-        match single(&results[0])? {
-            Some(_) => Ok(true),
-            None => Err(StoreError::Fenced),
+        match landed.into_iter().next().flatten() {
+            Some(revision) => Ok(revision),
+            None => Err(self.refusal(replacement).await),
         }
     }
 
@@ -1706,13 +1518,8 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         settle: Settle,
     ) -> Result<u64, StoreError> {
         let counters = replacement.counters()?;
-        let landed = self
-            .write_group(&[(&replacement, &counters)], settle, "replace")
-            .await?;
-        match landed.into_iter().next().flatten() {
-            Some(revision) => Ok(revision),
-            None => Err(self.refusal(&replacement).await),
-        }
+        self.commit_one(&replacement, &counters, settle, "replace")
+            .await
     }
 
     async fn write_group(
@@ -1727,21 +1534,30 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         let landed: Vec<usize> = match self.host.dialect() {
             SqlDialect::Postgres => {
                 documents = group_documents(committing)?;
-                group_statements(&documents, &ttl, &mut statements);
+                statements.push(stmt(GROUP_HEADS_PG, vec![&documents[0], &ttl]));
+                if !documents[1].is_empty() {
+                    for sql in [GROUP_REVIVE_PG, GROUP_RECORDS_PG, GROUP_HOLDS_PG] {
+                        statements.push(stmt(sql, vec![&documents[1]]));
+                    }
+                }
                 vec![0; committing.len()]
             }
             SqlDialect::Sqlite => committing
                 .iter()
-                .map(|(replacement, counters)| replacement.sqlite(counters, &ttl, &mut statements))
+                .map(|(r, c)| r.sqlite(c, &ttl, &mut statements))
                 .collect(),
         };
-        let results = self.settled(settle, operation, statements).await?;
+        self.checked().await?;
+        let results = answered(
+            self.host.write(settle, operation, &statements).await?,
+            &statements,
+        )?;
         committing
             .iter()
             .zip(&landed)
-            .map(|((replacement, _), at)| {
-                for row in &results[*at] {
-                    if text(row, 0)? == replacement.state_id {
+            .map(|((r, _), &at)| {
+                for row in &results[at] {
+                    if text(row, 0)? == r.state_id {
                         return Ok(Some(counter(row, 1)?));
                     }
                 }
@@ -1755,32 +1571,21 @@ impl<H: Sql + ?Sized> SqlStore<H> {
             return Ok(true);
         }
         let dialect = self.host.dialect();
-        let keys = keys_json(records.iter().map(|record| &record.key))?;
+        let keys = keys_json(records.iter().map(|r| &r.key))?;
         let values = (dialect == SqlDialect::Postgres)
             .then(|| {
-                let mut values: Vec<GroupValue<'_>> = records
-                    .iter()
-                    .map(|record| GroupValue {
-                        key: &record.key,
-                        value: &record.value,
-                    })
-                    .collect();
-                values.sort_by(|left, right| left.key.cmp(right.key));
-                values.dedup_by(|left, right| left.key == right.key);
-                serde_json::to_string(&values)
+                serde_json::to_string(&dedup_values(records))
                     .map_err(|error| StoreError::NotCommitted(format!("records: {error}")))
             })
             .transpose()?;
         let mut statements = vec![statement(dialect, &PUT_REVIVE, vec![&keys])];
         match &values {
-            Some(values) => statements.push(SqlStatement {
-                sql: PUT_RECORDS,
-                params: vec![state_id, values],
-            }),
-            None => statements.extend(records.iter().map(|record| SqlStatement {
-                sql: PUT_RECORD,
-                params: vec![&record.key, &record.value, state_id],
-            })),
+            Some(values) => statements.push(stmt(PUT_RECORDS, vec![state_id, values])),
+            None => statements.extend(
+                records
+                    .iter()
+                    .map(|r| stmt(PUT_RECORD, vec![&r.key, &r.value, state_id])),
+            ),
         }
         statements.push(statement(dialect, &PUT_HOLDS, vec![state_id, &keys]));
         self.transaction("put_records", statements).await?;
@@ -1788,7 +1593,52 @@ impl<H: Sql + ?Sized> SqlStore<H> {
     }
 
     pub async fn unreachable(&mut self, state_id: &str) -> Result<Unreachable, StoreError> {
-        unreachable_in(self, state_id).await
+        let head = self.peek(state_id).await?;
+        let held = self.list_records(state_id).await?;
+        let mut unreachable = Unreachable {
+            revision: head.revision,
+            keys: Vec::new(),
+            reachable: held.len(),
+        };
+        if !held.iter().all(|k| EncodedPayload::is_layout_key(k)) {
+            return Ok(unreachable);
+        }
+        let holds: HashSet<&str> = held.iter().map(String::as_str).collect();
+        let mut reached = HashSet::new();
+        let mut level = Vec::new();
+        let follow = |json: &str, reached: &mut HashSet<String>, level: &mut Vec<_>| {
+            for key in EncodedPayload::references(json) {
+                if holds.contains(key) && reached.insert(key.to_owned()) {
+                    level.push(EncodedPayload::by_key(key));
+                }
+            }
+        };
+        follow(
+            head.payload.as_deref().unwrap_or_default(),
+            &mut reached,
+            &mut level,
+        );
+        while !level.is_empty() {
+            let loaded = EncodedPayload::load_many_noting(&level, self, state_id, &mut reached)
+                .await
+                .map_err(|error| {
+                    StoreError::Backend(format!("state {state_id} is not whole: {error}"))
+                })?;
+            level.clear();
+            for payload in &loaded {
+                let json = payload
+                    .json()
+                    .map_err(|error| StoreError::Backend(error.to_string()))?;
+                follow(json, &mut reached, &mut level);
+            }
+        }
+        unreachable.keys = held
+            .iter()
+            .filter(|k| !reached.contains(*k))
+            .cloned()
+            .collect();
+        unreachable.reachable = held.len() - unreachable.keys.len();
+        Ok(unreachable)
     }
 
     pub async fn collect(
@@ -1913,11 +1763,8 @@ impl<H: Sql + ?Sized> SqlStore<H> {
         let dialect = self.host.dialect();
         let deadline_ms = deadline.map(|left| left.as_millis().max(1).to_string());
         let mut statements = Vec::with_capacity(2);
-        if let (Some(deadline_ms), SqlDialect::Postgres) = (&deadline_ms, dialect) {
-            statements.push(SqlStatement {
-                sql: PURGE_DEADLINE_PG,
-                params: vec![deadline_ms.as_str()],
-            });
+        if let (Some(ms), SqlDialect::Postgres) = (&deadline_ms, dialect) {
+            statements.push(stmt(PURGE_DEADLINE_PG, vec![ms.as_str()]));
         }
         statements.push(statement(dialect, &PURGE, vec![&grace, &limit]));
         let results = self.transaction("purge", statements).await?;
@@ -1932,7 +1779,7 @@ impl<H: Sql + ?Sized> SqlStore<H> {
 
     async fn refusal(&mut self, replacement: &Replacement<'_>) -> StoreError {
         match self.query("head", &HEAD, vec![replacement.state_id]).await {
-            Ok(head) => replacement.diagnose(&head).unwrap_or_else(|error| error),
+            Ok(head) => replacement.diagnose(&head).unwrap_or_else(|e| e),
             Err(error) => error,
         }
     }
@@ -1943,109 +1790,78 @@ impl<H: Sql + ?Sized> SqlStore<H> {
     ) -> Vec<Result<Committed, StoreError>> {
         let prepared: Vec<Result<(Replacement<'_>, Counters), StoreError>> = commits
             .iter()
-            .map(|commit| {
-                if !commit.events.is_empty() {
+            .map(|c| {
+                if !c.events.is_empty() {
                     return Err(StoreError::NotCommitted(
                         "this store does not record state events".to_owned(),
                     ));
                 }
-                let replacement = Replacement {
-                    state_id: &commit.state_id,
-                    owner: &commit.owner,
-                    expected_revision: commit.expected_revision,
-                    revision: commit.expected_revision.checked_add(1).ok_or_else(|| {
-                        StoreError::NotCommitted("SQL durability revision overflow".to_owned())
-                    })?,
-                    payload: &commit.payload,
-                    records: &commit.records,
-                };
-                let counters = replacement.counters()?;
-                Ok((replacement, counters))
+                let r = Replacement::next(
+                    &c.state_id,
+                    &c.owner,
+                    c.expected_revision,
+                    &c.payload,
+                    &c.records,
+                )?;
+                let counters = r.counters()?;
+                Ok((r, counters))
             })
             .collect();
-        let settle = if commits
-            .iter()
-            .all(|commit| commit.settle == Settle::Ordered)
-        {
+        let settle = if commits.iter().all(|c| c.settle == Settle::Ordered) {
             Settle::Ordered
         } else {
             Settle::Durable
         };
-        let mut committing: Vec<(&Replacement<'_>, &Counters)> = prepared
-            .iter()
-            .flatten()
-            .map(|(replacement, counters)| (replacement, counters))
-            .collect();
-        committing.sort_unstable_by_key(|(replacement, _)| replacement.state_id);
+        let mut committing: Vec<_> = prepared.iter().flatten().map(|(r, c)| (r, c)).collect();
+        committing.sort_unstable_by_key(|(r, _)| r.state_id);
         let distinct = committing
             .windows(2)
             .all(|pair| pair[0].0.state_id != pair[1].0.state_id);
-        let landed: Result<std::collections::HashMap<&str, Option<u64>>, StoreError> =
-            if committing.is_empty() {
-                Ok(std::collections::HashMap::new())
-            } else if distinct {
-                self.write_group(&committing, settle, "commit_many")
-                    .await
-                    .map(|landed| {
-                        committing
-                            .iter()
-                            .map(|(replacement, _)| replacement.state_id)
-                            .zip(landed)
-                            .collect()
-                    })
-            } else {
-                return self.commit_each(&prepared, settle).await;
-            };
+        if !distinct {
+            let mut outcomes = Vec::with_capacity(prepared.len());
+            for entry in &prepared {
+                outcomes.push(match entry {
+                    Err(error) => Err(error.clone()),
+                    Ok((r, c)) => {
+                        self.commit_one(r, c, settle, "commit_many")
+                            .await
+                            .map(|revision| Committed {
+                                revision,
+                                first_event: None,
+                            })
+                    }
+                });
+            }
+            return outcomes;
+        }
+        let landed: Result<HashMap<&str, Option<u64>>, StoreError> = if committing.is_empty() {
+            Ok(HashMap::new())
+        } else {
+            self.write_group(&committing, settle, "commit_many")
+                .await
+                .map(|landed| {
+                    committing
+                        .iter()
+                        .map(|(r, _)| r.state_id)
+                        .zip(landed)
+                        .collect()
+                })
+        };
         let mut outcomes = Vec::with_capacity(prepared.len());
         for entry in &prepared {
             outcomes.push(match (entry, &landed) {
                 (Err(error), _) | (Ok(_), Err(error)) => Err(error.clone()),
-                (Ok((replacement, _)), Ok(landed)) => {
-                    match landed.get(replacement.state_id).copied().flatten() {
-                        Some(revision) => Ok(Committed {
-                            revision,
-                            first_event: None,
-                        }),
-                        None => Err(self.refusal(replacement).await),
-                    }
-                }
+                (Ok((r, _)), Ok(landed)) => match landed.get(r.state_id).copied().flatten() {
+                    Some(revision) => Ok(Committed {
+                        revision,
+                        first_event: None,
+                    }),
+                    None => Err(self.refusal(r).await),
+                },
             });
         }
         outcomes
     }
-
-    async fn commit_each(
-        &mut self,
-        prepared: &[Result<(Replacement<'_>, Counters), StoreError>],
-        settle: Settle,
-    ) -> Vec<Result<Committed, StoreError>> {
-        let mut outcomes = Vec::with_capacity(prepared.len());
-        for entry in prepared {
-            outcomes.push(match entry {
-                Err(error) => Err(error.clone()),
-                Ok((replacement, counters)) => {
-                    match self
-                        .write_group(&[(replacement, counters)], settle, "commit_many")
-                        .await
-                    {
-                        Ok(landed) => match landed.into_iter().next().flatten() {
-                            Some(revision) => Ok(Committed {
-                                revision,
-                                first_event: None,
-                            }),
-                            None => Err(self.refusal(replacement).await),
-                        },
-                        Err(error) => Err(error),
-                    }
-                }
-            });
-        }
-        outcomes
-    }
-}
-
-fn unnamed_owner() -> StoreError {
-    StoreError::NotCommitted("a SQL durability owner needs a non-empty id".to_owned())
 }
 
 impl<H: Sql + ?Sized> StateStore for SqlStore<H> {
@@ -2054,7 +1870,13 @@ impl<H: Sql + ?Sized> StateStore for SqlStore<H> {
         _state_id: &'a str,
         key: &'a str,
     ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
-        Box::pin(self.record(key))
+        Box::pin(async move {
+            Ok(self
+                .records(std::slice::from_ref(&key.to_owned()))
+                .await?
+                .pop()
+                .flatten())
+        })
     }
 
     fn read_records<'a>(
@@ -2069,28 +1891,46 @@ impl<H: Sql + ?Sized> StateStore for SqlStore<H> {
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
-        Box::pin(self.state(state_id))
+        Box::pin(async move { stored(&self.query("peek", &PEEK, vec![state_id]).await?) })
     }
 
     fn list_states<'a>(
         &'a mut self,
         limit: usize,
     ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
-        Box::pin(self.state_ids(limit))
+        Box::pin(async move {
+            let limit = limit_param(limit);
+            names(&self.query("list_states", &STATES, vec![&limit]).await?)
+        })
     }
 
     fn list_records<'a>(
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
-        Box::pin(self.record_keys(state_id))
+        Box::pin(async move {
+            names(
+                &self
+                    .query("list_records", &RECORD_KEYS, vec![state_id])
+                    .await?,
+            )
+        })
     }
 
     fn owner<'a>(
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<Option<OwnerToken>, StoreError>> {
-        Box::pin(self.current_owner(state_id))
+        Box::pin(async move {
+            single(&self.query("owner", &OWNER, vec![state_id]).await?)?
+                .map(|row| {
+                    Ok(OwnerToken::new(
+                        OwnerId::from(text(row, 0)?.to_owned()),
+                        counter(row, 1)?,
+                    ))
+                })
+                .transpose()
+        })
     }
 
     fn acquire<'a>(
@@ -2113,7 +1953,24 @@ impl<H: Sql + ?Sized> StateStore for SqlStore<H> {
         state_id: &'a str,
         owner: &'a OwnerToken,
     ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        Box::pin(self.release_owner(state_id, owner))
+        Box::pin(async move {
+            let dialect = self.host.dialect();
+            let fence = owner.fence().to_string();
+            let results = self
+                .transaction(
+                    "release",
+                    vec![statement(
+                        dialect,
+                        &RELEASE,
+                        vec![state_id, owner.owner_id().as_str(), &fence],
+                    )],
+                )
+                .await?;
+            match single(&results[0])? {
+                Some(_) => Ok(true),
+                None => Err(StoreError::Fenced),
+            }
+        })
     }
 
     fn replace<'a>(
@@ -2125,20 +1982,8 @@ impl<H: Sql + ?Sized> StateStore for SqlStore<H> {
         records: &'a [StoreRecord],
     ) -> StoreFuture<'a, Result<u64, StoreError>> {
         Box::pin(async move {
-            self.replace_state(
-                Replacement {
-                    state_id,
-                    owner,
-                    expected_revision,
-                    revision: expected_revision.checked_add(1).ok_or_else(|| {
-                        StoreError::NotCommitted("SQL durability revision overflow".to_owned())
-                    })?,
-                    payload,
-                    records,
-                },
-                Settle::Durable,
-            )
-            .await
+            let r = Replacement::next(state_id, owner, expected_revision, payload, records)?;
+            self.replace_state(r, Settle::Durable).await
         })
     }
 
@@ -2155,21 +2000,14 @@ impl<H: Sql + ?Sized> StateStore for SqlStore<H> {
                     "this store does not record state events".to_owned(),
                 ));
             }
-            let revision = self
-                .replace_state(
-                    Replacement {
-                        state_id,
-                        owner,
-                        expected_revision,
-                        revision: expected_revision.checked_add(1).ok_or_else(|| {
-                            StoreError::NotCommitted("SQL durability revision overflow".to_owned())
-                        })?,
-                        payload: commit.payload,
-                        records: commit.records,
-                    },
-                    commit.settle,
-                )
-                .await?;
+            let r = Replacement::next(
+                state_id,
+                owner,
+                expected_revision,
+                commit.payload,
+                commit.records,
+            )?;
+            let revision = self.replace_state(r, commit.settle).await?;
             Ok(Committed {
                 revision,
                 first_event: None,

@@ -30,12 +30,6 @@ struct Node {
     waker: AtomicWaker,
 }
 
-impl Node {
-    const fn assigned(state: usize) -> usize {
-        state >> NODE_FLAG_BITS
-    }
-}
-
 struct Drainer {
     consumer: Consumer,
     head: Option<Arc<Node>>,
@@ -55,11 +49,11 @@ pub enum AcquireError {
 }
 
 impl fmt::Display for AcquireError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Closed => formatter.write_str("semaphore closed"),
-            Self::Busy => formatter.write_str("no permit came free before the deadline"),
-        }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Closed => "semaphore closed",
+            Self::Busy => "no permit came free before the deadline",
+        })
     }
 }
 
@@ -72,20 +66,19 @@ pub enum TryAcquireError {
 }
 
 impl fmt::Display for TryAcquireError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Closed => formatter.write_str("semaphore closed"),
-            Self::NoPermits => formatter.write_str("no permits available"),
-        }
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Closed => "semaphore closed",
+            Self::NoPermits => "no permits available",
+        })
     }
 }
 
 impl std::error::Error for TryAcquireError {}
 
 impl fmt::Debug for Semaphore {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Semaphore")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Semaphore")
             .field("permits", &self.available_permits())
             .finish()
     }
@@ -107,7 +100,7 @@ impl Semaphore {
             "a semaphore holds at most MAX_PERMITS permits"
         );
         let queue = Box::new(Queue::new());
-        let consumer = queue.consumer().expect("a new queue has no consumer yet");
+        let consumer = queue.consumer().expect("new queue has no consumer");
         Self {
             word: AtomicUsize::new(permits << FLAG_BITS),
             queued: AtomicUsize::new(0),
@@ -146,19 +139,14 @@ impl Semaphore {
     }
 
     pub fn forget_permits(&self, forgotten: usize) -> usize {
-        let mut current = self.word.load(Ordering::Acquire);
-        loop {
-            let taken = forgotten.min(current >> FLAG_BITS);
-            match self.word.compare_exchange_weak(
-                current,
-                current - (taken << FLAG_BITS),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return taken,
-                Err(actual) => current = actual,
-            }
-        }
+        let mut taken = 0;
+        let _ = self
+            .word
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                taken = forgotten.min(cur >> FLAG_BITS);
+                Some(cur - (taken << FLAG_BITS))
+            });
+        taken
     }
 
     pub fn close(&self) {
@@ -167,102 +155,78 @@ impl Semaphore {
     }
 
     pub(crate) fn try_take(&self, permits: usize) -> Result<(), TryAcquireError> {
-        let mut current = self.word.load(Ordering::Acquire);
-        loop {
-            if current & CLOSED != 0 {
-                return Err(TryAcquireError::Closed);
-            }
-            if current >> FLAG_BITS < permits {
-                return Err(TryAcquireError::NoPermits);
-            }
-            match self.word.compare_exchange_weak(
-                current,
-                current - (permits << FLAG_BITS),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return Ok(()),
-                Err(actual) => current = actual,
-            }
-        }
+        let mut err = TryAcquireError::NoPermits;
+        self.word
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                if cur & CLOSED != 0 {
+                    err = TryAcquireError::Closed;
+                    None
+                } else if cur >> FLAG_BITS < permits {
+                    err = TryAcquireError::NoPermits;
+                    None
+                } else {
+                    Some(cur - (permits << FLAG_BITS))
+                }
+            })
+            .map(|_| ())
+            .map_err(|_| err)
     }
 
     fn take_up_to(&self, wanted: usize) -> usize {
-        let mut current = self.word.load(Ordering::Acquire);
-        loop {
-            let taken = wanted.min(current >> FLAG_BITS);
-            if taken == 0 || current & CLOSED != 0 {
-                return 0;
-            }
-            match self.word.compare_exchange_weak(
-                current,
-                current - (taken << FLAG_BITS),
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => return taken,
-                Err(actual) => current = actual,
-            }
-        }
+        let mut taken = 0;
+        let _ = self
+            .word
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                taken = wanted.min(cur >> FLAG_BITS);
+                (taken > 0 && cur & CLOSED == 0).then(|| cur - (taken << FLAG_BITS))
+            });
+        taken
     }
 
     fn drain(&self) {
-        let mut current = self.word.load(Ordering::SeqCst);
-        loop {
-            let next = if current & DRAINING != 0 {
-                current | AGAIN
-            } else {
-                (current | DRAINING) & !AGAIN
-            };
-            match self
-                .word
-                .compare_exchange_weak(current, next, Ordering::SeqCst, Ordering::SeqCst)
-            {
-                Ok(_) if current & DRAINING != 0 => return,
-                Ok(_) => break,
-                Err(actual) => current = actual,
-            }
+        let prev = self
+            .word
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                Some(if cur & DRAINING != 0 {
+                    cur | AGAIN
+                } else {
+                    (cur | DRAINING) & !AGAIN
+                })
+            })
+            .unwrap_or_default();
+        if prev & DRAINING != 0 {
+            return;
         }
         loop {
-            let mut drainer = self
-                .drainer
-                .take()
-                .expect("the draining flag's holder owns the drainer");
+            let mut drainer = self.drainer.take().expect("draining holder owns drainer");
             self.drain_queue(&mut drainer);
             self.drainer.store(Some(drainer));
-            let mut current = self.word.load(Ordering::SeqCst);
-            loop {
-                let next = if current & AGAIN != 0 {
-                    current & !AGAIN
-                } else {
-                    current & !DRAINING
-                };
-                match self.word.compare_exchange_weak(
-                    current,
-                    next,
-                    Ordering::SeqCst,
-                    Ordering::SeqCst,
-                ) {
-                    Ok(_) if current & AGAIN != 0 => break,
-                    Ok(_) => return,
-                    Err(actual) => current = actual,
-                }
+            let prev = self
+                .word
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |cur| {
+                    Some(if cur & AGAIN != 0 {
+                        cur & !AGAIN
+                    } else {
+                        cur & !DRAINING
+                    })
+                })
+                .unwrap_or_default();
+            if prev & AGAIN == 0 {
+                return;
             }
-        }
-    }
-
-    fn next_node(&self, drainer: &mut Drainer) -> Option<Arc<Node>> {
-        if let Some(node) = drainer.head.take() {
-            return Some(node);
-        }
-        match self.queue.pop(&mut drainer.consumer) {
-            Pop::Value(node) => Some(node),
-            Pop::Empty | Pop::Pushing => None,
         }
     }
 
     fn drain_queue(&self, drainer: &mut Drainer) {
-        while let Some(node) = self.next_node(drainer) {
+        while let Some(node) =
+            drainer
+                .head
+                .take()
+                .or_else(|| match self.queue.pop(&mut drainer.consumer) {
+                    Pop::Value(node) => Some(node),
+                    Pop::Empty | Pop::Pushing => None,
+                })
+        {
             if self.is_closed() {
                 node.state.fetch_or(SHUT, Ordering::AcqRel);
                 node.waker.wake();
@@ -272,7 +236,7 @@ impl Semaphore {
             if state & CANCELLED != 0 {
                 continue;
             }
-            let taken = self.take_up_to(node.needed - Node::assigned(state));
+            let taken = self.take_up_to(node.needed - (state >> NODE_FLAG_BITS));
             if taken == 0 {
                 drainer.head = Some(node);
                 return;
@@ -294,28 +258,25 @@ impl Semaphore {
     }
 
     fn assign(node: &Node, taken: usize) -> Assigned {
-        let mut state = node.state.load(Ordering::Acquire);
-        loop {
-            if state & CANCELLED != 0 {
-                return Assigned::Cancelled;
-            }
-            let assigned = Node::assigned(state) + taken;
-            assert!(
-                assigned <= node.needed,
-                "a waiter is assigned at most what it needs"
-            );
-            let granted = assigned == node.needed;
-            let next =
-                (assigned << NODE_FLAG_BITS) | (state & SHUT) | if granted { GRANTED } else { 0 };
-            match node
-                .state
-                .compare_exchange_weak(state, next, Ordering::AcqRel, Ordering::Acquire)
-            {
-                Ok(_) if granted => return Assigned::Granted,
-                Ok(_) => return Assigned::Partial,
-                Err(actual) => state = actual,
-            }
-        }
+        let mut outcome = Assigned::Cancelled;
+        let _ = node
+            .state
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |state| {
+                if state & CANCELLED != 0 {
+                    outcome = Assigned::Cancelled;
+                    return None;
+                }
+                let assigned = (state >> NODE_FLAG_BITS) + taken;
+                assert!(assigned <= node.needed, "waiter assigned at most needed");
+                let granted = assigned == node.needed;
+                outcome = if granted {
+                    Assigned::Granted
+                } else {
+                    Assigned::Partial
+                };
+                Some((assigned << NODE_FLAG_BITS) | (state & SHUT) | usize::from(granted))
+            });
+        outcome
     }
 
     pub fn try_acquire(&self) -> Result<SemaphorePermit<'_>, TryAcquireError> {
@@ -429,32 +390,6 @@ impl<'a> Acquire<'a> {
         }
     }
 
-    fn enqueue(&mut self, context: &Context<'_>) -> Poll<Result<(), AcquireError>> {
-        let semaphore = self.semaphore;
-        match semaphore.try_take(self.permits) {
-            Ok(()) => {
-                self.queued = Queued::Done;
-                return Poll::Ready(Ok(()));
-            }
-            Err(TryAcquireError::Closed) => {
-                self.queued = Queued::Done;
-                return Poll::Ready(Err(AcquireError::Closed));
-            }
-            Err(TryAcquireError::NoPermits) => {}
-        }
-        let node = Arc::new(Node {
-            needed: self.permits,
-            state: AtomicUsize::new(0),
-            waker: AtomicWaker::new(),
-        });
-        node.waker.register(context.waker());
-        semaphore.queued.fetch_add(1, Ordering::SeqCst);
-        semaphore.queue.push(Arc::clone(&node));
-        self.queued = Queued::Waiting(Arc::clone(&node));
-        semaphore.drain();
-        self.settle(&node)
-    }
-
     fn settle(&mut self, node: &Node) -> Poll<Result<(), AcquireError>> {
         if self.semaphore.is_closed() {
             return Poll::Ready(Err(AcquireError::Closed));
@@ -474,7 +409,30 @@ impl Future for Acquire<'_> {
         let this = self.get_mut();
         match &this.queued {
             Queued::Done => panic!("an acquire is polled after it finished"),
-            Queued::Start => this.enqueue(context),
+            Queued::Start => {
+                match this.semaphore.try_take(this.permits) {
+                    Ok(()) => {
+                        this.queued = Queued::Done;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Err(TryAcquireError::Closed) => {
+                        this.queued = Queued::Done;
+                        return Poll::Ready(Err(AcquireError::Closed));
+                    }
+                    Err(TryAcquireError::NoPermits) => {}
+                }
+                let node = Arc::new(Node {
+                    needed: this.permits,
+                    state: AtomicUsize::new(0),
+                    waker: AtomicWaker::new(),
+                });
+                node.waker.register(context.waker());
+                this.semaphore.queued.fetch_add(1, Ordering::SeqCst);
+                this.semaphore.queue.push(Arc::clone(&node));
+                this.queued = Queued::Waiting(Arc::clone(&node));
+                this.semaphore.drain();
+                this.settle(&node)
+            }
             Queued::Waiting(node) => {
                 let node = Arc::clone(node);
                 node.waker.register(context.waker());
@@ -494,7 +452,7 @@ impl Drop for Acquire<'_> {
             self.permits
         } else {
             self.semaphore.queued.fetch_sub(1, Ordering::SeqCst);
-            Node::assigned(previous)
+            previous >> NODE_FLAG_BITS
         };
         self.semaphore.release(returned);
     }
@@ -523,9 +481,8 @@ impl Drop for SemaphorePermit<'_> {
 }
 
 impl fmt::Debug for SemaphorePermit<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("SemaphorePermit")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SemaphorePermit")
             .field("permits", &self.permits)
             .finish_non_exhaustive()
     }
@@ -558,9 +515,8 @@ impl Drop for OwnedSemaphorePermit {
 }
 
 impl fmt::Debug for OwnedSemaphorePermit {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("OwnedSemaphorePermit")
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OwnedSemaphorePermit")
             .field("permits", &self.permits)
             .finish_non_exhaustive()
     }

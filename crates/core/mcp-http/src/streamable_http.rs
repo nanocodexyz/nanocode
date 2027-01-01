@@ -11,9 +11,8 @@ use nanocode_mcp::{
     sse,
 };
 use nanocode_platform::{sleep, timeout};
-use nanocode_sync::{SingleFlight, Slot, Swap};
 use nanocode_sync::{
-    StreamExt,
+    SingleFlight, Slot, StreamExt, Swap,
     future::{AbortHandle, Abortable},
 };
 
@@ -32,6 +31,7 @@ const MAX_SSE_EVENT_BYTES: usize = 16 * 1024 * 1024;
 const SESSION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
 const RESPONSE_DRAIN_TIMEOUT: Duration = Duration::from_millis(50);
 const SSE_RETRY_BASE: Duration = Duration::from_secs(1);
+const SESSION_EXPIRED: &str = "Session expired (HTTP 404)";
 const CLOSED_BEFORE_RESPONSE: &str =
     "streamable HTTP response stream closed before its final response";
 
@@ -43,9 +43,52 @@ pub enum HttpAuth {
     Source(Arc<dyn BearerSource>),
 }
 
+impl HttpAuth {
+    async fn token(&self) -> Result<Option<String>, TransportError> {
+        match self {
+            Self::None => Ok(None),
+            Self::Bearer(token) => Ok(Some(token.clone())),
+            #[cfg(not(target_family = "wasm"))]
+            Self::OAuth(runtime) => runtime
+                .access_token()
+                .await
+                .map(Some)
+                .map_err(TransportError::unsent),
+            Self::Source(source) => source
+                .token()
+                .await
+                .map(Some)
+                .map_err(TransportError::unsent),
+        }
+    }
+
+    async fn refresh(&self, sent: &str) -> Option<Result<String, String>> {
+        match self {
+            #[cfg(not(target_family = "wasm"))]
+            Self::OAuth(runtime) => Some(runtime.refresh_after_rejection(sent).await),
+            Self::Source(source) => Some(source.rejected(sent).await),
+            Self::None | Self::Bearer(_) => None,
+        }
+    }
+
+    async fn refused(&self, fresh: &str) {
+        match self {
+            Self::Source(source) => {
+                if let Err(error) = source.rejected(fresh).await {
+                    nanocode_trace::debug!(
+                        "bearer source refused a rejected refreshed token: {error}"
+                    );
+                }
+            }
+            #[cfg(not(target_family = "wasm"))]
+            Self::OAuth(runtime) => runtime.refused_after_refresh(fresh).await,
+            Self::None | Self::Bearer(_) => {}
+        }
+    }
+}
+
 #[cfg(not(target_family = "wasm"))]
 type BearerFuture<'a, T> = nanocode_sync::future::BoxFuture<'a, T>;
-
 #[cfg(target_family = "wasm")]
 type BearerFuture<'a, T> = nanocode_sync::future::LocalBoxFuture<'a, T>;
 
@@ -141,8 +184,6 @@ enum PostError {
     Failed(TransportError),
 }
 
-const SESSION_EXPIRED: &str = "Session expired (HTTP 404)";
-
 impl From<PostError> for TransportError {
     fn from(error: PostError) -> Self {
         match error {
@@ -168,7 +209,7 @@ struct Cursor {
 #[cfg(not(target_family = "wasm"))]
 type Background = nanocode_executor::JoinHandle<()>;
 #[cfg(target_family = "wasm")]
-type Background = nanocode_sync::future::AbortHandle;
+type Background = AbortHandle;
 
 #[cfg(not(target_family = "wasm"))]
 type Tasks = nanocode_executor::JoinSet<Option<RequestId>>;
@@ -186,9 +227,9 @@ fn spawn_background(future: impl Future<Output = ()> + Send + 'static) -> Backgr
 
 #[cfg(target_family = "wasm")]
 fn spawn_background(future: impl Future<Output = ()> + 'static) -> Background {
-    let (handle, registration) = nanocode_sync::future::AbortHandle::new_pair();
+    let (handle, registration) = AbortHandle::new_pair();
     nanocode_platform::spawn_local(async move {
-        let _ = nanocode_sync::future::Abortable::new(future, registration).await;
+        let _ = Abortable::new(future, registration).await;
     });
     handle
 }
@@ -227,13 +268,13 @@ async fn next_message(
     tasks: &mut Tasks,
     flights: &mut Flights,
 ) -> Option<Message> {
-    std::future::poll_fn(|context| {
-        while let std::task::Poll::Ready(Some(landed)) = tasks.poll_next_unpin(context) {
+    std::future::poll_fn(|cx| {
+        while let std::task::Poll::Ready(Some(landed)) = tasks.poll_next_unpin(cx) {
             if let Some(id) = landed {
                 flights.remove(&id);
             }
         }
-        outgoing.poll_next_unpin(context)
+        outgoing.poll_next_unpin(cx)
     })
     .await
 }
@@ -246,10 +287,9 @@ fn cancelled(message: &Message) -> Option<RequestId> {
     else {
         return None;
     };
-    if method != CANCELLED {
-        return None;
-    }
-    serde_json::from_value(params.get("requestId")?.clone()).ok()
+    (method == CANCELLED)
+        .then(|| serde_json::from_value(params.get("requestId")?.clone()).ok())
+        .flatten()
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -355,10 +395,7 @@ async fn drive(shared: Arc<Shared>, mut outgoing: Outgoing) {
     let mut tasks = Tasks::default();
     let mut flights = Flights::new();
     let mut initialized = false;
-    loop {
-        let Some(message) = next_message(&mut outgoing, &mut tasks, &mut flights).await else {
-            break;
-        };
+    while let Some(message) = next_message(&mut outgoing, &mut tasks, &mut flights).await {
         if !initialized {
             match &message {
                 Message::Request { id, method, .. }
@@ -398,13 +435,9 @@ async fn drive(shared: Arc<Shared>, mut outgoing: Outgoing) {
             flight.abort();
         }
         let (flight, registration) = AbortHandle::new_pair();
-        let id = match &message {
-            Message::Request { id, .. } => {
-                flights.insert(id.clone(), flight);
-                Some(id.clone())
-            }
-            _ => None,
-        };
+        let id = message.request_id().cloned().inspect(|id| {
+            flights.insert(id.clone(), flight);
+        });
         let shared = Arc::clone(&shared);
         run_task(&mut tasks, async move {
             let _ = Abortable::new(shared.dispatch(message), registration).await;
@@ -423,8 +456,8 @@ fn negotiated_version(message: &Message) -> Option<HeaderValue> {
         return None;
     };
     result
-        .get("protocolVersion")
-        .and_then(serde_json::Value::as_str)
+        .get("protocolVersion")?
+        .as_str()
         .and_then(|version| HeaderValue::from_str(version).ok())
 }
 
@@ -436,30 +469,30 @@ pub(crate) fn content_type(response: &Reply) -> Option<String> {
 }
 
 pub(crate) fn is_mime(content_type: Option<&str>, mime: &str) -> bool {
-    content_type.is_some_and(|content_type| content_type.as_bytes().starts_with(mime.as_bytes()))
+    content_type.is_some_and(|ct| ct.as_bytes().starts_with(mime.as_bytes()))
+}
+
+fn transport_err(message: String, unsent: bool) -> TransportError {
+    if unsent {
+        TransportError::unsent(message)
+    } else {
+        TransportError::new(message)
+    }
 }
 
 #[cfg(not(target_family = "wasm"))]
 fn client_error(error: &nanocode_http::Error) -> TransportError {
-    let message = format!("Client error: {}", crate::error_chain(error));
-    if error.is_connect() || error.is_builder() {
-        TransportError::unsent(message)
-    } else {
-        TransportError::new(message)
-    }
+    transport_err(
+        format!("Client error: {}", crate::error_chain(error)),
+        error.is_connect() || error.is_builder(),
+    )
 }
 
 fn sender_error(error: &nanocode_http::layer::Error) -> TransportError {
-    let message = format!("Client error: {}", error.detail());
-    if error.is_unsent() {
-        TransportError::unsent(message)
-    } else {
-        TransportError::new(message)
-    }
-}
-
-fn challenged(response: &Reply) -> bool {
-    response.status == StatusCode::UNAUTHORIZED
+    transport_err(
+        format!("Client error: {}", error.detail()),
+        error.is_unsent(),
+    )
 }
 
 fn challenge_error(response: &Reply) -> Option<TransportError> {
@@ -523,7 +556,7 @@ impl Reply {
     async fn text(self, limit: Option<usize>) -> Result<String, TransportError> {
         self.bytes(limit)
             .await
-            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
     }
 }
 
@@ -542,12 +575,12 @@ impl Client {
                 if !body.is_empty() {
                     request = request.body(body.to_vec());
                 }
-                let response = request
+                request
                     .send()
                     .await
                     .map(nanocode_http::decode_response)
-                    .map_err(|error| client_error(&error))?;
-                Ok(Reply::from_client(response))
+                    .map(Reply::from_client)
+                    .map_err(|error| client_error(&error))
             }
             Self::Sender {
                 sender,
@@ -603,70 +636,99 @@ impl Shared {
         headers: HeaderMap,
         body: &[u8],
     ) -> Result<Reply, TransportError> {
-        let token = match &self.auth {
-            HttpAuth::None => None,
-            HttpAuth::Bearer(token) => Some(token.clone()),
-            #[cfg(not(target_family = "wasm"))]
-            HttpAuth::OAuth(runtime) => Some(
-                runtime
-                    .access_token()
-                    .await
-                    .map_err(TransportError::unsent)?,
-            ),
-            HttpAuth::Source(source) => Some(source.token().await.map_err(TransportError::unsent)?),
-        };
+        let token = self.auth.token().await?;
         let response = self
             .attempt(method, &headers, body, token.as_deref())
             .await?;
-        let Some(sent) = token.as_deref().filter(|_| challenged(&response)) else {
+        let Some(sent) = token
+            .as_deref()
+            .filter(|_| response.status == StatusCode::UNAUTHORIZED)
+        else {
             return Ok(response);
         };
-        let fresh = match &self.auth {
-            #[cfg(not(target_family = "wasm"))]
-            HttpAuth::OAuth(runtime) => runtime.refresh_after_rejection(sent).await,
-            HttpAuth::Source(source) => source.rejected(sent).await,
-            HttpAuth::None | HttpAuth::Bearer(_) => return Ok(response),
+        let Some(refreshed) = self.auth.refresh(sent).await else {
+            return Ok(response);
         };
-        match fresh {
+        match refreshed {
             Ok(fresh) if fresh != sent => {
                 let retried = self.attempt(method, &headers, body, Some(&fresh)).await?;
-                if challenged(&retried) {
-                    match &self.auth {
-                        HttpAuth::Source(source) => {
-                            if let Err(error) = source.rejected(&fresh).await {
-                                nanocode_trace::debug!(
-                                    "bearer source refused a rejected refreshed token: {error}"
-                                );
-                            }
-                        }
-                        #[cfg(not(target_family = "wasm"))]
-                        HttpAuth::OAuth(runtime) => runtime.refused_after_refresh(&fresh).await,
-                        HttpAuth::None | HttpAuth::Bearer(_) => {}
-                    }
+                if retried.status == StatusCode::UNAUTHORIZED {
+                    self.auth.refused(&fresh).await;
                 }
-                return Ok(retried);
+                Ok(retried)
             }
-            Ok(_) => {}
+            Ok(_) => Ok(response),
             Err(error) => {
                 nanocode_trace::debug!("token refresh after server rejection failed: {error}");
+                Ok(response)
             }
         }
+    }
+
+    async fn send_json_post(
+        &self,
+        message: &Message,
+        headers: HeaderMap,
+    ) -> Result<Reply, TransportError> {
+        let body = message
+            .to_vec()
+            .map_err(|error| TransportError::unsent(format!("Deserialize error: {error}")))?;
+        let response = self
+            .send(&Method::POST, post_headers(headers), &body)
+            .await?;
+        if let Some(error) = challenge_error(&response) {
+            return Err(error);
+        }
         Ok(response)
+    }
+
+    async fn handle_http_error(
+        &self,
+        response: Reply,
+        content_type: Option<&str>,
+        request_id: Option<&RequestId>,
+        with_retry_info: bool,
+    ) -> Result<Message, TransportError> {
+        let status = response.status;
+        let retry_after = with_retry_info
+            .then(|| nanocode_http::layer::retry::retry_after(&response.headers))
+            .flatten();
+        let body = match response.text(self.options.max_response_bytes).await {
+            Ok(body) => body,
+            Err(error) if with_retry_info => format!("<failed to read response body: {error}>"),
+            Err(_) => String::new(),
+        };
+        if !status.is_server_error() && is_mime(content_type, JSON_MIME_TYPE) {
+            match Message::from_slice(body.as_bytes()) {
+                Ok(Message::Error { id, error }) => {
+                    let error = if with_retry_info {
+                        error
+                            .with_status(status.as_u16())
+                            .with_retry_after(retry_after)
+                    } else {
+                        error
+                    };
+                    return Ok(with_request_id(Message::Error { id, error }, request_id));
+                }
+                parsed if with_retry_info => nanocode_trace::debug!(
+                    parse_error = ?parsed.err(),
+                    "HTTP {status}: JSON body is not a JSON-RPC error; returning it as a transport error"
+                ),
+                _ => {}
+            }
+        }
+        Err(TransportError::with_status(
+            format!("unexpected server response: HTTP {status}: {body}"),
+            status.as_u16(),
+        )
+        .with_retry_after(retry_after))
     }
 
     async fn post_initialize(
         &self,
         initialize: &Message,
     ) -> Result<(Message, Option<Arc<str>>), TransportError> {
-        let body = initialize
-            .to_vec()
-            .map_err(|error| TransportError::unsent(format!("Deserialize error: {error}")))?;
-        let mut response = self
-            .send(&Method::POST, post_headers(HeaderMap::new()), &body)
-            .await?;
-        if let Some(error) = challenge_error(&response) {
-            return Err(error);
-        }
+        let mut response = self.send_json_post(initialize, HeaderMap::new()).await?;
         let status = response.status;
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Err("unexpected server response: expect initialized, accepted".into());
@@ -676,27 +738,14 @@ impl Shared {
             .get(&HEADER_SESSION_ID)
             .and_then(|value| value.to_str().ok())
             .map(Arc::from);
-        let content_type = content_type(&response);
+        let ct = content_type(&response);
         if !status.is_success() {
-            let body = response
-                .text(self.options.max_response_bytes)
-                .await
-                .unwrap_or_default();
-            if !status.is_server_error()
-                && is_mime(content_type.as_deref(), JSON_MIME_TYPE)
-                && let Ok(message @ Message::Error { .. }) = Message::from_slice(body.as_bytes())
-            {
-                return Ok((
-                    with_request_id(message, initialize.request_id()),
-                    session_id,
-                ));
-            }
-            return Err(TransportError::with_status(
-                format!("unexpected server response: HTTP {status}: {body}"),
-                status.as_u16(),
-            ));
+            let error_msg = self
+                .handle_http_error(response, ct.as_deref(), initialize.request_id(), false)
+                .await?;
+            return Ok((error_msg, session_id));
         }
-        if is_mime(content_type.as_deref(), EVENT_STREAM_MIME_TYPE) {
+        if is_mime(ct.as_deref(), EVENT_STREAM_MIME_TYPE) {
             let mut parser = sse::Parser::new(self.event_limit());
             let mut events = Vec::new();
             let mut read = 0_usize;
@@ -706,18 +755,14 @@ impl Shared {
                 .map_err(|error| TransportError::new(format!("SSE error: {error}")))?
             {
                 read = read.saturating_add(chunk.len());
-                if let Some(limit) = self
-                    .options
-                    .max_response_bytes
-                    .filter(|limit| read > *limit)
-                {
+                if let Some(limit) = self.options.max_response_bytes.filter(|l| read > *l) {
                     return Err(exceeded(limit));
                 }
                 parser
                     .feed(&chunk, &mut events)
                     .map_err(|error| TransportError::new(format!("SSE error: {error}")))?;
                 for event in events.drain(..) {
-                    let Some(data) = event.data.filter(|data| !data.trim().is_empty()) else {
+                    let Some(data) = event.data.filter(|d| !d.trim().is_empty()) else {
                         continue;
                     };
                     let message = Message::from_slice(data.as_bytes()).map_err(|error| {
@@ -734,14 +779,14 @@ impl Shared {
             }
             return Err("unexpected server response: empty sse stream".into());
         }
-        if is_mime(content_type.as_deref(), JSON_MIME_TYPE) {
+        if is_mime(ct.as_deref(), JSON_MIME_TYPE) {
             let body = response.bytes(self.options.max_response_bytes).await?;
             let message = Message::from_slice(&body)
                 .map_err(|error| TransportError::new(format!("Deserialize error: {error}")))?;
             return Ok((message, session_id));
         }
         Err(TransportError::new(format!(
-            "Unexpected content type: {content_type:?}"
+            "Unexpected content type: {ct:?}"
         )))
     }
 
@@ -762,9 +807,14 @@ impl Shared {
                 nanocode_trace::info!(
                     "session expired (HTTP 404), attempting transparent re-initialization"
                 );
-                self.reinitialize(state.id.clone()).await.map_err(|error| {
-                    TransportError::with_status(format!("{SESSION_EXPIRED}: {error}"), 404)
-                })?;
+                let shared = Arc::clone(self);
+                let stale = state.id.clone();
+                self.reinitialize
+                    .run(|| async move { shared.renew(stale).await })
+                    .await
+                    .map_err(|error| {
+                        TransportError::with_status(format!("{SESSION_EXPIRED}: {error}"), 404)
+                    })?;
                 let state = self.state();
                 self.post(message, &state)
                     .await
@@ -772,13 +822,6 @@ impl Shared {
             }
             result => result.map_err(TransportError::from),
         }
-    }
-
-    async fn reinitialize(self: &Arc<Self>, stale: Option<Arc<str>>) -> Result<(), String> {
-        let shared = Arc::clone(self);
-        self.reinitialize
-            .run(|| async move { shared.renew(stale).await })
-            .await
     }
 
     async fn renew(self: Arc<Self>, stale: Option<Arc<str>>) -> Result<(), String> {
@@ -814,18 +857,10 @@ impl Shared {
         message: &Message,
         state: &SessionState,
     ) -> Result<(), PostError> {
-        let body = message.to_vec().map_err(|error| {
-            PostError::Failed(TransportError::unsent(format!(
-                "Deserialize error: {error}"
-            )))
-        })?;
         let response = self
-            .send(&Method::POST, post_headers(session_headers(state)), &body)
+            .send_json_post(message, session_headers(state))
             .await
             .map_err(PostError::Failed)?;
-        if let Some(error) = challenge_error(&response) {
-            return Err(PostError::Failed(error));
-        }
         let status = response.status;
         if matches!(status, StatusCode::ACCEPTED | StatusCode::NO_CONTENT) {
             return Ok(());
@@ -833,53 +868,28 @@ impl Shared {
         if status == StatusCode::NOT_FOUND && state.id.is_some() {
             return Err(PostError::SessionExpired);
         }
-        let content_type = content_type(&response);
+        let ct = content_type(&response);
         let empty = response
             .headers
             .get(CONTENT_LENGTH)
-            .is_some_and(|length| length.as_bytes() == b"0");
+            .is_some_and(|l| l.as_bytes() == b"0");
         if status.is_success() && empty && !message.is_request() {
             return Ok(());
         }
         if !status.is_success() {
-            let retry_after = nanocode_http::layer::retry::retry_after(&response.headers);
-            let body = response
-                .text(self.options.max_response_bytes)
+            let error_msg = self
+                .handle_http_error(response, ct.as_deref(), message.request_id(), true)
                 .await
-                .unwrap_or_else(|error| format!("<failed to read response body: {error}>"));
-            if !status.is_server_error() && is_mime(content_type.as_deref(), JSON_MIME_TYPE) {
-                match Message::from_slice(body.as_bytes()) {
-                    Ok(Message::Error { id, error }) => {
-                        let error = Message::Error {
-                            id,
-                            error: error
-                                .with_status(status.as_u16())
-                                .with_retry_after(retry_after),
-                        };
-                        self.inbound
-                            .deliver(with_request_id(error, message.request_id()));
-                        return Ok(());
-                    }
-                    parsed => nanocode_trace::debug!(
-                        parse_error = ?parsed.err(),
-                        "HTTP {status}: JSON body is not a JSON-RPC error; returning it as a transport error"
-                    ),
-                }
-            }
-            return Err(PostError::Failed(
-                TransportError::with_status(
-                    format!("unexpected server response: HTTP {status}: {body}"),
-                    status.as_u16(),
-                )
-                .with_retry_after(retry_after),
-            ));
+                .map_err(PostError::Failed)?;
+            self.inbound.deliver(error_msg);
+            return Ok(());
         }
-        if is_mime(content_type.as_deref(), EVENT_STREAM_MIME_TYPE) {
+        if is_mime(ct.as_deref(), EVENT_STREAM_MIME_TYPE) {
             return self
                 .follow_response_stream(response, message.request_id())
                 .await;
         }
-        if is_mime(content_type.as_deref(), JSON_MIME_TYPE) {
+        if is_mime(ct.as_deref(), JSON_MIME_TYPE) {
             let body = response
                 .bytes(self.options.max_response_bytes)
                 .await
@@ -901,19 +911,18 @@ impl Shared {
                 }
             };
         }
-        nanocode_trace::error!("unexpected content type: {content_type:?}");
+        nanocode_trace::error!("unexpected content type: {ct:?}");
         Err(PostError::Failed(TransportError::new(format!(
-            "Unexpected content type: {content_type:?}"
+            "Unexpected content type: {ct:?}"
         ))))
     }
 
     async fn follow_response_stream(
         self: &Arc<Self>,
-        response: Reply,
+        mut response: Reply,
         request_id: Option<&RequestId>,
     ) -> Result<(), PostError> {
         let mut cursor = Cursor::default();
-        let mut response = response;
         loop {
             let end = self.consume(response, &mut cursor, true).await;
             let Some(id) = request_id else {
@@ -963,10 +972,7 @@ impl Shared {
             };
             read = read.saturating_add(chunk.len());
             if close_on_response
-                && let Some(limit) = self
-                    .options
-                    .max_response_bytes
-                    .filter(|limit| read > *limit)
+                && let Some(limit) = self.options.max_response_bytes.filter(|l| read > *l)
             {
                 return StreamEnd::Fatal(exceeded(limit).to_string());
             }
@@ -977,10 +983,11 @@ impl Shared {
                 if let Some(retry) = event.retry {
                     cursor.retry = Some(Duration::from_millis(retry));
                 }
-                if let Some(id) = &event.id {
-                    cursor.last_event_id = Some(id.clone());
+                let is_message = event.is_message();
+                if let Some(id) = event.id {
+                    cursor.last_event_id = Some(id);
                 }
-                if !event.is_message() {
+                if !is_message {
                     continue;
                 }
                 let Some(data) = event.data else {
@@ -1014,10 +1021,9 @@ impl Shared {
     async fn reconnect(
         &self,
         cursor: &mut Cursor,
-        initial_wait: Duration,
+        mut wait: Duration,
         pending: Option<&RequestId>,
     ) -> Option<Reply> {
-        let mut wait = initial_wait;
         let mut attempt = 0_u32;
         loop {
             if !wait.is_zero() {
@@ -1040,18 +1046,16 @@ impl Shared {
     }
 
     async fn get(&self, last_event_id: Option<&str>) -> Result<Option<Reply>, String> {
-        let state = self.state();
-        let mut headers = session_headers(&state);
+        let mut headers = session_headers(&self.state());
         headers.insert(ACCEPT, HeaderValue::from_static(ACCEPT_MCP));
-        if let Some(last_event_id) = last_event_id {
-            let value = HeaderValue::from_str(last_event_id)
-                .map_err(|error| format!("Client error: {error}"))?;
+        if let Some(id) = last_event_id {
+            let value = HeaderValue::from_str(id).map_err(|e| format!("Client error: {e}"))?;
             headers.insert(HEADER_LAST_EVENT_ID, value);
         }
         let response = self
             .send(&Method::GET, headers, &[])
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(|e| e.to_string())?;
         if response.status == StatusCode::METHOD_NOT_ALLOWED {
             return Ok(None);
         }
@@ -1061,11 +1065,11 @@ impl Shared {
                 response.status, self.url
             ));
         }
-        let content_type = content_type(&response);
-        if !is_mime(content_type.as_deref(), EVENT_STREAM_MIME_TYPE)
-            && !is_mime(content_type.as_deref(), JSON_MIME_TYPE)
+        let ct = content_type(&response);
+        if !is_mime(ct.as_deref(), EVENT_STREAM_MIME_TYPE)
+            && !is_mime(ct.as_deref(), JSON_MIME_TYPE)
         {
-            return Err(format!("Unexpected content type: {content_type:?}"));
+            return Err(format!("Unexpected content type: {ct:?}"));
         }
         Ok(Some(response))
     }
@@ -1073,7 +1077,7 @@ impl Shared {
     fn event_limit(&self) -> usize {
         self.options
             .max_response_bytes
-            .map_or(MAX_SSE_EVENT_BYTES, |limit| limit.min(MAX_SSE_EVENT_BYTES))
+            .map_or(MAX_SSE_EVENT_BYTES, |l| l.min(MAX_SSE_EVENT_BYTES))
     }
 
     fn restart_listener(self: &Arc<Self>) {
@@ -1117,16 +1121,16 @@ impl Shared {
                     Duration::ZERO
                 }
             };
-            match self.reconnect(&mut cursor, wait, None).await {
-                Some(next) => response = next,
-                None => return,
-            }
+            let Some(next) = self.reconnect(&mut cursor, wait, None).await else {
+                return;
+            };
+            response = next;
         }
     }
 
     async fn delete_session(&self) {
         let state = self.state();
-        let Some(session_id) = state.id.clone() else {
+        let Some(session_id) = state.id.as_deref() else {
             return;
         };
         match timeout(
@@ -1135,23 +1139,20 @@ impl Shared {
         )
         .await
         {
-            Ok(Ok(response)) if response.status == StatusCode::METHOD_NOT_ALLOWED => {
+            Ok(Ok(r)) if r.status == StatusCode::METHOD_NOT_ALLOWED => {
                 nanocode_trace::debug!("this server doesn't support deleting session");
             }
-            Ok(Ok(response)) if response.status.is_success() => {
-                nanocode_trace::info!(session_id = session_id.as_ref(), "delete session success");
+            Ok(Ok(r)) if r.status.is_success() => {
+                nanocode_trace::info!(session_id, "delete session success");
             }
-            Ok(Ok(response)) => nanocode_trace::error!(
-                session_id = session_id.as_ref(),
+            Ok(Ok(r)) => nanocode_trace::error!(
+                session_id,
                 "fail to delete session: HTTP status {}",
-                response.status
+                r.status
             ),
-            Ok(Err(error)) => nanocode_trace::error!(
-                session_id = session_id.as_ref(),
-                "fail to delete session: {error}"
-            ),
+            Ok(Err(error)) => nanocode_trace::error!(session_id, "fail to delete session: {error}"),
             Err(_) => nanocode_trace::warn!(
-                session_id = session_id.as_ref(),
+                session_id,
                 "session cleanup timed out after {SESSION_CLEANUP_TIMEOUT:?}"
             ),
         }

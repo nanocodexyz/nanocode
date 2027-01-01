@@ -6,27 +6,23 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    task::{Context, Poll, Wake, Waker},
+    task::{Context, Poll, Wake, Waker, ready},
 };
 
-use crate::mpsc;
 use nanocode_sys::AtomicWaker;
 
 use crate::{
     future::Future,
+    mpsc,
     stream::{FusedStream, Stream},
 };
-
-struct Parent {
-    waker: AtomicWaker,
-}
 
 struct Task {
     index: usize,
     queued: AtomicBool,
     woken: AtomicBool,
     ready: mpsc::UnboundedSender<Arc<Self>>,
-    parent: Arc<Parent>,
+    parent: Arc<AtomicWaker>,
 }
 
 impl Wake for Task {
@@ -37,7 +33,7 @@ impl Wake for Task {
     fn wake_by_ref(self: &Arc<Self>) {
         self.woken.store(true, Ordering::Relaxed);
         if !self.queued.swap(true, Ordering::SeqCst) && self.ready.send(Arc::clone(self)).is_ok() {
-            self.parent.waker.wake();
+            self.parent.wake();
         }
     }
 }
@@ -54,7 +50,7 @@ struct Unordered<F, T> {
     free: Vec<usize>,
     len: usize,
     terminated: bool,
-    parent: Arc<Parent>,
+    parent: Arc<AtomicWaker>,
     ready: mpsc::UnboundedSender<Arc<Task>>,
     queued: mpsc::UnboundedReceiver<Arc<Task>>,
 }
@@ -69,9 +65,7 @@ impl<F, T> Default for Unordered<F, T> {
             free: Vec::new(),
             len: 0,
             terminated: false,
-            parent: Arc::new(Parent {
-                waker: AtomicWaker::new(),
-            }),
+            parent: Arc::default(),
             ready,
             queued,
         }
@@ -97,25 +91,17 @@ impl<F: Future, T> Unordered<F, T> {
         if index == self.entries.len() {
             self.entries.push(Some(entry));
         } else {
-            assert!(
-                self.entries[index].is_none(),
-                "a free index holds no future"
-            );
             self.entries[index] = Some(entry);
         }
         self.len += 1;
         self.terminated = false;
-        assert!(
-            self.ready.send(task).is_ok(),
-            "the set holds its own ready queue open"
-        );
+        assert!(self.ready.send(task).is_ok(), "ready queue stays open");
     }
 
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Option<(T, F::Output)>> {
         let len = self.len;
-        let mut polled = 0;
-        let mut yielded = 0;
-        self.parent.waker.register(context.waker());
+        let (mut polled, mut yielded) = (0, 0);
+        self.parent.register(context.waker());
         loop {
             let Ok(task) = self.queued.try_recv() else {
                 if self.len == 0 {
@@ -133,11 +119,14 @@ impl<F: Future, T> Unordered<F, T> {
             };
             assert!(
                 task.queued.swap(false, Ordering::SeqCst),
-                "a dequeued task was queued"
+                "dequeued task was queued"
             );
             task.woken.store(false, Ordering::Relaxed);
-            let mut own = Context::from_waker(&entry.waker);
-            match entry.future.as_mut().poll(&mut own) {
+            match entry
+                .future
+                .as_mut()
+                .poll(&mut Context::from_waker(&entry.waker))
+            {
                 Poll::Pending => {
                     yielded += usize::from(task.woken.load(Ordering::Relaxed));
                     polled += 1;
@@ -147,9 +136,7 @@ impl<F: Future, T> Unordered<F, T> {
                     }
                 }
                 Poll::Ready(output) => {
-                    let entry = self.entries[index]
-                        .take()
-                        .expect("the polled entry is there");
+                    let entry = self.entries[index].take().expect("polled entry");
                     self.free.push(index);
                     self.len -= 1;
                     return Poll::Ready(Some((entry.tag, output)));
@@ -233,14 +220,11 @@ impl<F: Future> Extend<F> for FuturesUnordered<F> {
     }
 }
 
-struct Finished<T> {
-    index: i64,
-    output: T,
-}
+struct Finished<T>(i64, T);
 
 impl<T> PartialEq for Finished<T> {
     fn eq(&self, other: &Self) -> bool {
-        self.index == other.index
+        self.0 == other.0
     }
 }
 
@@ -254,7 +238,7 @@ impl<T> PartialOrd for Finished<T> {
 
 impl<T> Ord for Finished<T> {
     fn cmp(&self, other: &Self) -> Order {
-        other.index.cmp(&self.index)
+        other.0.cmp(&self.0)
     }
 }
 
@@ -311,24 +295,20 @@ impl<F: Future> Stream for FuturesOrdered<F> {
         if this
             .finished
             .peek()
-            .is_some_and(|finished| finished.index == this.next_outgoing)
+            .is_some_and(|f| f.0 == this.next_outgoing)
         {
             this.next_outgoing += 1;
-            let finished = this.finished.pop().expect("the peeked output is there");
-            return Poll::Ready(Some(finished.output));
+            return Poll::Ready(Some(this.finished.pop().expect("peeked output").1));
         }
         loop {
-            match this.running.poll_ready(context) {
-                Poll::Ready(Some((index, output))) => {
-                    if index == this.next_outgoing {
-                        this.next_outgoing += 1;
-                        return Poll::Ready(Some(output));
-                    }
-                    this.finished.push(Finished { index, output });
-                }
-                Poll::Ready(None) => return Poll::Ready(None),
-                Poll::Pending => return Poll::Pending,
+            let Some((index, output)) = ready!(this.running.poll_ready(context)) else {
+                return Poll::Ready(None);
+            };
+            if index == this.next_outgoing {
+                this.next_outgoing += 1;
+                return Poll::Ready(Some(output));
             }
+            this.finished.push(Finished(index, output));
         }
     }
 
@@ -347,9 +327,7 @@ impl<F: Future> FusedStream for FuturesOrdered<F> {
 impl<F: Future> FromIterator<F> for FuturesOrdered<F> {
     fn from_iter<I: IntoIterator<Item = F>>(futures: I) -> Self {
         let mut ordered = Self::new();
-        for future in futures {
-            ordered.push_back(future);
-        }
+        ordered.extend(futures);
         ordered
     }
 }

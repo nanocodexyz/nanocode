@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use nanocode_digest::{BLAKE3_OUTPUT_BYTES, blake3, xxh64};
@@ -21,20 +22,22 @@ const COMPRESSED: u8 = 1 << 2;
 const CHUNKED: u8 = 1 << 3;
 const FRAMED: u8 = 1 << 4;
 const FLAGS_KNOWN: u8 = KIND_BITS | COMPRESSED | CHUNKED | FRAMED;
-/// The hash of the one chunk row a framed gate stores: every new chunk of the gate in one zstd
-/// frame. No blake3 digest is all zeros, so the row never shadows a chunk.
 pub const FRAME_HASH: Hash = [0; HASH_BYTES];
 const TEMPLATE_MARK: u8 = 0x00;
 const VARINT_PAYLOAD_BITS: u32 = 7;
 const VARINT_MORE: u8 = 1 << VARINT_PAYLOAD_BITS;
 const VARINT_LOW: u64 = (1 << VARINT_PAYLOAD_BITS) - 1;
+const SNAPSHOT_WINDOW_LOG: u32 = 20;
+const SNAPSHOT_TABLE_LOG: u32 = 15;
+const SNAPSHOT_READ_CHUNK: usize = 16 * 1024;
+const KEPT_READ_BUFFER: usize = 64 * 1024;
+const PROBE_LEVELS: [i32; 3] = [3, 1, 2];
 
 pub type Hash = [u8; HASH_BYTES];
 pub type ClientId = [u8; ID_BYTES];
 
 macro_rules! tags {
-    ($(#[$meta:meta])* $name:ident { $($variant:ident),+ $(,)? }) => {
-        $(#[$meta])*
+    ($name:ident { $($variant:ident),+ $(,)? }) => {
         #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         #[repr(u8)]
         pub enum $name {
@@ -240,6 +243,15 @@ impl Entry {
             _ => None,
         }
     }
+
+    pub(crate) const fn content_mut(&mut self) -> Option<&mut Content> {
+        match self {
+            Self::Input { content, .. } | Self::Result { content, .. } | Self::Summary(content) => {
+                Some(content)
+            }
+            _ => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -260,16 +272,13 @@ pub struct ChunkRow {
 pub struct Encoded {
     pub header: Header,
     pub bytes: Vec<u8>,
-    /// The chunk rows the store keeps: one framed row for a compressed gate.
     pub chunks: Vec<ChunkRow>,
-    /// A framed gate's chunks before framing; empty when `chunks` holds them plain.
     pub opened: Vec<ChunkRow>,
     pub plain: usize,
     pub plain_bytes: Option<(u8, Vec<u8>)>,
 }
 
 impl Encoded {
-    /// The gate's new chunks, plain, in ordinal order.
     #[must_use]
     pub fn plain_chunks(&self) -> &[ChunkRow] {
         if self.opened.is_empty() {
@@ -288,20 +297,11 @@ impl Encoded {
         }
     }
 
-    /// The dictionary the chunk rows a reader gets back are compressed with: none for a framed
-    /// gate, whose stores open the frame and hand out plain chunks.
     #[must_use]
     pub fn compressed(&self) -> Option<u64> {
-        let mut reader = Reader::new(&self.bytes);
-        let _version = reader.u8().ok()?;
-        let flags = reader.u8().ok()?;
-        if flags & COMPRESSED == 0 || flags & FRAMED != 0 {
-            return None;
-        }
-        let _epoch = reader.var().ok()?;
-        let _seq = reader.var().ok()?;
-        let _turn = reader.var().ok()?;
-        reader.var().ok()
+        parse_envelope_header(&mut Reader::new(&self.bytes), true)
+            .filter(|h| h.flags & FRAMED == 0)
+            .map(|h| h.dictionary)
     }
 }
 
@@ -309,8 +309,6 @@ impl Encoded {
 pub struct Decoded {
     pub header: Header,
     pub entries: Vec<Entry>,
-    /// The dictionary each stored chunk row is compressed with, for gates written before chunks
-    /// were framed; none for a framed gate, whose chunks stores hand out plain.
     pub compressed: Option<u64>,
     pub chunked: bool,
 }
@@ -334,12 +332,10 @@ impl fmt::Display for WireError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Truncated => f.write_str("gate record is truncated"),
-            Self::Version(version) => {
-                write!(
-                    f,
-                    "gate record version {version} is not {BASE_VERSION} or {VERSION}"
-                )
-            }
+            Self::Version(v) => write!(
+                f,
+                "gate record version {v} is not {BASE_VERSION} or {VERSION}"
+            ),
             Self::Flags(flags) => write!(f, "gate record flags {flags:#04x} are unknown"),
             Self::Tag { what, byte } => write!(f, "unknown {what} tag {byte:#04x}"),
             Self::Utf8 => f.write_str("gate text is not UTF-8"),
@@ -362,9 +358,11 @@ impl std::error::Error for WireError {}
 #[must_use]
 pub fn session_key(session: &str) -> u64 {
     let hash = blake3(session.as_bytes());
-    let mut key = [0; SESSION_KEY_BYTES];
-    key.copy_from_slice(&hash.as_bytes()[..SESSION_KEY_BYTES]);
-    u64::from_le_bytes(key)
+    u64::from_le_bytes(
+        hash.as_bytes()[..SESSION_KEY_BYTES]
+            .try_into()
+            .expect("8 bytes"),
+    )
 }
 
 pub fn put_var(out: &mut Vec<u8>, mut value: u64) {
@@ -386,20 +384,12 @@ pub const fn var_len(mut value: u64) -> usize {
 }
 
 pub(crate) fn take_var(bytes: &[u8], at: &mut usize) -> Option<u64> {
-    let mut value = 0_u64;
-    let mut shift = 0;
-    loop {
-        let byte = *bytes.get(*at)?;
+    read_var("varint", || {
+        let byte = *bytes.get(*at).ok_or(WireError::Truncated)?;
         *at += 1;
-        if shift >= u64::BITS {
-            return None;
-        }
-        value |= u64::from(byte & VARINT_LOW as u8) << shift;
-        if byte & VARINT_MORE == 0 {
-            return Some(value);
-        }
-        shift += VARINT_PAYLOAD_BITS;
-    }
+        Ok(byte)
+    })
+    .ok()
 }
 
 fn put_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
@@ -459,16 +449,12 @@ fn put_block(out: &mut Vec<u8>, block: &Block) {
             put_bytes(out, text.as_bytes());
             put_bytes(out, signature);
         }
-        Block::Redacted(bytes) => {
-            out.push(REDACTED);
-            put_bytes(out, bytes);
-        }
-        Block::Native(bytes) => {
-            out.push(NATIVE);
-            put_bytes(out, bytes);
-        }
-        Block::Retrieve(bytes) => {
-            out.push(RETRIEVE);
+        Block::Redacted(bytes) | Block::Native(bytes) | Block::Retrieve(bytes) => {
+            out.push(match block {
+                Block::Redacted(_) => REDACTED,
+                Block::Native(_) => NATIVE,
+                _ => RETRIEVE,
+            });
             put_bytes(out, bytes);
         }
     }
@@ -537,106 +523,18 @@ fn put_payload(out: &mut Vec<u8>, entry: &Entry) -> u8 {
     }
 }
 
-fn content_wire_len(content: &Content) -> usize {
-    1 + match content {
-        Content::Inline(bytes) => var_len(bytes.len() as u64) + bytes.len(),
-        Content::Chunks { total, chunks } => {
-            var_len(*total)
-                + var_len(chunks.len() as u64)
-                + chunks
-                    .iter()
-                    .map(|chunk| HASH_BYTES + var_len(chunk.len))
-                    .sum::<usize>()
-        }
-        Content::Same { seq, entry } => var_len(*seq) + var_len(*entry),
-        Content::Workspace { path, len, .. } => {
-            HASH_BYTES + var_len(path.len() as u64) + path.len() + HASH_BYTES + var_len(*len)
-        }
-    }
-}
-
-fn block_wire_len(block: &Block) -> usize {
-    1 + match block {
-        Block::Text(text) => var_len(text.len() as u64) + text.len(),
-        Block::ToolUse { id, tool, input } => {
-            var_len(id.len() as u64)
-                + id.len()
-                + var_len(*tool)
-                + var_len(input.len() as u64)
-                + input.len()
-        }
-        Block::Thinking { text, signature } => {
-            var_len(text.len() as u64)
-                + text.len()
-                + var_len(signature.len() as u64)
-                + signature.len()
-        }
-        Block::Redacted(bytes) | Block::Native(bytes) | Block::Retrieve(bytes) => {
-            var_len(bytes.len() as u64) + bytes.len()
-        }
-    }
-}
-
-fn entry_payload_wire_len(entry: &Entry) -> (u8, usize) {
-    match entry {
-        Entry::Input { content, .. } => (INPUT, 1 + ID_BYTES + content_wire_len(content)),
-        Entry::Output { call, blocks } => (
-            OUTPUT,
-            var_len(*call)
-                + var_len(blocks.len() as u64)
-                + blocks.iter().map(block_wire_len).sum::<usize>(),
-        ),
-        Entry::Result {
-            call,
-            block,
-            content,
-            ..
-        } => (
-            RESULT,
-            var_len(*call) + var_len(*block) + 1 + content_wire_len(content),
-        ),
-        Entry::Template(_) => (TEMPLATE, HASH_BYTES),
-        Entry::Value { bytes, .. } => (VALUE, 1 + var_len(bytes.len() as u64) + bytes.len()),
-        Entry::Summary(content) => (SUMMARY, content_wire_len(content)),
-        Entry::Seen(ids) => (
-            SEEN,
-            var_len(ids.len() as u64)
-                + ids
-                    .iter()
-                    .map(|(turn, _)| var_len(*turn) + ID_BYTES)
-                    .sum::<usize>(),
-        ),
-        Entry::Close(_) => (CLOSE, 1),
-        Entry::Tools(names) => (
-            TOOLS,
-            var_len(names.len() as u64)
-                + names
-                    .iter()
-                    .map(|name| var_len(name.len() as u64) + name.len())
-                    .sum::<usize>(),
-        ),
-    }
-}
-
-pub fn put_entry(out: &mut Vec<u8>, _scratch: &mut Vec<u8>, entry: &Entry) {
-    let (kind, len) = entry_payload_wire_len(entry);
-    out.reserve(1 + var_len(len as u64) + len);
+pub fn put_entry(out: &mut Vec<u8>, scratch: &mut Vec<u8>, entry: &Entry) {
+    scratch.clear();
+    let kind = put_payload(scratch, entry);
     out.push(kind);
-    put_var(out, len as u64);
-    let before = out.len();
-    let written_kind = put_payload(out, entry);
-    assert_eq!(written_kind, kind);
-    assert_eq!(out.len() - before, len);
+    put_bytes(out, scratch);
 }
 
 #[must_use]
 pub fn entries_body(entries: &[Entry]) -> Vec<u8> {
     let total = entries
         .iter()
-        .map(|entry| {
-            let (_, len) = entry_payload_wire_len(entry);
-            1 + var_len(len as u64) + len
-        })
+        .map(|entry| ENTRY_HEADER_MAX + entry.payload_len())
         .sum();
     let mut body = Vec::with_capacity(total);
     let mut scratch = Vec::new();
@@ -644,6 +542,33 @@ pub fn entries_body(entries: &[Entry]) -> Vec<u8> {
         put_entry(&mut body, &mut scratch, entry);
     }
     body
+}
+
+fn write_envelope(
+    session_key: u64,
+    version: u8,
+    flags: u8,
+    epoch: u64,
+    seq: u64,
+    turn: u64,
+    dictionary: Option<u64>,
+    plain_len: usize,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(GATE_ENVELOPE_MAX + body.len());
+    bytes.push(version);
+    bytes.push(flags);
+    put_var(&mut bytes, epoch);
+    put_var(&mut bytes, seq);
+    put_var(&mut bytes, turn);
+    if let Some(id) = dictionary {
+        put_var(&mut bytes, id);
+    }
+    put_var(&mut bytes, plain_len as u64);
+    put_var(&mut bytes, body.len() as u64);
+    bytes.extend_from_slice(body);
+    bytes.extend_from_slice(&xxh64(&bytes, session_key).to_le_bytes());
+    bytes
 }
 
 pub fn encode(
@@ -667,7 +592,11 @@ pub fn encode(
                 (plain, None, None)
             } else {
                 flags |= COMPRESSED;
-                (frame, Some(dictionary.id()), Some((level.get() as u8, plain)))
+                (
+                    frame,
+                    Some(dictionary.id()),
+                    Some((level.get() as u8, plain)),
+                )
             }
         }
     };
@@ -678,26 +607,22 @@ pub fn encode(
         }
         _ => (chunks, Vec::new()),
     };
-    let mut bytes = Vec::with_capacity(GATE_ENVELOPE_MAX + body.len());
-    bytes.push(
-        if entries.iter().any(|entry| matches!(entry, Entry::Tools(_))) {
-            VERSION
-        } else {
-            BASE_VERSION
-        },
+    let version = if entries.iter().any(|entry| matches!(entry, Entry::Tools(_))) {
+        VERSION
+    } else {
+        BASE_VERSION
+    };
+    let bytes = write_envelope(
+        session_key,
+        version,
+        flags,
+        header.epoch,
+        header.seq,
+        header.turn,
+        dictionary,
+        plain_len,
+        &body,
     );
-    bytes.push(flags);
-    put_var(&mut bytes, header.epoch);
-    put_var(&mut bytes, header.seq);
-    put_var(&mut bytes, header.turn);
-    if let Some(id) = dictionary {
-        put_var(&mut bytes, id);
-    }
-    put_var(&mut bytes, plain_len as u64);
-    put_var(&mut bytes, body.len() as u64);
-    bytes.extend_from_slice(&body);
-    let check = xxh64(&bytes, session_key);
-    bytes.extend_from_slice(&check.to_le_bytes());
     Ok(Encoded {
         header,
         bytes,
@@ -705,6 +630,24 @@ pub fn encode(
         opened,
         plain: plain_len,
         plain_bytes: kept_plain,
+    })
+}
+
+pub(crate) fn read_var(
+    what: &'static str,
+    mut next: impl FnMut() -> Result<u8, WireError>,
+) -> Result<u64, WireError> {
+    let mut value = 0_u64;
+    for index in 0..VARINT_MAX {
+        let byte = next()?;
+        value |= (u64::from(byte) & VARINT_LOW) << (index as u32 * VARINT_PAYLOAD_BITS);
+        if byte & VARINT_MORE == 0 {
+            return Ok(value);
+        }
+    }
+    Err(WireError::Tag {
+        what,
+        byte: VARINT_MORE,
     })
 }
 
@@ -725,18 +668,7 @@ impl<'a> Reader<'a> {
     }
 
     fn var(&mut self) -> Result<u64, WireError> {
-        let mut value = 0_u64;
-        for index in 0..VARINT_MAX {
-            let byte = self.u8()?;
-            value |= (u64::from(byte) & VARINT_LOW) << (index as u32 * VARINT_PAYLOAD_BITS);
-            if byte & VARINT_MORE == 0 {
-                return Ok(value);
-            }
-        }
-        Err(WireError::Tag {
-            what: "varint",
-            byte: VARINT_MORE,
-        })
+        read_var("varint", || self.u8())
     }
 
     fn take(&mut self, len: u64) -> Result<&'a [u8], WireError> {
@@ -787,9 +719,10 @@ fn content(reader: &mut Reader<'_>) -> Result<Content, WireError> {
             let count = reader.var()?;
             let mut chunks = Vec::new();
             for _ in 0..count {
-                let hash = reader.array()?;
-                let len = reader.var()?;
-                chunks.push(ChunkRef { hash, len });
+                chunks.push(ChunkRef {
+                    hash: reader.array()?,
+                    len: reader.var()?,
+                });
             }
             let sum: u64 = chunks.iter().map(|chunk| chunk.len).sum();
             if sum != total {
@@ -871,8 +804,7 @@ fn entry(kind: u8, reader: &mut Reader<'_>) -> Result<Entry, WireError> {
             let count = reader.var()?;
             let mut ids = Vec::new();
             for _ in 0..count {
-                let turn = reader.var()?;
-                ids.push((turn, reader.array()?));
+                ids.push((reader.var()?, reader.array()?));
             }
             Entry::Seen(ids)
         }
@@ -901,8 +833,7 @@ pub fn decode_entries(body: &[u8]) -> Result<Vec<Entry>, WireError> {
     let mut entries = Vec::with_capacity(4);
     while reader.rest() > 0 {
         let kind = reader.u8()?;
-        let mut payload = Reader::new(reader.bytes()?);
-        entries.push(entry(kind, &mut payload)?);
+        entries.push(entry(kind, &mut Reader::new(reader.bytes()?))?);
     }
     Ok(entries)
 }
@@ -931,36 +862,46 @@ pub(crate) fn id_slots(body: &[u8], mut each: impl FnMut(usize)) -> Result<(), W
     Ok(())
 }
 
-pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
-    let mut reader = Reader::new(bytes);
-    let version = reader.u8()?;
+fn validate_header(version: u8, flags: u8) -> Result<Kind, WireError> {
     if (version != BASE_VERSION && version != VERSION)
         || sim::mutated(Mutation::GateVersionForgotten)
     {
         return Err(WireError::Version(version));
     }
-    let flags = reader.u8()?;
     if flags & !FLAGS_KNOWN != 0 {
         return Err(WireError::Flags(flags));
     }
-    let kind = Kind::from_byte(flags & KIND_BITS).ok_or(WireError::Flags(flags))?;
-    let epoch = reader.var()?;
-    let seq = reader.var()?;
-    let turn = reader.var()?;
-    let compressed = if flags & COMPRESSED == 0 {
-        None
-    } else {
-        Some(reader.var()?)
-    };
+    Kind::from_byte(flags & KIND_BITS).ok_or(WireError::Flags(flags))
+}
+
+fn check_version_entries(version: u8, entries: &[Entry]) -> Result<(), WireError> {
+    if version == BASE_VERSION && entries.iter().any(|entry| matches!(entry, Entry::Tools(_))) {
+        return Err(WireError::Tag {
+            what: "entry",
+            byte: TOOLS,
+        });
+    }
+    Ok(())
+}
+
+pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
+    let mut reader = Reader::new(bytes);
+    let version = reader.u8()?;
+    let flags = reader.u8()?;
+    let kind = validate_header(version, flags)?;
+    let (epoch, seq, turn) = (reader.var()?, reader.var()?, reader.var()?);
+    let compressed = (flags & COMPRESSED != 0)
+        .then(|| reader.var())
+        .transpose()?;
     let plain_len = reader.var()?;
     let body_len = reader.var()?;
     let whole = body_len.saturating_add(CHECK_BYTES as u64);
     let torn = sim::mutated(Mutation::TornAccepted) && (reader.rest() as u64) < whole;
-    let body = if torn {
-        reader.take(body_len.min(reader.rest() as u64))?
+    let body = reader.take(if torn {
+        body_len.min(reader.rest() as u64)
     } else {
-        reader.take(body_len)?
-    };
+        body_len
+    })?;
     if !torn && !sim::mutated(Mutation::ChecksumSkipped) {
         let computed = xxh64(&bytes[..reader.at], session_key);
         let stored = u64::from_le_bytes(reader.array()?);
@@ -969,17 +910,16 @@ pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
         }
         reader.done()?;
     }
-    let plain: std::borrow::Cow<'_, [u8]> = match compressed {
-        None => std::borrow::Cow::Borrowed(body),
-        Some(id) if torn => {
-            let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
-            std::borrow::Cow::Owned(
-                dictionary::decompress(body, dictionary, Some(plain_len)).unwrap_or_default(),
-            )
-        }
+    let plain: Cow<'_, [u8]> = match compressed {
+        None => Cow::Borrowed(body),
         Some(id) => {
             let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
-            std::borrow::Cow::Owned(dictionary::decompress(body, dictionary, Some(plain_len))?)
+            let decoded = dictionary::decompress(body, dictionary, Some(plain_len));
+            Cow::Owned(if torn {
+                decoded.unwrap_or_default()
+            } else {
+                decoded?
+            })
         }
     };
     if plain.len() as u64 != plain_len && !torn {
@@ -993,12 +933,7 @@ pub fn decode(session_key: u64, bytes: &[u8]) -> Result<Decoded, WireError> {
     } else {
         decode_entries(&plain)?
     };
-    if version == BASE_VERSION && entries.iter().any(|entry| matches!(entry, Entry::Tools(_))) {
-        return Err(WireError::Tag {
-            what: "entry",
-            byte: TOOLS,
-        });
-    }
+    check_version_entries(version, &entries)?;
     Ok(Decoded {
         header: Header {
             kind,
@@ -1065,10 +1000,6 @@ impl SnapshotWriter {
     }
 }
 
-const SNAPSHOT_WINDOW_LOG: u32 = 20;
-
-const SNAPSHOT_TABLE_LOG: u32 = 15;
-
 pub fn seal_stream_with<E: From<WireError>>(
     codec: Codec,
     mut produce: impl FnMut(&mut SnapshotWriter) -> Result<(), E>,
@@ -1102,8 +1033,6 @@ pub fn seal_stream_with<E: From<WireError>>(
         }
     }
 }
-
-const SNAPSHOT_READ_CHUNK: usize = 16 * 1024;
 
 pub struct SnapshotReader<'a> {
     source: SnapshotSource<'a>,
@@ -1225,7 +1154,7 @@ impl<'a> SnapshotReader<'a> {
         Ok(u64::from_le_bytes(word))
     }
 
-    pub fn skip(&mut self, mut len: u64) -> Result<(), WireError> {
+    pub fn skip(&mut self, len: u64) -> Result<(), WireError> {
         if len > self.remaining() {
             return Err(WireError::Truncated);
         }
@@ -1233,16 +1162,7 @@ impl<'a> SnapshotReader<'a> {
             self.read += len;
             return Ok(());
         }
-        let mut scratch =
-            vec![0; SNAPSHOT_READ_CHUNK.min(usize::try_from(len).unwrap_or(usize::MAX))];
-        while len > 0 {
-            let now = scratch
-                .len()
-                .min(usize::try_from(len).unwrap_or(usize::MAX));
-            self.read_exact(&mut scratch[..now])?;
-            len -= now as u64;
-        }
-        Ok(())
+        self.each(len, |_| Ok(()))
     }
 
     pub fn each(
@@ -1253,7 +1173,8 @@ impl<'a> SnapshotReader<'a> {
         if len > self.remaining() {
             return Err(WireError::Truncated);
         }
-        let mut scratch = vec![0; SNAPSHOT_READ_CHUNK * 4];
+        let mut scratch =
+            vec![0; (SNAPSHOT_READ_CHUNK * 4).min(usize::try_from(len).unwrap_or(usize::MAX))];
         while len > 0 {
             let now = scratch
                 .len()
@@ -1276,8 +1197,7 @@ pub fn seal_template(body: &[u8], level: Level) -> Result<Option<Vec<u8>>, WireE
         sealed.len() > frame.len(),
         "a sealed template holds its header"
     );
-    let marked = body.first() == Some(&TEMPLATE_MARK);
-    Ok((marked || sealed.len() < body.len()).then_some(sealed))
+    Ok((body.first() == Some(&TEMPLATE_MARK) || sealed.len() < body.len()).then_some(sealed))
 }
 
 pub fn open_template(digest: &Hash, stored: Vec<u8>) -> Result<Vec<u8>, WireError> {
@@ -1332,8 +1252,6 @@ pub fn put_kept_gate<'a>(
     put_kept_gate_body(out, header, compressed, body);
 }
 
-/// Writes one kept gate whose entries are already encoded, as `put_entry`
-/// writes them one after another.
 pub fn put_kept_gate_body(
     out: &mut Vec<u8>,
     header: &Header,
@@ -1360,8 +1278,7 @@ pub fn put_kept(
     gates: &[(Header, Option<u64>, Vec<&Entry>)],
 ) {
     put_kept_header(out, indexed);
-    let mut body = Vec::new();
-    let mut scratch = Vec::new();
+    let (mut body, mut scratch) = (Vec::new(), Vec::new());
     for (header, compressed, entries) in gates {
         put_kept_gate(
             out,
@@ -1376,25 +1293,14 @@ pub fn put_kept(
 
 trait KeptRead {
     fn u8(&mut self) -> Result<u8, WireError>;
-    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError>;
+    fn take(&mut self, len: u64) -> Result<Cow<'_, [u8]>, WireError>;
     fn rest(&self) -> u64;
 
     fn var(&mut self) -> Result<u64, WireError> {
-        let mut value = 0_u64;
-        for index in 0..VARINT_MAX {
-            let byte = self.u8()?;
-            value |= (u64::from(byte) & VARINT_LOW) << (index as u32 * VARINT_PAYLOAD_BITS);
-            if byte & VARINT_MORE == 0 {
-                return Ok(value);
-            }
-        }
-        Err(WireError::Tag {
-            what: "varint",
-            byte: VARINT_MORE,
-        })
+        read_var("varint", || self.u8())
     }
 
-    fn bytes(&mut self) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+    fn bytes(&mut self) -> Result<Cow<'_, [u8]>, WireError> {
         let len = self.var()?;
         self.take(len)
     }
@@ -1414,8 +1320,8 @@ impl KeptRead for Reader<'_> {
         Reader::u8(self)
     }
 
-    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
-        Reader::take(self, len).map(std::borrow::Cow::Borrowed)
+    fn take(&mut self, len: u64) -> Result<Cow<'_, [u8]>, WireError> {
+        Reader::take(self, len).map(Cow::Borrowed)
     }
 
     fn rest(&self) -> u64 {
@@ -1428,8 +1334,6 @@ struct BufferedSnapshot<'r, 'a> {
     buffer: Vec<u8>,
     at: usize,
 }
-
-const KEPT_READ_BUFFER: usize = 64 * 1024;
 
 impl BufferedSnapshot<'_, '_> {
     fn fill(&mut self, count: usize) -> Result<bool, WireError> {
@@ -1461,12 +1365,12 @@ impl KeptRead for BufferedSnapshot<'_, '_> {
         Ok(byte)
     }
 
-    fn take(&mut self, len: u64) -> Result<std::borrow::Cow<'_, [u8]>, WireError> {
+    fn take(&mut self, len: u64) -> Result<Cow<'_, [u8]>, WireError> {
         let count = usize::try_from(len).map_err(|_| WireError::Truncated)?;
         if self.fill(count)? {
             let taken = &self.buffer[self.at..self.at + count];
             self.at += count;
-            return Ok(std::borrow::Cow::Borrowed(taken));
+            return Ok(Cow::Borrowed(taken));
         }
         let mut taken = Vec::with_capacity(count);
         taken.extend_from_slice(&self.buffer[self.at..]);
@@ -1478,7 +1382,7 @@ impl KeptRead for BufferedSnapshot<'_, '_> {
         let held = taken.len();
         taken.resize(held + rest, 0);
         self.reader.read_exact(&mut taken[held..])?;
-        Ok(std::borrow::Cow::Owned(taken))
+        Ok(Cow::Owned(taken))
     }
 
     fn rest(&self) -> u64 {
@@ -1486,23 +1390,17 @@ impl KeptRead for BufferedSnapshot<'_, '_> {
     }
 }
 
-pub fn kept_gates_each<E>(
+pub fn kept_gates_each<E: From<WireError>>(
     bytes: &[u8],
     on_gate: impl FnMut(Decoded) -> Result<(), E>,
-) -> Result<Option<Vec<String>>, E>
-where
-    E: From<WireError>,
-{
+) -> Result<Option<Vec<String>>, E> {
     kept_gates_read(&mut Reader::new(bytes), on_gate)
 }
 
-pub fn kept_gates_streamed<E>(
+pub fn kept_gates_streamed<E: From<WireError>>(
     reader: &mut SnapshotReader<'_>,
     on_gate: impl FnMut(Decoded) -> Result<(), E>,
-) -> Result<Option<Vec<String>>, E>
-where
-    E: From<WireError>,
-{
+) -> Result<Option<Vec<String>>, E> {
     kept_gates_read(
         &mut BufferedSnapshot {
             reader,
@@ -1513,13 +1411,10 @@ where
     )
 }
 
-fn kept_gates_read<E>(
+fn kept_gates_read<E: From<WireError>>(
     reader: &mut impl KeptRead,
     mut on_gate: impl FnMut(Decoded) -> Result<(), E>,
-) -> Result<Option<Vec<String>>, E>
-where
-    E: From<WireError>,
-{
+) -> Result<Option<Vec<String>>, E> {
     let indexed = match reader.u8()? {
         0 => None,
         1 => {
@@ -1540,9 +1435,7 @@ where
     };
     while reader.rest() > 0 {
         let kind = reader.tag("kept gate", Kind::from_byte)?;
-        let epoch = reader.var()?;
-        let seq = reader.var()?;
-        let turn = reader.var()?;
+        let (epoch, seq, turn) = (reader.var()?, reader.var()?, reader.var()?);
         let compressed = match reader.u8()? {
             0 => None,
             1 => Some(reader.var()?),
@@ -1588,8 +1481,7 @@ pub fn pack_chunks(rows: &[ChunkRow]) -> Vec<u8> {
     );
     for row in rows {
         packed.extend_from_slice(&row.hash);
-        put_var(&mut packed, row.body.len() as u64);
-        packed.extend_from_slice(&row.body);
+        put_bytes(&mut packed, &row.body);
     }
     packed
 }
@@ -1598,15 +1490,11 @@ pub fn unpack_chunks(packed: &[u8]) -> Result<Vec<(Hash, &[u8])>, WireError> {
     let mut reader = Reader::new(packed);
     let mut rows = Vec::new();
     while reader.rest() > 0 {
-        let hash = reader.array::<HASH_BYTES>()?;
-        rows.push((hash, reader.bytes()?));
+        rows.push((reader.array::<HASH_BYTES>()?, reader.bytes()?));
     }
     Ok(rows)
 }
 
-/// One stored row holding every new chunk of a gate: the dictionary id, the chunk count, each
-/// chunk's hash and plain length, then one zstd frame of the chunks laid end to end. One frame
-/// compresses each chunk against the ones before it, which separate frames cannot.
 fn frame_chunks(
     rows: &[ChunkRow],
     dictionary: Dictionary,
@@ -1636,7 +1524,6 @@ fn frame_chunks(
     })
 }
 
-/// A gate's stored chunk rows by ordinal, a framed row opened into the plain chunks it holds.
 pub enum GateChunks<'a> {
     Rows(Vec<(Hash, &'a [u8])>),
     Framed {
@@ -1693,59 +1580,52 @@ impl<'a> GateChunks<'a> {
     #[must_use]
     pub fn get(&self, ord: usize) -> Option<(Hash, &[u8])> {
         match self {
-            Self::Rows(rows) => rows.get(ord).map(|(hash, body)| (*hash, *body)),
-            Self::Framed { plain, chunks } => chunks
-                .get(ord)
-                .map(|(hash, start, end)| (*hash, &plain[*start..*end])),
+            Self::Rows(rows) => rows.get(ord).map(|(h, b)| (*h, *b)),
+            Self::Framed { plain, chunks } => chunks.get(ord).map(|(h, s, e)| (*h, &plain[*s..*e])),
         }
     }
 
     #[must_use]
     pub fn into_owned_chunks(self) -> Vec<(Hash, Vec<u8>)> {
         match self {
-            Self::Rows(rows) => rows
-                .into_iter()
-                .map(|(hash, body)| (hash, body.to_vec()))
-                .collect(),
+            Self::Rows(rows) => rows.into_iter().map(|(h, b)| (h, b.to_vec())).collect(),
             Self::Framed { plain, chunks } => {
                 if chunks.len() == 1 && chunks[0].1 == 0 && chunks[0].2 == plain.len() {
                     return vec![(chunks[0].0, plain)];
                 }
                 chunks
                     .into_iter()
-                    .map(|(hash, start, end)| (hash, plain[start..end].to_vec()))
+                    .map(|(h, s, e)| (h, plain[s..e].to_vec()))
                     .collect()
             }
         }
     }
 }
 
-pub fn chunk_body(row: &ChunkRow, compressed: Option<u64>) -> Result<Vec<u8>, WireError> {
+fn open_chunk(
+    hash: &Hash,
+    body: Cow<'_, [u8]>,
+    compressed: Option<u64>,
+) -> Result<Vec<u8>, WireError> {
     let body = match compressed {
-        None => row.body.clone(),
+        None => body.into_owned(),
         Some(id) => {
             let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
-            dictionary::decompress(&row.body, dictionary, None)?
+            dictionary::decompress(&body, dictionary, None)?
         }
     };
-    if *blake3(&body).as_bytes() != row.hash {
+    if *blake3(&body).as_bytes() != *hash {
         return Err(WireError::ChunkHash);
     }
     Ok(body)
 }
 
+pub fn chunk_body(row: &ChunkRow, compressed: Option<u64>) -> Result<Vec<u8>, WireError> {
+    open_chunk(&row.hash, Cow::Borrowed(&row.body), compressed)
+}
+
 pub fn into_chunk_body(row: ChunkRow, compressed: Option<u64>) -> Result<Vec<u8>, WireError> {
-    let body = match compressed {
-        None => row.body,
-        Some(id) => {
-            let dictionary = dictionary::shipped(id).ok_or(WireError::Dictionary(id))?;
-            dictionary::decompress(&row.body, dictionary, None)?
-        }
-    };
-    if *blake3(&body).as_bytes() != row.hash {
-        return Err(WireError::ChunkHash);
-    }
-    Ok(body)
+    open_chunk(&row.hash, Cow::Owned(row.body), compressed)
 }
 
 pub(crate) struct UnwrappedGate {
@@ -1759,8 +1639,6 @@ pub(crate) struct UnwrappedGate {
     pub plain: Vec<u8>,
 }
 
-const PROBE_LEVELS: [i32; 3] = [3, 1, 2];
-
 pub(crate) fn decode_plain(
     version: u8,
     flags: u8,
@@ -1770,22 +1648,9 @@ pub(crate) fn decode_plain(
     dictionary: u64,
     plain: &[u8],
 ) -> Result<Decoded, WireError> {
-    if (version != BASE_VERSION && version != VERSION)
-        || sim::mutated(Mutation::GateVersionForgotten)
-    {
-        return Err(WireError::Version(version));
-    }
-    if flags & !FLAGS_KNOWN != 0 {
-        return Err(WireError::Flags(flags));
-    }
-    let kind = Kind::from_byte(flags & KIND_BITS).ok_or(WireError::Flags(flags))?;
+    let kind = validate_header(version, flags)?;
     let entries = decode_entries(plain)?;
-    if version == BASE_VERSION && entries.iter().any(|entry| matches!(entry, Entry::Tools(_))) {
-        return Err(WireError::Tag {
-            what: "entry",
-            byte: TOOLS,
-        });
-    }
+    check_version_entries(version, &entries)?;
     Ok(Decoded {
         header: Header {
             kind,
@@ -1803,53 +1668,91 @@ pub(crate) fn flags_kind(flags: u8) -> Option<Kind> {
     Kind::from_byte(flags & KIND_BITS)
 }
 
-pub(crate) fn unwrap_plain_gate(session_key: u64, bytes: &[u8]) -> Option<UnwrappedGate> {
-    let mut reader = Reader::new(bytes);
+struct EnvelopeHeader {
+    version: u8,
+    flags: u8,
+    epoch: u64,
+    seq: u64,
+    turn: u64,
+    dictionary: u64,
+    plain_len: u64,
+}
+
+fn parse_envelope_header(
+    reader: &mut Reader<'_>,
+    expect_compressed: bool,
+) -> Option<EnvelopeHeader> {
     let version = reader.u8().ok()?;
     if version != BASE_VERSION && version != VERSION {
         return None;
     }
     let flags = reader.u8().ok()?;
-    if flags & !FLAGS_KNOWN != 0 || flags & COMPRESSED != 0 {
+    if flags & !FLAGS_KNOWN != 0 || (flags & COMPRESSED != 0) != expect_compressed {
         return None;
     }
-    let epoch = reader.var().ok()?;
-    let seq = reader.var().ok()?;
-    let turn = reader.var().ok()?;
+    let _kind = Kind::from_byte(flags & KIND_BITS)?;
+    let (epoch, seq, turn) = (reader.var().ok()?, reader.var().ok()?, reader.var().ok()?);
+    let dictionary = if expect_compressed {
+        reader.var().ok()?
+    } else {
+        0
+    };
     let plain_len = reader.var().ok()?;
+    Some(EnvelopeHeader {
+        version,
+        flags,
+        epoch,
+        seq,
+        turn,
+        dictionary,
+        plain_len,
+    })
+}
+
+fn parse_verified_envelope<'a>(
+    session_key: u64,
+    bytes: &'a [u8],
+    expect_compressed: bool,
+) -> Option<(EnvelopeHeader, &'a [u8])> {
+    let mut reader = Reader::new(bytes);
+    let header = parse_envelope_header(&mut reader, expect_compressed)?;
     let body_len = reader.var().ok()?;
     let body = reader.take(body_len).ok()?;
     let computed = xxh64(&bytes[..reader.at], session_key);
     let stored = u64::from_le_bytes(reader.array().ok()?);
-    if stored != computed || reader.done().is_err() || plain_len != body_len {
+    (stored == computed && reader.done().is_ok()).then_some((header, body))
+}
+
+pub(crate) fn unwrap_plain_gate(session_key: u64, bytes: &[u8]) -> Option<UnwrappedGate> {
+    let (h, body) = parse_verified_envelope(session_key, bytes, false)?;
+    if h.plain_len != body.len() as u64 {
         return None;
     }
     let gate = UnwrappedGate {
-        version,
-        flags,
+        version: h.version,
+        flags: h.flags,
         level: 0,
-        epoch,
-        seq,
-        turn,
+        epoch: h.epoch,
+        seq: h.seq,
+        turn: h.turn,
         dictionary: 0,
         plain: body.to_vec(),
     };
     (rewrap_plain_gate(session_key, &gate) == bytes).then_some(gate)
 }
 
-pub(crate) fn rewrap_plain_gate(session_key: u64, unwrapped: &UnwrappedGate) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(GATE_ENVELOPE_MAX + unwrapped.plain.len());
-    bytes.push(unwrapped.version);
-    bytes.push(unwrapped.flags);
-    put_var(&mut bytes, unwrapped.epoch);
-    put_var(&mut bytes, unwrapped.seq);
-    put_var(&mut bytes, unwrapped.turn);
-    put_var(&mut bytes, unwrapped.plain.len() as u64);
-    put_var(&mut bytes, unwrapped.plain.len() as u64);
-    bytes.extend_from_slice(&unwrapped.plain);
-    let check = xxh64(&bytes, session_key);
-    bytes.extend_from_slice(&check.to_le_bytes());
-    bytes
+pub(crate) fn rewrap_plain_gate(session_key: u64, u: &UnwrappedGate) -> Vec<u8> {
+    write_envelope(
+        session_key,
+        u.version,
+        u.flags,
+        u.epoch,
+        u.seq,
+        u.turn,
+        None,
+        u.plain.len(),
+        &u.plain,
+    )
 }
 
 pub(crate) fn record_plain(session_key: u64, bytes: &[u8]) -> Option<Vec<u8>> {
@@ -1858,29 +1761,9 @@ pub(crate) fn record_plain(session_key: u64, bytes: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn compressed_plain(session_key: u64, bytes: &[u8]) -> Option<Vec<u8>> {
-    let mut reader = Reader::new(bytes);
-    let version = reader.u8().ok()?;
-    if version != BASE_VERSION && version != VERSION {
-        return None;
-    }
-    let flags = reader.u8().ok()?;
-    if flags & !FLAGS_KNOWN != 0 || flags & COMPRESSED == 0 {
-        return None;
-    }
-    let _epoch = reader.var().ok()?;
-    let _seq = reader.var().ok()?;
-    let _turn = reader.var().ok()?;
-    let dictionary_id = reader.var().ok()?;
-    let plain_len = reader.var().ok()?;
-    let body_len = reader.var().ok()?;
-    let body = reader.take(body_len).ok()?;
-    let computed = xxh64(&bytes[..reader.at], session_key);
-    let stored = u64::from_le_bytes(reader.array().ok()?);
-    if stored != computed || reader.done().is_err() {
-        return None;
-    }
-    let dictionary = dictionary::shipped(dictionary_id)?;
-    dictionary::decompress(body, dictionary, Some(plain_len)).ok()
+    let (h, body) = parse_verified_envelope(session_key, bytes, true)?;
+    let dictionary = dictionary::shipped(h.dictionary)?;
+    dictionary::decompress(body, dictionary, Some(h.plain_len)).ok()
 }
 
 pub(crate) fn unwrap_compressed_gate_known(
@@ -1888,62 +1771,24 @@ pub(crate) fn unwrap_compressed_gate_known(
     level: u8,
     plain: &[u8],
 ) -> Option<UnwrappedGate> {
-    let mut reader = Reader::new(bytes);
-    let version = reader.u8().ok()?;
-    if version != BASE_VERSION && version != VERSION {
-        return None;
-    }
-    let flags = reader.u8().ok()?;
-    if flags & !FLAGS_KNOWN != 0 || flags & COMPRESSED == 0 {
-        return None;
-    }
-    let _kind = Kind::from_byte(flags & KIND_BITS)?;
-    let epoch = reader.var().ok()?;
-    let seq = reader.var().ok()?;
-    let turn = reader.var().ok()?;
-    let dictionary_id = reader.var().ok()?;
-    let plain_len = reader.var().ok()?;
-    if plain.len() as u64 != plain_len {
-        return None;
-    }
-    Some(UnwrappedGate {
-        version,
-        flags,
+    let h = parse_envelope_header(&mut Reader::new(bytes), true)?;
+    (plain.len() as u64 == h.plain_len).then(|| UnwrappedGate {
+        version: h.version,
+        flags: h.flags,
         level,
-        epoch,
-        seq,
-        turn,
-        dictionary: dictionary_id,
+        epoch: h.epoch,
+        seq: h.seq,
+        turn: h.turn,
+        dictionary: h.dictionary,
         plain: plain.to_vec(),
     })
 }
 
 pub(crate) fn unwrap_compressed_gate(session_key: u64, bytes: &[u8]) -> Option<UnwrappedGate> {
-    let mut reader = Reader::new(bytes);
-    let version = reader.u8().ok()?;
-    if version != BASE_VERSION && version != VERSION {
-        return None;
-    }
-    let flags = reader.u8().ok()?;
-    if flags & !FLAGS_KNOWN != 0 || flags & COMPRESSED == 0 {
-        return None;
-    }
-    let _kind = Kind::from_byte(flags & KIND_BITS)?;
-    let epoch = reader.var().ok()?;
-    let seq = reader.var().ok()?;
-    let turn = reader.var().ok()?;
-    let dictionary_id = reader.var().ok()?;
-    let plain_len = reader.var().ok()?;
-    let body_len = reader.var().ok()?;
-    let body = reader.take(body_len).ok()?;
-    let computed = xxh64(&bytes[..reader.at], session_key);
-    let stored = u64::from_le_bytes(reader.array().ok()?);
-    if stored != computed || reader.done().is_err() {
-        return None;
-    }
-    let dictionary = dictionary::shipped(dictionary_id)?;
-    let plain = dictionary::decompress(body, dictionary, Some(plain_len)).ok()?;
-    if plain.len() as u64 != plain_len {
+    let (h, body) = parse_verified_envelope(session_key, bytes, true)?;
+    let dictionary = dictionary::shipped(h.dictionary)?;
+    let plain = dictionary::decompress(body, dictionary, Some(h.plain_len)).ok()?;
+    if plain.len() as u64 != h.plain_len {
         return None;
     }
     let level = PROBE_LEVELS.into_iter().find(|&level| {
@@ -1952,41 +1797,39 @@ pub(crate) fn unwrap_compressed_gate(session_key: u64, bytes: &[u8]) -> Option<U
             .is_some_and(|rebuilt| rebuilt == body)
     })?;
     Some(UnwrappedGate {
-        version,
-        flags,
+        version: h.version,
+        flags: h.flags,
         level: level as u8,
-        epoch,
-        seq,
-        turn,
-        dictionary: dictionary_id,
+        epoch: h.epoch,
+        seq: h.seq,
+        turn: h.turn,
+        dictionary: h.dictionary,
         plain,
     })
 }
 
 pub(crate) fn rewrap_compressed_gate(
     session_key: u64,
-    unwrapped: &UnwrappedGate,
+    u: &UnwrappedGate,
 ) -> Result<Vec<u8>, WireError> {
-    let dictionary = dictionary::shipped(unwrapped.dictionary)
-        .ok_or(WireError::Dictionary(unwrapped.dictionary))?;
-    let level = Level::new(i32::from(unwrapped.level)).ok_or(WireError::Tag {
+    let dictionary =
+        dictionary::shipped(u.dictionary).ok_or(WireError::Dictionary(u.dictionary))?;
+    let level = Level::new(i32::from(u.level)).ok_or(WireError::Tag {
         what: "zstd level",
-        byte: unwrapped.level,
+        byte: u.level,
     })?;
-    let frame = dictionary::compress(&unwrapped.plain, dictionary, level)?;
-    let mut bytes = Vec::with_capacity(GATE_ENVELOPE_MAX + frame.len());
-    bytes.push(unwrapped.version);
-    bytes.push(unwrapped.flags);
-    put_var(&mut bytes, unwrapped.epoch);
-    put_var(&mut bytes, unwrapped.seq);
-    put_var(&mut bytes, unwrapped.turn);
-    put_var(&mut bytes, unwrapped.dictionary);
-    put_var(&mut bytes, unwrapped.plain.len() as u64);
-    put_var(&mut bytes, frame.len() as u64);
-    bytes.extend_from_slice(&frame);
-    let check = xxh64(&bytes, session_key);
-    bytes.extend_from_slice(&check.to_le_bytes());
-    Ok(bytes)
+    let frame = dictionary::compress(&u.plain, dictionary, level)?;
+    Ok(write_envelope(
+        session_key,
+        u.version,
+        u.flags,
+        u.epoch,
+        u.seq,
+        u.turn,
+        Some(u.dictionary),
+        u.plain.len(),
+        &frame,
+    ))
 }
 
 pub(crate) fn unwrap_chunks(
@@ -1998,11 +1841,12 @@ pub(crate) fn unwrap_chunks(
     let mut plain_rows = Vec::with_capacity(rows.len());
     for (digest, body) in rows {
         let plain = dictionary::decompress(body, dictionary, None).ok()?;
-        if *blake3(&plain).as_bytes() != digest {
-            return None;
-        }
-        let rebuilt = dictionary::compress(&plain, dictionary, level).ok()?;
-        if rebuilt != body {
+        if *blake3(&plain).as_bytes() != digest
+            || dictionary::compress(&plain, dictionary, level)
+                .ok()
+                .as_deref()
+                != Some(body)
+        {
             return None;
         }
         plain_rows.push((digest, plain));
@@ -2015,13 +1859,14 @@ pub(crate) fn rewrap_chunks(
     dictionary: Dictionary,
     level: Level,
 ) -> Result<Vec<u8>, WireError> {
-    let mut rows = Vec::with_capacity(plain_rows.len());
-    for (digest, plain) in plain_rows {
-        let body = dictionary::compress(plain, dictionary, level)?;
-        rows.push(ChunkRow {
-            hash: *digest,
-            body,
-        });
-    }
+    let rows = plain_rows
+        .iter()
+        .map(|(digest, plain)| {
+            Ok(ChunkRow {
+                hash: *digest,
+                body: dictionary::compress(plain, dictionary, level)?,
+            })
+        })
+        .collect::<Result<Vec<_>, WireError>>()?;
     Ok(pack_chunks(&rows))
 }

@@ -1,10 +1,9 @@
 use std::{
     borrow::Borrow,
-    hash::{BuildHasher, Hash},
+    fmt,
+    hash::{BuildHasher, Hash, RandomState},
     sync::Arc,
 };
-
-use crate::hasher::SeededState as RandomState;
 
 const BITS: u32 = 5;
 const MASK: u64 = (1 << BITS) - 1;
@@ -65,10 +64,14 @@ impl<K, V> Node<K, V> {
     fn joined(held: Slot<K, V>, held_hash: u64, pair: Arc<Pair<K, V>>, shift: u32) -> Self {
         let (held_bit, pair_bit) = (bit(held_hash, shift), bit(pair.hash, shift));
         if held_bit == pair_bit {
-            let below = Self::joined(held, held_hash, pair, shift + BITS);
             return Self {
                 occupied: held_bit,
-                slots: vec![Slot::Node(Arc::new(below))],
+                slots: vec![Slot::Node(Arc::new(Self::joined(
+                    held,
+                    held_hash,
+                    pair,
+                    shift + BITS,
+                )))],
             };
         }
         let slots = if held_bit < pair_bit {
@@ -79,6 +82,13 @@ impl<K, V> Node<K, V> {
         Self {
             occupied: held_bit | pair_bit,
             slots,
+        }
+    }
+
+    fn pairs(&self) -> Pairs<'_, K, V> {
+        Pairs {
+            nodes: vec![self.slots.iter()],
+            bucket: [].iter(),
         }
     }
 }
@@ -124,32 +134,28 @@ impl<K: Eq, V> Node<K, V> {
         let slot = &mut self.slots[position];
         match slot {
             Slot::Node(below) => Arc::make_mut(below).insert(pair, shift + BITS),
+            Slot::Pair(held) if held.hash != pair.hash => {
+                let (kept, hash) = (Slot::Pair(Arc::clone(held)), held.hash);
+                *slot = Slot::Node(Arc::new(Self::joined(kept, hash, pair, shift + BITS)));
+                None
+            }
+            Slot::Pair(held) if held.key == pair.key => Some(std::mem::replace(held, pair)),
             Slot::Pair(held) => {
-                if held.hash != pair.hash {
-                    let (kept, hash) = (Slot::Pair(Arc::clone(held)), held.hash);
-                    *slot = Slot::Node(Arc::new(Self::joined(kept, hash, pair, shift + BITS)));
-                    None
-                } else if held.key == pair.key {
-                    Some(std::mem::replace(held, pair))
-                } else {
-                    *slot = Slot::Bucket(Arc::new(vec![Arc::clone(held), pair]));
-                    None
-                }
+                *slot = Slot::Bucket(Arc::new(vec![Arc::clone(held), pair]));
+                None
+            }
+            Slot::Bucket(bucket) if bucket[0].hash != pair.hash => {
+                let (kept, hash) = (Slot::Bucket(Arc::clone(bucket)), bucket[0].hash);
+                *slot = Slot::Node(Arc::new(Self::joined(kept, hash, pair, shift + BITS)));
+                None
             }
             Slot::Bucket(bucket) => {
-                let hash = bucket[0].hash;
-                if hash != pair.hash {
-                    let kept = Slot::Bucket(Arc::clone(bucket));
-                    *slot = Slot::Node(Arc::new(Self::joined(kept, hash, pair, shift + BITS)));
-                    return None;
-                }
                 let bucket = Arc::make_mut(bucket);
-                match bucket.iter_mut().find(|held| held.key == pair.key) {
-                    Some(held) => Some(std::mem::replace(held, pair)),
-                    None => {
-                        bucket.push(pair);
-                        None
-                    }
+                if let Some(held) = bucket.iter_mut().find(|held| held.key == pair.key) {
+                    Some(std::mem::replace(held, pair))
+                } else {
+                    bucket.push(pair);
+                    None
                 }
             }
         }
@@ -167,21 +173,20 @@ impl<K: Eq, V> Node<K, V> {
         let position = self.position(bit);
         let slot = &mut self.slots[position];
         let (removed, left) = match slot {
-            Slot::Pair(pair) => {
-                if pair.hash != hash || pair.key.borrow() != key {
-                    return None;
-                }
+            Slot::Pair(pair) if pair.hash == hash && pair.key.borrow() == key => {
                 (Arc::clone(pair), None)
             }
+            Slot::Pair(_) => return None,
             Slot::Bucket(bucket) => {
                 let index = bucket
                     .iter()
                     .position(|pair| pair.hash == hash && pair.key.borrow() == key)?;
                 let bucket = Arc::make_mut(bucket);
                 let removed = bucket.remove(index);
-                let left = match bucket.len() {
-                    1 => Slot::Pair(Arc::clone(&bucket[0])),
-                    _ => slot.clone(),
+                let left = if bucket.len() == 1 {
+                    Slot::Pair(Arc::clone(&bucket[0]))
+                } else {
+                    slot.clone()
                 };
                 (removed, Some(left))
             }
@@ -257,8 +262,7 @@ impl<K, V> Map<K, V> {
     #[must_use]
     pub fn iter(&self) -> Iter<'_, K, V> {
         Iter {
-            nodes: vec![self.root.slots.iter()],
-            bucket: [].iter(),
+            pairs: self.root.pairs(),
             left: self.len,
         }
     }
@@ -307,8 +311,11 @@ impl<K: Hash + Eq, V> Map<K, V> {
     }
 
     fn place(&mut self, key: K, value: V) -> Option<Arc<Pair<K, V>>> {
-        let hash = self.hash(&key);
-        let pair = Arc::new(Pair { hash, key, value });
+        let pair = Arc::new(Pair {
+            hash: self.hash(&key),
+            key,
+            value,
+        });
         let replaced = Arc::make_mut(&mut self.root).insert(pair, 0);
         if replaced.is_none() {
             self.len += 1;
@@ -329,12 +336,12 @@ impl<K: Hash + Eq, V> Map<K, V> {
     }
 
     pub fn retain(&mut self, mut keep: impl FnMut(&K, &V) -> bool) {
-        let dropped = self
+        let dropped: Vec<_> = self
             .root
             .pairs()
             .filter(|pair| !keep(&pair.key, &pair.value))
             .cloned()
-            .collect::<Vec<_>>();
+            .collect();
         if dropped.is_empty() {
             return;
         }
@@ -348,7 +355,8 @@ impl<K: Hash + Eq, V> Map<K, V> {
 
 impl<K: Hash + Eq, V: Clone> Map<K, V> {
     pub fn insert(&mut self, key: K, value: V) -> Option<V> {
-        self.place(key, value).map(|pair| taken(pair))
+        self.place(key, value)
+            .map(|p| Arc::try_unwrap(p).map_or_else(|p| p.value.clone(), |p| p.value))
     }
 
     pub fn remove<Q>(&mut self, key: &Q) -> Option<V>
@@ -356,17 +364,9 @@ impl<K: Hash + Eq, V: Clone> Map<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.take(key).map(|pair| taken(pair))
+        self.take(key)
+            .map(|p| Arc::try_unwrap(p).map_or_else(|p| p.value.clone(), |p| p.value))
     }
-}
-
-fn taken<K, V: Clone>(pair: Arc<Pair<K, V>>) -> V {
-    Arc::try_unwrap(pair).map_or_else(|pair| pair.value.clone(), |pair| pair.value)
-}
-
-fn owned<K: Clone, V: Clone>(pair: Arc<Pair<K, V>>) -> (K, V) {
-    let pair = Arc::unwrap_or_clone(pair);
-    (pair.key, pair.value)
 }
 
 impl<K: Hash + Eq + Clone, V: Clone> Map<K, V> {
@@ -380,8 +380,8 @@ impl<K: Hash + Eq + Clone, V: Clone> Map<K, V> {
         let mut node = Arc::make_mut(&mut self.root);
         let mut shift = 0;
         loop {
-            let position = node.position(bit(hash, shift));
-            match &mut node.slots[position] {
+            let pos = node.position(bit(hash, shift));
+            match &mut node.slots[pos] {
                 Slot::Pair(pair) => return Some(&mut Arc::make_mut(pair).value),
                 Slot::Bucket(bucket) => {
                     return Arc::make_mut(bucket)
@@ -402,7 +402,10 @@ impl<K: Hash + Eq + Clone, V: Clone> Map<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
-        self.take(key).map(owned)
+        self.take(key).map(|pair| {
+            let pair = Arc::unwrap_or_clone(pair);
+            (pair.key, pair.value)
+        })
     }
 
     pub const fn entry(&mut self, key: K) -> Entry<'_, K, V> {
@@ -444,15 +447,6 @@ impl<'a, K: Hash + Eq + Clone, V: Clone> Entry<'a, K, V> {
     }
 }
 
-impl<K, V> Node<K, V> {
-    fn pairs(&self) -> Pairs<'_, K, V> {
-        Pairs {
-            nodes: vec![self.slots.iter()],
-            bucket: [].iter(),
-        }
-    }
-}
-
 struct Pairs<'a, K, V> {
     nodes: Vec<std::slice::Iter<'a, Slot<K, V>>>,
     bucket: std::slice::Iter<'a, Arc<Pair<K, V>>>,
@@ -466,8 +460,7 @@ impl<'a, K, V> Iterator for Pairs<'a, K, V> {
             if let Some(pair) = self.bucket.next() {
                 return Some(pair);
             }
-            let slots = self.nodes.last_mut()?;
-            match slots.next() {
+            match self.nodes.last_mut()?.next() {
                 Some(Slot::Pair(pair)) => return Some(pair),
                 Some(Slot::Bucket(bucket)) => self.bucket = bucket.iter(),
                 Some(Slot::Node(below)) => self.nodes.push(below.slots.iter()),
@@ -480,8 +473,7 @@ impl<'a, K, V> Iterator for Pairs<'a, K, V> {
 }
 
 pub struct Iter<'a, K, V> {
-    nodes: Vec<std::slice::Iter<'a, Slot<K, V>>>,
-    bucket: std::slice::Iter<'a, Arc<Pair<K, V>>>,
+    pairs: Pairs<'a, K, V>,
     left: usize,
 }
 
@@ -489,24 +481,9 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
     type Item = (&'a K, &'a V);
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            if let Some(pair) = self.bucket.next() {
-                self.left -= 1;
-                return Some((&pair.key, &pair.value));
-            }
-            let slots = self.nodes.last_mut()?;
-            match slots.next() {
-                Some(Slot::Pair(pair)) => {
-                    self.left -= 1;
-                    return Some((&pair.key, &pair.value));
-                }
-                Some(Slot::Bucket(bucket)) => self.bucket = bucket.iter(),
-                Some(Slot::Node(below)) => self.nodes.push(below.slots.iter()),
-                None => {
-                    self.nodes.pop();
-                }
-            }
-        }
+        let pair = self.pairs.next()?;
+        self.left -= 1;
+        Some((&pair.key, &pair.value))
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -530,8 +507,7 @@ impl<'a, K: Clone, V: Clone> Iterator for IterMut<'a, K, V> {
                 let pair = Arc::make_mut(pair);
                 return Some((&pair.key, &mut pair.value));
             }
-            let slots = self.nodes.last_mut()?;
-            match slots.next() {
+            match self.nodes.last_mut()?.next() {
                 Some(Slot::Pair(pair)) => {
                     let pair = Arc::make_mut(pair);
                     return Some((&pair.key, &mut pair.value));
@@ -584,8 +560,8 @@ impl<K: Hash + Eq, V> FromIterator<(K, V)> for Map<K, V> {
     }
 }
 
-impl<K: std::fmt::Debug, V: std::fmt::Debug> std::fmt::Debug for Map<K, V> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<K: fmt::Debug, V: fmt::Debug> fmt::Debug for Map<K, V> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_map().entries(self.iter()).finish()
     }
 }
@@ -672,8 +648,8 @@ impl<T: Hash + Eq> FromIterator<T> for Set<T> {
     }
 }
 
-impl<T: std::fmt::Debug> std::fmt::Debug for Set<T> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<T: fmt::Debug> fmt::Debug for Set<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.debug_set().entries(self.iter()).finish()
     }
 }

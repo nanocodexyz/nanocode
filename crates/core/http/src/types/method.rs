@@ -1,4 +1,6 @@
-use std::{error::Error, fmt, str::FromStr, sync::Arc};
+use std::{cmp::Ordering, fmt, sync::Arc};
+
+use super::{impl_simple_error, impl_str_eq, impl_try_from_bytes, is_token};
 
 #[derive(Clone, PartialEq, Eq, Hash)]
 enum Repr {
@@ -17,30 +19,6 @@ const STANDARD: &[&str] = &[
     "OPTIONS", "GET", "POST", "PUT", "DELETE", "HEAD", "TRACE", "CONNECT", "PATCH",
 ];
 
-const fn is_token(byte: u8) -> bool {
-    matches!(
-        byte,
-        b'A'..=b'Z'
-            | b'a'..=b'z'
-            | b'0'..=b'9'
-            | b'!'
-            | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-    )
-}
-
 impl Method {
     pub const GET: Self = Self(Repr::Static("GET"));
     pub const POST: Self = Self(Repr::Static("POST"));
@@ -53,10 +31,7 @@ impl Method {
     pub const TRACE: Self = Self(Repr::Static("TRACE"));
 
     pub fn from_bytes(source: &[u8]) -> Result<Self, InvalidMethod> {
-        if let Some(standard) = STANDARD
-            .iter()
-            .find(|standard| standard.as_bytes() == source)
-        {
+        if let Some(&standard) = STANDARD.iter().find(|s| s.as_bytes() == source) {
             return Ok(Self(Repr::Static(standard)));
         }
         if source.is_empty() || !source.iter().copied().all(is_token) {
@@ -67,8 +42,7 @@ impl Method {
     }
 
     pub fn is_safe(&self) -> bool {
-        matches!(self.as_str(), "GET" | "HEAD" | "OPTIONS" | "TRACE")
-            && matches!(self.0, Repr::Static(_))
+        matches!(self.0, Repr::Static("GET" | "HEAD" | "OPTIONS" | "TRACE"))
     }
 
     pub fn is_idempotent(&self) -> bool {
@@ -90,62 +64,28 @@ impl AsRef<str> for Method {
 }
 
 impl Ord for Method {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+    fn cmp(&self, other: &Self) -> Ordering {
         self.as_str().cmp(other.as_str())
     }
 }
 
 impl PartialOrd for Method {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
 }
 
-impl PartialEq<&Self> for Method {
-    fn eq(&self, other: &&Self) -> bool {
-        self == *other
-    }
-}
-
-impl PartialEq<Method> for &Method {
-    fn eq(&self, other: &Method) -> bool {
-        *self == other
-    }
-}
-
-impl PartialEq<str> for Method {
-    fn eq(&self, other: &str) -> bool {
-        self.as_str() == other
-    }
-}
-
-impl PartialEq<Method> for str {
-    fn eq(&self, other: &Method) -> bool {
-        self == other.as_str()
-    }
-}
-
-impl PartialEq<&str> for Method {
-    fn eq(&self, other: &&str) -> bool {
-        self.as_str() == *other
-    }
-}
-
-impl PartialEq<Method> for &str {
-    fn eq(&self, other: &Method) -> bool {
-        *self == other.as_str()
-    }
-}
+impl_str_eq!(Method, |self, other| self.as_str() == other);
 
 impl fmt::Debug for Method {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
 impl fmt::Display for Method {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.as_str())
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -161,40 +101,9 @@ impl From<&Self> for Method {
     }
 }
 
-impl TryFrom<&[u8]> for Method {
-    type Error = InvalidMethod;
+impl_try_from_bytes!(Method, InvalidMethod, Method::from_bytes;
+    &[u8] => |s| s,
+    &str => |s| s.as_bytes(),
+);
 
-    fn try_from(source: &[u8]) -> Result<Self, Self::Error> {
-        Self::from_bytes(source)
-    }
-}
-
-impl TryFrom<&str> for Method {
-    type Error = InvalidMethod;
-
-    fn try_from(source: &str) -> Result<Self, Self::Error> {
-        Self::from_bytes(source.as_bytes())
-    }
-}
-
-impl FromStr for Method {
-    type Err = InvalidMethod;
-
-    fn from_str(source: &str) -> Result<Self, Self::Err> {
-        Self::from_bytes(source.as_bytes())
-    }
-}
-
-impl fmt::Debug for InvalidMethod {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("InvalidMethod").finish()
-    }
-}
-
-impl fmt::Display for InvalidMethod {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("invalid HTTP method")
-    }
-}
-
-impl Error for InvalidMethod {}
+impl_simple_error!(InvalidMethod, "invalid HTTP method");

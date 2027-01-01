@@ -147,10 +147,7 @@ impl DetailedTask {
     pub fn call_tool_result(&self) -> Result<Option<CallToolResult>, serde_json::Error> {
         match self {
             Self::Completed { result, .. } => serde_json::from_value(result.clone()).map(Some),
-            Self::Working { .. }
-            | Self::InputRequired { .. }
-            | Self::Failed { .. }
-            | Self::Cancelled { .. } => Ok(None),
+            _ => Ok(None),
         }
     }
 }
@@ -158,16 +155,9 @@ impl DetailedTask {
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawTask {
-    task_id: String,
+    #[serde(flatten)]
+    meta: TaskMeta,
     status: TaskStatus,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    status_message: Option<String>,
-    created_at: String,
-    last_updated_at: String,
-    #[serde(default)]
-    ttl_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    poll_interval_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     input_requests: Option<BTreeMap<String, InputRequest>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -178,66 +168,52 @@ struct RawTask {
 
 impl Serialize for DetailedTask {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let meta = self.meta();
-        let raw = RawTask {
-            task_id: meta.task_id.clone(),
-            status: self.status(),
-            status_message: meta.status_message.clone(),
-            created_at: meta.created_at.clone(),
-            last_updated_at: meta.last_updated_at.clone(),
-            ttl_ms: meta.ttl_ms,
-            poll_interval_ms: meta.poll_interval_ms,
-            input_requests: match self {
-                Self::InputRequired { input_requests, .. } => Some(input_requests.clone()),
-                _ => None,
-            },
-            result: match self {
-                Self::Completed { result, .. } => Some(result.clone()),
-                _ => None,
-            },
-            error: match self {
-                Self::Failed { error, .. } => Some(error.clone()),
-                _ => None,
-            },
+        let (input_requests, result, error) = match self {
+            Self::InputRequired { input_requests, .. } => {
+                (Some(input_requests.clone()), None, None)
+            }
+            Self::Completed { result, .. } => (None, Some(result.clone()), None),
+            Self::Failed { error, .. } => (None, None, Some(error.clone())),
+            Self::Working { .. } | Self::Cancelled { .. } => (None, None, None),
         };
-        raw.serialize(serializer)
+        RawTask {
+            meta: self.meta().clone(),
+            status: self.status(),
+            input_requests,
+            result,
+            error,
+        }
+        .serialize(serializer)
     }
 }
 
 impl<'de> Deserialize<'de> for DetailedTask {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let raw = RawTask::deserialize(deserializer)?;
-        if raw.task_id.trim().is_empty() {
+        if raw.meta.task_id.trim().is_empty() {
             return Err(D::Error::custom("taskId must not be empty"));
         }
-        let meta = TaskMeta {
-            task_id: raw.task_id,
-            status_message: raw.status_message,
-            created_at: raw.created_at,
-            last_updated_at: raw.last_updated_at,
-            ttl_ms: raw.ttl_ms,
-            poll_interval_ms: raw.poll_interval_ms,
-        };
-        match raw.status {
-            TaskStatus::Working => Ok(Self::Working { meta }),
-            TaskStatus::InputRequired => Ok(Self::InputRequired {
+        let meta = raw.meta;
+        Ok(match raw.status {
+            TaskStatus::Working => Self::Working { meta },
+            TaskStatus::InputRequired => Self::InputRequired {
                 meta,
                 input_requests: raw
                     .input_requests
                     .ok_or_else(|| D::Error::missing_field("inputRequests"))?,
-            }),
-            TaskStatus::Completed => Ok(Self::Completed {
+            },
+            TaskStatus::Completed => Self::Completed {
                 meta,
                 result: raw
                     .result
                     .ok_or_else(|| D::Error::missing_field("result"))?,
-            }),
-            TaskStatus::Failed => Ok(Self::Failed {
+            },
+            TaskStatus::Failed => Self::Failed {
                 meta,
                 error: raw.error.ok_or_else(|| D::Error::missing_field("error"))?,
-            }),
-            TaskStatus::Cancelled => Ok(Self::Cancelled { meta }),
-        }
+            },
+            TaskStatus::Cancelled => Self::Cancelled { meta },
+        })
     }
 }
 
@@ -249,8 +225,7 @@ pub enum CallToolOutcome {
 
 impl CallToolOutcome {
     pub fn from_value(value: Value) -> Result<Self, serde_json::Error> {
-        let is_task = value.get("resultType").and_then(Value::as_str) == Some(RESULT_TYPE_TASK);
-        if is_task {
+        if value.get("resultType").and_then(Value::as_str) == Some(RESULT_TYPE_TASK) {
             serde_json::from_value(value).map(Self::Task)
         } else {
             serde_json::from_value(value).map(Self::Complete)
@@ -326,17 +301,15 @@ pub struct TaskTracker {
 impl TaskTracker {
     #[must_use]
     pub fn new(task: DetailedTask, now_ms: u64, min_poll_ms: u64) -> Self {
-        assert!(!task.task_id().is_empty());
-        assert!(min_poll_ms > 0);
         let ttl_deadline_ms = task.meta().ttl_ms.map(|ttl| now_ms.saturating_add(ttl));
         let next_poll_at_ms = next_poll_deadline(&task, now_ms, min_poll_ms);
-        Self {
+        Self::restore(
             task,
-            answered_keys: BTreeSet::new(),
+            BTreeSet::new(),
             min_poll_ms,
             next_poll_at_ms,
             ttl_deadline_ms,
-        }
+        )
     }
 
     #[must_use]
@@ -380,10 +353,7 @@ impl TaskTracker {
 
     #[must_use]
     pub fn is_expired(&self, now_ms: u64) -> bool {
-        !self.task.is_terminal()
-            && self
-                .ttl_deadline_ms
-                .is_some_and(|deadline| now_ms >= deadline)
+        !self.task.is_terminal() && self.ttl_deadline_ms.is_some_and(|d| now_ms >= d)
     }
 
     #[must_use]
@@ -391,17 +361,15 @@ impl TaskTracker {
         match &self.task {
             DetailedTask::InputRequired { input_requests, .. } => input_requests
                 .iter()
-                .filter(|(key, _)| !self.answered_keys.contains(*key))
-                .map(|(key, req)| (key.clone(), req.clone()))
+                .filter(|(k, _)| !self.answered_keys.contains(*k))
+                .map(|(k, req)| (k.clone(), req.clone()))
                 .collect(),
             _ => BTreeMap::new(),
         }
     }
 
     pub fn mark_answered(&mut self, keys: impl IntoIterator<Item = String>) {
-        for key in keys {
-            self.answered_keys.insert(key);
-        }
+        self.answered_keys.extend(keys);
     }
 
     pub fn observe(
@@ -432,23 +400,21 @@ impl TaskTracker {
         let changed = update != self.task;
         self.task = update;
         self.next_poll_at_ms = next_poll_deadline(&self.task, now_ms, self.min_poll_ms);
-        let new_input_requests = self.pending_input_requests();
         Ok(TaskTransition {
             changed,
-            new_input_requests,
+            new_input_requests: self.pending_input_requests(),
             next_poll_at_ms: self.next_poll_at_ms,
         })
     }
 }
 
 fn next_poll_deadline(task: &DetailedTask, now_ms: u64, min_poll_ms: u64) -> Option<u64> {
-    if task.is_terminal() {
-        return None;
-    }
-    let interval = task
-        .meta()
-        .poll_interval_ms
-        .unwrap_or(DEFAULT_POLL_INTERVAL_MS)
-        .max(min_poll_ms);
-    Some(now_ms.saturating_add(interval))
+    (!task.is_terminal()).then(|| {
+        let interval = task
+            .meta()
+            .poll_interval_ms
+            .unwrap_or(DEFAULT_POLL_INTERVAL_MS)
+            .max(min_poll_ms);
+        now_ms.saturating_add(interval)
+    })
 }

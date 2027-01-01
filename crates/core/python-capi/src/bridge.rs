@@ -1,26 +1,31 @@
 use std::{
     cell::{Cell, RefCell, UnsafeCell},
+    collections::{BTreeSet, HashMap, HashSet},
     ffi::{CStr, CString, c_char, c_int, c_ulong, c_void},
-    mem::{offset_of, size_of},
+    mem::{offset_of, size_of, transmute, zeroed},
     ptr::{NonNull, addr_of, null, null_mut},
     slice,
     sync::atomic::{AtomicPtr, Ordering},
 };
 
+use nanocode_numeric::{BigInt, Complex64, Sign};
 use rustpython_vm::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
     builtins::{
-        PyBaseExceptionRef, PyByteArray, PyBytes, PyDict, PyFloat, PyInt, PyList, PySlice, PyStr,
-        PyTuple, PyType, PyTypeRef,
+        PyBaseExceptionRef, PyByteArray, PyBytes, PyComplex, PyDict, PyFloat, PyInt, PyList,
+        PySlice, PyStr, PyTuple, PyType, PyTypeRef,
     },
     class::PyClassImpl,
     common::wtf8::{CodePoint, Wtf8Buf},
+    function::FuncArgs,
+    object::{Traverse, TraverseFn},
     pyclass,
     types::PyTypeFlags,
 };
 
 use crate::{
     abi::*,
+    address::{AddressMap, AddressSet, map, set},
     heap::{self, Kind},
 };
 
@@ -94,7 +99,7 @@ macro_rules! static_types {
         )*
         fn register_types(vm: &VirtualMachine) {
             $(
-                register_type($name.get(), vm.ctx.types.$field);
+                register_c_type($name.get(), &vm.ctx.types.$field.to_owned());
                 forward_slots($name.get(), vm.ctx.types.$field, vm);
             )*
         }
@@ -263,185 +268,162 @@ thread_local! {
     static DEPTH: Cell<usize> = const { Cell::new(0) };
     static READY: Cell<bool> = const { Cell::new(false) };
     static ERROR: RefCell<Option<PyBaseExceptionRef>> = const { RefCell::new(None) };
-    static PROXIES: RefCell<crate::address::AddressMap<usize>> = const { RefCell::new(crate::address::map()) };
-    static STATIC_TYPES: RefCell<crate::address::AddressMap<PyTypeRef>> = const { RefCell::new(crate::address::map()) };
-    static C_TYPES: RefCell<crate::address::AddressMap<usize>> = const { RefCell::new(crate::address::map()) };
-    static PROXY_TYPES: RefCell<crate::address::AddressSet> = const { RefCell::new(crate::address::set()) };
+    static PROXIES: RefCell<AddressMap<usize>> = const { RefCell::new(map()) };
+    static STATIC_TYPES: RefCell<AddressMap<PyTypeRef>> = const { RefCell::new(map()) };
+    static C_TYPES: RefCell<AddressMap<usize>> = const { RefCell::new(map()) };
+    static PROXY_TYPES: RefCell<AddressSet> = const { RefCell::new(set()) };
     static QUEUE: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static PARKED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
     static PARKED_SCAN: Cell<usize> = const { Cell::new(1) };
     static PARKED_HELD: Cell<isize> = const { Cell::new(0) };
+    static DECODED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+    static SWEEPING: Cell<bool> = const { Cell::new(false) };
+    static COLLECTING_C: Cell<bool> = const { Cell::new(false) };
+    static GC_TRACKED: RefCell<BTreeSet<usize>> = const { RefCell::new(BTreeSet::new()) };
 }
 
 const PARKED_HELD_STEP: isize = 1 << 20;
+const DECODED_SLOTS: usize = 1 << 16;
+const DECODED_MAX: usize = 48;
+const C_ACCELERATED_MODULES: &[&str] = &["datetime", "decimal", "zoneinfo"];
 
 fn forward_slots(pointer: *mut Type, class: &Py<PyType>, vm: &VirtualMachine) {
+    use crate::{api::*, extra};
     let has = |name: &'static str| class.get_attr(vm.ctx.intern_str(name)).is_some();
-    unsafe {
-        if (*pointer).iter.is_none() && has("__iter__") {
-            (*pointer).iter = Some(crate::extra::forward_iter);
-        }
-        if (*pointer).iternext.is_none() && has("__next__") {
-            (*pointer).iternext = Some(crate::extra::forward_iternext);
-        }
-        // C code reads the number slots directly (pybind11 converts to bool
-        // through nb_bool, PyIndex_Check reads nb_index), so a builtin type
-        // gets the ones its class defines, forwarded to the runtime.
-        let (bool_, int, float, index) = (
-            has("__bool__"),
-            has("__int__"),
-            has("__float__"),
-            has("__index__"),
-        );
-        if (*pointer).as_number.is_null() && (bool_ || int || float || index) {
-            let mut number: crate::abi::NumberMethods = std::mem::zeroed();
-            if bool_ {
-                number.bool = Some(crate::extra::forward_bool);
-            }
-            if int {
-                number.int = Some(crate::extra::forward_int);
-            }
-            if float {
-                number.float = Some(crate::extra::forward_float);
-            }
-            if index {
-                number.index = Some(crate::extra::forward_index);
-            }
-            // int, float and complex also get their arithmetic, which C code
-            // calls through the type (numpy's as_integer_ratio shifts through
-            // PyLong_Type.tp_as_number->nb_lshift).
-            let types = &vm.ctx.types;
-            if [
-                types.int_type,
-                types.float_type,
-                types.complex_type,
-                types.bool_type,
-            ]
-            .iter()
-            .any(|builtin| class.is(*builtin))
-            {
-                use crate::api::*;
-                let binary: [(&'static str, &mut crate::abi::Binary, crate::abi::Binary); 13] = [
-                    ("__add__", &mut number.add, Some(PyNumber_Add)),
-                    ("__sub__", &mut number.subtract, Some(PyNumber_Subtract)),
-                    ("__mul__", &mut number.multiply, Some(PyNumber_Multiply)),
-                    ("__mod__", &mut number.remainder, Some(PyNumber_Remainder)),
-                    (
-                        "__divmod__",
-                        &mut number.divmod,
-                        Some(crate::extra::PyNumber_Divmod),
-                    ),
-                    ("__lshift__", &mut number.lshift, Some(PyNumber_Lshift)),
-                    ("__rshift__", &mut number.rshift, Some(PyNumber_Rshift)),
-                    ("__and__", &mut number.and, Some(PyNumber_And)),
-                    ("__xor__", &mut number.xor, Some(PyNumber_Xor)),
-                    ("__or__", &mut number.or, Some(PyNumber_Or)),
-                    (
-                        "__floordiv__",
-                        &mut number.floor_divide,
-                        Some(PyNumber_FloorDivide),
-                    ),
-                    (
-                        "__truediv__",
-                        &mut number.true_divide,
-                        Some(PyNumber_TrueDivide),
-                    ),
-                    (
-                        "__matmul__",
-                        &mut number.matrix_multiply,
-                        Some(PyNumber_MatrixMultiply),
-                    ),
-                ];
-                for (name, slot, forward) in binary {
-                    if has(name) {
-                        *slot = forward;
-                    }
-                }
-                let unary: [(&'static str, &mut crate::abi::Unary, crate::abi::Unary); 4] = [
-                    (
-                        "__neg__",
-                        &mut number.negative,
-                        Some(crate::extra::PyNumber_Negative),
-                    ),
-                    (
-                        "__pos__",
-                        &mut number.positive,
-                        Some(crate::extra::PyNumber_Positive),
-                    ),
-                    (
-                        "__abs__",
-                        &mut number.absolute,
-                        Some(crate::extra::PyNumber_Absolute),
-                    ),
-                    (
-                        "__invert__",
-                        &mut number.invert,
-                        Some(crate::extra::PyNumber_Invert),
-                    ),
-                ];
-                for (name, slot, forward) in unary {
-                    if has(name) {
-                        *slot = forward;
-                    }
-                }
-                if has("__pow__") {
-                    number.power = Some(crate::extra::PyNumber_Power);
-                }
-            }
-            (*pointer).as_number = Box::leak(Box::new(number));
-        }
-    }
     let types = &vm.ctx.types;
-    let new: Constructor = [
-        (types.str_type, Some(crate::extra::new_str as _)),
-        (types.bytes_type, Some(crate::extra::new_bytes as _)),
-        (types.float_type, Some(crate::extra::new_float as _)),
-        (types.int_type, Some(crate::extra::new_int as _)),
-        (types.complex_type, Some(crate::extra::new_complex as _)),
-        (types.tuple_type, Some(crate::extra::new_tuple as _)),
-    ]
-    .into_iter()
-    .find_map(|(builtin, new)| class.is(builtin).then_some(new))
-    .flatten();
-    let new = new.or_else(|| datetime_base(vm, class).then_some(crate::extra::new_datetime as _));
-    unsafe {
-        if (*pointer).new.is_none() {
-            (*pointer).new = new;
+    let t = unsafe { &mut *pointer };
+    if t.iter.is_none() && has("__iter__") {
+        t.iter = Some(PyObject_GetIter);
+    }
+    if t.iternext.is_none() && has("__next__") {
+        t.iternext = Some(PyIter_Next);
+    }
+    let (bool_, int, float, index) = (
+        has("__bool__"),
+        has("__int__"),
+        has("__float__"),
+        has("__index__"),
+    );
+    if t.as_number.is_null() && (bool_ || int || float || index) {
+        let mut number: NumberMethods = unsafe { zeroed() };
+        if bool_ {
+            number.bool = Some(PyObject_IsTrue);
         }
+        if int {
+            number.int = Some(PyNumber_Long);
+        }
+        if float {
+            number.float = Some(PyNumber_Float);
+        }
+        if index {
+            number.index = Some(PyNumber_Index);
+        }
+        if [
+            types.int_type,
+            types.float_type,
+            types.complex_type,
+            types.bool_type,
+        ]
+        .iter()
+        .any(|builtin| class.is(*builtin))
+        {
+            let binary: [(&'static str, &mut Binary, Binary); 13] = [
+                ("__add__", &mut number.add, Some(PyNumber_Add)),
+                ("__sub__", &mut number.subtract, Some(PyNumber_Subtract)),
+                ("__mul__", &mut number.multiply, Some(PyNumber_Multiply)),
+                ("__mod__", &mut number.remainder, Some(PyNumber_Remainder)),
+                (
+                    "__divmod__",
+                    &mut number.divmod,
+                    Some(extra::PyNumber_Divmod),
+                ),
+                ("__lshift__", &mut number.lshift, Some(PyNumber_Lshift)),
+                ("__rshift__", &mut number.rshift, Some(PyNumber_Rshift)),
+                ("__and__", &mut number.and, Some(PyNumber_And)),
+                ("__xor__", &mut number.xor, Some(PyNumber_Xor)),
+                ("__or__", &mut number.or, Some(PyNumber_Or)),
+                (
+                    "__floordiv__",
+                    &mut number.floor_divide,
+                    Some(PyNumber_FloorDivide),
+                ),
+                (
+                    "__truediv__",
+                    &mut number.true_divide,
+                    Some(PyNumber_TrueDivide),
+                ),
+                (
+                    "__matmul__",
+                    &mut number.matrix_multiply,
+                    Some(PyNumber_MatrixMultiply),
+                ),
+            ];
+            for (name, slot, forward) in binary {
+                if has(name) {
+                    *slot = forward;
+                }
+            }
+            let unary: [(&'static str, &mut Unary, Unary); 4] = [
+                (
+                    "__neg__",
+                    &mut number.negative,
+                    Some(extra::PyNumber_Negative),
+                ),
+                (
+                    "__pos__",
+                    &mut number.positive,
+                    Some(extra::PyNumber_Positive),
+                ),
+                (
+                    "__abs__",
+                    &mut number.absolute,
+                    Some(extra::PyNumber_Absolute),
+                ),
+                (
+                    "__invert__",
+                    &mut number.invert,
+                    Some(extra::PyNumber_Invert),
+                ),
+            ];
+            for (name, slot, forward) in unary {
+                if has(name) {
+                    *slot = forward;
+                }
+            }
+            if has("__pow__") {
+                number.power = Some(extra::PyNumber_Power);
+            }
+        }
+        t.as_number = Box::leak(Box::new(number));
+    }
+    if t.new.is_none() {
+        t.new = [
+            (types.str_type, extra::new_str as _),
+            (types.bytes_type, extra::new_bytes as _),
+            (types.float_type, extra::new_float as _),
+            (types.int_type, extra::new_int as _),
+            (types.complex_type, extra::new_complex as _),
+            (types.tuple_type, extra::new_tuple as _),
+        ]
+        .into_iter()
+        .find_map(|(builtin, new)| class.is(builtin).then_some(new))
+        .or_else(|| datetime_base(vm, class).then_some(extra::new_datetime as _));
     }
     let unary: Option<(Unary, Unary)> = if class.is(types.str_type) {
-        Some((Some(crate::extra::repr_str), Some(crate::extra::str_str)))
+        Some((Some(extra::repr_str), Some(extra::str_str)))
     } else if class.is(types.bytes_type) {
-        Some((
-            Some(crate::extra::repr_bytes),
-            Some(crate::extra::str_bytes),
-        ))
+        Some((Some(extra::repr_bytes), Some(extra::str_bytes)))
     } else {
         None
     };
-    unsafe {
-        if let Some((repr, text)) = unary {
-            if (*pointer).repr.is_none() {
-                (*pointer).repr = repr;
-            }
-            if (*pointer).str.is_none() {
-                (*pointer).str = text;
-            }
-            if (*pointer).dealloc.is_none() {
-                (*pointer).dealloc = Some(crate::extra::dealloc_free);
-            }
-        }
-        if class.is(types.object_type) && (*pointer).hash.is_none() {
-            (*pointer).hash = Some(crate::extra::hash_identity);
-        }
+    if let Some((repr, text)) = unary {
+        t.repr = t.repr.or(repr);
+        t.str = t.str.or(text);
+        t.dealloc = t.dealloc.or(Some(extra::dealloc_free));
     }
-}
-
-fn register_type(pointer: *mut Type, class: &'static Py<PyType>) {
-    STATIC_TYPES.with_borrow_mut(|types| types.insert(pointer as usize, class.to_owned()));
-    C_TYPES.with_borrow_mut(|types| {
-        types.insert(class as *const Py<PyType> as usize, pointer as usize)
-    });
+    if class.is(types.object_type) && t.hash.is_none() {
+        t.hash = Some(extra::hash_identity);
+    }
 }
 
 pub fn register_c_type(pointer: *mut Type, class: &PyTypeRef) {
@@ -464,6 +446,21 @@ pub fn static_type(pointer: *mut Type) -> Option<PyTypeRef> {
 
 unsafe extern "C" {
     fn nanocode_builtin_slots();
+    fn _Py_datetime_type(which: c_int) -> *mut Type;
+}
+
+fn install_type_property(
+    vm: &VirtualMachine,
+    name: &'static str,
+    f: impl Fn(&VirtualMachine, FuncArgs) -> PyResult + 'static,
+) {
+    let getter = crate::types::function(vm, name, f);
+    if let Ok(property) = vm.ctx.types.property_type.as_object().call((getter,), vm) {
+        vm.ctx
+            .types
+            .type_type
+            .set_attr(vm.ctx.intern_str(name), property);
+    }
 }
 
 fn ready(vm: &VirtualMachine) {
@@ -478,14 +475,13 @@ fn ready(vm: &VirtualMachine) {
         release: release_parked,
     });
     unsafe { nanocode_builtin_slots() };
-    let dict_offset = crate::types::function(vm, "__dictoffset__", |vm, args| {
+    install_type_property(vm, "__dictoffset__", |vm, args| {
         let class = args
             .args
             .first()
             .cloned()
-            .ok_or_else(|| vm.new_type_error("__dictoffset__ needs a type".to_owned()))?
-            .downcast::<PyType>()
-            .map_err(|_| vm.new_type_error("__dictoffset__ needs a type".to_owned()))?;
+            .and_then(|value| value.downcast::<PyType>().ok())
+            .ok_or_else(|| vm.new_type_error("__dictoffset__ needs a type".to_owned()))?;
         let offset = if class.fast_issubclass(vm.ctx.types.type_type) {
             offset_of!(Type, dict) as isize
         } else {
@@ -493,21 +489,9 @@ fn ready(vm: &VirtualMachine) {
         };
         Ok(vm.ctx.new_int(offset).into())
     });
-    if let Ok(property) = vm
-        .ctx
-        .types
-        .property_type
-        .as_object()
-        .call((dict_offset,), vm)
-    {
-        vm.ctx
-            .types
-            .type_type
-            .set_attr(vm.ctx.intern_str("__dictoffset__"), property);
-    }
     let type_type = vm.ctx.types.type_type;
     if let Some(original) = type_type.get_direct_attr(vm.ctx.intern_str("__basicsize__")) {
-        let basic_size = crate::types::function(vm, "__basicsize__", move |vm, args| {
+        install_type_property(vm, "__basicsize__", move |vm, args| {
             let class = args
                 .args
                 .first()
@@ -528,15 +512,6 @@ fn ready(vm: &VirtualMachine) {
             vm.call_get_descriptor_specific(&original, Some(&class), Some(type_type.as_object()))
                 .unwrap_or_else(|| Ok(original.clone()))
         });
-        if let Ok(property) = vm
-            .ctx
-            .types
-            .property_type
-            .as_object()
-            .call((basic_size,), vm)
-        {
-            type_type.set_attr(vm.ctx.intern_str("__basicsize__"), property);
-        }
     }
     let object = PyBaseObject_Type.get();
     for pointer in STATIC_TYPES.with_borrow(|types| types.keys().copied().collect::<Vec<_>>()) {
@@ -547,8 +522,8 @@ fn ready(vm: &VirtualMachine) {
                     PyLong_Type.get()
                 } else {
                     object
-                }
-            };
+                };
+            }
         }
     }
     register_exceptions(vm);
@@ -699,14 +674,6 @@ pub fn none() -> *mut Object {
     _Py_NoneStruct.get()
 }
 
-fn truth_pointer(value: bool) -> *mut Object {
-    if value {
-        _Py_TrueStruct.get().cast()
-    } else {
-        _Py_FalseStruct.get().cast()
-    }
-}
-
 pub fn arg(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyObjectRef> {
     if pointer.is_null() {
         return Err(vm.new_system_error("NULL object passed to the C API".to_owned()));
@@ -748,7 +715,7 @@ pub unsafe fn to_rust(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyO
         if let Some(class) = static_type(pointer.cast()) {
             return Ok(class.into());
         }
-        if !PROXY_TYPES.with_borrow(|types| types.contains(&(pointer as usize))) {
+        if !proxy_type(pointer.cast()) {
             return crate::types::c_type(vm, pointer.cast()).map(Into::into);
         }
     }
@@ -760,13 +727,25 @@ pub unsafe fn to_rust(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyO
     }
 }
 
+fn attach_payload<P: PyPayload + std::fmt::Debug>(
+    pointer: *mut Object,
+    payload: P,
+    class: PyTypeRef,
+    dict: Option<PyRef<PyDict>>,
+) -> PyObjectRef {
+    let object: PyObjectRef = PyRef::new_ref(payload, class, dict).into();
+    attach(pointer, &object);
+    object
+}
+
 fn instance(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyObjectRef> {
     let header = unsafe { heap::header(pointer) };
     if header.kind.get() == Kind::Instance && !header.link.get().is_null() {
         return Ok(strong(header.link.get()));
     }
-    let class = crate::types::c_type(vm, unsafe { (*pointer).ty })?;
-    let offset = unsafe { (*(*pointer).ty).dictoffset };
+    let ty = unsafe { (*pointer).ty };
+    let class = crate::types::c_type(vm, ty)?;
+    let offset = unsafe { (*ty).dictoffset };
     let stored = if offset > 0 {
         let slot = unsafe { *pointer.cast::<u8>().offset(offset).cast::<*mut Object>() };
         if slot.is_null() {
@@ -786,45 +765,40 @@ fn instance(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyObjectRef> 
             .has_feature(PyTypeFlags::HAS_DICT)
             .then(|| vm.ctx.new_dict())
     });
-    // A C subclass of float laid out as float (numpy.float64) gets a float
-    // payload, so float's own methods and math's functions read its value,
-    // and the C object mirrors it as a proxy does; the bridge finds the C
-    // object of any payload through its proxy map.
-    if class.fast_issubclass(vm.ctx.types.float_type)
-        && unsafe { (*(*pointer).ty).basicsize } == size_of::<Float>() as isize
-    {
+    let basicsize = unsafe { (*ty).basicsize };
+    if class.fast_issubclass(vm.ctx.types.float_type) && basicsize == size_of::<Float>() as isize {
         let value = unsafe { (*pointer.cast::<Float>()).value };
-        let object: PyObjectRef = PyRef::new_ref(PyFloat::from(value), class, dict).into();
-        attach(pointer, &object);
-        return Ok(object);
+        return Ok(attach_payload(pointer, PyFloat::from(value), class, dict));
     }
-    // The same for complex (numpy.complex128: a header, then real and imag).
     if class.fast_issubclass(vm.ctx.types.complex_type)
-        && unsafe { (*(*pointer).ty).basicsize }
-            == (size_of::<Object>() + 2 * size_of::<f64>()) as isize
+        && basicsize == (size_of::<Object>() + 2 * size_of::<f64>()) as isize
     {
-        let parts = unsafe {
+        let [re, im] = unsafe {
             pointer
                 .cast::<u8>()
                 .add(size_of::<Object>())
                 .cast::<[f64; 2]>()
                 .read()
         };
-        let value = nanocode_numeric::Complex64::new(parts[0], parts[1]);
-        let object: PyObjectRef =
-            PyRef::new_ref(rustpython_vm::builtins::PyComplex::from(value), class, dict).into();
-        attach(pointer, &object);
-        return Ok(object);
+        return Ok(attach_payload(
+            pointer,
+            PyComplex::from(Complex64::new(re, im)),
+            class,
+            dict,
+        ));
     }
     if class.fast_issubclass(vm.ctx.types.bytes_type)
-        && unsafe { (*(*pointer).ty).basicsize <= (*PyBytes_Type.get()).basicsize }
+        && basicsize <= unsafe { (*PyBytes_Type.get()).basicsize }
     {
         let bytes = pointer.cast::<Bytes>();
         let length = unsafe { (*bytes).base.size.unsigned_abs() };
         let data = unsafe { slice::from_raw_parts((*bytes).data.as_ptr().cast::<u8>(), length) };
-        let object: PyObjectRef = PyRef::new_ref(PyBytes::from(data.to_vec()), class, dict).into();
-        attach(pointer, &object);
-        return Ok(object);
+        return Ok(attach_payload(
+            pointer,
+            PyBytes::from(data.to_vec()),
+            class,
+            dict,
+        ));
     }
     let wrapper = PyRef::new_ref(
         CObject {
@@ -889,8 +863,9 @@ unsafe fn materialize(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyO
     } else if flags & TPFLAGS_TUPLE_SUBCLASS != 0 {
         let tuple = pointer.cast::<Tuple>();
         let length = unsafe { (*tuple).base.size.unsigned_abs() };
-        let items = unsafe { (*tuple).items.as_ptr() };
-        vm.ctx.new_tuple(collect(vm, items, length)?).into()
+        vm.ctx
+            .new_tuple(collect(vm, unsafe { (*tuple).items.as_ptr() }, length)?)
+            .into()
     } else if flags & TPFLAGS_LIST_SUBCLASS != 0 {
         let list = pointer.cast::<List>();
         let length = unsafe { (*list).base.size.unsigned_abs() };
@@ -919,7 +894,11 @@ pub fn borrowed(vm: &VirtualMachine, object: &PyObject) -> *mut Object {
         return none();
     }
     if object.class().is(vm.ctx.types.bool_type) {
-        return truth_pointer(object.is(&vm.ctx.true_value));
+        return if object.is(&vm.ctx.true_value) {
+            _Py_TrueStruct.get().cast()
+        } else {
+            _Py_FalseStruct.get().cast()
+        };
     }
     if object.is(&vm.ctx.ellipsis) {
         return _Py_EllipsisObject.get();
@@ -982,7 +961,6 @@ pub fn unicode_kind(max: u32) -> (usize, bool) {
 
 pub fn new_unicode(ty: *mut Type, length: usize, max: u32, refcnt: isize) -> *mut Object {
     let (kind, ascii) = unicode_kind(max);
-    let ascii_flag = if ascii { ASCII } else { 0 };
     let basicsize = if ty.is_null() {
         0
     } else {
@@ -1006,17 +984,11 @@ pub fn new_unicode(ty: *mut Type, length: usize, max: u32, refcnt: isize) -> *mu
         let head = pointer.cast::<Ascii>();
         (*head).length = length as isize;
         (*head).hash = -1;
-        (*head).state =
-            ((kind as u32) << KIND_SHIFT) | if legacy { 0 } else { COMPACT } | ascii_flag;
+        (*head).state = ((kind as u32) << KIND_SHIFT)
+            | if legacy { 0 } else { COMPACT }
+            | if ascii { ASCII } else { 0 };
     }
     pointer
-}
-
-const DECODED_SLOTS: usize = 1 << 16;
-const DECODED_MAX: usize = 48;
-
-thread_local! {
-    static DECODED: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
 }
 
 fn decoded_slot(bytes: &[u8]) -> usize {
@@ -1031,6 +1003,13 @@ fn decodable(bytes: &[u8]) -> bool {
     bytes.len() <= DECODED_MAX && bytes.is_ascii()
 }
 
+fn compact_ascii_bytes<'a>(pointer: *mut Object) -> Option<&'a [u8]> {
+    let ascii = pointer.cast::<Ascii>();
+    let (length, state) = unsafe { ((*ascii).length.unsigned_abs(), (*ascii).state) };
+    (state & (COMPACT | ASCII) == COMPACT | ASCII)
+        .then(|| unsafe { slice::from_raw_parts(unicode_data(pointer), length) })
+}
+
 pub fn decoded(bytes: &[u8]) -> Option<*mut Object> {
     if !decodable(bytes) {
         return None;
@@ -1039,25 +1018,14 @@ pub fn decoded(bytes: &[u8]) -> Option<*mut Object> {
     [slot, slot ^ 1].into_iter().find_map(|slot| {
         let pointer =
             DECODED.with_borrow(|table| table.get(slot).copied().unwrap_or(0)) as *mut Object;
-        decoded_at(pointer, bytes)
+        if pointer.is_null() || unsafe { (*pointer).ty } != PyUnicode_Type.get() {
+            return None;
+        }
+        (compact_ascii_bytes(pointer) == Some(bytes)).then(|| {
+            unsafe { incref(pointer) };
+            pointer
+        })
     })
-}
-
-fn decoded_at(pointer: *mut Object, bytes: &[u8]) -> Option<*mut Object> {
-    if pointer.is_null() || unsafe { (*pointer).ty } != PyUnicode_Type.get() {
-        return None;
-    }
-    let ascii = pointer.cast::<Ascii>();
-    let (length, state) = unsafe { ((*ascii).length.unsigned_abs(), (*ascii).state) };
-    if state & (COMPACT | ASCII) != COMPACT | ASCII || length != bytes.len() {
-        return None;
-    }
-    let data = unsafe { slice::from_raw_parts(unicode_data(pointer), length) };
-    if data != bytes {
-        return None;
-    }
-    unsafe { incref(pointer) };
-    Some(pointer)
 }
 
 pub fn remember_decoded(bytes: &[u8], pointer: *mut Object) {
@@ -1075,12 +1043,10 @@ pub fn remember_decoded(bytes: &[u8], pointer: *mut Object) {
 }
 
 fn forget_decoded(pointer: *mut Object) {
-    let ascii = pointer.cast::<Ascii>();
-    let (length, state) = unsafe { ((*ascii).length.unsigned_abs(), (*ascii).state) };
-    if length > DECODED_MAX || state & (COMPACT | ASCII) != COMPACT | ASCII {
+    let Some(bytes) = compact_ascii_bytes(pointer).filter(|bytes| bytes.len() <= DECODED_MAX)
+    else {
         return;
-    }
-    let bytes = unsafe { slice::from_raw_parts(unicode_data(pointer), length) };
+    };
     let slot = decoded_slot(bytes) & !1;
     let _ = DECODED.try_with(|table| {
         if let Ok(mut table) = table.try_borrow_mut() {
@@ -1186,7 +1152,7 @@ pub unsafe fn list_push(pointer: *mut Object, item: *mut Object) {
     }
 }
 
-fn long_digits(value: &nanocode_numeric::BigInt) -> (usize, Vec<u32>) {
+fn long_digits(value: &BigInt) -> (usize, Vec<u32>) {
     let (sign, words) = value.to_u32_digits();
     let mask = (1u64 << DIGIT_BITS) - 1;
     let mut digits = Vec::new();
@@ -1209,7 +1175,7 @@ fn long_digits(value: &nanocode_numeric::BigInt) -> (usize, Vec<u32>) {
     }
     let sign = match sign {
         _ if digits.is_empty() => LONG_SIGN_ZERO,
-        nanocode_numeric::Sign::Minus => LONG_SIGN_NEGATIVE,
+        Sign::Minus => LONG_SIGN_NEGATIVE,
         _ => 0,
     };
     (sign, digits)
@@ -1295,19 +1261,7 @@ fn proxy(vm: &VirtualMachine, object: &PyObject) -> *mut Object {
     if let Some(pointer) = datetime_object(vm, object, ty) {
         return pointer;
     }
-    let types = &vm.ctx.types;
-    let class = object.class();
-    let slot = if class.is(types.builtin_function_or_method_type) {
-        Some(0)
-    } else if class.is(types.method_descriptor_type)
-        || class.is(types.getset_type)
-        || class.is(types.member_descriptor_type)
-    {
-        Some(3)
-    } else {
-        None
-    };
-    if let Some(slot) = slot {
+    if let Some(slot) = described_slot(ty) {
         return described(vm, object, ty, slot);
     }
     allocate_object(size_of::<Object>(), ty, 0)
@@ -1337,17 +1291,10 @@ fn described(vm: &VirtualMachine, object: &PyObject, ty: *mut Type, slot: usize)
         .and_then(|name| name.downcast::<PyStr>().ok())
         .map(|name| name.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let name = std::ffi::CString::new(name).unwrap_or_default();
-    unsafe { *definition = name.into_raw() };
+    unsafe { *definition = CString::new(name).unwrap_or_default().into_raw() };
     let pointer = allocate_object(size_of::<Object>() + 5 * size_of::<usize>(), ty, 0);
-    unsafe {
-        *pointer.add(1).cast::<*mut std::ffi::c_void>().add(slot) = definition.cast();
-    }
+    unsafe { *pointer.add(1).cast::<*mut c_void>().add(slot) = definition.cast() };
     pointer
-}
-
-unsafe extern "C" {
-    fn _Py_datetime_type(which: c_int) -> *mut Type;
 }
 
 fn datetime_kind(vm: &VirtualMachine, class: &Py<PyType>) -> Option<c_int> {
@@ -1364,11 +1311,12 @@ fn datetime_kind(vm: &VirtualMachine, class: &Py<PyType>) -> Option<c_int> {
         });
     }
     (0..4).find(|&which| {
-        static_type(unsafe { _Py_datetime_type(which) })
+        let raw = unsafe { _Py_datetime_type(which) };
+        static_type(raw)
             .or_else(|| {
-                arg(vm, unsafe { _Py_datetime_type(which) }.cast())
+                arg(vm, raw.cast())
                     .ok()
-                    .and_then(|class| class.downcast::<PyType>().ok())
+                    .and_then(|c| c.downcast::<PyType>().ok())
             })
             .is_some_and(|base| class.fast_issubclass(&base))
     })
@@ -1418,30 +1366,52 @@ pub fn datetime_base(vm: &VirtualMachine, class: &Py<PyType>) -> bool {
         && matches!(&*class.name(), "date" | "datetime" | "time" | "timedelta")
 }
 
-fn datetime_object(vm: &VirtualMachine, object: &PyObject, ty: *mut Type) -> Option<*mut Object> {
-    let kind = datetime_kind(vm, object.class())?;
-    let tzinfo = |pointer: *mut Object, hastzinfo: *mut c_char, slot: *mut *mut Object| {
+fn init_datetime<const N: usize>(
+    vm: &VirtualMachine,
+    object: &PyObject,
+    ty: *mut Type,
+    data: [u8; N],
+    with_tz: bool,
+) -> *mut Object {
+    let pointer = allocate_object(layout_size(ty, size_of::<DateTimeObject<N>>()), ty, 0);
+    let target = pointer.cast::<DateTimeObject<N>>();
+    unsafe {
+        (*target).hashcode = -1;
+        (*target).data = data;
+    }
+    if with_tz {
+        let fold = field(vm, object, "fold")
+            .and_then(|fold| fold.try_into_value::<u8>(vm))
+            .unwrap_or(0);
         let tz = field(vm, object, "tzinfo")
             .ok()
             .filter(|tz| !vm.is_none(tz));
         unsafe {
-            *hastzinfo = c_char::from(tz.is_some());
-            *slot = tz.map_or(null_mut(), |tz| borrowed(vm, &tz));
+            (*target).fold = fold;
+            (*target).hastzinfo = c_char::from(tz.is_some());
+            (*target).tzinfo = tz.map_or(null_mut(), |tz| borrowed(vm, &tz));
         }
-        pointer
-    };
-    let fold = || {
-        field(vm, object, "fold")
-            .and_then(|fold| fold.try_into_value::<u8>(vm))
-            .unwrap_or(0)
-    };
-    match kind {
-        0 | 1 => {
-            let mut names = vec!["year", "month", "day"];
-            if kind == 0 {
-                names.extend(["hour", "minute", "second", "microsecond"]);
-            }
-            let values = datetime_fields(vm, object, &names).ok()?;
+    }
+    pointer
+}
+
+fn datetime_object(vm: &VirtualMachine, object: &PyObject, ty: *mut Type) -> Option<*mut Object> {
+    match datetime_kind(vm, object.class())? {
+        kind @ (0 | 1) => {
+            let names: &[&str] = if kind == 0 {
+                &[
+                    "year",
+                    "month",
+                    "day",
+                    "hour",
+                    "minute",
+                    "second",
+                    "microsecond",
+                ]
+            } else {
+                &["year", "month", "day"]
+            };
+            let values = datetime_fields(vm, object, names).ok()?;
             let mut data = [0u8; 10];
             data[..2].copy_from_slice(&(values[0] as u16).to_be_bytes());
             data[2] = values[1] as u8;
@@ -1452,21 +1422,7 @@ fn datetime_object(vm: &VirtualMachine, object: &PyObject, ty: *mut Type) -> Opt
                 data[6] = values[5] as u8;
                 data[7..].copy_from_slice(&values[6].to_be_bytes()[1..]);
             }
-            let pointer = allocate_object(layout_size(ty, size_of::<DateTimeObject<10>>()), ty, 0);
-            let target = pointer.cast::<DateTimeObject<10>>();
-            unsafe {
-                (*target).hashcode = -1;
-                (*target).data = data;
-            }
-            if kind == 1 {
-                return Some(pointer);
-            }
-            unsafe { (*target).fold = fold() };
-            Some(tzinfo(
-                pointer,
-                unsafe { &raw mut (*target).hastzinfo },
-                unsafe { &raw mut (*target).tzinfo },
-            ))
+            Some(init_datetime(vm, object, ty, data, kind == 0))
         }
         2 => {
             let values =
@@ -1476,27 +1432,19 @@ fn datetime_object(vm: &VirtualMachine, object: &PyObject, ty: *mut Type) -> Opt
             data[1] = values[1] as u8;
             data[2] = values[2] as u8;
             data[3..].copy_from_slice(&values[3].to_be_bytes()[1..]);
-            let pointer = allocate_object(layout_size(ty, size_of::<DateTimeObject<6>>()), ty, 0);
-            let target = pointer.cast::<DateTimeObject<6>>();
-            unsafe {
-                (*target).hashcode = -1;
-                (*target).data = data;
-                (*target).fold = fold();
-            }
-            Some(tzinfo(
-                pointer,
-                unsafe { &raw mut (*target).hastzinfo },
-                unsafe { &raw mut (*target).tzinfo },
-            ))
+            Some(init_datetime(vm, object, ty, data, true))
         }
         _ => {
-            let field = |name: &'static str| {
+            let int_field = |name: &'static str| {
                 field(vm, object, name)
                     .and_then(|value| value.try_into_value::<c_int>(vm))
                     .ok()
             };
-            let (days, seconds, microseconds) =
-                (field("days")?, field("seconds")?, field("microseconds")?);
+            let (days, seconds, microseconds) = (
+                int_field("days")?,
+                int_field("seconds")?,
+                int_field("microseconds")?,
+            );
             let pointer = allocate_object(layout_size(ty, size_of::<DeltaObject>()), ty, 0);
             let target = pointer.cast::<DeltaObject>();
             unsafe {
@@ -1544,7 +1492,7 @@ pub fn refresh(vm: &VirtualMachine, object: &PyObject, pointer: *mut Object) {
     }
 }
 
-fn subclass_flags(vm: &VirtualMachine, class: &Py<PyType>) -> c_ulong {
+pub fn subclass_flags(vm: &VirtualMachine, class: &Py<PyType>) -> c_ulong {
     let types = &vm.ctx.types;
     [
         (types.int_type, TPFLAGS_LONG_SUBCLASS),
@@ -1561,9 +1509,7 @@ fn subclass_flags(vm: &VirtualMachine, class: &Py<PyType>) -> c_ulong {
     ]
     .into_iter()
     .filter(|(base, _)| class.fast_issubclass(*base))
-    .fold(TPFLAGS_BASETYPE | TPFLAGS_HEAPTYPE, |flags, (_, flag)| {
-        flags | flag
-    })
+    .fold(0, |flags, (_, flag)| flags | flag)
 }
 
 fn builtin_pointer(vm: &VirtualMachine, class: &Py<PyType>) -> Option<*mut Type> {
@@ -1581,16 +1527,6 @@ fn builtin_pointer(vm: &VirtualMachine, class: &Py<PyType>) -> Option<*mut Type>
     .find_map(|(builtin, pointer)| class.is(builtin).then_some(pointer))
 }
 
-/// Modules CPython implements in C whose classes nanocode defines in Python
-/// (decimal is _pydecimal, datetime _pydatetime, zoneinfo _pyzoneinfo): their
-/// classes are static types in CPython.
-const C_ACCELERATED_MODULES: &[&str] = &["datetime", "decimal", "zoneinfo"];
-
-/// The tp_name CPython gives the class: a static type's dotted "module.name"
-/// (builtins drop the module), a heap type's bare __name__. RustPython's native
-/// types are static; so are the Python stand-ins for C accelerator modules, so
-/// messages built from tp_name read "decimal.Decimal" and "datetime.date" as
-/// they do in CPython.
 fn type_name(vm: &VirtualMachine, class: &Py<PyType>) -> String {
     if !class.slots.flags.has_feature(PyTypeFlags::HEAPTYPE) {
         return class.slot_name().to_string();
@@ -1651,7 +1587,11 @@ pub fn type_pointer(vm: &VirtualMachine, class: &Py<PyType>) -> *mut Type {
         copy.weaklist = null_mut();
         copy
     } else {
-        type_object(c"", size_of::<Object>(), subclass_flags(vm, class))
+        type_object(
+            c"",
+            size_of::<Object>(),
+            TPFLAGS_BASETYPE | TPFLAGS_HEAPTYPE | subclass_flags(vm, class),
+        )
     };
     template.name = name;
     template.base_type = base;
@@ -1660,11 +1600,10 @@ pub fn type_pointer(vm: &VirtualMachine, class: &Py<PyType>) -> *mut Type {
         template.base.base.ty = type_pointer(vm, metaclass);
     }
     unsafe { pointer.write(template) };
-    if !derived {
-        forward_slots(pointer, class, vm);
-    }
     if derived {
         STATIC_TYPES.with_borrow_mut(|types| types.insert(pointer as usize, class.to_owned()));
+    } else {
+        forward_slots(pointer, class, vm);
     }
     attach(pointer.cast(), class.as_object());
     PROXIES.with_borrow_mut(|proxies| proxies.remove(&key));
@@ -1675,7 +1614,7 @@ pub fn type_pointer(vm: &VirtualMachine, class: &Py<PyType>) -> *mut Type {
         .bases
         .read()
         .iter()
-        .map(|base| base.clone().into())
+        .map(|b| b.clone().into())
         .collect();
     unsafe {
         (*pointer).mro = new_ref(vm, vm.ctx.new_tuple(mro).as_object());
@@ -1756,58 +1695,72 @@ fn idle_link(address: usize) -> Option<NonNull<PyObject>> {
     NonNull::new(header.link.get().cast_mut())
 }
 
-thread_local! {
-    static SWEEPING: Cell<bool> = const { Cell::new(false) };
-    static COLLECTING_C: Cell<bool> = const { Cell::new(false) };
-    static GC_TRACKED: RefCell<std::collections::BTreeSet<usize>> = const { RefCell::new(std::collections::BTreeSet::new()) };
+fn with_gc_tracked(f: impl FnOnce(&mut BTreeSet<usize>)) {
+    let _ = GC_TRACKED.try_with(|set| {
+        if let Ok(mut set) = set.try_borrow_mut() {
+            f(&mut set);
+        }
+    });
 }
 
 pub fn track_gc(pointer: *mut c_void) {
-    if pointer.is_null() || heap::is_static(pointer) {
-        return;
-    }
-    let header = unsafe { heap::header(pointer) };
-    if !header.tracked.replace(true) {
-        let _ = GC_TRACKED.try_with(|set| {
-            if let Ok(mut set) = set.try_borrow_mut() {
-                set.insert(pointer as usize);
-            }
+    if !pointer.is_null()
+        && !heap::is_static(pointer)
+        && !unsafe { heap::header(pointer) }.tracked.replace(true)
+    {
+        with_gc_tracked(|set| {
+            set.insert(pointer as usize);
         });
     }
 }
 
 pub fn untrack_gc(pointer: *mut c_void) {
-    if pointer.is_null() || heap::is_static(pointer) {
-        return;
-    }
-    let header = unsafe { heap::header(pointer) };
-    header.tracked.set(false);
-    let _ = GC_TRACKED.try_with(|set| {
-        if let Ok(mut set) = set.try_borrow_mut() {
+    if !pointer.is_null() && !heap::is_static(pointer) {
+        unsafe { heap::header(pointer) }.tracked.set(false);
+        with_gc_tracked(|set| {
             set.remove(&(pointer as usize));
-        }
-    });
+        });
+    }
 }
 
 pub fn retrack_gc(old: *mut c_void, new: *mut c_void) {
-    if old.is_null() || new.is_null() {
-        return;
-    }
-    let _ = GC_TRACKED.try_with(|set| {
-        if let Ok(mut set) = set.try_borrow_mut() {
+    if !old.is_null() && !new.is_null() {
+        with_gc_tracked(|set| {
             set.remove(&(old as usize));
             set.insert(new as usize);
-        }
-    });
+        });
+    }
 }
 
 type VisitProc = unsafe extern "C" fn(*mut Object, *mut c_void) -> c_int;
 type TraverseProc = unsafe extern "C" fn(*mut Object, VisitProc, *mut c_void) -> c_int;
 type ClearProc = unsafe extern "C" fn(*mut Object) -> c_int;
 
+unsafe fn call_traverse(ptr: *mut Object, visit: VisitProc, arg: *mut c_void) {
+    let ty = unsafe { (*ptr).ty };
+    if !ty.is_null() {
+        let traverse = unsafe { (*ty).traverse };
+        if !traverse.is_null() {
+            let traverse: TraverseProc = unsafe { transmute(traverse) };
+            let _ = unsafe { traverse(ptr, visit, arg) };
+        }
+    }
+}
+
+unsafe fn call_clear(ptr: *mut Object) {
+    let ty = unsafe { (*ptr).ty };
+    if !ty.is_null() {
+        let clear = unsafe { (*ty).clear };
+        if !clear.is_null() {
+            let clear: ClearProc = unsafe { transmute(clear) };
+            let _ = unsafe { clear(ptr) };
+        }
+    }
+}
+
 unsafe extern "C" fn sub_gc_ref(child: *mut Object, arg: *mut c_void) -> c_int {
     if !child.is_null() {
-        let refs = unsafe { &mut *(arg.cast::<std::collections::HashMap<usize, isize>>()) };
+        let refs = unsafe { &mut *(arg.cast::<HashMap<usize, isize>>()) };
         if let Some(count) = refs.get_mut(&(child as usize)) {
             *count -= 1;
         }
@@ -1818,11 +1771,7 @@ unsafe extern "C" fn sub_gc_ref(child: *mut Object, arg: *mut c_void) -> c_int {
 unsafe extern "C" fn mark_reachable(child: *mut Object, arg: *mut c_void) -> c_int {
     if !child.is_null() {
         let state = unsafe {
-            &mut *(arg.cast::<(
-                &std::collections::HashMap<usize, isize>,
-                &mut std::collections::HashSet<usize>,
-                &mut Vec<usize>,
-            )>())
+            &mut *(arg.cast::<(&HashMap<usize, isize>, &mut HashSet<usize>, &mut Vec<usize>)>())
         };
         let addr = child as usize;
         if state.0.contains_key(&addr) && state.1.insert(addr) {
@@ -1843,26 +1792,21 @@ fn collect_c_cycles() {
         }
     }
     let _guard = Guard;
-    let candidates: Vec<usize> = match GC_TRACKED.try_with(|set| {
+    let Ok(candidates): Result<Vec<usize>, _> = GC_TRACKED.try_with(|set| {
         set.try_borrow()
             .map(|set| set.iter().copied().collect())
             .unwrap_or_default()
-    }) {
-        Ok(list) => list,
-        Err(_) => return,
-    };
-    if candidates.is_empty() {
+    }) else {
         return;
-    }
-    let mut gc_refs = std::collections::HashMap::with_capacity(candidates.len());
+    };
+    let mut gc_refs = HashMap::with_capacity(candidates.len());
     for addr in candidates {
         let ptr = addr as *mut Object;
         let header = unsafe { heap::header(ptr) };
         if header.kind.get() != Kind::Plain {
             continue;
         }
-        let refcnt = unsafe { (*ptr).refcnt };
-        let ty = unsafe { (*ptr).ty };
+        let (refcnt, ty) = unsafe { ((*ptr).refcnt, (*ptr).ty) };
         if refcnt > 0 && !ty.is_null() && !unsafe { (*ty).traverse }.is_null() {
             gc_refs.insert(addr, refcnt);
         }
@@ -1872,14 +1816,9 @@ fn collect_c_cycles() {
     }
     let addrs: Vec<usize> = gc_refs.keys().copied().collect();
     for &addr in &addrs {
-        let ptr = addr as *mut Object;
-        let traverse = unsafe { (*(*ptr).ty).traverse };
-        if !traverse.is_null() {
-            let traverse: TraverseProc = unsafe { std::mem::transmute(traverse) };
-            let _ = unsafe { traverse(ptr, sub_gc_ref, (&raw mut gc_refs).cast()) };
-        }
+        unsafe { call_traverse(addr as *mut Object, sub_gc_ref, (&raw mut gc_refs).cast()) };
     }
-    let mut reachable = std::collections::HashSet::new();
+    let mut reachable = HashSet::new();
     let mut queue = Vec::new();
     for (&addr, &count) in &gc_refs {
         if count > 0 && reachable.insert(addr) {
@@ -1887,13 +1826,8 @@ fn collect_c_cycles() {
         }
     }
     while let Some(addr) = queue.pop() {
-        let ptr = addr as *mut Object;
-        let traverse = unsafe { (*(*ptr).ty).traverse };
-        if !traverse.is_null() {
-            let traverse: TraverseProc = unsafe { std::mem::transmute(traverse) };
-            let mut state = (&gc_refs, &mut reachable, &mut queue);
-            let _ = unsafe { traverse(ptr, mark_reachable, (&raw mut state).cast()) };
-        }
+        let mut state = (&gc_refs, &mut reachable, &mut queue);
+        unsafe { call_traverse(addr as *mut Object, mark_reachable, (&raw mut state).cast()) };
     }
     let garbage: Vec<*mut Object> = addrs
         .into_iter()
@@ -1905,14 +1839,7 @@ fn collect_c_cycles() {
         unsafe { incref(ptr) };
     }
     for &ptr in &garbage {
-        let ty = unsafe { (*ptr).ty };
-        if !ty.is_null() {
-            let clear = unsafe { (*ty).clear };
-            if !clear.is_null() {
-                let clear: ClearProc = unsafe { std::mem::transmute(clear) };
-                let _ = unsafe { clear(ptr) };
-            }
-        }
+        unsafe { call_clear(ptr) };
     }
     for ptr in garbage {
         unsafe { decref(ptr) };
@@ -1923,15 +1850,11 @@ fn idle() -> Vec<usize> {
     if SWEEPING.get() {
         return Vec::new();
     }
-    let mut idle: Vec<usize> = PARKED.with(|parked| {
-        parked
-            .try_borrow()
-            .map(|parked| parked.clone())
-            .unwrap_or_default()
-    });
-    QUEUE.with(|queue| {
-        if let Ok(queue) = queue.try_borrow() {
-            idle.extend(queue.iter().copied());
+    let mut idle: Vec<usize> =
+        PARKED.with(|p| p.try_borrow().map(|p| p.clone()).unwrap_or_default());
+    QUEUE.with(|q| {
+        if let Ok(q) = q.try_borrow() {
+            idle.extend(q.iter().copied());
         }
     });
     idle.sort_unstable();
@@ -1941,6 +1864,22 @@ fn idle() -> Vec<usize> {
 
 fn visit_parked(visit: &mut dyn FnMut(NonNull<PyObject>)) {
     idle().into_iter().filter_map(idle_link).for_each(visit);
+}
+
+fn reap_proxies(dead: Vec<(*mut Object, *const PyObject)>) {
+    PROXIES.with_borrow_mut(|proxies| {
+        for &(pointer, link) in &dead {
+            if proxies.get(&(link as usize)).copied() == Some(pointer as usize) {
+                proxies.remove(&(link as usize));
+            }
+        }
+    });
+    for &(pointer, _) in &dead {
+        unsafe { destroy(pointer) };
+    }
+    for (_, link) in dead {
+        unsafe { disown(link) };
+    }
 }
 
 fn release_parked(dead: &dyn Fn(NonNull<PyObject>) -> bool) {
@@ -1956,41 +1895,23 @@ fn release_parked(dead: &dyn Fn(NonNull<PyObject>) -> bool) {
         collect_c_cycles();
         return;
     }
-    let gone: std::collections::BTreeSet<usize> = released
-        .iter()
-        .map(|&(pointer, _)| pointer as usize)
-        .collect();
-    let Ok(()) = PARKED.with(|parked| {
-        parked
-            .try_borrow_mut()
-            .map(|mut parked| parked.retain(|address| !gone.contains(address)))
-    }) else {
-        return;
+    let gone: BTreeSet<usize> = released.iter().map(|&(p, _)| p as usize).collect();
+    let retain = |list: &'static std::thread::LocalKey<RefCell<Vec<usize>>>| {
+        list.with(|l| {
+            l.try_borrow_mut()
+                .map(|mut l| l.retain(|a| !gone.contains(a)))
+        })
     };
-    let Ok(()) = QUEUE.with(|queue| {
-        queue
-            .try_borrow_mut()
-            .map(|mut queue| queue.retain(|address| !gone.contains(address)))
-    }) else {
+    if retain(&PARKED).is_err() || retain(&QUEUE).is_err() {
         return;
-    };
-    PROXIES.with_borrow_mut(|proxies| {
-        for &(pointer, link) in &released {
-            if proxies.get(&(link as usize)).copied() == Some(pointer as usize) {
-                proxies.remove(&(link as usize));
-            }
-        }
-    });
+    }
     for &(pointer, _) in &released {
         let header = unsafe { heap::header(pointer) };
         header.parked.set(false);
         header.queued.set(false);
         header.link.set(null());
-        unsafe { destroy(pointer) };
     }
-    for (_, link) in released {
-        unsafe { disown(link) };
-    }
+    reap_proxies(released);
     collect_c_cycles();
 }
 
@@ -2060,23 +1981,11 @@ fn sweep_queued() {
                 continue;
             }
             if header.parked.replace(false) {
-                PARKED.with_borrow_mut(|parked| {
-                    parked.retain(|&address| address != pointer as usize)
-                });
+                PARKED.with_borrow_mut(|parked| parked.retain(|&a| a != pointer as usize));
             }
             dead.push((pointer, header.link.replace(null())));
         }
-        PROXIES.with_borrow_mut(|proxies| {
-            for (_, link) in &dead {
-                proxies.remove(&(*link as usize));
-            }
-        });
-        for (pointer, _) in &dead {
-            unsafe { destroy(*pointer) };
-        }
-        for (_, link) in dead {
-            unsafe { disown(link) };
-        }
+        reap_proxies(dead);
     }
 }
 
@@ -2117,31 +2026,20 @@ unsafe extern "C" fn visit_cobject_child(child: *mut Object, arg: *mut c_void) -
     }
     let link = header.link.get();
     if !link.is_null() {
-        let tracer = unsafe { &mut *(arg.cast::<&mut rustpython_vm::object::TraverseFn<'_>>()) };
+        let tracer = unsafe { &mut *(arg.cast::<&mut TraverseFn<'_>>()) };
         tracer(unsafe { &*link });
     }
     0
 }
 
-unsafe impl rustpython_vm::object::Traverse for CObject {
-    fn traverse(&self, tracer_fn: &mut rustpython_vm::object::TraverseFn<'_>) {
+unsafe impl Traverse for CObject {
+    fn traverse(&self, tracer_fn: &mut TraverseFn<'_>) {
         let pointer = self.pointer();
-        if pointer.is_null() || heap::is_static(pointer) {
+        if pointer.is_null() || heap::is_static(pointer) || unsafe { (*pointer).refcnt } != 1 {
             return;
         }
-        if unsafe { (*pointer).refcnt } != 1 {
-            return;
-        }
-        let ty = unsafe { (*pointer).ty };
-        if ty.is_null() {
-            return;
-        }
-        let traverse = unsafe { (*ty).traverse };
-        if !traverse.is_null() {
-            let traverse: TraverseProc = unsafe { std::mem::transmute(traverse) };
-            let mut slot: &mut rustpython_vm::object::TraverseFn<'_> = tracer_fn;
-            let _ = unsafe { traverse(pointer, visit_cobject_child, (&raw mut slot).cast()) };
-        }
+        let mut slot: &mut TraverseFn<'_> = tracer_fn;
+        unsafe { call_traverse(pointer, visit_cobject_child, (&raw mut slot).cast()) };
     }
 
     fn clear(&mut self, _out: &mut Vec<PyObjectRef>) {
@@ -2158,15 +2056,7 @@ unsafe impl rustpython_vm::object::Traverse for CObject {
         {
             return;
         }
-        let ty = unsafe { (*pointer).ty };
-        if ty.is_null() {
-            return;
-        }
-        let clear = unsafe { (*ty).clear };
-        if !clear.is_null() {
-            let clear: ClearProc = unsafe { std::mem::transmute(clear) };
-            let _ = unsafe { clear(pointer) };
-        }
+        unsafe { call_clear(pointer) };
     }
 }
 

@@ -1,49 +1,41 @@
 use std::{
+    borrow::{Borrow, Cow},
+    collections::BTreeMap,
     fmt, mem,
     ops::Range,
     sync::{Arc, OnceLock},
 };
 
+use nanocode_sys::base64::STANDARD_NO_PAD;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de::DeserializeOwned};
 use serde_json::value::RawValue;
 
-use nanocode_sys::base64::STANDARD_NO_PAD;
-
-use crate::{BlobKey, StoreError};
+use crate::{BlobKey, StateSummary, StoreError, StoreFuture};
 
 pub const DIGEST_BYTES: usize = nanocode_digest::BLAKE3_OUTPUT_BYTES;
-
 pub const VALUE_INLINE_BYTES: usize = crate::payload::INLINE_BYTES;
-
 pub const PENDING_AFTER: &str = "accepted_after_model_call_index";
-
 pub const COMPLETION_REQUEST_PREFIX: &str = "subagent-completion:";
-
 pub const MOVED: &str = "moved";
+
+#[derive(Deserialize)]
+struct PendingMeta {
+    accepted_after_model_call_index: Option<u64>,
+    #[serde(default)]
+    moved: bool,
+}
 
 #[must_use]
 pub fn pending_after(metadata: &RawValue) -> Option<u64> {
-    #[derive(Deserialize)]
-    struct Pending {
-        accepted_after_model_call_index: Option<u64>,
-    }
-    serde_json::from_str::<Pending>(metadata.get())
+    serde_json::from_str::<PendingMeta>(metadata.get())
         .ok()?
         .accepted_after_model_call_index
 }
 
 #[must_use]
 pub fn moved_after(metadata: &RawValue) -> Option<u64> {
-    #[derive(Deserialize)]
-    struct Moved {
-        accepted_after_model_call_index: Option<u64>,
-        #[serde(default)]
-        moved: bool,
-    }
-    let moved = serde_json::from_str::<Moved>(metadata.get()).ok()?;
-    moved
-        .moved
-        .then_some(moved.accepted_after_model_call_index?)
+    let m = serde_json::from_str::<PendingMeta>(metadata.get()).ok()?;
+    m.moved.then_some(m.accepted_after_model_call_index?)
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
@@ -72,22 +64,19 @@ impl Digest {
 }
 
 impl Serialize for Digest {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&STANDARD_NO_PAD.encode(self.0))
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&STANDARD_NO_PAD.encode(self.0))
     }
 }
 
 impl<'de> Deserialize<'de> for Digest {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = <std::borrow::Cow<'de, str>>::deserialize(deserializer)?;
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = <Cow<'de, str>>::deserialize(d)?;
         let bytes = STANDARD_NO_PAD
             .decode(text.as_bytes())
-            .map_err(|error| serde::de::Error::custom(format!("digest is not base64: {error}")))?;
-        let bytes: [u8; DIGEST_BYTES] = bytes.try_into().map_err(|bytes: Vec<u8>| {
-            serde::de::Error::custom(format!(
-                "digest has {} bytes, not {DIGEST_BYTES}",
-                bytes.len()
-            ))
+            .map_err(|e| serde::de::Error::custom(format!("digest is not base64: {e}")))?;
+        let bytes: [u8; DIGEST_BYTES] = bytes.try_into().map_err(|b: Vec<u8>| {
+            serde::de::Error::custom(format!("digest has {} bytes, not {DIGEST_BYTES}", b.len()))
         })?;
         Ok(Self(bytes))
     }
@@ -251,7 +240,7 @@ pub struct EffectResult<V> {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub structured_result: Option<std::sync::Arc<RawValue>>,
+    pub structured_result: Option<Arc<RawValue>>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -264,17 +253,13 @@ pub enum Decision<D> {
     Backend(D),
 }
 
-/// A marker fact a writer may emit only once a released build reads it.
 pub struct MarkerFormat {
     pub family: &'static str,
     pub version: u8,
-    /// The first released build that reads it, or None while unreleased.
     pub release: Option<&'static str>,
-    /// Whether writers emit it by default.
     pub written: bool,
 }
 
-/// The gated marker facts, in the order docs/FORMATS.md and formats.txt list them.
 pub const MARKER_FORMATS: [MarkerFormat; 2] = [
     MarkerFormat {
         family: "context_notice",
@@ -356,9 +341,7 @@ pub enum Fact<V, D> {
 }
 
 pub type StoredFact = Fact<Value, Box<RawValue>>;
-
 pub type OwnedFact<D> = Fact<Box<RawValue>, D>;
-
 pub type Seen<'a, D> = Fact<&'a RawValue, &'a D>;
 
 impl<V, D> Fact<V, D> {
@@ -368,57 +351,55 @@ impl<V, D> Fact<V, D> {
         decision: impl FnOnce(&'a D) -> Result<E, X>,
     ) -> Result<Fact<W, E>, X> {
         Ok(match self {
-            Self::Base(base) => Fact::Base(Base {
-                state: base.state.clone(),
-                revision: base.revision,
-                checkpoint: value(&base.checkpoint)?,
+            Self::Base(b) => Fact::Base(Base {
+                state: b.state.clone(),
+                revision: b.revision,
+                checkpoint: value(&b.checkpoint)?,
             }),
-            Self::Input(input) => Fact::Input(Input {
-                turn: input.turn.clone(),
-                kind: input.kind.clone(),
-                value: value(&input.value)?,
-                metadata: value(&input.metadata)?,
-                hand: input.hand.clone(),
-                first: input.first,
-                session_id: input.session_id.clone(),
-                item_id: input.item_id.clone(),
+            Self::Input(i) => Fact::Input(Input {
+                turn: i.turn.clone(),
+                kind: i.kind.clone(),
+                value: value(&i.value)?,
+                metadata: value(&i.metadata)?,
+                hand: i.hand.clone(),
+                first: i.first,
+                session_id: i.session_id.clone(),
+                item_id: i.item_id.clone(),
             }),
-            Self::ModelOut(out) => Fact::ModelOut(ModelOut {
-                turn: out.turn.clone(),
-                response: value(&out.response)?,
-                content: if crate::sim::mutated(crate::sim::Mutation::ContentRefDropped) {
-                    None
-                } else {
-                    out.content.clone()
-                },
-                duration_ns: out.duration_ns,
-                attempt: out.attempt.clone(),
-                time_to_first_event_ns: out.time_to_first_event_ns,
-                time_to_first_output_ns: out.time_to_first_output_ns,
-                replayed: out.replayed,
+            Self::ModelOut(o) => Fact::ModelOut(ModelOut {
+                turn: o.turn.clone(),
+                response: value(&o.response)?,
+                content: (!crate::sim::mutated(crate::sim::Mutation::ContentRefDropped))
+                    .then(|| o.content.clone())
+                    .flatten(),
+                duration_ns: o.duration_ns,
+                attempt: o.attempt.clone(),
+                time_to_first_event_ns: o.time_to_first_event_ns,
+                time_to_first_output_ns: o.time_to_first_output_ns,
+                replayed: o.replayed,
             }),
-            Self::Intent(intent) => Fact::Intent(Intent {
-                turn: intent.turn.clone(),
-                call_id: intent.call_id.clone(),
-                tool: intent.tool.clone(),
-                target: match &intent.target {
-                    IntentTarget::ToolUse(block) => IntentTarget::ToolUse(*block),
+            Self::Intent(i) => Fact::Intent(Intent {
+                turn: i.turn.clone(),
+                call_id: i.call_id.clone(),
+                tool: i.tool.clone(),
+                target: match &i.target {
+                    IntentTarget::ToolUse(b) => IntentTarget::ToolUse(*b),
                     IntentTarget::Nested { parent, input } => IntentTarget::Nested {
                         parent: parent.clone(),
                         input: value(input)?,
                     },
                 },
-                cell: intent.cell,
+                cell: i.cell,
             }),
-            Self::EffectResult(result) => Fact::EffectResult(EffectResult {
-                call_id: result.call_id.clone(),
-                output: value(&result.output)?,
-                duration_ns: result.duration_ns,
-                status: result.status.clone(),
-                tool: result.tool.clone(),
-                structured_result: result.structured_result.clone(),
+            Self::EffectResult(r) => Fact::EffectResult(EffectResult {
+                call_id: r.call_id.clone(),
+                output: value(&r.output)?,
+                duration_ns: r.duration_ns,
+                status: r.status.clone(),
+                tool: r.tool.clone(),
+                structured_result: r.structured_result.clone(),
             }),
-            Self::Decision(chosen) => Fact::Decision(match chosen {
+            Self::Decision(d) => Fact::Decision(match d {
                 Decision::Time { unix_millis } => Decision::Time {
                     unix_millis: *unix_millis,
                 },
@@ -430,9 +411,9 @@ impl<V, D> Fact<V, D> {
                     key: key.clone(),
                     value: value.clone(),
                 },
-                Decision::Backend(backend) => Decision::Backend(decision(backend)?),
+                Decision::Backend(b) => Decision::Backend(decision(b)?),
             }),
-            Self::Marker(marker) => Fact::Marker(marker.clone()),
+            Self::Marker(m) => Fact::Marker(m.clone()),
         })
     }
 }
@@ -440,12 +421,8 @@ impl<V, D> Fact<V, D> {
 impl<D> OwnedFact<D> {
     #[must_use]
     pub fn seen(&self) -> Seen<'_, D> {
-        let seen: Result<Seen<'_, D>, std::convert::Infallible> =
-            self.try_map(|value| Ok(&**value), Ok);
-        match seen {
-            Ok(seen) => seen,
-            Err(never) => match never {},
-        }
+        let Ok(seen) = self.try_map::<_, _, std::convert::Infallible>(|v| Ok(&**v), Ok);
+        seen
     }
 }
 
@@ -461,35 +438,29 @@ pub enum FoldError {
     Sink(StoreError),
 }
 
-impl std::fmt::Display for FoldError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for FoldError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Rejected { seq, reason } => {
-                write!(formatter, "fact {seq} does not fold: {reason}")
+            Self::Rejected { seq, reason } => write!(f, "fact {seq} does not fold: {reason}"),
+            Self::Decode { seq, reason } => write!(f, "fact {seq} is invalid: {reason}"),
+            Self::UnknownBlob { seq, blob } => {
+                write!(
+                    f,
+                    "fact {seq} names blob {} that the log never interned",
+                    blob.index()
+                )
             }
-            Self::Decode { seq, reason } => write!(formatter, "fact {seq} is invalid: {reason}"),
-            Self::UnknownBlob { seq, blob } => write!(
-                formatter,
-                "fact {seq} names blob {} that the log never interned",
-                blob.index()
-            ),
-            Self::MissingBlob { digest } => {
-                write!(formatter, "blob {} is missing", digest.key())
-            }
+            Self::MissingBlob { digest } => write!(f, "blob {} is missing", digest.key()),
             Self::CorruptBlob { digest } => {
                 write!(
-                    formatter,
+                    f,
                     "blob {} does not hold the value its digest names",
                     digest.key()
                 )
             }
-            Self::OutOfOrder { seq, after } => {
-                write!(formatter, "fact {seq} arrived after fact {after}")
-            }
-            Self::Encode(reason) => {
-                write!(formatter, "fact or folded state does not encode: {reason}")
-            }
-            Self::Sink(error) => std::fmt::Display::fmt(error, formatter),
+            Self::OutOfOrder { seq, after } => write!(f, "fact {seq} arrived after fact {after}"),
+            Self::Encode(r) => write!(f, "fact or folded state does not encode: {r}"),
+            Self::Sink(e) => fmt::Display::fmt(e, f),
         }
     }
 }
@@ -499,8 +470,8 @@ impl std::error::Error for FoldError {}
 impl From<FoldError> for StoreError {
     fn from(error: FoldError) -> Self {
         match error {
-            FoldError::Sink(error) => error,
-            FoldError::Encode(reason) => Self::NotCommitted(reason),
+            FoldError::Sink(e) => e,
+            FoldError::Encode(r) => Self::NotCommitted(r),
             other => Self::Backend(other.to_string()),
         }
     }
@@ -541,29 +512,22 @@ pub trait DurableFold: Default + Serialize + DeserializeOwned {
     }
 
     fn prepare_replay(&mut self, _facts: &[(u64, StoredFact)]) {}
-
     fn finish_replay(&mut self) {}
 }
 
 pub trait FactSink {
     fn next(&self) -> u64;
-
     fn put_blob(&mut self, digest: &Digest, json: &RawValue) -> Result<(), FoldError>;
-
     fn put_interned(&mut self, _digest: &Digest, _json: &RawValue) -> Result<(), FoldError> {
         Ok(())
     }
-
     fn append(&mut self, fact: StoredFact) -> Result<u64, FoldError>;
-
     fn cache_due(&self) -> bool {
         false
     }
-
     fn cache(&mut self, _snapshot: &Snapshot) -> Result<Vec<(u64, StoredFact)>, FoldError> {
         Ok(Vec::new())
     }
-
     fn values(&self) -> Option<&Values> {
         None
     }
@@ -585,23 +549,18 @@ struct Known {
 }
 
 impl Known {
-    fn built(values: &Values) -> Self {
-        let mut known = Self::default();
-        known.rebuild(values, values.len());
-        known
-    }
-
     fn rebuild(&mut self, values: &Values, through: usize) {
         self.slots = vec![0; (through * 2).max(64).next_power_of_two()];
         self.held = 0;
-        for (index, digest) in values.iter().take(through).enumerate() {
-            self.place(digest, blob_index(index), values);
+        for (i, d) in values.iter().take(through).enumerate() {
+            self.place(d, blob_index(i), values);
         }
     }
 
     fn find(&self, digest: &Digest, values: &Values) -> Result<usize, usize> {
         let mask = self.slots.len() - 1;
-        let mut at = slot_hash(digest) & mask;
+        let head = u64::from_le_bytes(digest.as_bytes()[..8].try_into().unwrap()) as usize;
+        let mut at = head & mask;
         loop {
             match self.slots[at] {
                 0 => return Err(at),
@@ -627,17 +586,6 @@ impl Known {
         }
         self.place(digest, index, values);
     }
-
-    fn get(&self, digest: &Digest, values: &Values) -> Option<BlobRef> {
-        let at = self.find(digest, values).ok()?;
-        Some(BlobRef(self.slots[at] - 1))
-    }
-}
-
-fn slot_hash(digest: &Digest) -> usize {
-    let mut head = [0; 8];
-    head.copy_from_slice(&digest.as_bytes()[..8]);
-    u64::from_le_bytes(head) as usize
 }
 
 impl Clone for Values {
@@ -651,28 +599,28 @@ impl Clone for Values {
 }
 
 impl fmt::Debug for Values {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_list().entries(self.iter()).finish()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
     }
 }
 
 impl Serialize for Values {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(self.iter())
+    fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
     }
 }
 
 impl<'de> Deserialize<'de> for Values {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        Vec::<Digest>::deserialize(deserializer).map(Self::of)
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Vec::<Digest>::deserialize(d).map(Self::of)
     }
 }
 
 impl FromIterator<Digest> for Values {
     fn from_iter<I: IntoIterator<Item = Digest>>(digests: I) -> Self {
         let mut values = Self::default();
-        for digest in digests {
-            values.push(digest);
+        for d in digests {
+            values.push(d);
         }
         values
     }
@@ -686,19 +634,24 @@ impl Values {
 
     #[must_use]
     pub fn digest(&self, blob: BlobRef) -> Option<&Digest> {
-        let index = blob.0 as usize;
-        let sealed = self.pages.len() * VALUES_PAGE;
-        match self.pages.get(index / VALUES_PAGE) {
-            Some(page) => page.get(index % VALUES_PAGE),
-            None => self.tail.get(index - sealed),
+        let idx = blob.0 as usize;
+        match self.pages.get(idx / VALUES_PAGE) {
+            Some(page) => page.get(idx % VALUES_PAGE),
+            None => self.tail.get(idx - self.pages.len() * VALUES_PAGE),
         }
     }
 
     #[must_use]
     pub fn blob(&self, digest: &Digest) -> Option<BlobRef> {
-        self.known
-            .get_or_init(|| Known::built(self))
-            .get(digest, self)
+        let known = self.known.get_or_init(|| {
+            let mut k = Known::default();
+            k.rebuild(self, self.len());
+            k
+        });
+        known
+            .find(digest, self)
+            .ok()
+            .map(|at| BlobRef(known.slots[at] - 1))
     }
 
     #[must_use]
@@ -707,14 +660,11 @@ impl Values {
     }
 
     pub fn iter(&self) -> impl DoubleEndedIterator<Item = &Digest> + '_ {
-        self.pages
-            .iter()
-            .flat_map(|page| page.iter())
-            .chain(&self.tail)
+        self.pages.iter().flat_map(|p| p.iter()).chain(&self.tail)
     }
 
     pub fn range(&self, range: Range<usize>) -> impl Iterator<Item = &Digest> + '_ {
-        range.map_while(|index| self.digest(BlobRef(blob_index(index))))
+        range.map_while(|i| self.digest(BlobRef(blob_index(i))))
     }
 
     #[must_use]
@@ -724,8 +674,8 @@ impl Values {
 
     pub fn caught_up(&mut self, seq: u64, log: &Self) -> Result<(), FoldError> {
         let held = self.len();
-        let last = held.checked_sub(1).map(|last| BlobRef(blob_index(last)));
-        if log.len() < held || last.is_some_and(|last| log.digest(last) != self.digest(last)) {
+        let last = held.checked_sub(1).map(|l| BlobRef(blob_index(l)));
+        if log.len() < held || last.is_some_and(|l| log.digest(l) != self.digest(l)) {
             return Err(FoldError::Decode {
                 seq,
                 reason: format!(
@@ -734,8 +684,8 @@ impl Values {
                 ),
             });
         }
-        for digest in log.range(held..log.len()) {
-            self.intern(*digest);
+        for d in log.range(held..log.len()) {
+            self.intern(*d);
         }
         Ok(())
     }
@@ -763,14 +713,13 @@ impl Values {
     }
 
     pub fn observe(&mut self, seq: u64, fact: &StoredFact) -> Result<(), FoldError> {
-        if let Fact::Marker(Marker::Blob { digest, .. }) = fact {
-            let (_, fresh) = self.intern(*digest);
-            if !fresh {
-                return Err(FoldError::Decode {
-                    seq,
-                    reason: format!("blob {} is interned twice", digest.key()),
-                });
-            }
+        if let Fact::Marker(Marker::Blob { digest, .. }) = fact
+            && !self.intern(*digest).1
+        {
+            return Err(FoldError::Decode {
+                seq,
+                reason: format!("blob {} is interned twice", digest.key()),
+            });
         }
         Ok(())
     }
@@ -783,7 +732,7 @@ fn blob_index(index: usize) -> u32 {
 pub fn referenced<'a>(facts: impl IntoIterator<Item = &'a StoredFact>) -> Vec<Digest> {
     facts
         .into_iter()
-        .filter_map(|fact| match fact {
+        .filter_map(|f| match f {
             Fact::Marker(Marker::Blob { digest, .. }) => Some(*digest),
             _ => None,
         })
@@ -800,8 +749,8 @@ pub trait PackSource: Send + Sync {
 
     fn reader(&self) -> Result<Box<dyn PackRead + '_>, FoldError> {
         let mut bytes = Vec::with_capacity(usize::try_from(self.packed_len()).unwrap_or(0));
-        self.pack_into(&mut |chunk| {
-            bytes.extend_from_slice(chunk);
+        self.pack_into(&mut |c| {
+            bytes.extend_from_slice(c);
             Ok(())
         })?;
         Ok(Box::new(OwnedRead { bytes, at: 0 }))
@@ -821,7 +770,7 @@ pub trait SectionSource: Send + Sync {
 
     fn regions(&self) -> Vec<(u64, Option<u64>)> {
         self.appended_from()
-            .map(|start| vec![(start, None)])
+            .map(|s| vec![(s, None)])
             .unwrap_or_default()
     }
 
@@ -835,7 +784,6 @@ impl SectionSource for Vec<u8> {
     fn section_len(&self) -> u64 {
         self.len() as u64
     }
-
     fn write_section(
         &self,
         write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
@@ -844,11 +792,10 @@ impl SectionSource for Vec<u8> {
     }
 }
 
-impl SectionSource for std::sync::Arc<[u8]> {
+impl SectionSource for Arc<[u8]> {
     fn section_len(&self) -> u64 {
         self.len() as u64
     }
-
     fn write_section(
         &self,
         write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
@@ -861,7 +808,6 @@ impl SectionSource for nanocode_sync::SectionBytes {
     fn section_len(&self) -> u64 {
         self.len() as u64
     }
-
     fn write_section(
         &self,
         write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
@@ -878,12 +824,11 @@ impl SectionSource for nanocode_sync::SectionBytes {
 #[derive(Clone, Default)]
 pub struct Split {
     pub head: Vec<u8>,
-    pub sections: Vec<(u8, std::sync::Arc<dyn SectionSource>)>,
+    pub sections: Vec<(u8, Arc<dyn SectionSource>)>,
 }
 
 pub trait PackRead {
     fn remaining(&self) -> u64;
-
     fn read_exact(&mut self, out: &mut [u8]) -> Result<(), FoldError>;
 
     fn section(&self, _kind: u8) -> Option<nanocode_sync::SectionBytes> {
@@ -943,15 +888,15 @@ impl PackRead for OwnedRead {
 #[derive(Clone)]
 pub enum Packed {
     Bytes(Vec<u8>),
-    Deferred(std::sync::Arc<dyn PackSource>),
+    Deferred(Arc<dyn PackSource>),
 }
 
 impl Packed {
     #[must_use]
     pub fn len(&self) -> u64 {
         match self {
-            Self::Bytes(bytes) => bytes.len() as u64,
-            Self::Deferred(source) => source.packed_len(),
+            Self::Bytes(b) => b.len() as u64,
+            Self::Deferred(s) => s.packed_len(),
         }
     }
 
@@ -965,17 +910,17 @@ impl Packed {
         write: &mut dyn FnMut(&[u8]) -> Result<(), FoldError>,
     ) -> Result<(), FoldError> {
         match self {
-            Self::Bytes(bytes) => write(bytes),
-            Self::Deferred(source) => {
+            Self::Bytes(b) => write(b),
+            Self::Deferred(src) => {
                 let mut written = 0_u64;
-                source.pack_into(&mut |bytes| {
-                    written += bytes.len() as u64;
-                    write(bytes)
+                src.pack_into(&mut |b| {
+                    written += b.len() as u64;
+                    write(b)
                 })?;
-                if written != source.packed_len() {
+                if written != src.packed_len() {
                     return Err(FoldError::Encode(format!(
                         "a deferred pack wrote {written} bytes of the {} it measured",
-                        source.packed_len()
+                        src.packed_len()
                     )));
                 }
                 Ok(())
@@ -985,11 +930,11 @@ impl Packed {
 
     pub fn into_bytes(self) -> Result<Vec<u8>, FoldError> {
         match self {
-            Self::Bytes(bytes) => Ok(bytes),
+            Self::Bytes(b) => Ok(b),
             Self::Deferred(_) => {
                 let mut bytes = Vec::with_capacity(usize::try_from(self.len()).unwrap_or(0));
-                self.write_into(&mut |chunk| {
-                    bytes.extend_from_slice(chunk);
+                self.write_into(&mut |c| {
+                    bytes.extend_from_slice(c);
                     Ok(())
                 })?;
                 Ok(bytes)
@@ -998,14 +943,11 @@ impl Packed {
     }
 }
 
-impl std::fmt::Debug for Packed {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Debug for Packed {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Bytes(bytes) => formatter.debug_tuple("Bytes").field(&bytes.len()).finish(),
-            Self::Deferred(source) => formatter
-                .debug_tuple("Deferred")
-                .field(&source.packed_len())
-                .finish(),
+            Self::Bytes(b) => f.debug_tuple("Bytes").field(&b.len()).finish(),
+            Self::Deferred(s) => f.debug_tuple("Deferred").field(&s.packed_len()).finish(),
         }
     }
 }
@@ -1043,15 +985,17 @@ pub enum Divergence {
     },
 }
 
-impl std::fmt::Display for Divergence {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for Divergence {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::State { seq, .. } => write!(
-                formatter,
-                "live state at fact {seq} differs from the fold of its log"
-            ),
+            Self::State { seq, .. } => {
+                write!(
+                    f,
+                    "live state at fact {seq} differs from the fold of its log"
+                )
+            }
             Self::Request { seq, .. } => write!(
-                formatter,
+                f,
                 "live next request at fact {seq} differs from the one the fold of its log builds"
             ),
         }
@@ -1103,6 +1047,11 @@ impl<F: DurableFold> Folded<F> {
     }
 
     #[must_use]
+    pub const fn applied(&self) -> u64 {
+        self.applied
+    }
+
+    #[must_use]
     pub const fn values(&self) -> &Values {
         &self.values
     }
@@ -1113,41 +1062,64 @@ impl<F: DurableFold> Folded<F> {
 
     #[must_use]
     pub fn over(values: Values) -> Self {
-        let folded = Self {
+        Self {
             state: F::default(),
             seq: 0,
             applied: 0,
             values,
-        };
-        assert_eq!(
-            folded.seq, 0,
-            "a fold over a log's blobs starts before every fact"
-        );
-        assert_eq!(
-            folded.applied, 0,
-            "a fold over a log's blobs has applied no fact"
-        );
-        folded
+        }
     }
 
     #[must_use]
     pub fn indexed_through(mut self, head: u64, values: &Values) -> Result<Self, FoldError> {
-        assert!(
-            head >= self.seq,
-            "a log's values reach at or past every fact the fold has seen"
-        );
+        assert!(head >= self.seq);
         self.values.caught_up(head, values)?;
         self.seq = head;
         Ok(self)
     }
 
     pub fn seen_through(mut self, head: u64) -> Self {
-        assert!(
-            head >= self.seq,
-            "a replay's head is at or past every fact it returned"
-        );
+        assert!(head >= self.seq);
         self.seq = head;
         self
+    }
+
+    fn replay_all<'b>(
+        &mut self,
+        facts: &[(u64, StoredFact)],
+        blob: impl Fn(&Digest) -> Result<&'b RawValue, FoldError>,
+        start: Option<&mut Start>,
+    ) -> Result<(), FoldError> {
+        let mut start = start;
+        self.state.prepare_replay(facts);
+        let outcome = (|| {
+            let mut pending = None;
+            for (seq, fact) in facts {
+                if pending.is_none()
+                    && *seq <= self.seq
+                    && start
+                        .as_deref()
+                        .is_some_and(|s| matches!(s, Start::Snapshot { .. }))
+                {
+                    continue;
+                }
+                self.replay(*seq, fact, &blob, &mut pending)?;
+                if let Some(s) = start.as_deref_mut()
+                    && *s == Start::Empty
+                {
+                    *s = Start::Replayed { stale: None };
+                }
+            }
+            if let Some((_, error)) = pending
+                && (start.is_none()
+                    || !crate::sim::mutated(crate::sim::Mutation::ArchivalPendingForgotten))
+            {
+                return Err(error);
+            }
+            Ok(())
+        })();
+        self.state.finish_replay();
+        outcome
     }
 
     pub fn open<'b>(
@@ -1156,58 +1128,31 @@ impl<F: DurableFold> Folded<F> {
         blob: impl Fn(&Digest) -> Result<&'b RawValue, FoldError>,
     ) -> Result<(Self, Start), FoldError> {
         let (mut folded, mut start) = Self::start(snapshot)?;
-        let facts: Vec<(u64, StoredFact)> = facts.into_iter().collect();
-        folded.state.prepare_replay(&facts);
-        let outcome = (|| {
-            let mut pending = None;
-            for (seq, fact) in &facts {
-                if pending.is_none()
-                    && *seq <= folded.seq
-                    && matches!(start, Start::Snapshot { .. })
-                {
-                    continue;
-                }
-                folded.replay(*seq, fact, &blob, &mut pending)?;
-                if start == Start::Empty {
-                    start = Start::Replayed { stale: None };
-                }
-            }
-            if let Some((_, error)) = pending
-                && !crate::sim::mutated(crate::sim::Mutation::ArchivalPendingForgotten)
-            {
-                return Err(error);
-            }
-            Ok(())
-        })();
-        folded.state.finish_replay();
-        outcome?;
+        let facts: Vec<_> = facts.into_iter().collect();
+        folded.replay_all(&facts, blob, Some(&mut start))?;
         Ok((folded, start))
     }
 
-    pub(crate) fn prepare_replay(&mut self, facts: &[(u64, StoredFact)]) {
-        self.state.prepare_replay(facts);
-    }
-
-    pub(crate) fn finish_replay(&mut self) {
-        self.state.finish_replay();
-    }
-
     fn start(snapshot: Option<Snapshot>) -> Result<(Self, Start), FoldError> {
-        let Some(snapshot) = snapshot else {
+        let Some(snap) = snapshot else {
             return Ok((Self::default(), Start::Empty));
         };
-        if snapshot.family != F::FAMILY || snapshot.format != F::FORMAT {
-            let stale = Some(snapshot.format);
-            return Ok((Self::default(), Start::Replayed { stale }));
+        if snap.family != F::FAMILY || snap.format != F::FORMAT {
+            return Ok((
+                Self::default(),
+                Start::Replayed {
+                    stale: Some(snap.format),
+                },
+            ));
         }
-        let state = match snapshot.packed {
-            Some(Packed::Bytes(packed)) => F::unpack(snapshot.seq, &packed)?,
+        let state = match snap.packed {
+            Some(Packed::Bytes(packed)) => F::unpack(snap.seq, &packed)?,
             Some(Packed::Deferred(source)) => {
                 let mut reader = source.reader()?;
-                let state = F::unpack_from(snapshot.seq, &mut *reader)?;
+                let state = F::unpack_from(snap.seq, &mut *reader)?;
                 if reader.remaining() != 0 {
                     return Err(FoldError::Decode {
-                        seq: snapshot.seq,
+                        seq: snap.seq,
                         reason: format!(
                             "a packed {} fold leaves {} bytes unread",
                             F::FAMILY,
@@ -1217,26 +1162,24 @@ impl<F: DurableFold> Folded<F> {
                 }
                 state
             }
-            None => {
-                serde_json::from_str(snapshot.state.get()).map_err(|error| FoldError::Decode {
-                    seq: snapshot.seq,
-                    reason: format!("snapshot does not decode: {error}"),
-                })?
-            }
+            None => serde_json::from_str(snap.state.get()).map_err(|e| FoldError::Decode {
+                seq: snap.seq,
+                reason: format!("snapshot does not decode: {e}"),
+            })?,
         };
-        let values = snapshot.values;
-        let seq = snapshot.seq;
-        let applied = snapshot.applied;
-        let folded = Self {
-            state,
-            seq,
-            applied,
-            values,
-        };
-        Ok((folded, Start::Snapshot { seq }))
+        let seq = snap.seq;
+        Ok((
+            Self {
+                state,
+                seq,
+                applied: snap.applied,
+                values: snap.values,
+            },
+            Start::Snapshot { seq },
+        ))
     }
 
-    pub(crate) fn replay<'b>(
+    fn replay<'b>(
         &mut self,
         seq: u64,
         fact: &StoredFact,
@@ -1261,29 +1204,22 @@ impl<F: DurableFold> Folded<F> {
         }
         let values = &self.values;
         let decoded: Fact<&RawValue, F::Decision> = fact.try_map(
-            |value| match value {
+            |v| match v {
                 Value::Inline(json) => Ok(&**json),
-                Value::Blob(reference) => {
-                    let digest = values.digest(*reference).ok_or(FoldError::UnknownBlob {
-                        seq,
-                        blob: *reference,
-                    })?;
-                    blob(digest)
-                }
+                Value::Blob(r) => blob(
+                    values
+                        .digest(*r)
+                        .ok_or(FoldError::UnknownBlob { seq, blob: *r })?,
+                ),
             },
-            |decision| {
-                serde_json::from_str(decision.get()).map_err(|error| FoldError::Decode {
+            |d| {
+                serde_json::from_str(d.get()).map_err(|e| FoldError::Decode {
                     seq,
-                    reason: format!("{} decision does not decode: {error}", F::FAMILY),
+                    reason: format!("{} decision does not decode: {e}", F::FAMILY),
                 })
             },
         )?;
-        let seen: Result<Seen<'_, F::Decision>, std::convert::Infallible> =
-            decoded.try_map(|value| Ok(*value), Ok);
-        let fact = match seen {
-            Ok(seen) => seen,
-            Err(never) => match never {},
-        };
+        let Ok(fact) = decoded.try_map::<_, _, std::convert::Infallible>(|v| Ok(*v), Ok);
         if matches!(fact, Fact::Base(_)) && self.applied > 0 {
             return Err(FoldError::Decode {
                 seq,
@@ -1295,23 +1231,14 @@ impl<F: DurableFold> Folded<F> {
         Ok(())
     }
 
-    #[must_use]
-    pub const fn applied(&self) -> u64 {
-        self.applied
-    }
-
     pub fn commit(
         mut self,
-        sink: &mut impl FactSink,
+        sink: &mut (impl FactSink + ?Sized),
         fact: &OwnedFact<F::Decision>,
     ) -> Result<(Self, u64), FoldError> {
         let next = sink.next();
-        assert!(
-            next > self.seq,
-            "a sink hands out sequence numbers past the fold"
-        );
-        let mut fresh: Vec<(Digest, &RawValue)> = Vec::new();
-        let mut interned: Vec<(Digest, &RawValue)> = Vec::new();
+        assert!(next > self.seq);
+        let (mut fresh, mut interned) = (Vec::new(), Vec::new());
         let values = &mut self.values;
         let stored: StoredFact = fact.try_map(
             |json| {
@@ -1327,92 +1254,66 @@ impl<F: DurableFold> Folded<F> {
                 }
                 Ok(Value::Blob(blob))
             },
-            |decision| {
-                serde_json::value::to_raw_value(decision)
-                    .map_err(|error| FoldError::Encode(error.to_string()))
-            },
+            |d| serde_json::value::to_raw_value(d).map_err(|e| FoldError::Encode(e.to_string())),
         )?;
         let seq = next + fresh.len() as u64;
-        assert!(
-            !matches!(fact, Fact::Base(_)) || self.applied == 0,
-            "a base is committed before any other fact"
-        );
+        assert!(!matches!(fact, Fact::Base(_)) || self.applied == 0);
         self.state.apply(seq, fact.seen())?;
         self.applied += 1;
         for (digest, json) in &fresh {
             sink.put_blob(digest, json)?;
-            let marker = Fact::Marker(Marker::Blob {
+            sink.append(Fact::Marker(Marker::Blob {
                 digest: *digest,
                 bytes: json.get().len() as u64,
-            });
-            sink.append(marker)?;
+            }))?;
         }
         for (digest, json) in &interned {
             sink.put_interned(digest, json)?;
         }
         let written = sink.append(stored)?;
-        assert_eq!(
-            written, seq,
-            "the sink appended the fact where it said it would"
-        );
+        assert_eq!(written, seq);
         self.seq = written;
         Ok((self, written))
     }
 
-    pub fn cache(mut self, sink: &mut impl FactSink) -> Result<Self, FoldError> {
+    pub fn cache(mut self, sink: &mut (impl FactSink + ?Sized)) -> Result<Self, FoldError> {
         for (seq, fact) in sink.cache(&self.snapshot()?)? {
-            assert!(
-                matches!(fact, Fact::Marker(Marker::Blob { .. })),
-                "a cached fold appends only the marker of its own blob"
-            );
-            assert!(seq > self.seq, "a cached fold's marker follows the fold");
+            assert!(matches!(fact, Fact::Marker(Marker::Blob { .. })) && seq > self.seq);
             self.values.observe(seq, &fact)?;
             self.seq = seq;
         }
         Ok(self)
     }
 
-    pub fn snapshot(&self) -> Result<Snapshot, FoldError> {
-        let state = serde_json::value::to_raw_value(&self.state)
-            .map_err(|error| FoldError::Encode(error.to_string()))?;
-        Ok(Snapshot {
-            family: F::FAMILY.to_owned(),
-            format: F::FORMAT,
-            seq: self.seq,
-            applied: self.applied,
-            values: self.values.clone(),
-            state,
-            packed: None,
-        })
-    }
-
-    pub fn packed(&self) -> Result<Snapshot, FoldError> {
-        let Some(packed) = self.state.pack()? else {
-            return self.snapshot();
-        };
-        assert!(!packed.is_empty(), "a packed fold holds its bytes");
-        Ok(Snapshot {
-            family: F::FAMILY.to_owned(),
-            format: F::FORMAT,
-            seq: self.seq,
-            applied: self.applied,
-            values: self.values.clone(),
-            state: RawValue::NULL.to_owned(),
-            packed: Some(Packed::Bytes(packed)),
-        })
-    }
-
-    #[must_use]
-    pub fn packed_by(&self, source: std::sync::Arc<dyn PackSource>) -> Snapshot {
+    fn make_snapshot(&self, state: Box<RawValue>, packed: Option<Packed>) -> Snapshot {
         Snapshot {
             family: F::FAMILY.to_owned(),
             format: F::FORMAT,
             seq: self.seq,
             applied: self.applied,
             values: self.values.clone(),
-            state: RawValue::NULL.to_owned(),
-            packed: Some(Packed::Deferred(source)),
+            state,
+            packed,
         }
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot, FoldError> {
+        let state = serde_json::value::to_raw_value(&self.state)
+            .map_err(|e| FoldError::Encode(e.to_string()))?;
+        Ok(self.make_snapshot(state, None))
+    }
+
+    pub fn packed(&self) -> Result<Snapshot, FoldError> {
+        let Some(packed) = self.state.pack()? else {
+            return self.snapshot();
+        };
+        assert!(!packed.is_empty());
+        Ok(self.make_snapshot(RawValue::NULL.to_owned(), Some(Packed::Bytes(packed))))
+    }
+
+    #[must_use]
+    pub fn packed_by(&self, source: Arc<dyn PackSource>) -> Snapshot {
+        self.make_snapshot(RawValue::NULL.to_owned(), Some(Packed::Deferred(source)))
     }
 
     pub fn diverges<'b>(
@@ -1421,10 +1322,11 @@ impl<F: DurableFold> Folded<F> {
         blob: impl Fn(&Digest) -> Result<&'b RawValue, FoldError>,
     ) -> Result<Option<Divergence>, FoldError> {
         let (folded, _) = Self::open(None, facts, blob)?;
-        let live = serde_json::to_string(&self.state)
-            .map_err(|error| FoldError::Encode(error.to_string()))?;
-        let again = serde_json::to_string(&folded.state)
-            .map_err(|error| FoldError::Encode(error.to_string()))?;
+        let enc = |e: serde_json::Error| FoldError::Encode(e.to_string());
+        let (live, again) = (
+            serde_json::to_string(&self.state).map_err(enc)?,
+            serde_json::to_string(&folded.state).map_err(enc)?,
+        );
         if live != again {
             return Ok(Some(Divergence::State {
                 seq: self.seq,
@@ -1439,4 +1341,328 @@ impl<F: DurableFold> Folded<F> {
             folded: again,
         }))
     }
+}
+
+pub struct Replay {
+    pub snapshot: Option<Snapshot>,
+    pub facts: Vec<(u64, StoredFact)>,
+    pub blobs: BTreeMap<Digest, Box<RawValue>>,
+}
+
+pub enum Opening {
+    Replayed {
+        replay: Replay,
+        head: u64,
+    },
+    Indexed {
+        replay: Replay,
+        values: Values,
+        head: u64,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactToolOutcome {
+    Completed,
+    Failed,
+    Unknown,
+}
+
+#[derive(Clone, Debug)]
+pub enum FactTranscriptItem {
+    User(String),
+    Reasoning(String),
+    Assistant(String),
+    Tool {
+        call_id: String,
+        name: String,
+        arguments: String,
+        parent_call_id: Option<String>,
+    },
+    ToolResult {
+        call_id: String,
+        output: String,
+        outcome: FactToolOutcome,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FactTurnStatus {
+    Completed,
+    Failed,
+    Cancelled,
+    Pending,
+}
+
+#[derive(Clone, Debug)]
+pub struct FactTurn {
+    pub id: String,
+    pub preview: Option<String>,
+    pub status: FactTurnStatus,
+    pub input: serde_json::Value,
+}
+
+#[derive(Clone, Debug)]
+pub struct FactHistory {
+    pub transcript: Vec<FactTranscriptItem>,
+    pub turns: Vec<FactTurn>,
+}
+
+pub type Append = Box<dyn FnOnce(Replay, &mut dyn FactSink) -> Result<u64, FoldError> + Send>;
+
+fn ready<'a, T: nanocode_platform::MaybeSend + 'a>(v: T) -> StoreFuture<'a, T> {
+    Box::pin(std::future::ready(v))
+}
+
+pub trait FactLogs: Send + Sync {
+    fn scoped(&self, state: &str, turns: bool) -> Arc<dyn FactLog>;
+    fn described(
+        &self,
+        _state: String,
+        _summary: StateSummary,
+    ) -> StoreFuture<'_, Result<(), StoreError>> {
+        ready(Ok(()))
+    }
+    fn history(
+        &self,
+        _state: String,
+    ) -> StoreFuture<'_, Result<Option<serde_json::Value>, StoreError>> {
+        ready(Ok(None))
+    }
+    fn typed_history(
+        &self,
+        _state: String,
+    ) -> StoreFuture<'_, Result<Option<FactHistory>, StoreError>> {
+        ready(Ok(None))
+    }
+    fn steer_read(
+        &self,
+        _state: String,
+        _message_id: String,
+    ) -> StoreFuture<'_, Result<Option<Option<bool>>, StoreError>> {
+        ready(Ok(None))
+    }
+    fn answers_after(
+        &self,
+        _state: String,
+        _request_id: String,
+    ) -> StoreFuture<'_, Result<Option<Vec<(String, String)>>, StoreError>> {
+        ready(Ok(None))
+    }
+}
+
+pub trait FactLog: Send + Sync {
+    fn replay(&self) -> StoreFuture<'_, Result<Replay, StoreError>>;
+
+    fn replay_cached<'a>(
+        &'a self,
+        _family: &'a str,
+        _format: u32,
+    ) -> StoreFuture<'a, Result<Replay, StoreError>> {
+        self.replay()
+    }
+
+    fn replay_head<'a>(
+        &'a self,
+        family: &'a str,
+        format: u32,
+    ) -> StoreFuture<'a, Result<(Replay, u64), StoreError>> {
+        Box::pin(async move {
+            let replay = self.replay_cached(family, format).await?;
+            let fact = replay.facts.last().map_or(0, |(seq, _)| *seq);
+            let snap = replay.snapshot.as_ref().map_or(0, |s| s.seq);
+            Ok((replay, fact.max(snap)))
+        })
+    }
+
+    fn opening<'a>(
+        &'a self,
+        family: &'a str,
+        format: u32,
+    ) -> StoreFuture<'a, Result<Opening, StoreError>> {
+        Box::pin(async move {
+            let (replay, head) = self.replay_head(family, format).await?;
+            Ok(Opening::Replayed { replay, head })
+        })
+    }
+
+    fn append(&self, after: u64, write: Append) -> StoreFuture<'_, Result<u64, StoreError>>;
+    fn seal_initial(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        ready(Ok(()))
+    }
+    fn pins_model_request(&self, _turn: &str) -> bool {
+        false
+    }
+    fn pin(&self) -> StoreFuture<'_, Result<(), StoreError>> {
+        ready(Ok(()))
+    }
+    fn logs_facts(&self) -> StoreFuture<'_, Result<bool, StoreError>> {
+        ready(Ok(false))
+    }
+    fn content_refs(&self) -> bool {
+        false
+    }
+    fn resend_turns(&self) -> Option<u64> {
+        None
+    }
+    fn reconciles(&self) -> bool {
+        false
+    }
+    fn holds<'a>(&'a self, _input: &'a InputKind) -> StoreFuture<'a, Result<bool, StoreError>> {
+        ready(Ok(false))
+    }
+    fn remembers(&self) -> bool {
+        false
+    }
+    fn remember(&self, _snapshot: Snapshot) {}
+    fn persists(&self) -> bool {
+        false
+    }
+    fn persist(&self, _snapshot: Snapshot) -> StoreFuture<'_, Result<(), StoreError>> {
+        ready(Ok(()))
+    }
+    fn snapshot_due(&self, _gates: u64, _bytes: u64) -> StoreFuture<'_, Result<bool, StoreError>> {
+        ready(Ok(false))
+    }
+    fn snapshot_budget(&self) -> StoreFuture<'_, Result<Option<u64>, StoreError>> {
+        ready(Ok(None))
+    }
+}
+
+fn blob_lookup<'a>(
+    blobs: &'a BTreeMap<Digest, Box<RawValue>>,
+) -> impl Fn(&Digest) -> Result<&'a RawValue, FoldError> {
+    move |d| {
+        blobs
+            .get(d)
+            .map(|j| &**j)
+            .ok_or(FoldError::MissingBlob { digest: *d })
+    }
+}
+
+fn caught_up<F: DurableFold>(
+    mut folded: Folded<F>,
+    unseen: Replay,
+) -> Result<Folded<F>, FoldError> {
+    assert!(unseen.snapshot.is_none());
+    assert!(unseen.facts.iter().all(|(seq, _)| *seq > folded.seq()));
+    folded.replay_all(&unseen.facts, blob_lookup(&unseen.blobs), None)?;
+    Ok(folded)
+}
+
+pub async fn fold_facts<F: DurableFold>(log: &dyn FactLog) -> Result<Folded<F>, StoreError> {
+    let (folded, head) = match opened::<F>(log).await? {
+        (Err(FoldError::Decode { .. }), _, true) => {
+            crate::sim::refused_snapshot();
+            let (folded, head, _) = opened::<F>(log).await?;
+            (folded.map_err(StoreError::from)?, head)
+        }
+        (folded, head, _) => (folded.map_err(StoreError::from)?, head),
+    };
+    if crate::sim::mutated(crate::sim::Mutation::FoldStopsAtOwnFact) {
+        return Ok(folded);
+    }
+    Ok(folded.seen_through(head))
+}
+
+async fn opened<F: DurableFold>(
+    log: &dyn FactLog,
+) -> Result<(Result<Folded<F>, FoldError>, u64, bool), StoreError> {
+    Ok(match log.opening(F::FAMILY, F::FORMAT).await? {
+        Opening::Replayed { replay, head } => {
+            let has_snap = replay.snapshot.is_some();
+            let res = Folded::open(replay.snapshot, replay.facts, blob_lookup(&replay.blobs))
+                .map(|(f, _)| f);
+            (res, head, has_snap)
+        }
+        Opening::Indexed {
+            replay,
+            values,
+            head,
+        } => {
+            let has_snap = replay.snapshot.is_some();
+            assert!(
+                replay
+                    .facts
+                    .iter()
+                    .all(|(_, f)| !matches!(f, Fact::Marker(Marker::Blob { .. })))
+            );
+            let res = match replay.snapshot {
+                Some(snap) => Folded::open(
+                    Some(Snapshot { values, ..snap }),
+                    [],
+                    blob_lookup(&BTreeMap::new()),
+                )
+                .map(|(f, _)| f),
+                None => Ok(Folded::over(values)),
+            }
+            .and_then(|start| {
+                caught_up(
+                    start,
+                    Replay {
+                        snapshot: None,
+                        facts: replay.facts,
+                        blobs: replay.blobs,
+                    },
+                )
+            });
+            (res, head, has_snap)
+        }
+    })
+}
+
+pub async fn commit_fact<F>(
+    log: &dyn FactLog,
+    folded: Folded<F>,
+    fact: OwnedFact<F::Decision>,
+) -> Result<(Folded<F>, u64), StoreError>
+where
+    F: DurableFold + Send + 'static,
+    F::Decision: Send + 'static,
+{
+    let (folded, seq) = commit_fact_with(log, folded, move |_| Ok(Some(fact))).await?;
+    Ok((
+        folded,
+        seq.expect("a fact decided before the append commits"),
+    ))
+}
+
+pub async fn commit_fact_with<F, D, P>(
+    log: &dyn FactLog,
+    folded: Folded<F>,
+    decide: D,
+) -> Result<(Folded<F>, Option<u64>), StoreError>
+where
+    F: DurableFold + Send + 'static,
+    F::Decision: Send + 'static,
+    D: FnOnce(&F) -> Result<Option<P>, FoldError> + Send + 'static,
+    P: Borrow<OwnedFact<F::Decision>>,
+{
+    let (slot, mut committed) = nanocode_sync::oneshot::channel();
+    let after = folded.seq();
+    log.append(
+        after,
+        Box::new(move |unseen, sink| {
+            let mut folded = caught_up(folded, unseen)?;
+            if let Some(values) = sink.values() {
+                folded = folded.indexed_through(sink.next() - 1, values)?;
+            }
+            let Some(fact) = decide(folded.state())? else {
+                let seq = folded.seq();
+                drop(slot.send((folded, None)));
+                return Ok(seq);
+            };
+            let (mut folded, seq) = folded.commit(sink, fact.borrow())?;
+            if sink.cache_due() {
+                folded = folded.cache(sink)?;
+            }
+            drop(slot.send((folded, Some(seq))));
+            Ok(seq)
+        }),
+    )
+    .await?;
+    Ok(committed
+        .try_recv()
+        .ok()
+        .expect("an append that returned a seq committed its fold"))
 }

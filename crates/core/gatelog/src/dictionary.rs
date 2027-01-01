@@ -1,6 +1,5 @@
 use std::borrow::Cow;
 use std::cell::RefCell;
-
 use std::sync::OnceLock;
 
 use nanocode_zstd::{
@@ -39,7 +38,8 @@ const DICT_GATELOG_V1: &[u8] = concat!(
     "\",\"input\":{",
     "{\"type\":\"text\",\"text\":\"",
     "\"id\":\"call_\"id\":\"msg_\"id\":\"toolu_",
-).as_bytes();
+)
+.as_bytes();
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Level(i32);
@@ -73,12 +73,10 @@ impl Dictionary {
         id: NONE,
         bytes: &[],
     };
-
     pub const GATELOG_V1: Self = Self {
         id: GATELOG_V1,
         bytes: DICT_GATELOG_V1,
     };
-
     pub const TEMPLATE_V1: Self = Self {
         id: TEMPLATE_V1,
         bytes: include_bytes!("../dict/template-v1.json"),
@@ -106,10 +104,7 @@ pub fn shipped(id: u64) -> Option<Dictionary> {
     if id == TEMPLATE_V1 && crate::sim::mutated(crate::sim::Mutation::TemplateDictUnshipped) {
         return None;
     }
-    SHIPPED
-        .iter()
-        .copied()
-        .find(|dictionary| dictionary.id == id)
+    SHIPPED.into_iter().find(|d| d.id == id)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,10 +120,22 @@ fn prepared(dictionary: Dictionary) -> Option<&'static PreparedDictionary> {
     static GATELOG: OnceLock<PreparedDictionary> = OnceLock::new();
     static TEMPLATE: OnceLock<PreparedDictionary> = OnceLock::new();
     match dictionary.id {
-        GATELOG_V1 => Some(GATELOG.get_or_init(|| PreparedDictionary::new(Dictionary::GATELOG_V1.bytes))),
-        TEMPLATE_V1 => Some(TEMPLATE.get_or_init(|| PreparedDictionary::new(Dictionary::TEMPLATE_V1.bytes))),
+        GATELOG_V1 => {
+            Some(GATELOG.get_or_init(|| PreparedDictionary::new(Dictionary::GATELOG_V1.bytes)))
+        }
+        TEMPLATE_V1 => {
+            Some(TEMPLATE.get_or_init(|| PreparedDictionary::new(Dictionary::TEMPLATE_V1.bytes)))
+        }
         _ => None,
     }
+}
+
+fn decoder_options(size: u64) -> Result<DecoderOptions, WireError> {
+    Ok(DecoderOptions {
+        max_output_size: Some(usize::try_from(size).map_err(|_| WireError::Truncated)?),
+        single_frame: true,
+        ..DecoderOptions::default()
+    })
 }
 
 pub(crate) fn compress(
@@ -144,15 +151,11 @@ pub(crate) fn compress(
 }
 
 pub(crate) fn streaming(dictionary: Dictionary, size: u64) -> Result<StreamingDecoder, WireError> {
-    let capacity = usize::try_from(size).map_err(|_| WireError::Truncated)?;
-    let options = DecoderOptions {
-        max_output_size: Some(capacity),
-        single_frame: true,
-        ..DecoderOptions::default()
-    };
-    Ok(match dictionary.bytes.is_empty() {
-        true => StreamingDecoder::new(options),
-        false => StreamingDecoder::with_dictionary(options, Cow::Borrowed(dictionary.bytes)),
+    let options = decoder_options(size)?;
+    Ok(if dictionary.bytes.is_empty() {
+        StreamingDecoder::new(options)
+    } else {
+        StreamingDecoder::with_dictionary(options, Cow::Borrowed(dictionary.bytes))
     })
 }
 
@@ -181,17 +184,16 @@ pub(crate) fn decompress_bytes(
             actual: size,
         });
     }
-    let capacity = usize::try_from(size).map_err(|_| WireError::Truncated)?;
-    let options = DecoderOptions {
-        max_output_size: Some(capacity),
-        single_frame: true,
-        ..DecoderOptions::default()
-    };
+    let options = decoder_options(size)?;
     thread_local! {
         static DECODER: RefCell<StreamingDecoder> = RefCell::new(StreamingDecoder::default());
     }
     let dict = (!dictionary.is_empty()).then_some(dictionary);
-    DECODER.with_borrow_mut(|decoder| decoder.decompress_reuse(frame, options, dict).map_err(codec_error))
+    DECODER.with_borrow_mut(|decoder| {
+        decoder
+            .decompress_reuse(frame, options, dict)
+            .map_err(codec_error)
+    })
 }
 
 #[cfg(not(nanocode_gates_only))]

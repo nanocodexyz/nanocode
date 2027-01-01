@@ -1,13 +1,14 @@
 use std::{
-    ffi::{c_char, c_int, c_void},
+    ffi::{c_char, c_int, c_long, c_ulong, c_void},
     mem::transmute,
     ptr::null_mut,
+    sync::atomic::Ordering,
 };
 
 use rustpython_vm::{
     AsObject, Py, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, VirtualMachine,
-    builtins::{PyStr, PyTuple, PyType, PyTypeRef},
-    function::{Callee, FuncArgs, ItemDoc, PyMethodDef, PyMethodFlags},
+    builtins::{PyDictRef, PyGetSet, PyStr, PyTuple, PyTupleRef, PyType, PyTypeRef},
+    function::{Callee, FuncArgs, ItemDoc, PyMethodDef, PyMethodFlags, PySetterValue},
     types::{PyTypeFlags, PyTypeSlots},
 };
 
@@ -73,15 +74,14 @@ type Defining = unsafe extern "C" fn(
     isize,
     *mut Object,
 ) -> *mut Object;
+type GetterFn = Box<dyn Fn(&VirtualMachine, PyObjectRef) -> PyResult + Send + Sync>;
+type SetterFn =
+    Box<dyn Fn(&VirtualMachine, PyObjectRef, PyObjectRef) -> PyResult<()> + Send + Sync>;
 
 fn vector(
     vm: &VirtualMachine,
     args: &FuncArgs,
-) -> (
-    Vec<*mut Object>,
-    Option<rustpython_vm::builtins::PyTupleRef>,
-    *mut Object,
-) {
+) -> (Vec<*mut Object>, Option<PyTupleRef>, *mut Object) {
     let mut items: Vec<*mut Object> = args.args.iter().map(|item| borrowed(vm, item)).collect();
     if args.kwargs.is_empty() {
         return (items, None, null_mut());
@@ -109,10 +109,9 @@ pub fn invoke(
         return Err(vm.new_system_error(format!("{name}() has no C function")));
     };
     let positional = args.args.len();
-    let keywords = args.kwargs.len();
     let calls =
         flags & (METH_VARARGS | METH_KEYWORDS | METH_NOARGS | METH_O | METH_FASTCALL | METH_METHOD);
-    if keywords > 0 && calls & METH_KEYWORDS == 0 {
+    if !args.kwargs.is_empty() && calls & METH_KEYWORDS == 0 {
         return Err(vm.new_type_error(format!("{name}() takes no keyword arguments")));
     }
     match calls {
@@ -132,44 +131,25 @@ pub fn invoke(
         let zelf = zelf(vm);
         let result = unsafe {
             match calls {
-                METH_NOARGS => call2(
-                    transmute::<unsafe extern "C" fn(), Call2>(meth),
-                    zelf,
-                    null_mut(),
-                ),
+                METH_NOARGS => call2(transmute::<_, Call2>(meth), zelf, null_mut()),
                 METH_O => call2(
-                    transmute::<unsafe extern "C" fn(), Call2>(meth),
+                    transmute::<_, Call2>(meth),
                     zelf,
                     borrowed(vm, &args.args[0]),
                 ),
                 METH_VARARGS => {
                     let tuple = vm.ctx.new_tuple(args.args.clone());
                     call2(
-                        transmute::<unsafe extern "C" fn(), Call2>(meth),
+                        transmute::<_, Call2>(meth),
                         zelf,
                         borrowed(vm, tuple.as_object()),
                     )
                 }
                 c if c == METH_VARARGS | METH_KEYWORDS => {
                     let tuple = vm.ctx.new_tuple(args.args.clone());
-                    let dict = if keywords == 0 {
-                        None
-                    } else {
-                        let dict = vm.ctx.new_dict();
-                        for (key, value) in &args.kwargs {
-                            dict.set_item(
-                                vm.ctx.new_str(key.clone()).as_object(),
-                                value.clone(),
-                                vm,
-                            )?;
-                        }
-                        Some(dict)
-                    };
-                    let kwargs = dict
-                        .as_ref()
-                        .map_or(null_mut(), |dict| borrowed(vm, dict.as_object()));
+                    let (_keep, kwargs) = keywords(vm, &args)?;
                     call3(
-                        transmute::<unsafe extern "C" fn(), Call3>(meth),
+                        transmute::<_, Call3>(meth),
                         zelf,
                         borrowed(vm, tuple.as_object()),
                         kwargs,
@@ -179,7 +159,7 @@ pub fn invoke(
                     let items: Vec<*mut Object> =
                         args.args.iter().map(|item| borrowed(vm, item)).collect();
                     call3(
-                        transmute::<unsafe extern "C" fn(), Fast>(meth),
+                        transmute::<_, Fast>(meth),
                         zelf,
                         items.as_ptr(),
                         positional as isize,
@@ -188,7 +168,7 @@ pub fn invoke(
                 c if c == METH_FASTCALL | METH_KEYWORDS => {
                     let (items, _keep, names) = vector(vm, &args);
                     call4(
-                        transmute::<unsafe extern "C" fn(), FastKeywords>(meth),
+                        transmute::<_, FastKeywords>(meth),
                         zelf,
                         items.as_ptr(),
                         positional as isize,
@@ -202,7 +182,7 @@ pub fn invoke(
                         )));
                     }
                     let (items, _keep, names) = vector(vm, &args);
-                    transmute::<unsafe extern "C" fn(), Defining>(meth)(
+                    transmute::<_, Defining>(meth)(
                         zelf,
                         class,
                         items.as_ptr(),
@@ -210,9 +190,11 @@ pub fn invoke(
                         names,
                     )
                 }
-                other => return Err(vm.new_system_error(format!(
-                    "{name}() uses calling convention {other:#x}, which the C API does not run yet"
-                ))),
+                other => {
+                    return Err(vm.new_system_error(format!(
+                        "{name}() uses calling convention {other:#x}, which the C API does not run yet"
+                    )));
+                }
             }
         };
         finish(vm, result)
@@ -220,10 +202,9 @@ pub fn invoke(
 }
 
 fn pointer_of(vm: &VirtualMachine, object: &PyObject) -> PyResult<*mut Object> {
-    if let Some(wrapper) = object.downcast_ref::<CObject>() {
-        return Ok(wrapper.pointer());
-    }
-    Ok(bridge::borrowed(vm, object))
+    Ok(object
+        .downcast_ref::<CObject>()
+        .map_or_else(|| borrowed(vm, object), |w| w.pointer()))
 }
 
 fn first(vm: &VirtualMachine, args: &mut FuncArgs) -> PyResult<PyObjectRef> {
@@ -233,85 +214,81 @@ fn first(vm: &VirtualMachine, args: &mut FuncArgs) -> PyResult<PyObjectRef> {
     Ok(args.args.remove(0))
 }
 
-fn method(
+fn push_method(
+    out: &mut Vec<(&'static str, PyObjectRef)>,
     vm: &VirtualMachine,
     class: &'static Py<PyType>,
     name: &'static str,
     f: impl Fn(&VirtualMachine, PyObjectRef, FuncArgs) -> PyResult + 'static,
-) -> PyObjectRef {
-    builtin(name, None, PyMethodFlags::METHOD, move |vm, mut args| {
+) {
+    let m = builtin(name, None, PyMethodFlags::METHOD, move |vm, mut args| {
         let zelf = first(vm, &mut args)?;
         f(vm, zelf, args)
     })
     .build_method(&vm.ctx, class)
-    .into()
+    .into();
+    out.push((name, m));
 }
 
-fn member(
-    vm: &VirtualMachine,
-    class: &'static Py<PyType>,
-    def: &MemberDef,
-) -> PyResult<PyObjectRef> {
+fn member(vm: &VirtualMachine, class: &'static Py<PyType>, def: &MemberDef) -> PyObjectRef {
     let name = text(def.name).unwrap_or("?");
-    let kind = def.kind;
-    let offset = def.offset as usize;
-    let get: Getter = Box::new(move |vm, zelf| {
+    let (kind, offset) = (def.kind, def.offset as usize);
+    let get: GetterFn = Box::new(move |vm, zelf| {
         let at = unsafe { pointer_of(vm, &zelf)?.cast::<u8>().add(offset) };
         read_member(vm, kind, at, name)
     });
-    let set: Option<Setter> = (def.flags & READONLY == 0).then(|| {
+    let set: Option<SetterFn> = (def.flags & READONLY == 0).then(|| {
         Box::new(
             move |vm: &VirtualMachine, zelf: PyObjectRef, value: PyObjectRef| {
                 let at = unsafe { pointer_of(vm, &zelf)?.cast::<u8>().add(offset) };
                 write_member(vm, kind, at, &value)
             },
-        ) as Setter
+        ) as SetterFn
     });
-    Ok(descriptor(vm, class, name, Some(get), set, text(def.doc)))
+    descriptor(vm, class, name, Some(get), set, text(def.doc))
 }
-
-type Getter = Box<dyn Fn(&VirtualMachine, PyObjectRef) -> PyResult + Send + Sync>;
-type Setter = Box<dyn Fn(&VirtualMachine, PyObjectRef, PyObjectRef) -> PyResult<()> + Send + Sync>;
 
 fn descriptor(
     vm: &VirtualMachine,
     class: &'static Py<PyType>,
     name: &str,
-    get: Option<Getter>,
-    set: Option<Setter>,
+    get: Option<GetterFn>,
+    set: Option<SetterFn>,
     doc: Option<&'static str>,
 ) -> PyObjectRef {
-    let mut descriptor = rustpython_vm::builtins::PyGetSet::new(name, class, &vm.ctx);
+    let mut descriptor = PyGetSet::new(name, class, &vm.ctx);
     if let Some(get) = get {
         descriptor =
             descriptor.with_get(move |zelf: PyObjectRef, vm: &VirtualMachine| get(vm, zelf));
     }
     if let Some(set) = set {
         descriptor = descriptor.with_set(
-            move |zelf: PyObjectRef,
-                  value: rustpython_vm::function::PySetterValue,
-                  vm: &VirtualMachine| match value {
-                rustpython_vm::function::PySetterValue::Assign(value) => set(vm, zelf, value),
-                rustpython_vm::function::PySetterValue::Delete => {
+            move |zelf: PyObjectRef, value: PySetterValue, vm: &VirtualMachine| match value {
+                PySetterValue::Assign(value) => set(vm, zelf, value),
+                PySetterValue::Delete => {
                     Err(vm.new_type_error("can't delete attribute".to_owned()))
                 }
             },
         );
     }
     if let Some(doc) = doc {
-        descriptor = descriptor.with_doc(rustpython_vm::function::ItemDoc::static_text(doc));
+        descriptor = descriptor.with_doc(ItemDoc::static_text(doc));
     }
     PyRef::new_ref(descriptor, vm.ctx.types.getset_type.to_owned(), None).into()
 }
 
-fn integer<T: Copy>(at: *mut u8) -> T {
+fn load_raw<T: Copy>(at: *mut u8) -> T {
     unsafe { at.cast::<T>().read_unaligned() }
+}
+
+fn store_raw<T>(at: *mut u8, value: T) {
+    unsafe { at.cast::<T>().write_unaligned(value) };
 }
 
 fn read_member(vm: &VirtualMachine, kind: c_int, at: *mut u8, name: &str) -> PyResult {
     Ok(match kind {
         T_OBJECT | T_OBJECT_EX => {
-            let pointer = integer::<*mut Object>(at);
+            let pointer = load_raw::<*mut Object>(at);
             if pointer.is_null() {
                 if kind == T_OBJECT_EX {
                     return Err(vm.new_attribute_error(format!("'{name}' is not set")));
@@ -320,25 +297,25 @@ fn read_member(vm: &VirtualMachine, kind: c_int, at: *mut u8, name: &str) -> PyR
             }
             enter(vm, || unsafe { bridge::to_rust(vm, pointer) })?
         }
-        T_PYSSIZET => vm.ctx.new_int(integer::<isize>(at)).into(),
-        T_INT => vm.ctx.new_int(integer::<c_int>(at)).into(),
-        T_UINT => vm.ctx.new_int(integer::<u32>(at)).into(),
-        T_LONG => vm.ctx.new_int(integer::<std::ffi::c_long>(at)).into(),
-        T_ULONG => vm.ctx.new_int(integer::<std::ffi::c_ulong>(at)).into(),
-        T_LONGLONG => vm.ctx.new_int(integer::<i64>(at)).into(),
-        T_ULONGLONG => vm.ctx.new_int(integer::<u64>(at)).into(),
-        T_SHORT => vm.ctx.new_int(integer::<i16>(at)).into(),
-        T_USHORT => vm.ctx.new_int(integer::<u16>(at)).into(),
-        T_BYTE => vm.ctx.new_int(integer::<i8>(at)).into(),
-        T_UBYTE => vm.ctx.new_int(integer::<u8>(at)).into(),
-        T_BOOL => vm.ctx.new_bool(integer::<u8>(at) != 0).into(),
+        T_PYSSIZET => vm.ctx.new_int(load_raw::<isize>(at)).into(),
+        T_INT => vm.ctx.new_int(load_raw::<c_int>(at)).into(),
+        T_UINT => vm.ctx.new_int(load_raw::<u32>(at)).into(),
+        T_LONG => vm.ctx.new_int(load_raw::<c_long>(at)).into(),
+        T_ULONG => vm.ctx.new_int(load_raw::<c_ulong>(at)).into(),
+        T_LONGLONG => vm.ctx.new_int(load_raw::<i64>(at)).into(),
+        T_ULONGLONG => vm.ctx.new_int(load_raw::<u64>(at)).into(),
+        T_SHORT => vm.ctx.new_int(load_raw::<i16>(at)).into(),
+        T_USHORT => vm.ctx.new_int(load_raw::<u16>(at)).into(),
+        T_BYTE => vm.ctx.new_int(load_raw::<i8>(at)).into(),
+        T_UBYTE => vm.ctx.new_int(load_raw::<u8>(at)).into(),
+        T_BOOL => vm.ctx.new_bool(load_raw::<u8>(at) != 0).into(),
         T_CHAR => vm
             .ctx
-            .new_str(char::from(integer::<u8>(at)).to_string())
+            .new_str(char::from(load_raw::<u8>(at)).to_string())
             .into(),
-        T_DOUBLE => vm.ctx.new_float(integer::<f64>(at)).into(),
-        T_FLOAT => vm.ctx.new_float(f64::from(integer::<f32>(at))).into(),
-        T_STRING => text(integer::<*const c_char>(at))
+        T_DOUBLE => vm.ctx.new_float(load_raw::<f64>(at)).into(),
+        T_FLOAT => vm.ctx.new_float(f64::from(load_raw::<f32>(at))).into(),
+        T_STRING => text(load_raw::<*const c_char>(at))
             .map_or_else(|| vm.ctx.none(), |value| vm.ctx.new_str(value).into()),
         other => {
             return Err(vm.new_system_error(format!(
@@ -354,31 +331,28 @@ fn write_member(
     at: *mut u8,
     value: &PyObjectRef,
 ) -> PyResult<()> {
-    fn store<T>(at: *mut u8, value: T) {
-        unsafe { at.cast::<T>().write_unaligned(value) };
-    }
-    let index = |vm: &VirtualMachine| value.try_index(vm);
+    let idx = || value.try_index(vm);
     match kind {
         T_OBJECT | T_OBJECT_EX => enter(vm, || {
             let new = new_ref(vm, value);
-            let old = integer::<*mut Object>(at);
-            store(at, new);
+            let old = load_raw::<*mut Object>(at);
+            store_raw(at, new);
             unsafe { xdecref(old) };
         }),
-        T_PYSSIZET => store(at, index(vm)?.try_to_primitive::<isize>(vm)?),
-        T_INT => store(at, index(vm)?.try_to_primitive::<c_int>(vm)?),
-        T_UINT => store(at, index(vm)?.try_to_primitive::<u32>(vm)?),
-        T_LONG => store(at, index(vm)?.try_to_primitive::<std::ffi::c_long>(vm)?),
-        T_ULONG => store(at, index(vm)?.try_to_primitive::<std::ffi::c_ulong>(vm)?),
-        T_LONGLONG => store(at, index(vm)?.try_to_primitive::<i64>(vm)?),
-        T_ULONGLONG => store(at, index(vm)?.try_to_primitive::<u64>(vm)?),
-        T_SHORT => store(at, index(vm)?.try_to_primitive::<i16>(vm)?),
-        T_USHORT => store(at, index(vm)?.try_to_primitive::<u16>(vm)?),
-        T_BYTE => store(at, index(vm)?.try_to_primitive::<i8>(vm)?),
-        T_UBYTE => store(at, index(vm)?.try_to_primitive::<u8>(vm)?),
-        T_BOOL => store(at, u8::from(value.clone().is_true(vm)?)),
-        T_DOUBLE => store(at, value.try_float(vm)?.to_f64()),
-        T_FLOAT => store(at, value.try_float(vm)?.to_f64() as f32),
+        T_PYSSIZET => store_raw(at, idx()?.try_to_primitive::<isize>(vm)?),
+        T_INT => store_raw(at, idx()?.try_to_primitive::<c_int>(vm)?),
+        T_UINT => store_raw(at, idx()?.try_to_primitive::<u32>(vm)?),
+        T_LONG => store_raw(at, idx()?.try_to_primitive::<c_long>(vm)?),
+        T_ULONG => store_raw(at, idx()?.try_to_primitive::<c_ulong>(vm)?),
+        T_LONGLONG => store_raw(at, idx()?.try_to_primitive::<i64>(vm)?),
+        T_ULONGLONG => store_raw(at, idx()?.try_to_primitive::<u64>(vm)?),
+        T_SHORT => store_raw(at, idx()?.try_to_primitive::<i16>(vm)?),
+        T_USHORT => store_raw(at, idx()?.try_to_primitive::<u16>(vm)?),
+        T_BYTE => store_raw(at, idx()?.try_to_primitive::<i8>(vm)?),
+        T_UBYTE => store_raw(at, idx()?.try_to_primitive::<u8>(vm)?),
+        T_BOOL => store_raw(at, u8::from(value.clone().is_true(vm)?)),
+        T_DOUBLE => store_raw(at, value.try_float(vm)?.to_f64()),
+        T_FLOAT => store_raw(at, value.try_float(vm)?.to_f64() as f32),
         other => {
             return Err(
                 vm.new_type_error(format!("member type {other} cannot be set from Python yet"))
@@ -388,20 +362,17 @@ fn write_member(
     Ok(())
 }
 
-fn getset(
-    vm: &VirtualMachine,
-    class: &'static Py<PyType>,
-    def: &GetSetDef,
-) -> PyResult<PyObjectRef> {
+fn getset(vm: &VirtualMachine, class: &'static Py<PyType>, def: &GetSetDef) -> PyObjectRef {
     let name = text(def.name).unwrap_or("?");
     let closure = def.closure as usize;
     let get = def.get.map(|get| {
         Box::new(move |vm: &VirtualMachine, zelf: PyObjectRef| {
             enter(vm, || {
-                let pointer = borrowed(vm, &zelf);
-                finish(vm, unsafe { call2(get, pointer, closure as *mut c_void) })
+                finish(vm, unsafe {
+                    call2(get, borrowed(vm, &zelf), closure as *mut c_void)
+                })
             })
-        }) as Getter
+        }) as GetterFn
     });
     let set = def.set.map(|set| {
         Box::new(
@@ -418,9 +389,9 @@ fn getset(
                     check(vm, result as isize).map(drop)
                 })
             },
-        ) as Setter
+        ) as SetterFn
     });
-    Ok(descriptor(vm, class, name, get, set, text(def.doc)))
+    descriptor(vm, class, name, get, set, text(def.doc))
 }
 
 fn unary(
@@ -451,10 +422,7 @@ fn one(vm: &VirtualMachine, args: &FuncArgs) -> PyResult<PyObjectRef> {
         .ok_or_else(|| vm.new_type_error("expected one argument".to_owned()))
 }
 
-fn keywords(
-    vm: &VirtualMachine,
-    args: &FuncArgs,
-) -> PyResult<(Option<rustpython_vm::builtins::PyDictRef>, *mut Object)> {
+fn keywords(vm: &VirtualMachine, args: &FuncArgs) -> PyResult<(Option<PyDictRef>, *mut Object)> {
     if args.kwargs.is_empty() {
         return Ok((None, null_mut()));
     }
@@ -474,19 +442,52 @@ fn power(
     f: unsafe extern "C" fn(*mut Object, *mut Object, *mut Object) -> *mut Object,
 ) -> PyResult {
     enter(vm, || {
-        let modulo = modulo.map_or_else(bridge::none, |modulo| borrowed(vm, modulo));
+        let modulo = modulo.map_or_else(bridge::none, |m| borrowed(vm, m));
         finish(vm, unsafe {
             call3(f, borrowed(vm, base), borrowed(vm, exponent), modulo)
         })
     })
 }
 
-fn numbers(
+fn push_store(
+    out: &mut Vec<(&'static str, PyObjectRef)>,
+    vm: &VirtualMachine,
+    class: &'static Py<PyType>,
+    set_name: &'static str,
+    del_name: &'static str,
+    err_msg: &'static str,
+    f: unsafe extern "C" fn(*mut Object, *mut Object, *mut Object) -> c_int,
+) {
+    push_method(out, vm, class, set_name, move |vm, zelf, args| {
+        let (Some(a), Some(b)) = (args.args.first(), args.args.get(1)) else {
+            return Err(vm.new_type_error(err_msg.to_owned()));
+        };
+        enter(vm, || {
+            check(
+                vm,
+                unsafe { call3(f, borrowed(vm, &zelf), borrowed(vm, a), borrowed(vm, b)) } as isize,
+            )
+            .map(|_| vm.ctx.none())
+        })
+    });
+    push_method(out, vm, class, del_name, move |vm, zelf, args| {
+        let a = one(vm, &args)?;
+        enter(vm, || {
+            check(
+                vm,
+                unsafe { call3(f, borrowed(vm, &zelf), borrowed(vm, &a), null_mut()) } as isize,
+            )
+            .map(|_| vm.ctx.none())
+        })
+    });
+}
+
+fn push_numbers(
+    out: &mut Vec<(&'static str, PyObjectRef)>,
     vm: &VirtualMachine,
     class: &'static Py<PyType>,
     number: &NumberMethods,
-) -> Vec<(&'static str, PyObjectRef)> {
-    let mut out: Vec<(&'static str, PyObjectRef)> = Vec::new();
+) {
     for (name, reflected, f) in [
         ("__add__", "__radd__", number.add),
         ("__sub__", "__rsub__", number.subtract),
@@ -502,19 +503,14 @@ fn numbers(
         ("__truediv__", "__rtruediv__", number.true_divide),
         ("__matmul__", "__rmatmul__", number.matrix_multiply),
     ] {
-        let Some(f) = f else { continue };
-        out.push((
-            name,
-            method(vm, class, name, move |vm, zelf, args| {
+        if let Some(f) = f {
+            push_method(out, vm, class, name, move |vm, zelf, args| {
                 binary(vm, &zelf, &one(vm, &args)?, f)
-            }),
-        ));
-        out.push((
-            reflected,
-            method(vm, class, reflected, move |vm, zelf, args| {
+            });
+            push_method(out, vm, class, reflected, move |vm, zelf, args| {
                 binary(vm, &one(vm, &args)?, &zelf, f)
-            }),
-        ));
+            });
+        }
     }
     for (name, f) in [
         ("__iadd__", number.inplace_add),
@@ -530,13 +526,11 @@ fn numbers(
         ("__itruediv__", number.inplace_true_divide),
         ("__imatmul__", number.inplace_matrix_multiply),
     ] {
-        let Some(f) = f else { continue };
-        out.push((
-            name,
-            method(vm, class, name, move |vm, zelf, args| {
+        if let Some(f) = f {
+            push_method(out, vm, class, name, move |vm, zelf, args| {
                 binary(vm, &zelf, &one(vm, &args)?, f)
-            }),
-        ));
+            });
+        }
     }
     for (name, f) in [
         ("__neg__", number.negative),
@@ -547,35 +541,31 @@ fn numbers(
         ("__float__", number.float),
         ("__index__", number.index),
     ] {
-        let Some(f) = f else { continue };
-        out.push((
-            name,
-            method(vm, class, name, move |vm, zelf, _| unary(vm, &zelf, f)),
-        ));
+        if let Some(f) = f {
+            push_method(out, vm, class, name, move |vm, zelf, _| unary(vm, &zelf, f));
+        }
     }
     if let Some(f) = number.power {
-        out.push((
-            "__pow__",
-            method(vm, class, "__pow__", move |vm, zelf, args| {
-                power(vm, &zelf, &one(vm, &args)?, args.args.get(1), f)
-            }),
-        ));
-        out.push((
-            "__rpow__",
-            method(vm, class, "__rpow__", move |vm, zelf, args| {
-                power(vm, &one(vm, &args)?, &zelf, args.args.get(1), f)
-            }),
-        ));
+        push_method(out, vm, class, "__pow__", move |vm, zelf, args| {
+            power(vm, &zelf, &one(vm, &args)?, args.args.get(1), f)
+        });
+        push_method(out, vm, class, "__rpow__", move |vm, zelf, args| {
+            power(vm, &one(vm, &args)?, &zelf, args.args.get(1), f)
+        });
     }
     if let Some(f) = number.inplace_power {
-        out.push((
-            "__ipow__",
-            method(vm, class, "__ipow__", move |vm, zelf, args| {
-                power(vm, &zelf, &one(vm, &args)?, args.args.get(1), f)
-            }),
-        ));
+        push_method(out, vm, class, "__ipow__", move |vm, zelf, args| {
+            power(vm, &zelf, &one(vm, &args)?, args.args.get(1), f)
+        });
     }
-    out
+    if let Some(f) = number.bool {
+        push_method(out, vm, class, "__bool__", move |vm, zelf, _| {
+            enter(vm, || {
+                check(vm, unsafe { call1(f, borrowed(vm, &zelf)) } as isize)
+                    .map(|v| vm.ctx.new_bool(v != 0).into())
+            })
+        });
+    }
 }
 
 fn slots(
@@ -584,72 +574,64 @@ fn slots(
     class: &'static Py<PyType>,
 ) -> Vec<(&'static str, PyObjectRef)> {
     let t = unsafe { &*ty };
-    let mut out: Vec<(&'static str, PyObjectRef)> = Vec::new();
-    if let Some(f) = t.repr {
-        out.push((
-            "__repr__",
-            method(vm, class, "__repr__", move |vm, zelf, _| {
+    let mut out = Vec::new();
+    for (name, f) in [
+        ("__repr__", t.repr),
+        ("__str__", t.str),
+        ("__iter__", t.iter),
+    ] {
+        if let Some(f) = f {
+            push_method(&mut out, vm, class, name, move |vm, zelf, _| {
                 unary(vm, &zelf, f)
-            }),
-        ));
-    }
-    if let Some(f) = t.str {
-        out.push((
-            "__str__",
-            method(vm, class, "__str__", move |vm, zelf, _| unary(vm, &zelf, f)),
-        ));
-    }
-    if let Some(f) = t.iter {
-        out.push((
-            "__iter__",
-            method(vm, class, "__iter__", move |vm, zelf, _| {
-                unary(vm, &zelf, f)
-            }),
-        ));
+            });
+        }
     }
     if let Some(f) = t.iternext {
-        out.push((
-            "__next__",
-            method(vm, class, "__next__", move |vm, zelf, _| {
-                enter(vm, || {
-                    let result = unsafe { call1(f, borrowed(vm, &zelf)) };
-                    if result.is_null() && bridge::current_error().is_none() {
-                        return Err(vm.new_stop_iteration(None));
-                    }
-                    finish(vm, result)
-                })
-            }),
-        ));
+        push_method(&mut out, vm, class, "__next__", move |vm, zelf, _| {
+            enter(vm, || {
+                let result = unsafe { call1(f, borrowed(vm, &zelf)) };
+                if result.is_null() && bridge::current_error().is_none() {
+                    return Err(vm.new_stop_iteration(None));
+                }
+                finish(vm, result)
+            })
+        });
     }
-    if let Some(f) = t.hash {
-        out.push((
-            "__hash__",
-            method(vm, class, "__hash__", move |vm, zelf, _| {
+    let mapping = (!t.as_mapping.is_null()).then(|| unsafe { &*t.as_mapping });
+    let sequence = (!t.as_sequence.is_null()).then(|| unsafe { &*t.as_sequence });
+    for (name, f) in [
+        ("__hash__", t.hash),
+        (
+            "__len__",
+            mapping
+                .and_then(|m| m.length)
+                .or_else(|| sequence.and_then(|s| s.length)),
+        ),
+    ] {
+        if let Some(f) = f {
+            push_method(&mut out, vm, class, name, move |vm, zelf, _| {
                 enter(vm, || {
                     check(vm, unsafe { call1(f, borrowed(vm, &zelf)) })
-                        .map(|hash| vm.ctx.new_int(hash).into())
+                        .map(|n| vm.ctx.new_int(n).into())
                 })
-            }),
-        ));
+            });
+        }
     }
     if let Some(f) = t.call {
-        out.push((
-            "__call__",
-            method(vm, class, "__call__", move |vm, zelf, args| {
-                enter(vm, || {
-                    let tuple = vm.ctx.new_tuple(args.args.clone());
-                    let (_keep, kwargs) = keywords(vm, &args)?;
-                    finish(vm, unsafe {
-                        call3(
-                            f,
-                            borrowed(vm, &zelf),
-                            borrowed(vm, tuple.as_object()),
-                            kwargs,
-                        )
-                    })
+        push_method(&mut out, vm, class, "__call__", move |vm, zelf, args| {
+            enter(vm, || {
+                let tuple = vm.ctx.new_tuple(args.args.clone());
+                let (_keep, kwargs) = keywords(vm, &args)?;
+                finish(vm, unsafe {
+                    call3(
+                        f,
+                        borrowed(vm, &zelf),
+                        borrowed(vm, tuple.as_object()),
+                        kwargs,
+                    )
                 })
-            }),
-        ));
+            })
+        });
     }
     if let Some(f) = t.richcompare {
         for (name, op) in [
@@ -660,102 +642,48 @@ fn slots(
             ("__gt__", GT),
             ("__ge__", GE),
         ] {
-            out.push((
-                name,
-                method(vm, class, name, move |vm, zelf, args| {
-                    let other = one(vm, &args)?;
-                    enter(vm, || {
-                        finish(vm, unsafe {
-                            call3(f, borrowed(vm, &zelf), borrowed(vm, &other), op)
-                        })
+            push_method(&mut out, vm, class, name, move |vm, zelf, args| {
+                let other = one(vm, &args)?;
+                enter(vm, || {
+                    finish(vm, unsafe {
+                        call3(f, borrowed(vm, &zelf), borrowed(vm, &other), op)
                     })
-                }),
-            ));
+                })
+            });
         }
     }
-    let mapping = if t.as_mapping.is_null() {
-        None
-    } else {
-        Some(unsafe { &*t.as_mapping })
-    };
-    let sequence = if t.as_sequence.is_null() {
-        None
-    } else {
-        Some(unsafe { &*t.as_sequence })
-    };
-    if let Some(f) = mapping.and_then(|mapping| mapping.subscript) {
-        out.push((
-            "__getitem__",
-            method(vm, class, "__getitem__", move |vm, zelf, args| {
-                binary(vm, &zelf, &one(vm, &args)?, f)
-            }),
-        ));
-    } else if let Some(f) = sequence.and_then(|sequence| sequence.item) {
-        out.push((
-            "__getitem__",
-            method(vm, class, "__getitem__", move |vm, zelf, args| {
-                let index = one(vm, &args)?
-                    .try_index(vm)?
-                    .try_to_primitive::<isize>(vm)?;
-                enter(vm, || {
-                    finish(vm, unsafe { call2(f, borrowed(vm, &zelf), index) })
-                })
-            }),
-        ));
+    if let Some(f) = mapping.and_then(|m| m.subscript) {
+        push_method(&mut out, vm, class, "__getitem__", move |vm, zelf, args| {
+            binary(vm, &zelf, &one(vm, &args)?, f)
+        });
+    } else if let Some(f) = sequence.and_then(|s| s.item) {
+        push_method(&mut out, vm, class, "__getitem__", move |vm, zelf, args| {
+            let index = one(vm, &args)?
+                .try_index(vm)?
+                .try_to_primitive::<isize>(vm)?;
+            enter(vm, || {
+                finish(vm, unsafe { call2(f, borrowed(vm, &zelf), index) })
+            })
+        });
     }
-    if let Some(f) = mapping
-        .and_then(|mapping| mapping.length)
-        .or_else(|| sequence.and_then(|sequence| sequence.length))
-    {
-        out.push((
-            "__len__",
-            method(vm, class, "__len__", move |vm, zelf, _| {
-                enter(vm, || {
-                    check(vm, unsafe { call1(f, borrowed(vm, &zelf)) })
-                        .map(|length| vm.ctx.new_int(length).into())
-                })
-            }),
-        ));
-    }
-    if let Some(f) = mapping.and_then(|mapping| mapping.ass_subscript) {
-        out.push((
+    if let Some(f) = mapping.and_then(|m| m.ass_subscript) {
+        push_store(
+            &mut out,
+            vm,
+            class,
             "__setitem__",
-            method(vm, class, "__setitem__", move |vm, zelf, args| {
-                let (Some(key), Some(value)) = (args.args.first(), args.args.get(1)) else {
-                    return Err(
-                        vm.new_type_error("__setitem__ expects a key and a value".to_owned())
-                    );
-                };
-                enter(vm, || {
-                    check(vm, unsafe {
-                        call3(
-                            f,
-                            borrowed(vm, &zelf),
-                            borrowed(vm, key),
-                            borrowed(vm, value),
-                        )
-                    } as isize)
-                    .map(|_| vm.ctx.none())
-                })
-            }),
-        ));
-        out.push((
             "__delitem__",
-            method(vm, class, "__delitem__", move |vm, zelf, args| {
-                let key = one(vm, &args)?;
-                enter(vm, || {
-                    check(vm, unsafe {
-                        call3(f, borrowed(vm, &zelf), borrowed(vm, &key), null_mut())
-                    } as isize)
-                    .map(|_| vm.ctx.none())
-                })
-            }),
-        ));
+            "__setitem__ expects a key and a value",
+            f,
+        );
     }
-    if let Some(f) = sequence.and_then(|sequence| sequence.contains) {
-        out.push((
+    if let Some(f) = sequence.and_then(|s| s.contains) {
+        push_method(
+            &mut out,
+            vm,
+            class,
             "__contains__",
-            method(vm, class, "__contains__", move |vm, zelf, args| {
+            move |vm, zelf, args| {
                 let item = one(vm, &args)?;
                 enter(vm, || {
                     check(
@@ -764,24 +692,11 @@ fn slots(
                     )
                     .map(|found| vm.ctx.new_bool(found != 0).into())
                 })
-            }),
-        ));
+            },
+        );
     }
     if !t.as_number.is_null() {
-        out.extend(numbers(vm, class, unsafe { &*t.as_number }));
-    }
-    if !t.as_number.is_null()
-        && let Some(f) = unsafe { (*t.as_number).bool }
-    {
-        out.push((
-            "__bool__",
-            method(vm, class, "__bool__", move |vm, zelf, _| {
-                enter(vm, || {
-                    check(vm, unsafe { call1(f, borrowed(vm, &zelf)) } as isize)
-                        .map(|value| vm.ctx.new_bool(value != 0).into())
-                })
-            }),
-        ));
+        push_numbers(&mut out, vm, class, unsafe { &*t.as_number });
     }
     if !t.descr_get.is_null() {
         let f = unsafe {
@@ -790,26 +705,23 @@ fn slots(
                 unsafe extern "C" fn(*mut Object, *mut Object, *mut Object) -> *mut Object,
             >(t.descr_get)
         };
-        out.push((
-            "__get__",
-            method(vm, class, "__get__", move |vm, zelf, args| {
-                let instance = args.args.first().cloned().unwrap_or_else(|| vm.ctx.none());
-                let owner = args.args.get(1).cloned();
-                enter(vm, || {
-                    let instance = if vm.is_none(&instance) {
-                        null_mut()
-                    } else {
-                        borrowed(vm, &instance)
-                    };
-                    let owner = owner
-                        .as_ref()
-                        .map_or(null_mut(), |owner| borrowed(vm, owner));
-                    finish(vm, unsafe {
-                        call3(f, borrowed(vm, &zelf), instance, owner)
-                    })
+        push_method(&mut out, vm, class, "__get__", move |vm, zelf, args| {
+            let instance = args.args.first().cloned().unwrap_or_else(|| vm.ctx.none());
+            let owner = args.args.get(1).cloned();
+            enter(vm, || {
+                let instance = if vm.is_none(&instance) {
+                    null_mut()
+                } else {
+                    borrowed(vm, &instance)
+                };
+                let owner = owner
+                    .as_ref()
+                    .map_or(null_mut(), |owner| borrowed(vm, owner));
+                finish(vm, unsafe {
+                    call3(f, borrowed(vm, &zelf), instance, owner)
                 })
-            }),
-        ));
+            })
+        });
     }
     if !t.descr_set.is_null() {
         let f = unsafe {
@@ -818,115 +730,64 @@ fn slots(
                 unsafe extern "C" fn(*mut Object, *mut Object, *mut Object) -> c_int,
             >(t.descr_set)
         };
-        out.push((
+        push_store(
+            &mut out,
+            vm,
+            class,
             "__set__",
-            method(vm, class, "__set__", move |vm, zelf, args| {
-                let (Some(instance), Some(value)) = (args.args.first(), args.args.get(1)) else {
-                    return Err(
-                        vm.new_type_error("__set__ expects an instance and a value".to_owned())
-                    );
-                };
-                enter(vm, || {
-                    check(vm, unsafe {
-                        call3(
-                            f,
-                            borrowed(vm, &zelf),
-                            borrowed(vm, instance),
-                            borrowed(vm, value),
-                        )
-                    } as isize)
-                    .map(|_| vm.ctx.none())
-                })
-            }),
-        ));
-        out.push((
             "__delete__",
-            method(vm, class, "__delete__", move |vm, zelf, args| {
-                let instance = one(vm, &args)?;
-                enter(vm, || {
-                    check(vm, unsafe {
-                        call3(f, borrowed(vm, &zelf), borrowed(vm, &instance), null_mut())
-                    } as isize)
-                    .map(|_| vm.ctx.none())
-                })
-            }),
-        ));
+            "__set__ expects an instance and a value",
+            f,
+        );
     }
     if let Some(f) = t.getattro
         && f as usize != crate::api::PyObject_GenericGetAttr as *const () as usize
     {
-        out.push((
+        push_method(
+            &mut out,
+            vm,
+            class,
             "__getattribute__",
-            method(vm, class, "__getattribute__", move |vm, zelf, args| {
-                binary(vm, &zelf, &one(vm, &args)?, f)
-            }),
-        ));
+            move |vm, zelf, args| binary(vm, &zelf, &one(vm, &args)?, f),
+        );
     }
     if let Some(f) = t.setattro
         && f as usize != crate::api::PyObject_GenericSetAttr as *const () as usize
     {
-        out.push((
+        push_store(
+            &mut out,
+            vm,
+            class,
             "__setattr__",
-            method(vm, class, "__setattr__", move |vm, zelf, args| {
-                let (Some(name), Some(value)) = (args.args.first(), args.args.get(1)) else {
-                    return Err(
-                        vm.new_type_error("__setattr__ expects a name and a value".to_owned())
-                    );
-                };
-                enter(vm, || {
-                    check(vm, unsafe {
-                        call3(
-                            f,
-                            borrowed(vm, &zelf),
-                            borrowed(vm, name),
-                            borrowed(vm, value),
-                        )
-                    } as isize)
-                    .map(|_| vm.ctx.none())
-                })
-            }),
-        ));
-        out.push((
             "__delattr__",
-            method(vm, class, "__delattr__", move |vm, zelf, args| {
-                let name = one(vm, &args)?;
-                enter(vm, || {
-                    check(vm, unsafe {
-                        call3(f, borrowed(vm, &zelf), borrowed(vm, &name), null_mut())
-                    } as isize)
-                    .map(|_| vm.ctx.none())
-                })
-            }),
-        ));
+            "__setattr__ expects a name and a value",
+            f,
+        );
     }
     if let Some(f) = t.init {
-        out.push((
-            "__init__",
-            method(vm, class, "__init__", move |vm, zelf, args| {
-                enter(vm, || {
-                    let tuple = vm.ctx.new_tuple(args.args.clone());
-                    let (_keep, kwargs) = keywords(vm, &args)?;
-                    check(vm, unsafe {
-                        call3(
-                            f,
-                            borrowed(vm, &zelf),
-                            borrowed(vm, tuple.as_object()),
-                            kwargs,
-                        )
-                    } as isize)
-                    .map(|_| vm.ctx.none())
-                })
-            }),
-        ));
+        push_method(&mut out, vm, class, "__init__", move |vm, zelf, args| {
+            enter(vm, || {
+                let tuple = vm.ctx.new_tuple(args.args.clone());
+                let (_keep, kwargs) = keywords(vm, &args)?;
+                check(vm, unsafe {
+                    call3(
+                        f,
+                        borrowed(vm, &zelf),
+                        borrowed(vm, tuple.as_object()),
+                        kwargs,
+                    )
+                } as isize)
+                .map(|_| vm.ctx.none())
+            })
+        });
     }
     if let Some(f) = t.new {
         let ty = ty as usize;
         let new = function(vm, "__new__", move |vm, mut args| {
             let cls = first(vm, &mut args)?;
-            let target = match cls.downcast_ref::<PyType>() {
-                Some(class) => bridge::type_pointer(vm, class),
-                None => ty as *mut Type,
-            };
+            let target = cls
+                .downcast_ref::<PyType>()
+                .map_or(ty as *mut Type, |class| bridge::type_pointer(vm, class));
             let mut f = f;
             let mut base = unsafe { (*target).base_type };
             while !base.is_null() && base != ty as *mut Type {
@@ -963,9 +824,7 @@ pub fn ready_type(ty: *mut Type) {
         }
         if !t.base_type.is_null() {
             t.flags |= (*t.base_type).flags & TPFLAGS_TYPE_SUBCLASS;
-            if t.dealloc.is_none() {
-                t.dealloc = (*t.base_type).dealloc;
-            }
+            t.dealloc = t.dealloc.or((*t.base_type).dealloc);
             if t.basicsize == 0 {
                 t.basicsize = (*t.base_type).basicsize;
                 t.itemsize = (*t.base_type).itemsize;
@@ -979,14 +838,7 @@ pub fn ready_type(ty: *mut Type) {
                 (*own).release = inherited.release;
             }
         }
-        if t.alloc.is_none() {
-            t.alloc = Some(PyType_GenericAlloc);
-        }
-        // CPython gives a heap type without tp_new its base's tp_new; for
-        // a direct subclass of object that is object_new, which allocates
-        // the C struct through tp_alloc. Without it the class would inherit
-        // the VM's object.__new__ and hand C code an object with no struct
-        // behind it (sqlite3's Connection and Cursor crashed this way).
+        t.alloc = t.alloc.or(Some(PyType_GenericAlloc));
         if t.new.is_none()
             && t.flags & TPFLAGS_HEAPTYPE != 0
             && t.flags & TPFLAGS_DISALLOW_INSTANTIATION == 0
@@ -994,9 +846,7 @@ pub fn ready_type(ty: *mut Type) {
         {
             t.new = Some(PyType_GenericNew);
         }
-        if t.free.is_none() {
-            t.free = Some(heap::PyObject_Free);
-        }
+        t.free = t.free.or(Some(heap::PyObject_Free));
         t.flags |= TPFLAGS_READY;
     }
 }
@@ -1018,7 +868,7 @@ pub fn c_type(vm: &VirtualMachine, ty: *mut Type) -> PyResult<PyTypeRef> {
         return Ok(class);
     }
     if bridge::proxy_type(ty)
-        && let Ok(class) = bridge::arg(vm, ty.cast())?.downcast::<PyType>()
+        && let Ok(class) = arg(vm, ty.cast())?.downcast::<PyType>()
     {
         return Ok(class);
     }
@@ -1029,7 +879,7 @@ pub fn c_type(vm: &VirtualMachine, ty: *mut Type) -> PyResult<PyTypeRef> {
     let declared = unsafe { (*ty).bases };
     let mut listed = Vec::new();
     if !declared.is_null() {
-        let declared = bridge::arg(vm, declared)?;
+        let declared = arg(vm, declared)?;
         let declared = declared
             .downcast_ref::<PyTuple>()
             .ok_or_else(|| vm.new_type_error(format!("{full}: tp_bases must be a tuple")))?;
@@ -1067,29 +917,27 @@ pub fn c_type(vm: &VirtualMachine, ty: *mut Type) -> PyResult<PyTypeRef> {
             primary.name()
         )));
     };
-    let extra = listed.iter().any(|entry| !base.fast_issubclass(entry));
     let declared_meta = unsafe { (*ty).base.base.ty };
     let metaclass = if declared_meta.is_null() || declared_meta == bridge::PyType_Type.get() {
         vm.ctx.types.type_type.to_owned()
     } else {
         c_type(vm, declared_meta)?
     };
-    let extra = extra || !metaclass.is(vm.ctx.types.type_type);
-    let layout = {
-        let mut slots = PyTypeSlots::heap_default();
-        slots.member_count = base.slots.member_count;
-        if unsafe { (*ty).flags } & TPFLAGS_BASETYPE != 0 {
-            slots.flags |= PyTypeFlags::from_slice(&[PyTypeFlags::BASETYPE]);
-        }
-        if unsafe { (*ty).dictoffset } != 0 || unsafe { (*ty).flags } & TPFLAGS_MANAGED_DICT != 0 {
-            slots.flags |= PyTypeFlags::from_slice(&[PyTypeFlags::HAS_DICT]);
-        }
-        if unsafe { (*ty).weaklistoffset } != 0 {
-            slots.flags |=
-                PyTypeFlags::from_slice(&[PyTypeFlags::HAS_WEAKREF, PyTypeFlags::MANAGED_WEAKREF]);
-        }
-        slots
-    };
+    let extra = listed.iter().any(|entry| !base.fast_issubclass(entry))
+        || !metaclass.is(vm.ctx.types.type_type);
+    let mut layout = PyTypeSlots::heap_default();
+    layout.member_count = base.slots.member_count;
+    let ty_flags = unsafe { (*ty).flags };
+    if ty_flags & TPFLAGS_BASETYPE != 0 {
+        layout.flags |= PyTypeFlags::from_slice(&[PyTypeFlags::BASETYPE]);
+    }
+    if unsafe { (*ty).dictoffset } != 0 || ty_flags & TPFLAGS_MANAGED_DICT != 0 {
+        layout.flags |= PyTypeFlags::from_slice(&[PyTypeFlags::HAS_DICT]);
+    }
+    if unsafe { (*ty).weaklistoffset } != 0 {
+        layout.flags |=
+            PyTypeFlags::from_slice(&[PyTypeFlags::HAS_WEAKREF, PyTypeFlags::MANAGED_WEAKREF]);
+    }
     let class = if !extra {
         vm.ctx.new_class(Some(module), name, base, layout)
     } else {
@@ -1108,44 +956,16 @@ pub fn c_type(vm: &VirtualMachine, ty: *mut Type) -> PyResult<PyTypeRef> {
         )
         .map_err(|error| vm.new_type_error(format!("{full}: {error}")))?
     };
-    if unsafe { (*ty).flags } & TPFLAGS_HEAPTYPE == 0 {
-        class
-            .slots
-            .static_extension
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+    if ty_flags & TPFLAGS_HEAPTYPE == 0 {
+        class.slots.static_extension.store(true, Ordering::Relaxed);
     }
-    let types = &vm.ctx.types;
-    let inherited = [
-        (types.int_type, TPFLAGS_LONG_SUBCLASS),
-        (types.list_type, TPFLAGS_LIST_SUBCLASS),
-        (types.tuple_type, TPFLAGS_TUPLE_SUBCLASS),
-        (types.bytes_type, TPFLAGS_BYTES_SUBCLASS),
-        (types.str_type, TPFLAGS_UNICODE_SUBCLASS),
-        (types.dict_type, TPFLAGS_DICT_SUBCLASS),
-        (
-            vm.ctx.exceptions.base_exception_type,
-            TPFLAGS_BASE_EXC_SUBCLASS,
-        ),
-        (types.type_type, TPFLAGS_TYPE_SUBCLASS),
-    ]
-    .into_iter()
-    .filter(|(builtin, _)| class.fast_issubclass(*builtin))
-    .fold(0, |flags, (_, flag)| flags | flag);
-    unsafe { (*ty).flags |= inherited };
+    unsafe { (*ty).flags |= bridge::subclass_flags(vm, &class) };
     bridge::register_c_type(ty, &class);
-    // The Python class made here lives for the whole run (it is leaked
-    // below and kept in the type table), and it holds the C type, so it owns
-    // one reference to it. Without that, a heap type C code made (pybind11's
-    // classes) drops to zero when a tuple naming it is freed, and its
-    // metaclass dealloc unregisters the class while Python still uses it.
-    unsafe { bridge::incref(ty.cast()) };
-    // C code walks tp_mro (pybind11 finds a buffer or a base's type info
-    // through it), so it gets the class's MRO as a tuple it owns.
     unsafe {
+        incref(ty.cast());
         if (*ty).mro.is_null() {
-            let mro: Vec<rustpython_vm::PyObjectRef> =
-                class.mro_map_collect(|cls| cls.to_owned().into());
-            (*ty).mro = bridge::new_ref(vm, vm.ctx.new_tuple(mro).as_object());
+            let mro: Vec<PyObjectRef> = class.mro_map_collect(|cls| cls.to_owned().into());
+            (*ty).mro = new_ref(vm, vm.ctx.new_tuple(mro).as_object());
         }
     }
     if crate::buffer::procs(ty).is_some() {
@@ -1161,22 +981,8 @@ pub fn c_type(vm: &VirtualMachine, ty: *mut Type) -> PyResult<PyTypeRef> {
         let name = text(unsafe { (*def).name }).unwrap_or("?");
         let flags = unsafe { (*def).flags };
         let doc = text(unsafe { (*def).doc });
-        let address = def as usize;
-        let defining = ty as usize;
-        let value: PyObjectRef = if flags & METH_CLASS != 0 {
-            builtin(name, doc, PyMethodFlags::CLASS, move |vm, mut args| {
-                let cls = first(vm, &mut args)?;
-                invoke(
-                    vm,
-                    address as *const MethodDef,
-                    defining as *mut Type,
-                    &|vm| borrowed(vm, &cls),
-                    args,
-                )
-            })
-            .build_classmethod(&vm.ctx, leaked)
-            .into()
-        } else if flags & METH_STATIC != 0 {
+        let (address, defining) = (def as usize, ty as usize);
+        let value: PyObjectRef = if flags & METH_STATIC != 0 {
             let f = function(vm, name, move |vm, args| {
                 invoke(
                     vm,
@@ -1188,18 +994,31 @@ pub fn c_type(vm: &VirtualMachine, ty: *mut Type) -> PyResult<PyTypeRef> {
             });
             vm.ctx.types.staticmethod_type.as_object().call((f,), vm)?
         } else {
-            builtin(name, doc, PyMethodFlags::METHOD, move |vm, mut args| {
-                let zelf = first(vm, &mut args)?;
-                invoke(
-                    vm,
-                    address as *const MethodDef,
-                    defining as *mut Type,
-                    &|vm| borrowed(vm, &zelf),
-                    args,
-                )
-            })
-            .build_method(&vm.ctx, leaked)
-            .into()
+            let is_class = flags & METH_CLASS != 0;
+            let method_def = builtin(
+                name,
+                doc,
+                if is_class {
+                    PyMethodFlags::CLASS
+                } else {
+                    PyMethodFlags::METHOD
+                },
+                move |vm, mut args| {
+                    let receiver = first(vm, &mut args)?;
+                    invoke(
+                        vm,
+                        address as *const MethodDef,
+                        defining as *mut Type,
+                        &|vm| borrowed(vm, &receiver),
+                        args,
+                    )
+                },
+            );
+            if is_class {
+                method_def.build_classmethod(&vm.ctx, leaked).into()
+            } else {
+                method_def.build_method(&vm.ctx, leaked).into()
+            }
         };
         attributes.push((name, value));
         def = unsafe { def.add(1) };
@@ -1207,26 +1026,17 @@ pub fn c_type(vm: &VirtualMachine, ty: *mut Type) -> PyResult<PyTypeRef> {
     let mut def = unsafe { (*ty).members };
     while !def.is_null() && !unsafe { (*def).name }.is_null() {
         let member_name = text(unsafe { (*def).name }).unwrap_or("?");
-        if SPECIAL_MEMBERS.contains(&member_name) || shadows_slot(vm, &class, member_name) {
-            def = unsafe { def.add(1) };
-            continue;
+        if !SPECIAL_MEMBERS.contains(&member_name) && !shadows_slot(vm, &class, member_name) {
+            attributes.push((member_name, member(vm, leaked, unsafe { &*def })));
         }
-        attributes.push((
-            text(unsafe { (*def).name }).unwrap_or("?"),
-            member(vm, leaked, unsafe { &*def })?,
-        ));
         def = unsafe { def.add(1) };
     }
     let mut def = unsafe { (*ty).getset };
     while !def.is_null() && !unsafe { (*def).name }.is_null() {
-        if shadows_slot(vm, &class, text(unsafe { (*def).name }).unwrap_or("?")) {
-            def = unsafe { def.add(1) };
-            continue;
+        let getset_name = text(unsafe { (*def).name }).unwrap_or("?");
+        if !shadows_slot(vm, &class, getset_name) {
+            attributes.push((getset_name, getset(vm, leaked, unsafe { &*def })));
         }
-        attributes.push((
-            text(unsafe { (*def).name }).unwrap_or("?"),
-            getset(vm, leaked, unsafe { &*def })?,
-        ));
         def = unsafe { def.add(1) };
     }
     attributes.extend(slots(vm, ty, leaked));
@@ -1246,7 +1056,7 @@ pub fn c_type(vm: &VirtualMachine, ty: *mut Type) -> PyResult<PyTypeRef> {
                 .bases
                 .read()
                 .iter()
-                .map(|base| base.clone().into())
+                .map(|b| b.clone().into())
                 .collect();
             (*ty).bases = new_ref(vm, vm.ctx.new_tuple(bases).as_object());
         }
@@ -1260,6 +1070,22 @@ pub fn c_type(vm: &VirtualMachine, ty: *mut Type) -> PyResult<PyTypeRef> {
     Ok(class)
 }
 
+unsafe fn alloc_object(ty: *mut Type, items: isize, zeroed: bool, set_size: bool) -> *mut Object {
+    let size = unsafe {
+        (*ty).basicsize.unsigned_abs() + items.unsigned_abs() * (*ty).itemsize.unsigned_abs()
+    };
+    let pointer = heap::allocate(size, zeroed).cast::<Object>();
+    if pointer.is_null() {
+        return crate::api::PyErr_NoMemory();
+    }
+    unsafe {
+        if set_size {
+            (*pointer.cast::<VarObject>()).size = items;
+        }
+        PyObject_Init(pointer, ty)
+    }
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyType_Ready(ty: *mut Type) -> c_int {
     ready_type(ty);
@@ -1271,23 +1097,7 @@ pub unsafe extern "C" fn PyType_Ready(ty: *mut Type) -> c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyType_GenericAlloc(ty: *mut Type, items: isize) -> *mut Object {
-    let size = unsafe {
-        (*ty).basicsize.unsigned_abs() + items.unsigned_abs() * (*ty).itemsize.unsigned_abs()
-    };
-    let pointer = heap::allocate(size, true).cast::<Object>();
-    if pointer.is_null() {
-        return crate::api::PyErr_NoMemory();
-    }
-    unsafe {
-        pointer.write(Object { refcnt: 1, ty });
-        if (*ty).itemsize != 0 {
-            (*pointer.cast::<VarObject>()).size = items;
-        }
-        if (*ty).flags & TPFLAGS_HEAPTYPE != 0 {
-            incref(ty.cast());
-        }
-    }
-    pointer
+    unsafe { alloc_object(ty, items, true, (*ty).itemsize != 0) }
 }
 
 #[unsafe(no_mangle)]
@@ -1306,26 +1116,12 @@ pub unsafe extern "C" fn PyType_GenericNew(
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _PyObject_New(ty: *mut Type) -> *mut Object {
-    let pointer = heap::allocate(unsafe { (*ty).basicsize.unsigned_abs() }, false).cast::<Object>();
-    if pointer.is_null() {
-        return crate::api::PyErr_NoMemory();
-    }
-    unsafe { PyObject_Init(pointer, ty) }
+    unsafe { alloc_object(ty, 0, false, false) }
 }
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _PyObject_NewVar(ty: *mut Type, items: isize) -> *mut Object {
-    let size = unsafe {
-        (*ty).basicsize.unsigned_abs() + items.unsigned_abs() * (*ty).itemsize.unsigned_abs()
-    };
-    let pointer = heap::allocate(size, false).cast::<Object>();
-    if pointer.is_null() {
-        return crate::api::PyErr_NoMemory();
-    }
-    unsafe {
-        (*pointer.cast::<VarObject>()).size = items;
-        PyObject_Init(pointer, ty)
-    }
+    unsafe { alloc_object(ty, items, false, true) }
 }
 
 #[unsafe(no_mangle)]
@@ -1386,7 +1182,7 @@ pub unsafe extern "C" fn PyType_IsSubtype(a: *mut Type, b: *mut Type) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyType_GetFlags(ty: *mut Type) -> std::ffi::c_ulong {
+pub unsafe extern "C" fn PyType_GetFlags(ty: *mut Type) -> c_ulong {
     unsafe { (*ty).flags }
 }
 

@@ -1,6 +1,6 @@
 use std::{
     cell::{Cell, OnceCell},
-    ffi::{CStr, c_char, c_int, c_void},
+    ffi::{CStr, c_char, c_int, c_long, c_void},
     ptr::null_mut,
 };
 
@@ -20,59 +20,29 @@ fn class(c: c_int, test: fn(&u8) -> bool) -> c_int {
     c_int::from(ascii(c).is_some_and(|byte| test(&byte)))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn isalnum(c: c_int) -> c_int {
-    class(c, u8::is_ascii_alphanumeric)
+macro_rules! ctype_fns {
+    ($($name:ident => $test:expr,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(c: c_int) -> c_int {
+                class(c, $test)
+            }
+        )*
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn isalpha(c: c_int) -> c_int {
-    class(c, u8::is_ascii_alphabetic)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn iscntrl(c: c_int) -> c_int {
-    class(c, u8::is_ascii_control)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn isdigit(c: c_int) -> c_int {
-    class(c, u8::is_ascii_digit)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn isgraph(c: c_int) -> c_int {
-    class(c, u8::is_ascii_graphic)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn islower(c: c_int) -> c_int {
-    class(c, u8::is_ascii_lowercase)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn isupper(c: c_int) -> c_int {
-    class(c, u8::is_ascii_uppercase)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn isprint(c: c_int) -> c_int {
-    class(c, |byte| byte.is_ascii_graphic() || *byte == b' ')
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn ispunct(c: c_int) -> c_int {
-    class(c, u8::is_ascii_punctuation)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn isspace(c: c_int) -> c_int {
-    class(c, |byte| byte.is_ascii_whitespace() || *byte == b'\x0b')
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn isxdigit(c: c_int) -> c_int {
-    class(c, u8::is_ascii_hexdigit)
+ctype_fns! {
+    isalnum => u8::is_ascii_alphanumeric,
+    isalpha => u8::is_ascii_alphabetic,
+    iscntrl => u8::is_ascii_control,
+    isdigit => u8::is_ascii_digit,
+    isgraph => u8::is_ascii_graphic,
+    islower => u8::is_ascii_lowercase,
+    isupper => u8::is_ascii_uppercase,
+    isprint => |byte| byte.is_ascii_graphic() || *byte == b' ',
+    ispunct => u8::is_ascii_punctuation,
+    isspace => |byte| byte.is_ascii_whitespace() || *byte == b'\x0b',
+    isxdigit => u8::is_ascii_hexdigit,
 }
 
 #[unsafe(no_mangle)]
@@ -87,6 +57,7 @@ pub extern "C" fn toupper(c: c_int) -> c_int {
 
 thread_local! {
     static START: OnceCell<Instant> = const { OnceCell::new() };
+    static ERRNO: Cell<c_int> = const { Cell::new(0) };
 }
 
 #[unsafe(no_mangle)]
@@ -99,7 +70,7 @@ pub extern "C" fn clock() -> i64 {
 #[repr(C)]
 pub struct Timespec {
     seconds: i64,
-    nanoseconds: std::ffi::c_long,
+    nanoseconds: c_long,
 }
 
 #[unsafe(no_mangle)]
@@ -117,7 +88,7 @@ pub unsafe extern "C" fn clock_gettime(clock: c_int, out: *mut Timespec) -> c_in
     unsafe {
         *out = Timespec {
             seconds: i64::try_from(elapsed.as_secs()).unwrap_or(i64::MAX),
-            nanoseconds: std::ffi::c_long::try_from(elapsed.subsec_nanos()).unwrap_or(0),
+            nanoseconds: c_long::try_from(elapsed.subsec_nanos()).unwrap_or(0),
         };
     }
     0
@@ -139,31 +110,16 @@ pub unsafe extern "C" fn strncmp(left: *const c_char, right: *const c_char, limi
     0
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strchr(text: *const c_char, wanted: c_int) -> *mut c_char {
-    let wanted = wanted as u8;
-    let mut at = text;
-    loop {
-        let byte = unsafe { *at } as u8;
-        if byte == wanted {
-            return at.cast_mut();
-        }
-        if byte == 0 {
-            return null_mut();
-        }
-        at = unsafe { at.add(1) };
-    }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn strrchr(text: *const c_char, wanted: c_int) -> *mut c_char {
+unsafe fn find_char(mut at: *const c_char, wanted: c_int, last: bool) -> *mut c_char {
     let wanted = wanted as u8;
     let mut found = null_mut();
-    let mut at = text;
     loop {
         let byte = unsafe { *at } as u8;
         if byte == wanted {
             found = at.cast_mut();
+            if !last {
+                return found;
+            }
         }
         if byte == 0 {
             return found;
@@ -173,13 +129,23 @@ pub unsafe extern "C" fn strrchr(text: *const c_char, wanted: c_int) -> *mut c_c
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn strchr(text: *const c_char, wanted: c_int) -> *mut c_char {
+    unsafe { find_char(text, wanted, false) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn strrchr(text: *const c_char, wanted: c_int) -> *mut c_char {
+    unsafe { find_char(text, wanted, true) }
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn strstr(haystack: *const c_char, needle: *const c_char) -> *mut c_char {
-    let needle = unsafe { std::ffi::CStr::from_ptr(needle) }.to_bytes();
-    let haystack_bytes = unsafe { std::ffi::CStr::from_ptr(haystack) }.to_bytes();
+    let needle = unsafe { CStr::from_ptr(needle) }.to_bytes();
     if needle.is_empty() {
         return haystack.cast_mut();
     }
-    haystack_bytes
+    unsafe { CStr::from_ptr(haystack) }
+        .to_bytes()
         .windows(needle.len())
         .position(|window| window == needle)
         .map_or(null_mut(), |at| unsafe { haystack.add(at) }.cast_mut())
@@ -214,9 +180,6 @@ pub unsafe extern "C" fn strdup(text: *const c_char) -> *mut c_char {
     }
     copy
 }
-thread_local! {
-    static ERRNO: Cell<c_int> = const { Cell::new(0) };
-}
 
 #[unsafe(no_mangle)]
 pub extern "C" fn __errno_location() -> *mut c_int {
@@ -225,8 +188,7 @@ pub extern "C" fn __errno_location() -> *mut c_int {
 
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn memchr(data: *const c_void, wanted: c_int, length: usize) -> *mut c_void {
-    let bytes = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) };
-    bytes
+    unsafe { std::slice::from_raw_parts(data.cast::<u8>(), length) }
         .iter()
         .position(|&byte| byte == wanted as u8)
         .map_or(null_mut(), |at| {

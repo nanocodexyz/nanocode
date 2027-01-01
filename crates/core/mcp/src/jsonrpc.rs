@@ -146,7 +146,7 @@ impl Message {
     pub const fn request_id(&self) -> Option<&RequestId> {
         match self {
             Self::Request { id, .. } => Some(id),
-            Self::Notification { .. } | Self::Response { .. } | Self::Error { .. } => None,
+            _ => None,
         }
     }
 
@@ -155,7 +155,7 @@ impl Message {
         match self {
             Self::Response { id, .. } => Some(id),
             Self::Error { id, .. } => id.as_ref(),
-            Self::Request { .. } | Self::Notification { .. } => None,
+            _ => None,
         }
     }
 
@@ -183,27 +183,21 @@ impl Serialize for Message {
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("jsonrpc", JSONRPC_VERSION)?;
         match self {
-            Self::Request { id, method, params } => {
-                map.serialize_entry("id", id)?;
+            Self::Request { id, .. } | Self::Response { id, .. } => {
+                map.serialize_entry("id", id)?
+            }
+            Self::Error { id, .. } => map.serialize_entry("id", id)?,
+            Self::Notification { .. } => {}
+        }
+        match self {
+            Self::Request { method, params, .. } | Self::Notification { method, params } => {
                 map.serialize_entry("method", method)?;
                 if let Some(params) = params {
                     map.serialize_entry("params", params)?;
                 }
             }
-            Self::Notification { method, params } => {
-                map.serialize_entry("method", method)?;
-                if let Some(params) = params {
-                    map.serialize_entry("params", params)?;
-                }
-            }
-            Self::Response { id, result } => {
-                map.serialize_entry("id", id)?;
-                map.serialize_entry("result", result)?;
-            }
-            Self::Error { id, error } => {
-                map.serialize_entry("id", id)?;
-                map.serialize_entry("error", error)?;
-            }
+            Self::Response { result, .. } => map.serialize_entry("result", result)?,
+            Self::Error { error, .. } => map.serialize_entry("error", error)?,
         }
         map.end()
     }
@@ -255,8 +249,10 @@ impl<'de> Deserialize<'de> for Message {
             });
         }
         if let Some(error) = raw.error {
-            let error = RpcError::deserialize(error).map_err(D::Error::custom)?;
-            return Ok(Self::Error { id, error });
+            return Ok(Self::Error {
+                id,
+                error: RpcError::deserialize(error).map_err(D::Error::custom)?,
+            });
         }
         match (id, raw.result) {
             (Some(id), Some(result)) => Ok(Self::Response { id, result }),

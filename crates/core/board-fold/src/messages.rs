@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 use crate::{
     Event, Fold, NewTask, Op, Phase, Rejection, TaskId,
     access::{Actor, Can},
-    blocks,
+    blocks, prune_set,
     sim::{Mutation, mutated},
     tasks::{TaskOp, resolve},
 };
@@ -81,6 +81,18 @@ pub enum Say {
     },
 }
 
+impl Say {
+    const fn message_id(&self) -> Option<&MessageId> {
+        match self {
+            Self::Edit { message, .. }
+            | Self::Delete { message }
+            | Self::React { message, .. }
+            | Self::Label { message, .. } => Some(message),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Block {
     pub schema: String,
@@ -111,6 +123,36 @@ pub struct Message {
 impl Message {
     pub fn root(&self) -> &MessageId {
         self.re.as_ref().unwrap_or(&self.id)
+    }
+
+    fn new(
+        seq: u64,
+        event: &Event,
+        id: MessageId,
+        channel: String,
+        re: Option<MessageId>,
+        text: &str,
+        labels: BTreeMap<String, String>,
+        blocks: Vec<Block>,
+    ) -> Self {
+        Self {
+            id,
+            seq,
+            version: seq,
+            by: event.by.clone(),
+            at_ms: event.at_ms,
+            channel,
+            reply_to: re.clone(),
+            re,
+            text: text.to_owned(),
+            labels,
+            reactions: BTreeMap::new(),
+            files: Vec::new(),
+            blocks,
+            task: false,
+            deleted: false,
+            edits: 0,
+        }
     }
 }
 
@@ -188,26 +230,26 @@ pub struct Said {
 }
 
 impl Said {
-    pub(crate) fn forget(&mut self, task: &str) {
-        let root = MessageId(task.to_owned());
-        if !self.messages.get(&root).is_some_and(|message| message.task) {
-            return;
-        }
-        let mut doomed = vec![root];
+    fn drop_tree(&mut self, mut doomed: Vec<MessageId>) {
         while let Some(id) = doomed.pop() {
             doomed.extend(self.replies.remove(&id).unwrap_or_default());
-            if let Some(message) = self.messages.remove(&id) {
-                self.order.remove(&(message.seq, id));
+            if let Some(m) = self.messages.remove(&id) {
+                self.order.remove(&(m.seq, id));
             }
         }
     }
 
-    /// Messages held.
+    pub(crate) fn forget(&mut self, task: &str) {
+        let root = MessageId(task.to_owned());
+        if self.messages.get(&root).is_some_and(|m| m.task) {
+            self.drop_tree(vec![root]);
+        }
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.messages.len()
     }
 
-    /// Replies held under task's root message.
     #[cfg(test)]
     pub(crate) fn replies_to(&self, task: &str) -> usize {
         self.replies
@@ -215,24 +257,17 @@ impl Said {
             .map_or(0, Vec::len)
     }
 
-    /// Keep the newest keep replies under task's root message, dropping older ones and their own
-    /// replies (Retain::events).
     pub(crate) fn trim(&mut self, task: &str, keep: usize) {
         let root = MessageId(task.to_owned());
-        if !self.messages.get(&root).is_some_and(|message| message.task) {
+        if !self.messages.get(&root).is_some_and(|m| m.task) {
             return;
         }
         let Some(list) = self.replies.get_mut(&root) else {
             return;
         };
         let over = list.len().saturating_sub(keep);
-        let mut doomed = list.drain(..over).collect::<Vec<_>>();
-        while let Some(id) = doomed.pop() {
-            doomed.extend(self.replies.remove(&id).unwrap_or_default());
-            if let Some(message) = self.messages.remove(&id) {
-                self.order.remove(&(message.seq, id));
-            }
-        }
+        let doomed = list.drain(..over).collect();
+        self.drop_tree(doomed);
     }
 
     pub const fn new() -> Self {
@@ -247,29 +282,29 @@ impl Said {
         }
     }
 
-    fn post(&mut self, message: Message) {
+    fn post(&mut self, m: Message) {
         assert!(
-            !self.messages.contains_key(&message.id),
+            !self.messages.contains_key(&m.id),
             "a message is posted once"
         );
         assert!(
-            message.re.is_none() || message.reply_to.is_some(),
+            m.re.is_none() || m.reply_to.is_some(),
             "a reply names its target"
         );
-        let channel = self.channels.entry(message.channel.clone()).or_default();
-        assert!(channel.last <= message.seq, "a channel grows in log order");
-        channel.last = message.seq;
+        let channel = self.channels.entry(m.channel.clone()).or_default();
+        assert!(channel.last <= m.seq, "a channel grows in log order");
+        channel.last = m.seq;
         channel.messages += 1;
-        match &message.re {
+        match &m.re {
             Some(root) => self
                 .replies
                 .entry(root.clone())
                 .or_default()
-                .push(message.id.clone()),
+                .push(m.id.clone()),
             None => channel.threads += 1,
         }
-        self.order.insert((message.seq, message.id.clone()));
-        self.messages.insert(message.id.clone(), Box::new(message));
+        self.order.insert((m.seq, m.id.clone()));
+        self.messages.insert(m.id.clone(), Box::new(m));
     }
 }
 
@@ -300,13 +335,12 @@ fn segment(segment: &str, more: &[u8]) -> bool {
     let mut bytes = segment.bytes();
     bytes
         .next()
-        .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
-        && bytes
-            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || more.contains(&byte))
+        .is_some_and(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || more.contains(&b))
 }
 
 pub fn channel_ok(path: &str) -> bool {
-    path.len() <= CHANNEL && path.split('/').all(|part| segment(part, b"_-"))
+    path.len() <= CHANNEL && path.split('/').all(|p| segment(p, b"_-"))
 }
 
 pub fn key_ok(key: &str) -> bool {
@@ -325,7 +359,7 @@ pub fn hash_ok(hash: &str) -> bool {
     hash.len() == 64
         && hash
             .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 fn plain(text: &str, most: usize) -> bool {
@@ -334,10 +368,7 @@ fn plain(text: &str, most: usize) -> bool {
 
 pub fn schema_name_ok(name: &str) -> bool {
     name.len() <= SCHEMA_NAME
-        && name
-            .bytes()
-            .next()
-            .is_some_and(|first| first.is_ascii_lowercase())
+        && name.bytes().next().is_some_and(|b| b.is_ascii_lowercase())
         && segment(name, b"._-")
 }
 
@@ -362,22 +393,20 @@ fn label_ok(key: &str, value: Option<&str>) -> Result<(), Refusal> {
         return Err(Refusal::Reserved(key.to_owned()));
     }
     if mutated(Mutation::NamesUnchecked) || (key_ok(key) && value.is_none_or(value_ok)) {
-        return Ok(());
+        Ok(())
+    } else {
+        Err(Refusal::Label(key.to_owned()))
     }
-    Err(Refusal::Label(key.to_owned()))
 }
 
 fn labels_ok(labels: &BTreeMap<String, String>) -> Result<(), Refusal> {
-    labels
-        .iter()
-        .try_for_each(|(key, value)| label_ok(key, Some(value)))
+    labels.iter().try_for_each(|(k, v)| label_ok(k, Some(v)))
 }
 
 impl Fold {
     pub const fn said(&self) -> &Said {
         &self.said
     }
-
     pub const fn text_limit(&self) -> Option<u64> {
         self.said.text_limit
     }
@@ -428,7 +457,7 @@ impl Fold {
             Op::Post { task } => self.root_ok(task),
             Op::Tasks(TaskOp::Batch { name, tasks }) => resolve(name, tasks)
                 .iter()
-                .try_for_each(|task| self.root_ok(task)),
+                .try_for_each(|t| self.root_ok(t)),
             Op::Reply { body, .. } => {
                 if self
                     .said
@@ -455,23 +484,23 @@ impl Fold {
     }
 
     fn live(&self, id: &MessageId) -> Result<&Message, Refusal> {
-        let message = self
+        let m = self
             .said
             .messages
             .get(id)
             .ok_or_else(|| Refusal::UnknownMessage(id.clone()))?;
-        if message.deleted && !mutated(Mutation::TombstonesEditable) {
+        if m.deleted && !mutated(Mutation::TombstonesEditable) {
             return Err(Refusal::Deleted(id.clone()));
         }
-        Ok(message)
+        Ok(m)
     }
 
     fn mine(&self, event: &Event, id: &MessageId) -> Result<&Message, Refusal> {
-        let message = self.live(id)?;
-        if message.by != event.by && !mutated(Mutation::EditsByAnyone) {
+        let m = self.live(id)?;
+        if m.by != event.by && !mutated(Mutation::EditsByAnyone) {
             return Err(Refusal::NotAuthor);
         }
-        Ok(message)
+        Ok(m)
     }
 
     pub fn definition(&self, name: &str, version: u64) -> Option<Value> {
@@ -479,7 +508,7 @@ impl Fold {
             self.said
                 .schemas
                 .get(&(name.to_owned(), version))
-                .map(|schema| schema.definition.clone())
+                .map(|s| s.definition.clone())
         })
     }
 
@@ -489,25 +518,24 @@ impl Fold {
 
     fn checked(&self, text: &str) -> Result<(), Refusal> {
         if mutated(Mutation::BlocksUnchecked) {
-            return Ok(());
+            Ok(())
+        } else {
+            self.blocks(text).map(drop)
         }
-        self.blocks(text).map(drop)
     }
 
     fn files_ok(&self, files: &[Attached]) -> Result<(), Refusal> {
         if files.len() > FILES && !mutated(Mutation::FileLimitIgnored) {
             return Err(Refusal::Files(files.len()));
         }
-        for attached in files {
-            if !self.said.files.contains_key(&attached.file)
-                && !mutated(Mutation::UnknownFilesAccepted)
-            {
-                return Err(Refusal::UnknownFile(attached.file.clone()));
+        for a in files {
+            if !self.said.files.contains_key(&a.file) && !mutated(Mutation::UnknownFilesAccepted) {
+                return Err(Refusal::UnknownFile(a.file.clone()));
             }
             if !mutated(Mutation::NamesUnchecked)
-                && (!plain(&attached.name, FILE_NAME) || attached.name.contains('/'))
+                && (!plain(&a.name, FILE_NAME) || a.name.contains('/'))
             {
-                return Err(Refusal::FileName(attached.name.clone()));
+                return Err(Refusal::FileName(a.name.clone()));
             }
         }
         Ok(())
@@ -522,7 +550,7 @@ impl Fold {
         let nests = mutated(Mutation::RepliesNest);
         let Some(root) = re else {
             return match reply_to {
-                Some(target) => Err(Refusal::OtherThread(target.clone())),
+                Some(t) => Err(Refusal::OtherThread(t.clone())),
                 None => Ok(()),
             };
         };
@@ -533,9 +561,7 @@ impl Fold {
         if found.channel != channel && !nests {
             return Err(Refusal::OtherChannel(found.channel.clone()));
         }
-        let Some(target) = reply_to else {
-            return Err(Refusal::OtherThread(root.clone()));
-        };
+        let target = reply_to.ok_or_else(|| Refusal::OtherThread(root.clone()))?;
         let aim = self
             .said
             .messages
@@ -613,9 +639,7 @@ impl Fold {
                     return Err(Refusal::FileSize(*size).into());
                 }
                 match self.said.files.get(hash) {
-                    Some(file) if file.size != *size => {
-                        Err(Refusal::FileConflict(hash.clone()).into())
-                    }
+                    Some(f) if f.size != *size => Err(Refusal::FileConflict(hash.clone()).into()),
                     _ => Ok(()),
                 }
             }
@@ -660,80 +684,43 @@ impl Fold {
                 "{id} has a description that is too long"
             )));
         }
-        let bytes = serde_json::to_string(definition).map_or(usize::MAX, |json| json.len());
+        let bytes = serde_json::to_string(definition).map_or(usize::MAX, |j| j.len());
         if bytes > SCHEMA_BYTES {
             return Err(Refusal::Schema(format!("{id} is {bytes} bytes of JSON")));
         }
-        blocks::definition(definition).map_err(|error| Refusal::Schema(format!("{id}: {error}")))
+        blocks::definition(definition).map_err(|e| Refusal::Schema(format!("{id}: {e}")))
     }
 
     pub(crate) fn hear(&mut self, seq: u64, event: &Event) {
-        let message =
-            |id: MessageId, channel: String, re: Option<MessageId>, text: &str, labels, blocks| {
-                Message {
-                    id,
-                    seq,
-                    version: seq,
-                    by: event.by.clone(),
-                    at_ms: event.at_ms,
-                    channel,
-                    reply_to: re.clone(),
-                    re,
-                    text: text.to_owned(),
-                    labels,
-                    reactions: BTreeMap::new(),
-                    files: Vec::new(),
-                    blocks,
-                    task: false,
-                    deleted: false,
-                    edits: 0,
-                }
-            };
         match &event.op {
-            Op::Post { task } => self.root(task, seq, &message),
+            Op::Post { task } => self.root(task, seq, event),
             Op::Tasks(TaskOp::Batch { name, tasks }) => {
                 for task in resolve(name, tasks) {
-                    self.root(&task, seq, &message);
+                    self.root(&task, seq, event);
                 }
             }
             Op::Reply { task, body } => {
                 let root = MessageId(task.0.clone());
-                let Some(channel) = self
-                    .said
-                    .messages
-                    .get(&root)
-                    .map(|root| root.channel.clone())
-                else {
+                let Some(channel) = self.said.messages.get(&root).map(|r| r.channel.clone()) else {
                     return;
                 };
-                let reply = message(
+                self.said.post(Message::new(
+                    seq,
+                    event,
                     MessageId(event.id.0.clone()),
                     channel,
                     Some(root),
                     body,
                     BTreeMap::new(),
                     Vec::new(),
-                );
-                self.said.post(reply);
+                ));
             }
-            Op::Say { say } => self.said_apply(seq, event, say, message),
+            Op::Say { say } => self.said_apply(seq, event, say),
             _ => {}
         }
     }
 
-    fn root(
-        &mut self,
-        task: &NewTask,
-        seq: u64,
-        message: &impl Fn(
-            MessageId,
-            String,
-            Option<MessageId>,
-            &str,
-            BTreeMap<String, String>,
-            Vec<Block>,
-        ) -> Message,
-    ) {
+    fn root(&mut self, task: &NewTask, seq: u64, event: &Event) {
         let id = MessageId(task.id.0.clone());
         if let Some(root) = self.said.messages.get_mut(&id) {
             root.task = true;
@@ -743,9 +730,11 @@ impl Fold {
         let channel = task
             .parent
             .as_ref()
-            .and_then(|parent| self.said.messages.get(&MessageId(parent.0.clone())))
-            .map_or_else(|| TASKS.to_owned(), |parent| parent.channel.clone());
-        let mut root = message(
+            .and_then(|p| self.said.messages.get(&MessageId(p.0.clone())))
+            .map_or_else(|| TASKS.to_owned(), |p| p.channel.clone());
+        let mut root = Message::new(
+            seq,
+            event,
             id,
             channel,
             None,
@@ -757,46 +746,25 @@ impl Fold {
         self.said.post(root);
     }
 
-    fn said_apply(
-        &mut self,
-        seq: u64,
-        event: &Event,
-        say: &Say,
-        message: impl Fn(
-            MessageId,
-            String,
-            Option<MessageId>,
-            &str,
-            BTreeMap<String, String>,
-            Vec<Block>,
-        ) -> Message,
-    ) {
+    fn said_apply(&mut self, seq: u64, event: &Event, say: &Say) {
         let blocks = match say {
             Say::Post { text, .. } | Say::Edit { text, .. } => {
                 self.blocks(text).unwrap_or_default()
             }
             _ => Vec::new(),
         };
-        let target = match say {
-            Say::Edit { message, .. }
-            | Say::Delete { message }
-            | Say::React { message, .. }
-            | Say::Label { message, .. } => self.said.messages.get_mut(message),
-            _ => None,
-        };
-        match (say, target) {
-            (
-                Say::Post {
-                    channel,
-                    re,
-                    reply_to,
-                    text,
-                    labels,
-                    files,
-                },
-                _,
-            ) => {
-                let mut posted = message(
+        match say {
+            Say::Post {
+                channel,
+                re,
+                reply_to,
+                text,
+                labels,
+                files,
+            } => {
+                let mut posted = Message::new(
+                    seq,
+                    event,
                     MessageId(event.id.0.clone()),
                     channel.clone(),
                     re.clone(),
@@ -810,62 +778,12 @@ impl Fold {
                 posted.files.clone_from(files);
                 self.said.post(posted);
             }
-            (Say::Edit { text, .. }, Some(found)) => {
-                found.text.clone_from(text);
-                found.blocks = blocks;
-                found.edits += 1;
-                found.version = seq;
-            }
-            (Say::Delete { message }, Some(found)) => {
-                found.deleted = true;
-                found.text.clear();
-                found.labels.clear();
-                found.reactions.clear();
-                found.files.clear();
-                found.blocks.clear();
-                found.version = seq;
-                let task = TaskId(message.0.clone());
-                if found.task && !mutated(Mutation::DeleteKeepsTask) {
-                    self.cancel(seq, event, &task, "deleted".to_owned());
-                }
-            }
-            (Say::React { emoji, on, .. }, Some(found)) => {
-                found.version = seq;
-                if *on {
-                    found
-                        .reactions
-                        .entry(emoji.clone())
-                        .or_default()
-                        .insert(event.by.clone());
-                    return;
-                }
-                if mutated(Mutation::ReactionsShared) {
-                    found.reactions.remove(emoji);
-                    return;
-                }
-                if let Some(actors) = found.reactions.get_mut(emoji) {
-                    actors.remove(&event.by);
-                    if actors.is_empty() {
-                        found.reactions.remove(emoji);
-                    }
-                }
-            }
-            (Say::Label { key, value, .. }, Some(found)) => {
-                found.version = seq;
-                match value {
-                    Some(value) => found.labels.insert(key.clone(), value.clone()),
-                    None => found.labels.remove(key),
-                };
-            }
-            (
-                Say::Schema {
-                    name,
-                    version,
-                    description,
-                    definition,
-                },
-                _,
-            ) => {
+            Say::Schema {
+                name,
+                version,
+                description,
+                definition,
+            } => {
                 let key = (name.clone(), *version);
                 if self.said.schemas.contains_key(&key) && !mutated(Mutation::SchemasMutable) {
                     return;
@@ -882,7 +800,7 @@ impl Fold {
                     },
                 );
             }
-            (Say::File { hash, size, media }, _) => {
+            Say::File { hash, size, media } => {
                 self.said.files.entry(hash.clone()).or_insert_with(|| File {
                     hash: hash.clone(),
                     size: *size,
@@ -891,30 +809,86 @@ impl Fold {
                     seq,
                 });
             }
-            (
-                Say::Edit { .. } | Say::Delete { .. } | Say::React { .. } | Say::Label { .. },
-                None,
-            ) => {}
+            _ => {
+                let Some(found) = say
+                    .message_id()
+                    .and_then(|id| self.said.messages.get_mut(id))
+                else {
+                    return;
+                };
+                found.version = seq;
+                match say {
+                    Say::Edit { text, .. } => {
+                        found.text.clone_from(text);
+                        found.blocks = blocks;
+                        found.edits += 1;
+                    }
+                    Say::Delete { message } => {
+                        found.deleted = true;
+                        found.text.clear();
+                        found.labels.clear();
+                        found.reactions.clear();
+                        found.files.clear();
+                        found.blocks.clear();
+                        if found.task && !mutated(Mutation::DeleteKeepsTask) {
+                            self.cancel(
+                                seq,
+                                event,
+                                &TaskId(message.0.clone()),
+                                "deleted".to_owned(),
+                            );
+                        }
+                    }
+                    Say::React {
+                        emoji, on: true, ..
+                    } => {
+                        found
+                            .reactions
+                            .entry(emoji.clone())
+                            .or_default()
+                            .insert(event.by.clone());
+                    }
+                    Say::React {
+                        emoji, on: false, ..
+                    } if mutated(Mutation::ReactionsShared) => {
+                        found.reactions.remove(emoji);
+                    }
+                    Say::React {
+                        emoji, on: false, ..
+                    } => {
+                        prune_set(&mut found.reactions, emoji, &event.by);
+                    }
+                    Say::Label {
+                        key,
+                        value: Some(v),
+                        ..
+                    } => {
+                        found.labels.insert(key.clone(), v.clone());
+                    }
+                    Say::Label {
+                        key, value: None, ..
+                    } => {
+                        found.labels.remove(key);
+                    }
+                    _ => {}
+                }
+            }
         }
     }
 
     pub fn channel_of<'a>(&'a self, say: &'a Say) -> Option<&'a str> {
         match say {
             Say::Post { channel, .. } => Some(channel),
-            Say::Edit { message, .. }
-            | Say::Delete { message }
-            | Say::React { message, .. }
-            | Say::Label { message, .. } => self
+            _ => self
                 .said
                 .messages
-                .get(message)
-                .map(|found| found.channel.as_str()),
-            Say::Schema { .. } | Say::File { .. } => None,
+                .get(say.message_id()?)
+                .map(|f| f.channel.as_str()),
         }
     }
 
     pub fn message(&self, id: &MessageId) -> Option<&Message> {
-        self.said.messages.get(id).map(|message| &**message)
+        self.said.messages.get(id).map(|m| &**m)
     }
 
     pub fn messages(&self) -> impl Iterator<Item = &Message> + '_ {
@@ -925,12 +899,7 @@ impl Fold {
     }
 
     pub fn thread(&self, root: &MessageId) -> Vec<&Message> {
-        let Some(found) = self
-            .said
-            .messages
-            .get(root)
-            .filter(|found| found.re.is_none())
-        else {
+        let Some(found) = self.said.messages.get(root).filter(|f| f.re.is_none()) else {
             return Vec::new();
         };
         let replies = self.said.replies.get(root).into_iter().flatten();
@@ -1001,46 +970,43 @@ impl Fold {
         let mut messages = Vec::new();
         let mut cursor = self.next - 1;
         for (_, id) in self.said.order.range((from, MessageId(String::new()))..) {
-            let message = &self.said.messages[id];
-            let place =
-                query
-                    .channel
-                    .as_ref()
-                    .is_none_or(|channel| match channel.strip_suffix('/') {
-                        Some(prefix) => message
-                            .channel
-                            .strip_prefix(prefix)
-                            .is_some_and(|rest| rest.starts_with('/')),
-                        None => message.channel == *channel,
-                    });
+            let m = &self.said.messages[id];
+            let place = query
+                .channel
+                .as_ref()
+                .is_none_or(|ch| match ch.strip_suffix('/') {
+                    Some(p) => m
+                        .channel
+                        .strip_prefix(p)
+                        .is_some_and(|r| r.starts_with('/')),
+                    None => m.channel == *ch,
+                });
             if !place
-                || actor.is_some_and(|actor| !self.hears(actor, message))
-                || query.re.as_ref().is_some_and(|root| message.root() != root)
-                || query.by.as_ref().is_some_and(|by| message.by != *by)
+                || actor.is_some_and(|a| !self.hears(a, m))
+                || query.re.as_ref().is_some_and(|r| m.root() != r)
+                || query.by.as_ref().is_some_and(|by| m.by != *by)
             {
                 continue;
             }
-            let labels = self.labels(message, query.at_ms);
-            let wanted = query.labels.iter().all(|(key, value)| match value {
-                Some(value) => labels.get(key) == Some(value),
-                None => labels.contains_key(key),
-            });
-            if !wanted {
+            let labels = self.labels(m, query.at_ms);
+            if !query.labels.iter().all(|(k, v)| match v {
+                Some(v) => labels.get(k) == Some(v),
+                None => labels.contains_key(k),
+            }) {
                 continue;
             }
             if messages.len() == query.limit {
-                let split = messages
+                if let Some(at) = messages
                     .iter()
-                    .position(|view: &View<'_>| view.message.seq == message.seq);
-                if let Some(at) = split.filter(|at| *at > 0) {
+                    .position(|v: &View<'_>| v.message.seq == m.seq)
+                    .filter(|&a| a > 0)
+                {
                     messages.truncate(at);
                 }
-                cursor = messages
-                    .last()
-                    .map_or(cursor, |view: &View<'_>| view.message.seq);
+                cursor = messages.last().map_or(cursor, |v: &View<'_>| v.message.seq);
                 break;
             }
-            messages.push(View { message, labels });
+            messages.push(View { message: m, labels });
         }
         Page { messages, cursor }
     }
@@ -1050,20 +1016,18 @@ impl Fold {
             limit > 0 && limit <= PAGE,
             "a page holds 1 to {PAGE} messages"
         );
-        let mut changed = self
+        let mut changed: Vec<_> = self
             .said
             .messages
             .values()
-            .map(|message| &**message)
-            .filter(|message| message.version > after)
-            .collect::<Vec<_>>();
-        changed.sort_by_key(|message| message.version);
+            .map(|m| &**m)
+            .filter(|m| m.version > after)
+            .collect();
+        changed.sort_by_key(|m| m.version);
         changed.truncate(limit);
         changed
     }
-}
 
-impl Fold {
     fn home<'a>(&'a self, message: &'a Message) -> &'a str {
         match self.said.messages.get(message.root()) {
             Some(root) if root.task => &root.id.0,
@@ -1083,20 +1047,20 @@ impl Fold {
             Say::Post { channel, re, .. } => {
                 let place = re
                     .as_ref()
-                    .and_then(|root| self.said.messages.get(root))
-                    .map_or(channel.as_str(), |root| self.home(root));
+                    .and_then(|r| self.said.messages.get(r))
+                    .map_or(channel.as_str(), |r| self.home(r));
                 (place.to_owned(), Can::Post)
             }
-            Say::Edit { message, .. }
-            | Say::Delete { message }
-            | Say::React { message, .. }
-            | Say::Label { message, .. } => {
+            Say::Schema { name, .. } => (format!("{SCHEMAS_CHANNEL}/{name}"), Can::Post),
+            Say::File { .. } => (FILES_CHANNEL.to_owned(), Can::Post),
+            _ => {
+                let msg = say.message_id().expect("message op");
                 let found = self
                     .said
                     .messages
-                    .get(message)
-                    .filter(|found| self.access.reads(actor, self.home(found)))
-                    .ok_or_else(|| Refusal::UnknownMessage(message.clone()))?;
+                    .get(msg)
+                    .filter(|f| self.access.reads(actor, self.home(f)))
+                    .ok_or_else(|| Refusal::UnknownMessage(msg.clone()))?;
                 let can = match say {
                     Say::React { .. } => Can::React,
                     Say::Label { .. } => Can::Label,
@@ -1104,15 +1068,12 @@ impl Fold {
                 };
                 (self.home(found).to_owned(), can)
             }
-            Say::Schema { name, .. } => (format!("{SCHEMAS_CHANNEL}/{name}"), Can::Post),
-            Say::File { .. } => (FILES_CHANNEL.to_owned(), Can::Post),
         };
         self.access.need(actor, &place, Can::Read)?;
         self.access.need(actor, &place, can)
     }
 
     pub fn heard_by<'a>(&'a self, actor: &'a Actor) -> impl Iterator<Item = &'a Message> + 'a {
-        self.messages()
-            .filter(move |message| self.hears(actor, message))
+        self.messages().filter(move |m| self.hears(actor, m))
     }
 }

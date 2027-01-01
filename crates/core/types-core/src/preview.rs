@@ -4,7 +4,7 @@ pub const RESULT_BYTES: usize = 32 * 1024;
 pub const PREVIEW_BYTES: usize = 16 * 1024;
 pub const METADATA_BYTES: usize = 4096;
 
-struct CountingWriter(usize);
+pub(crate) struct CountingWriter(pub(crate) usize);
 
 impl std::io::Write for CountingWriter {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -68,11 +68,11 @@ pub fn shortened(input: &Value) -> Option<(Value, usize)> {
     fn cut(value: &Value, cap: usize) -> Value {
         match value {
             Value::String(text) => Value::String(utf8_prefix(text, cap).to_owned()),
-            Value::Array(items) => Value::Array(items.iter().map(|item| cut(item, cap)).collect()),
+            Value::Array(items) => Value::Array(items.iter().map(|i| cut(i, cap)).collect()),
             Value::Object(fields) => Value::Object(
                 fields
                     .iter()
-                    .map(|(key, item)| (key.clone(), cut(item, cap)))
+                    .map(|(k, i)| (k.clone(), cut(i, cap)))
                     .collect(),
             ),
             value => value.clone(),
@@ -84,9 +84,7 @@ pub fn shortened(input: &Value) -> Option<(Value, usize)> {
     }
     let mut found = Vec::new();
     lengths(input, &mut found);
-    let Some(mut left) = PREVIEW_BYTES.checked_sub(size - found.iter().sum::<usize>()) else {
-        return Some((Value::Null, size));
-    };
+    let mut left = PREVIEW_BYTES.checked_sub(size - found.iter().sum::<usize>())?;
     found.sort_unstable();
     let mut cap = usize::MAX;
     for (index, length) in found.iter().enumerate() {

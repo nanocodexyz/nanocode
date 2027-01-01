@@ -4,11 +4,14 @@ use std::{
     slice,
 };
 
-use rustpython_vm::{AsObject, builtins::PyType};
+use rustpython_vm::{
+    AsObject,
+    builtins::{PyStr, PyType},
+};
 
 use crate::{
     abi::{Object, Type},
-    bridge::{arg, borrowed, guard, object, text},
+    bridge::{arg, borrowed, guard, none, object, text},
 };
 
 #[unsafe(no_mangle)]
@@ -16,7 +19,7 @@ pub extern "C" fn PyWeakref_NewRef(target: *mut Object, callback: *mut Object) -
     object(|vm| {
         let weakref = vm.ctx.types.weakref_type.as_object();
         let target = arg(vm, target)?;
-        if callback.is_null() || callback == crate::bridge::none() {
+        if callback.is_null() || callback == none() {
             weakref.call((target,), vm)
         } else {
             weakref.call((target, arg(vm, callback)?), vm)
@@ -28,11 +31,10 @@ pub extern "C" fn PyWeakref_NewRef(target: *mut Object, callback: *mut Object) -
 pub extern "C" fn _PyType_Lookup(ty: *mut Type, name: *mut Object) -> *mut Object {
     guard(null_mut(), |vm| {
         let class = arg(vm, ty.cast())?;
-        let Some(class) = class.downcast_ref::<PyType>() else {
-            return Ok(null_mut());
-        };
         let name = arg(vm, name)?;
-        let Some(name) = name.downcast_ref::<rustpython_vm::builtins::PyStr>() else {
+        let (Some(class), Some(name)) =
+            (class.downcast_ref::<PyType>(), name.downcast_ref::<PyStr>())
+        else {
             return Ok(null_mut());
         };
         Ok(class
@@ -49,12 +51,11 @@ pub extern "C" fn PyUnicode_DecodeUTF32(
     byteorder: *mut c_int,
 ) -> *mut Object {
     object(|vm| {
-        let order = if byteorder.is_null() {
+        let encoding = match if byteorder.is_null() {
             0
         } else {
             unsafe { *byteorder }
-        };
-        let encoding = match order {
+        } {
             ..0 => "utf-32-le",
             0 => "utf-32",
             _ => "utf-32-be",

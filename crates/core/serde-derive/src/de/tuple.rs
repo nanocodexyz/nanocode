@@ -1,12 +1,12 @@
-use crate::de::{Parameters, TupleForm, deserialize_seq, has_flatten};
-use crate::fragment::{Fragment, Stmts};
+use crate::de::{
+    Parameters, TupleForm, define_visitor, deserialize_seq, expecting_expr, has_flatten,
+};
 use crate::internals::ast::Field;
 use crate::internals::attr;
 use crate::private;
+use crate::support::{Fragment, Stmts};
 use nanocode_macro_support as syntax;
-use nanocode_macro_support::Tokens;
-use nanocode_macro_support::{quote, quote_spanned};
-use syntax::Spanned;
+use syntax::{Spanned, Tokens, quote, quote_spanned};
 
 pub(super) fn deserialize(
     params: &Parameters,
@@ -21,98 +21,37 @@ pub(super) fn deserialize(
 
     let field_count = fields
         .iter()
-        .filter(|field| !field.attrs.skip_deserializing())
+        .filter(|field| !field.attrs.skip_deserializing)
         .count();
-
-    let this_type = &params.this_type;
-    let this_value = &params.this_value;
-    let (de_impl_generics, de_ty_generics, ty_generics, where_clause) =
-        params.generics_with_de_lifetime();
     let delife = params.borrowed.de_lifetime();
-
-    let construct = if params.has_getter {
-        let local = &params.local;
-        quote!(#local)
-    } else {
-        quote!(#this_value)
+    let construct = params.construct_path();
+    let (type_path, default_expecting) = match form {
+        TupleForm::Tuple => (construct, format!("tuple struct {}", params.type_name())),
+        TupleForm::ExternallyTagged(v) | TupleForm::Untagged(v) => (
+            quote!(#construct::#v),
+            format!("tuple variant {}::{}", params.type_name(), v),
+        ),
     };
-
-    let type_path = match form {
-        TupleForm::Tuple => construct,
-        TupleForm::ExternallyTagged(variant_ident) | TupleForm::Untagged(variant_ident) => {
-            quote!(#construct::#variant_ident)
-        }
-    };
-    let default_expecting = match form {
-        TupleForm::Tuple => format!("tuple struct {}", params.type_name()),
-        TupleForm::ExternallyTagged(variant_ident) | TupleForm::Untagged(variant_ident) => {
-            format!("tuple variant {}::{}", params.type_name(), variant_ident)
-        }
-    };
-    let expecting = cattrs.expecting().unwrap_or(&default_expecting);
-    let expecting_expr = crate::de::expecting_expr(cattrs.expecting(), &default_expecting, "tuple");
+    let expecting = cattrs.expecting.as_deref().unwrap_or(&default_expecting);
+    let expecting_expr = expecting_expr(cattrs.expecting.as_deref(), &default_expecting, "tuple");
 
     let nfields = fields.len();
-
-    let visit_newtype_struct = match form {
-        TupleForm::Tuple if nfields == 1 => {
-            Some(deserialize_newtype_struct(&type_path, params, &fields[0]))
-        }
-        _ => None,
-    };
-
+    let visit_newtype_struct = matches!(form, TupleForm::Tuple if nfields == 1)
+        .then(|| deserialize_newtype_struct(&type_path, params, &fields[0]));
     let visit_seq = Stmts(deserialize_seq(
-        &type_path, params, fields, false, cattrs, expecting,
+        &type_path, params, fields, cattrs, expecting,
     ));
-
-    let visitor_expr = quote! {
-        __Visitor {
-            marker: _serde::#private::PhantomData::<#this_type #ty_generics>,
-            lifetime: _serde::#private::PhantomData,
-        }
-    };
-    let dispatch = match form {
-        TupleForm::Tuple if nfields == 1 => {
-            let type_name = cattrs.name().deserialize_name();
-            quote! {
-                _serde::Deserializer::deserialize_newtype_struct(__deserializer, #type_name, #visitor_expr)
-            }
-        }
-        TupleForm::Tuple => {
-            let type_name = cattrs.name().deserialize_name();
-            quote! {
-                _serde::Deserializer::deserialize_tuple_struct(__deserializer, #type_name, #field_count, #visitor_expr)
-            }
-        }
-        TupleForm::ExternallyTagged(_) => quote! {
-            _serde::de::VariantAccess::tuple_variant(__variant, #field_count, #visitor_expr)
-        },
-        TupleForm::Untagged(_) => quote! {
-            _serde::Deserializer::deserialize_tuple(__deserializer, #field_count, #visitor_expr)
-        },
-    };
-
     let visitor_var = if field_count == 0 {
         quote!(_)
     } else {
         quote!(mut __seq)
     };
 
-    quote_block! {
-        #[doc(hidden)]
-        struct __Visitor #de_impl_generics #where_clause {
-            marker: _serde::#private::PhantomData<#this_type #ty_generics>,
-            lifetime: _serde::#private::PhantomData<&#delife ()>,
-        }
-
-        #[automatically_derived]
-        impl #de_impl_generics _serde::de::Visitor<#delife> for __Visitor #de_ty_generics #where_clause {
-            type Value = #this_type #ty_generics;
-
-            fn expecting(&self, __formatter: &mut _serde::#private::Formatter) -> _serde::#private::fmt::Result {
-                _serde::#private::Formatter::write_str(__formatter, #expecting_expr)
-            }
-
+    let (visitor_def, visitor_expr) = define_visitor(
+        params,
+        "__Visitor",
+        Some(&expecting_expr),
+        quote! {
             #visit_newtype_struct
 
             #[inline]
@@ -122,8 +61,28 @@ pub(super) fn deserialize(
             {
                 #visit_seq
             }
-        }
+        },
+    );
 
+    let dispatch = match form {
+        TupleForm::Tuple if nfields == 1 => {
+            let type_name = &cattrs.name.deserialize;
+            quote!(_serde::Deserializer::deserialize_newtype_struct(__deserializer, #type_name, #visitor_expr))
+        }
+        TupleForm::Tuple => {
+            let type_name = &cattrs.name.deserialize;
+            quote!(_serde::Deserializer::deserialize_tuple_struct(__deserializer, #type_name, #field_count, #visitor_expr))
+        }
+        TupleForm::ExternallyTagged(_) => {
+            quote!(_serde::de::VariantAccess::tuple_variant(__variant, #field_count, #visitor_expr))
+        }
+        TupleForm::Untagged(_) => {
+            quote!(_serde::Deserializer::deserialize_tuple(__deserializer, #field_count, #visitor_expr))
+        }
+    };
+
+    quote_block! {
+        #visitor_def
         #dispatch
     }
 }
@@ -131,35 +90,18 @@ pub(super) fn deserialize(
 fn deserialize_newtype_struct(type_path: &Tokens, params: &Parameters, field: &Field) -> Tokens {
     let delife = params.borrowed.de_lifetime();
     let field_ty = field.ty;
-    let deserializer_var = quote!(__e);
-
-    let value = match field.attrs.deserialize_with() {
+    let value = match field.attrs.deserialize_with.as_ref() {
         None => {
             let span = field.original.span();
             let func = quote_spanned!(span=> <#field_ty as _serde::Deserialize>::deserialize);
-            quote! {
-                #func(#deserializer_var)?
-            }
+            quote!(#func(__e)?)
         }
-        Some(path) => {
-            quote_spanned! {path.span()=>
-                #path(#deserializer_var)?
-            }
-        }
+        Some(path) => quote_spanned!(path.span()=> #path(__e)?),
     };
-
-    let mut result = quote!(#type_path(__field0));
-    if params.has_getter {
-        let this_type = &params.this_type;
-        let (_, ty_generics, _) = params.generics.split_for_impl();
-        result = quote! {
-            _serde::#private::Into::<#this_type #ty_generics>::into(#result)
-        };
-    }
-
+    let result = params.wrap_getter(quote!(#type_path(__field0)));
     quote! {
         #[inline]
-        fn visit_newtype_struct<__E>(self, #deserializer_var: __E) -> _serde::#private::Result<Self::Value, __E::Error>
+        fn visit_newtype_struct<__E>(self, __e: __E) -> _serde::#private::Result<Self::Value, __E::Error>
         where
             __E: _serde::Deserializer<#delife>,
         {

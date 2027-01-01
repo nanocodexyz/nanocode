@@ -1,47 +1,331 @@
 pub mod blocking;
-mod body;
-mod error;
-mod pool;
 pub mod redirect;
 mod request;
 mod response;
 
 use std::{
-    fmt, future::Future, net::SocketAddr, path::PathBuf, pin::Pin, sync::Arc, time::Duration,
+    collections::{BTreeMap, VecDeque},
+    error::Error as StdError,
+    fmt,
+    future::Future,
+    io,
+    net::SocketAddr,
+    path::PathBuf,
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll},
+    time::Duration,
 };
 
-use crate::types::{
-    HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
-    header::{
-        CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Entry, HOST, LOCATION, PROXY_AUTHORIZATION,
-        REFERER, TRANSFER_ENCODING, USER_AGENT,
+use crate::{
+    connect::{self, Alpn, Identity, Proxy, ProxyScheme, Roots, RootsBuilder},
+    types::{
+        HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Version,
+        header::{
+            ACCEPT, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, Entry, HOST, LOCATION,
+            PROXY_AUTHORIZATION, REFERER, TRANSFER_ENCODING, USER_AGENT,
+        },
+        impl_simple_error,
     },
+    wire::{self, BodyReader, Connection, Framing, WireError},
 };
 use nanocode_bytes::Bytes;
+use nanocode_io::ReadBuf;
 use nanocode_platform::{Instant, now, timeout};
-use nanocode_sync::StreamExt;
+use nanocode_sync::{Atom, Slot, StreamExt};
 use nanocode_url::Url;
 
-pub use body::{Body, BoxError, ChunkStream};
-pub use error::{Error, Result, TimedOut};
-use pool::{Key, Pool};
 use redirect::ActionKind;
-pub use request::{IntoUrl, Request, RequestBuilder, replace_headers};
+pub use request::{Body, BoxError, ChunkStream, IntoUrl, Request, RequestBuilder, replace_headers};
 use response::Incoming;
 pub use response::{Response, ResponseStream};
 
-use crate::{
-    connect::{self, Alpn, Proxy, ProxyScheme},
-    roots::{Identity, Roots, RootsBuilder},
-    wire::{self, BodyReader, Connection, Framing, WireError},
-};
-
+pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub type Pending = Pin<Box<dyn Future<Output = Result<Response>> + Send>>;
-
-pub type Connecting = Pin<Box<dyn Future<Output = std::io::Result<wire::Io>> + Send>>;
+pub type Connecting = Pin<Box<dyn Future<Output = io::Result<wire::Io>> + Send>>;
 
 pub trait Connect: Send + Sync + 'static {
     fn connect(&self, host: &str, port: u16, secure: bool) -> Connecting;
+}
+
+const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+const ATTEMPTS_MAX: usize = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ErrorKind {
+    Builder,
+    Request,
+    Redirect,
+    Status(StatusCode),
+    Body,
+    Decode,
+}
+
+pub struct Error {
+    inner: Box<ErrorInner>,
+}
+
+struct ErrorInner {
+    kind: ErrorKind,
+    connect: bool,
+    url: Option<Url>,
+    source: Option<BoxError>,
+}
+
+pub struct TimedOut;
+impl_simple_error!(TimedOut, "operation timed out");
+
+struct BadScheme;
+impl_simple_error!(BadScheme, "URL scheme is not allowed");
+
+impl Error {
+    fn new(kind: ErrorKind, source: Option<BoxError>) -> Self {
+        Self {
+            inner: Box::new(ErrorInner {
+                kind,
+                connect: false,
+                url: None,
+                source,
+            }),
+        }
+    }
+
+    pub(crate) fn builder(source: impl Into<BoxError>) -> Self {
+        Self::new(ErrorKind::Builder, Some(source.into()))
+    }
+
+    pub(crate) fn request(source: impl Into<BoxError>) -> Self {
+        Self::new(ErrorKind::Request, Some(source.into()))
+    }
+
+    pub(crate) fn connect(source: impl Into<BoxError>) -> Self {
+        let mut e = Self::request(source);
+        e.inner.connect = true;
+        e
+    }
+
+    pub(crate) fn redirect(source: impl Into<BoxError>) -> Self {
+        Self::new(ErrorKind::Redirect, Some(source.into()))
+    }
+
+    pub(crate) fn body(source: impl Into<BoxError>) -> Self {
+        Self::new(ErrorKind::Body, Some(source.into()))
+    }
+
+    pub(crate) fn decode(source: impl Into<BoxError>) -> Self {
+        Self::new(ErrorKind::Decode, Some(source.into()))
+    }
+
+    pub(crate) fn for_status(status: StatusCode, url: Url) -> Self {
+        Self::new(ErrorKind::Status(status), None).with_url(url)
+    }
+
+    pub(crate) fn timed_out() -> Self {
+        Self::request(TimedOut)
+    }
+
+    #[must_use]
+    pub fn with_url(mut self, url: Url) -> Self {
+        self.inner.url = Some(url);
+        self
+    }
+
+    #[must_use]
+    pub fn without_url(mut self) -> Self {
+        self.inner.url = None;
+        self
+    }
+
+    #[must_use]
+    pub fn url(&self) -> Option<&Url> {
+        self.inner.url.as_ref()
+    }
+
+    pub fn url_mut(&mut self) -> Option<&mut Url> {
+        self.inner.url.as_mut()
+    }
+
+    #[must_use]
+    pub fn is_builder(&self) -> bool {
+        self.inner.kind == ErrorKind::Builder
+    }
+
+    #[must_use]
+    pub fn is_redirect(&self) -> bool {
+        self.inner.kind == ErrorKind::Redirect
+    }
+
+    #[must_use]
+    pub fn is_status(&self) -> bool {
+        matches!(self.inner.kind, ErrorKind::Status(_))
+    }
+
+    #[must_use]
+    pub fn is_request(&self) -> bool {
+        self.inner.kind == ErrorKind::Request
+    }
+
+    #[must_use]
+    pub fn is_connect(&self) -> bool {
+        self.inner.connect
+    }
+
+    #[must_use]
+    pub fn is_body(&self) -> bool {
+        self.inner.kind == ErrorKind::Body
+    }
+
+    #[must_use]
+    pub fn is_decode(&self) -> bool {
+        self.inner.kind == ErrorKind::Decode
+    }
+
+    #[must_use]
+    pub fn is_timeout(&self) -> bool {
+        let mut source = self.source();
+        while let Some(e) = source {
+            if e.is::<TimedOut>()
+                || e.downcast_ref::<io::Error>()
+                    .is_some_and(|io| io.kind() == io::ErrorKind::TimedOut)
+            {
+                return true;
+            }
+            source = e.source();
+        }
+        false
+    }
+
+    #[must_use]
+    pub fn status(&self) -> Option<StatusCode> {
+        match self.inner.kind {
+            ErrorKind::Status(status) => Some(status),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("nanocode_http::Error");
+        s.field("kind", &self.inner.kind);
+        if let Some(url) = &self.inner.url {
+            s.field("url", &url.as_str());
+        }
+        if let Some(source) = &self.inner.source {
+            s.field("source", source);
+        }
+        s.finish()
+    }
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.inner.kind {
+            ErrorKind::Builder => f.write_str("builder error")?,
+            ErrorKind::Request => f.write_str("error sending request")?,
+            ErrorKind::Body => f.write_str("request or response body error")?,
+            ErrorKind::Decode => f.write_str("error decoding response body")?,
+            ErrorKind::Redirect => f.write_str("error following redirect")?,
+            ErrorKind::Status(status) => {
+                let prefix = if status.is_client_error() {
+                    "HTTP status client error"
+                } else {
+                    "HTTP status server error"
+                };
+                write!(f, "{prefix} ({status})")?;
+            }
+        }
+        if let Some(url) = &self.inner.url {
+            write!(f, " for url ({url})")?;
+        }
+        Ok(())
+    }
+}
+
+impl StdError for Error {
+    fn source(&self) -> Option<&(dyn StdError + 'static)> {
+        self.inner
+            .source
+            .as_deref()
+            .map(|s| s as &(dyn StdError + 'static))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Key {
+    secure: bool,
+    host: String,
+    port: u16,
+    proxy: Option<String>,
+}
+
+#[derive(Clone)]
+struct Idle {
+    connection: Arc<Slot<Connection>>,
+    since: Instant,
+}
+
+pub(crate) struct Pool {
+    idle: Atom<BTreeMap<Key, Vec<Idle>>>,
+    max_per_host: usize,
+    timeout: Option<Duration>,
+}
+
+impl Pool {
+    fn new(max_per_host: usize, timeout: Option<Duration>) -> Self {
+        Self {
+            idle: Atom::default(),
+            max_per_host,
+            timeout,
+        }
+    }
+
+    fn checkout(&self, key: &Key) -> Option<Connection> {
+        loop {
+            let now = now();
+            let found = self.idle.update(|idle| {
+                let list = idle.get_mut(key)?;
+                list.retain(|e| self.timeout.is_none_or(|t| now.duration_since(e.since) < t));
+                let found = list.pop();
+                if list.is_empty() {
+                    idle.remove(key);
+                }
+                found
+            })?;
+            if let Some(mut conn) = found.connection.take()
+                && conn.unread().is_empty()
+                && is_open(&mut conn)
+            {
+                return Some(conn);
+            }
+        }
+    }
+
+    pub(crate) fn checkin(&self, key: Key, connection: Connection) {
+        if self.max_per_host == 0 || self.timeout.is_some_and(|t| t.is_zero()) {
+            return;
+        }
+        let entry = Idle {
+            connection: Arc::new(Slot::new(Some(connection))),
+            since: now(),
+        };
+        self.idle.update(|idle| {
+            let list = idle.entry(key.clone()).or_default();
+            if list.len() < self.max_per_host {
+                list.push(entry.clone());
+            }
+        });
+    }
+}
+
+fn is_open(connection: &mut Connection) -> bool {
+    let mut probe = [0u8; 1];
+    let mut buf = ReadBuf::new(&mut probe);
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    matches!(
+        nanocode_io::AsyncRead::poll_read(Pin::new(connection.io_mut()), &mut cx, &mut buf),
+        Poll::Pending
+    )
 }
 
 async fn timeout_at<F: Future>(
@@ -51,58 +335,37 @@ async fn timeout_at<F: Future>(
     timeout(deadline.saturating_duration_since(now()), future).await
 }
 
-const IDLE_TIMEOUT: Duration = Duration::from_secs(90);
-const ATTEMPTS_MAX: usize = 2;
-
-#[derive(Debug)]
-struct BadScheme;
-
-impl fmt::Display for BadScheme {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("URL scheme is not allowed")
-    }
+struct Config {
+    headers: HeaderMap,
+    http1_header_order: Vec<(HeaderName, String)>,
+    redirect: redirect::Policy,
+    referer: bool,
+    timeout: Option<Duration>,
+    connect_timeout: Option<Duration>,
+    read_timeout: Option<Duration>,
+    head_timeout: Option<Duration>,
+    proxies: bool,
+    https_only: bool,
+    resolved: Vec<(String, Vec<SocketAddr>)>,
+    connector: Option<Arc<dyn Connect>>,
 }
 
-impl std::error::Error for BadScheme {}
+struct Inner {
+    config: Config,
+    roots: Option<Arc<Roots>>,
+    pool: Arc<Pool>,
+}
 
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
 }
 
-struct Inner {
-    headers: HeaderMap,
-    http1_header_order: Vec<(HeaderName, String)>,
-    redirect: redirect::Policy,
-    referer: bool,
-    timeout: Option<Duration>,
-    connect_timeout: Option<Duration>,
-    read_timeout: Option<Duration>,
-    head_timeout: Option<Duration>,
-    proxies: bool,
-    https_only: bool,
-    resolved: Vec<(String, Vec<SocketAddr>)>,
-    connector: Option<Arc<dyn Connect>>,
-    roots: Option<Arc<Roots>>,
-    pool: Arc<Pool>,
-}
-
 #[must_use]
 pub struct ClientBuilder {
-    headers: HeaderMap,
-    http1_header_order: Vec<(HeaderName, String)>,
-    redirect: redirect::Policy,
-    referer: bool,
-    timeout: Option<Duration>,
-    connect_timeout: Option<Duration>,
-    read_timeout: Option<Duration>,
-    head_timeout: Option<Duration>,
-    proxies: bool,
-    https_only: bool,
-    resolved: Vec<(String, Vec<SocketAddr>)>,
+    config: Config,
     idle_per_host_max: usize,
     idle_timeout: Option<Duration>,
-    connector: Option<Arc<dyn Connect>>,
     roots: RootsBuilder,
     error: Option<Error>,
 }
@@ -116,25 +379,24 @@ impl Default for ClientBuilder {
 impl ClientBuilder {
     pub fn new() -> Self {
         let mut headers = HeaderMap::new();
-        headers.insert(
-            crate::types::header::ACCEPT,
-            HeaderValue::from_static("*/*"),
-        );
+        headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
         Self {
-            headers,
-            http1_header_order: Vec::new(),
-            redirect: redirect::Policy::default(),
-            referer: true,
-            timeout: None,
-            connect_timeout: None,
-            read_timeout: None,
-            head_timeout: None,
-            proxies: true,
-            https_only: false,
-            resolved: Vec::new(),
+            config: Config {
+                headers,
+                http1_header_order: Vec::new(),
+                redirect: redirect::Policy::default(),
+                referer: true,
+                timeout: None,
+                connect_timeout: None,
+                read_timeout: None,
+                head_timeout: None,
+                proxies: true,
+                https_only: false,
+                resolved: Vec::new(),
+                connector: None,
+            },
             idle_per_host_max: usize::MAX,
             idle_timeout: Some(IDLE_TIMEOUT),
-            connector: None,
             roots: RootsBuilder::default(),
             error: None,
         }
@@ -147,18 +409,7 @@ impl ClientBuilder {
         let roots = self.roots.build().map_err(Error::builder)?;
         Ok(Client {
             inner: Arc::new(Inner {
-                headers: self.headers,
-                http1_header_order: self.http1_header_order,
-                redirect: self.redirect,
-                referer: self.referer,
-                timeout: self.timeout,
-                connect_timeout: self.connect_timeout,
-                read_timeout: self.read_timeout,
-                head_timeout: self.head_timeout,
-                proxies: self.proxies,
-                https_only: self.https_only,
-                resolved: self.resolved,
-                connector: self.connector,
+                config: self.config,
                 roots,
                 pool: Arc::new(Pool::new(self.idle_per_host_max, self.idle_timeout)),
             }),
@@ -167,7 +418,7 @@ impl ClientBuilder {
 
     pub fn default_headers(mut self, headers: HeaderMap) -> Self {
         for (key, value) in &headers {
-            self.headers.insert(key, value.clone());
+            self.config.headers.insert(key, value.clone());
         }
         self
     }
@@ -181,24 +432,23 @@ impl ClientBuilder {
         for name in names {
             let name = name.as_ref();
             let parsed = match HeaderName::from_bytes(name.as_bytes()) {
-                Ok(parsed) => parsed,
-                Err(error) => {
-                    self.error.get_or_insert_with(|| Error::builder(error));
+                Ok(p) => p,
+                Err(e) => {
+                    self.error.get_or_insert_with(|| Error::builder(e));
                     return self;
                 }
             };
             if order.iter().any(|(existing, _)| *existing == parsed) {
                 self.error.get_or_insert_with(|| {
-                    Error::builder(std::io::Error::new(
-                        std::io::ErrorKind::InvalidInput,
-                        format!("duplicate HTTP/1 header name {name:?}"),
-                    ))
+                    Error::builder(connect::invalid_input(format!(
+                        "duplicate HTTP/1 header name {name:?}"
+                    )))
                 });
                 return self;
             }
             order.push((parsed, name.to_owned()));
         }
-        self.http1_header_order = order;
+        self.config.http1_header_order = order;
         self
     }
 
@@ -208,51 +458,51 @@ impl ClientBuilder {
         <HeaderValue as TryFrom<V>>::Error: Into<crate::types::Error>,
     {
         match HeaderValue::try_from(value) {
-            Ok(value) => {
-                self.headers.insert(USER_AGENT, value);
+            Ok(v) => {
+                self.config.headers.insert(USER_AGENT, v);
             }
-            Err(error) => self.error = Some(Error::builder(error.into())),
+            Err(e) => self.error = Some(Error::builder(e.into())),
         }
         self
     }
 
     pub const fn timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = Some(timeout);
+        self.config.timeout = Some(timeout);
         self
     }
 
     pub const fn connect_timeout(mut self, timeout: Duration) -> Self {
-        self.connect_timeout = Some(timeout);
+        self.config.connect_timeout = Some(timeout);
         self
     }
 
     pub const fn read_timeout(mut self, timeout: Duration) -> Self {
-        self.read_timeout = Some(timeout);
+        self.config.read_timeout = Some(timeout);
         self
     }
 
     pub const fn head_timeout(mut self, timeout: Duration) -> Self {
-        self.head_timeout = Some(timeout);
+        self.config.head_timeout = Some(timeout);
         self
     }
 
     pub fn redirect(mut self, policy: redirect::Policy) -> Self {
-        self.redirect = policy;
+        self.config.redirect = policy;
         self
     }
 
     pub const fn referer(mut self, enable: bool) -> Self {
-        self.referer = enable;
+        self.config.referer = enable;
         self
     }
 
     pub const fn https_only(mut self, enabled: bool) -> Self {
-        self.https_only = enabled;
+        self.config.https_only = enabled;
         self
     }
 
     pub const fn no_proxy(mut self) -> Self {
-        self.proxies = false;
+        self.config.proxies = false;
         self
     }
 
@@ -267,7 +517,7 @@ impl ClientBuilder {
     }
 
     pub fn connector(mut self, connector: impl Connect) -> Self {
-        self.connector = Some(Arc::new(connector));
+        self.config.connector = Some(Arc::new(connector));
         self
     }
 
@@ -277,8 +527,8 @@ impl ClientBuilder {
     }
 
     pub fn add_root_certificates_pem(mut self, pem: &[u8]) -> Self {
-        if let Err(error) = self.roots.add_pem(pem) {
-            self.error.get_or_insert(Error::builder(error));
+        if let Err(e) = self.roots.add_pem(pem) {
+            self.error.get_or_insert(Error::builder(e));
         }
         self
     }
@@ -290,9 +540,9 @@ impl ClientBuilder {
 
     pub fn identity_pem(mut self, certificate_pem: &[u8], key_pem: &[u8]) -> Self {
         match Identity::from_pem(certificate_pem, key_pem) {
-            Ok(identity) => self.roots.identity(identity),
-            Err(error) => {
-                self.error.get_or_insert(Error::builder(error));
+            Ok(id) => self.roots.identity(id),
+            Err(e) => {
+                self.error.get_or_insert(Error::builder(e));
             }
         }
         self
@@ -303,7 +553,8 @@ impl ClientBuilder {
     }
 
     pub fn resolve_to_addrs(mut self, domain: &str, addresses: &[SocketAddr]) -> Self {
-        self.resolved
+        self.config
+            .resolved
             .push((domain.to_ascii_lowercase(), addresses.to_vec()));
         self
     }
@@ -316,12 +567,11 @@ impl Default for Client {
 }
 
 impl fmt::Debug for Client {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter
-            .debug_struct("Client")
-            .field("default_headers", &self.inner.headers)
-            .field("redirect", &self.inner.redirect)
-            .field("timeout", &self.inner.timeout)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Client")
+            .field("default_headers", &self.inner.config.headers)
+            .field("redirect", &self.inner.config.redirect)
+            .field("timeout", &self.inner.config.timeout)
             .finish_non_exhaustive()
     }
 }
@@ -371,8 +621,10 @@ impl Client {
     }
 
     pub fn request<U: IntoUrl>(&self, method: Method, url: U) -> RequestBuilder {
-        let request = url.into_url().map(|url| Request::new(method, url));
-        RequestBuilder::new(self.clone(), request)
+        RequestBuilder::new(
+            self.clone(),
+            url.into_url().map(|u| Request::new(method, u)),
+        )
     }
 
     pub fn execute(&self, request: Request) -> Pending {
@@ -388,19 +640,20 @@ impl Client {
         let url = url.into_url();
         Box::pin(async move {
             let (key, proxy) = client.destination(&url?)?;
-            let connection = match client.inner.pool.checkout(&key) {
-                Some(connection) => connection,
+            let conn = match client.inner.pool.checkout(&key) {
+                Some(conn) => conn,
                 None => client.connect(&key, proxy.as_ref()).await?,
             };
-            client.inner.pool.checkin(key, connection);
+            client.inner.pool.checkin(key, conn);
             Ok(())
         })
     }
 
     fn destination(&self, url: &Url) -> Result<(Key, Option<Proxy>)> {
+        let cfg = &self.inner.config;
         let secure = match url.scheme() {
             "https" => true,
-            "http" if !self.inner.https_only => false,
+            "http" if !cfg.https_only => false,
             _ => return Err(Error::builder(BadScheme)),
         };
         let host = url
@@ -410,7 +663,7 @@ impl Client {
         let port = url
             .port_or_known_default()
             .ok_or_else(|| Error::builder("URL has no port"))?;
-        let proxy = if self.inner.proxies {
+        let proxy = if cfg.proxies {
             Proxy::from_env(&host, port, secure).map_err(Error::builder)?
         } else {
             None
@@ -426,14 +679,12 @@ impl Client {
 
     async fn run(&self, request: Request) -> Result<Response> {
         let (method, url, mut headers, body, timeout) = request.into_parts();
-        for (key, value) in &self.inner.headers {
+        for (key, value) in &self.inner.config.headers {
             if let Entry::Vacant(entry) = headers.entry(key) {
                 entry.insert(value.clone());
             }
         }
-        let deadline = timeout
-            .or(self.inner.timeout)
-            .map(|timeout| now() + timeout);
+        let deadline = timeout.or(self.inner.config.timeout).map(|t| now() + t);
         let started = url.clone();
         let outgoing = Outgoing {
             started: started.clone(),
@@ -452,6 +703,7 @@ impl Client {
     }
 
     async fn follow(&self, mut outgoing: Outgoing, mut body: Body) -> Result<Response> {
+        let cfg = &self.inner.config;
         let mut previous: Vec<Url> = Vec::new();
         let mut headers = outgoing.headers.clone();
         loop {
@@ -459,8 +711,8 @@ impl Client {
             let response = self
                 .send(&outgoing, headers, body)
                 .await
-                .map_err(|error| error.with_url(outgoing.started.clone()))?;
-            if !self.inner.redirect.follows() {
+                .map_err(|e| e.with_url(outgoing.started.clone()))?;
+            if !cfg.redirect.follows() {
                 return Ok(response);
             }
             let status = response.status();
@@ -491,24 +743,22 @@ impl Client {
             let Some(mut location) = response
                 .headers()
                 .get(LOCATION)
-                .and_then(|location| location.to_str().ok())
-                .and_then(|location| outgoing.url.join(location).ok())
+                .and_then(|l| l.to_str().ok())
+                .and_then(|l| outgoing.url.join(l).ok())
             else {
                 return Ok(response);
             };
             location.set_fragment(None);
             previous.push(outgoing.url.clone());
-            match self.inner.redirect.check(status, &location, &previous) {
+            match cfg.redirect.check(status, &location, &previous) {
                 ActionKind::Follow => {}
                 ActionKind::Stop => return Ok(response),
-                ActionKind::Error(error) => {
-                    return Err(Error::redirect(error).with_url(outgoing.url));
-                }
+                ActionKind::Error(e) => return Err(Error::redirect(e).with_url(outgoing.url)),
             }
-            if location.scheme() != "http" && location.scheme() != "https" {
+            if !matches!(location.scheme(), "http" | "https") {
                 return Err(Error::builder(BadScheme).with_url(location));
             }
-            if self.inner.https_only && location.scheme() != "https" {
+            if cfg.https_only && location.scheme() != "https" {
                 return Err(Error::redirect(BadScheme).with_url(location));
             }
             headers = outgoing.headers.clone();
@@ -516,7 +766,7 @@ impl Client {
             if !crate::sim::mutated(crate::sim::Mutation::RedirectResetsHeaders) {
                 outgoing.headers.clone_from(&headers);
             }
-            if self.inner.referer
+            if cfg.referer
                 && let Some(referer) = make_referer(&location, &outgoing.url)
             {
                 headers.insert(REFERER, referer);
@@ -532,14 +782,15 @@ impl Client {
         mut headers: HeaderMap,
         body: Body,
     ) -> Result<Response> {
+        let cfg = &self.inner.config;
         let url = &outgoing.url;
         let (key, proxy) = self.destination(url)?;
         let forwards = !key.secure
-            && proxy.as_ref().is_some_and(|proxy| {
-                matches!(proxy.scheme, ProxyScheme::Http | ProxyScheme::Https)
-            });
+            && proxy
+                .as_ref()
+                .is_some_and(|p| matches!(p.scheme, ProxyScheme::Http | ProxyScheme::Https));
         if forwards
-            && let Some(auth) = proxy.as_ref().and_then(|proxy| proxy.auth.as_ref())
+            && let Some(auth) = proxy.as_ref().and_then(|p| p.auth.as_ref())
             && !headers.contains_key(PROXY_AUTHORIZATION)
         {
             let mut value = HeaderValue::from_str(&auth.basic()).map_err(Error::builder)?;
@@ -558,51 +809,41 @@ impl Client {
             };
             entry.insert(HeaderValue::from_str(&value).map_err(Error::builder)?);
         }
-        let mut body = Payload::new(body, &outgoing.method, &mut headers)?;
+        let mut body = Payload::new(body, &outgoing.method, &mut headers);
         let head = wire::request_head_with_order(
             &outgoing.method,
             &target,
             &headers,
-            &self.inner.http1_header_order,
+            &cfg.http1_header_order,
         );
         let reusable = wire::keeps_alive(Version::HTTP_11, &headers);
-        let idempotent = matches!(
-            outgoing.method,
-            Method::GET
-                | Method::HEAD
-                | Method::OPTIONS
-                | Method::TRACE
-                | Method::PUT
-                | Method::DELETE
-        );
+        let idempotent = outgoing.method.is_idempotent();
         for attempt in 1..=ATTEMPTS_MAX {
-            let pooled = if attempt == 1 {
-                self.inner.pool.checkout(&key)
-            } else {
-                None
-            };
+            let pooled = (attempt == 1)
+                .then(|| self.inner.pool.checkout(&key))
+                .flatten();
             let reused = pooled.is_some();
-            let mut connection = match pooled {
-                Some(connection) => connection,
+            let mut conn = match pooled {
+                Some(conn) => conn,
                 None => self.connect(&key, proxy.as_ref()).await?,
             };
             let retry = attempt < ATTEMPTS_MAX && reused && body.replayable();
-            let written = match body.write(&mut connection, &head).await {
+            let written = match body.write(&mut conn, &head).await {
                 Ok(()) => None,
-                Err(error) if retry && !error.is_body() => continue,
-                Err(error) if error.is_body() => return Err(error),
-                Err(error) => Some(error),
+                Err(e) if retry && !e.is_body() => continue,
+                Err(e) if e.is_body() => return Err(e),
+                Err(e) => Some(e),
             };
             let head = match (
-                self.response_head(&mut connection, outgoing.deadline).await,
+                self.response_head(&mut conn, outgoing.deadline).await,
                 written,
             ) {
                 (Ok(head), _) => head,
-                (Err(_), Some(error)) => return Err(error),
+                (Err(_), Some(e)) => return Err(e),
                 (Err(WireError::Closed { partial: false }), None) if retry && idempotent => {
                     continue;
                 }
-                (Err(error), None) => return Err(Error::request(error)),
+                (Err(e), None) => return Err(Error::request(e)),
             };
             let framing = wire::response_framing(&outgoing.method, head.status, &head.headers)
                 .map_err(Error::request)?;
@@ -613,11 +854,11 @@ impl Client {
                 && framing != Framing::Close
                 && wire::keeps_alive(head.version, &head.headers);
             let incoming = Incoming {
-                reader: BodyReader::new(connection, framing),
+                reader: BodyReader::new(conn, framing),
                 reuse: keep.then(|| (Arc::clone(&self.inner.pool), key.clone())),
                 deadline: outgoing.deadline,
-                read_timeout: self.inner.read_timeout,
-                buffered: std::collections::VecDeque::new(),
+                read_timeout: cfg.read_timeout,
+                buffered: VecDeque::new(),
                 failed: None,
             };
             return Ok(Response::incoming(
@@ -632,31 +873,27 @@ impl Client {
     }
 
     async fn connect(&self, key: &Key, proxy: Option<&Proxy>) -> Result<Connection> {
-        let resolved: Vec<SocketAddr> = self
-            .inner
+        let cfg = &self.inner.config;
+        let resolved: Vec<SocketAddr> = cfg
             .resolved
             .iter()
             .find(|(domain, _)| domain.eq_ignore_ascii_case(&key.host))
-            .map(|(_, addresses)| {
-                addresses
+            .map(|(_, addrs)| {
+                addrs
                     .iter()
-                    .map(|address| {
-                        if address.port() == 0 {
-                            SocketAddr::new(address.ip(), key.port)
+                    .map(|a| {
+                        if a.port() == 0 {
+                            SocketAddr::new(a.ip(), key.port)
                         } else {
-                            *address
+                            *a
                         }
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let user_agent = self
-            .inner
-            .headers
-            .get(USER_AGENT)
-            .and_then(|value| value.to_str().ok());
-        let connecting: Pin<Box<dyn Future<Output = std::io::Result<wire::Io>> + Send + '_>> =
-            match &self.inner.connector {
+        let ua = cfg.headers.get(USER_AGENT).and_then(|v| v.to_str().ok());
+        let connecting: Pin<Box<dyn Future<Output = io::Result<wire::Io>> + Send + '_>> =
+            match &cfg.connector {
                 Some(connector) => connector.connect(&key.host, key.port, key.secure),
                 None => Box::pin(async move {
                     let roots = match &self.inner.roots {
@@ -668,12 +905,12 @@ impl Client {
                         roots: roots.as_deref(),
                     };
                     connect::stream_with(
-                        &key.host, key.port, key.secure, proxy, &resolved, user_agent, target,
+                        &key.host, key.port, key.secure, proxy, &resolved, ua, target,
                     )
                     .await
                 }),
             };
-        let stream = match self.inner.connect_timeout {
+        let stream = match cfg.connect_timeout {
             Some(limit) => timeout(limit, connecting)
                 .await
                 .map_err(|_| Error::connect(TimedOut))?,
@@ -688,22 +925,22 @@ impl Client {
         connection: &mut Connection,
         deadline: Option<Instant>,
     ) -> std::result::Result<wire::ResponseHead, WireError> {
+        let cfg = &self.inner.config;
         loop {
             let read = connection.response_head();
-            let head = match self.inner.head_timeout.or(self.inner.read_timeout) {
+            let head = match cfg.head_timeout.or(cfg.read_timeout) {
                 Some(limit) => {
                     let limit = now() + limit;
-                    let limit = deadline.map_or(limit, |deadline| deadline.min(limit));
+                    let limit = deadline.map_or(limit, |d| d.min(limit));
                     timeout_at(limit, read).await.map_err(|_| {
-                        WireError::Io(std::io::Error::new(std::io::ErrorKind::TimedOut, TimedOut))
+                        WireError::Io(io::Error::new(io::ErrorKind::TimedOut, TimedOut))
                     })?
                 }
                 None => read.await,
             }?;
-            if head.status.is_informational() && head.status != StatusCode::SWITCHING_PROTOCOLS {
-                continue;
+            if !head.status.is_informational() || head.status == StatusCode::SWITCHING_PROTOCOLS {
+                return Ok(head);
             }
-            return Ok(head);
         }
     }
 }
@@ -715,34 +952,31 @@ enum Encoding {
 }
 
 struct Payload {
-    body: body::Parts,
+    body: request::BodyParts,
     encoding: Encoding,
     declared: Option<u64>,
     sent: bool,
 }
 
 impl Payload {
-    fn new(body: Body, method: &Method, headers: &mut HeaderMap) -> Result<Self> {
+    fn new(body: Body, method: &Method, headers: &mut HeaderMap) -> Self {
         let body = body.into_parts();
-        let declared = headers
-            .get(CONTENT_LENGTH)
-            .and_then(|value| value.to_str().ok())
-            .and_then(crate::wire::decimal);
+        let declared = wire::content_length_header(headers);
         let chunked = headers.contains_key(TRANSFER_ENCODING);
         let length = match &body {
-            body::Parts::Bytes(bytes) => Some(bytes.len() as u64),
-            body::Parts::Source(source) => Some(source.length()),
-            body::Parts::Stream(_, length) => *length,
+            request::BodyParts::Bytes(b) => Some(b.len() as u64),
+            request::BodyParts::Source(s) => Some(s.length()),
+            request::BodyParts::Stream(_, l) => *l,
         };
         let encoding = match (&body, length) {
-            (body::Parts::Bytes(_) | body::Parts::Source(_), Some(0)) => {
+            (request::BodyParts::Bytes(_) | request::BodyParts::Source(_), Some(0)) => {
                 headers.remove(TRANSFER_ENCODING);
                 Encoding::Skip
             }
             _ if chunked => Encoding::Chunked,
             _ if declared.is_some() => Encoding::Length,
-            (_, Some(length)) => {
-                headers.insert(CONTENT_LENGTH, HeaderValue::from(length));
+            (_, Some(len)) => {
+                headers.insert(CONTENT_LENGTH, HeaderValue::from(len));
                 Encoding::Length
             }
             _ if matches!(*method, Method::GET | Method::HEAD | Method::CONNECT) => Encoding::Skip,
@@ -751,20 +985,22 @@ impl Payload {
                 Encoding::Chunked
             }
         };
-        let declared = match encoding {
-            Encoding::Length => declared.or(length),
-            Encoding::Chunked | Encoding::Skip => None,
-        };
-        Ok(Self {
+        let declared = matches!(encoding, Encoding::Length)
+            .then(|| declared.or(length))
+            .flatten();
+        Self {
             body,
             encoding,
             declared,
             sent: false,
-        })
+        }
     }
 
     const fn replayable(&self) -> bool {
-        matches!(self.body, body::Parts::Bytes(_) | body::Parts::Source(_))
+        matches!(
+            self.body,
+            request::BodyParts::Bytes(_) | request::BodyParts::Source(_)
+        )
     }
 
     async fn write(&mut self, connection: &mut Connection, head: &[u8]) -> Result<()> {
@@ -772,32 +1008,41 @@ impl Payload {
         self.sent = true;
         let written = match (&mut self.body, &self.encoding) {
             (_, Encoding::Skip) => connection.write_all(head).await,
-            (body::Parts::Bytes(bytes), Encoding::Length) => {
+            (request::BodyParts::Bytes(bytes), Encoding::Length) => {
                 if self.declared != Some(bytes.len() as u64) {
                     return Err(Error::body("body length differs from content-length"));
                 }
                 connection
-                    .write_all_vectored(&mut [
-                        std::io::IoSlice::new(head),
-                        std::io::IoSlice::new(bytes),
-                    ])
+                    .write_all_vectored(&mut [io::IoSlice::new(head), io::IoSlice::new(bytes)])
                     .await
             }
-            (body::Parts::Bytes(bytes), Encoding::Chunked) => {
-                let mut message = head.to_vec();
-                message.extend_from_slice(&wire::chunk(bytes));
-                message.extend_from_slice(wire::LAST_CHUNK);
-                connection.write_all(&message).await
+            (request::BodyParts::Bytes(bytes), Encoding::Chunked) => {
+                let mut msg = head.to_vec();
+                msg.extend_from_slice(&wire::chunk(bytes));
+                msg.extend_from_slice(wire::LAST_CHUNK);
+                connection.write_all(&msg).await
             }
-            (body::Parts::Source(source), encoding) => {
-                let chunked = matches!(encoding, Encoding::Chunked);
-                let chunks = source.open().map(|chunk| chunk.map_err(Error::body));
-                return write_chunks(connection, head, chunks, chunked, self.declared).await;
+            (request::BodyParts::Source(source), encoding) => {
+                let chunks = source.open().map(|c| c.map_err(Error::body));
+                return write_chunks(
+                    connection,
+                    head,
+                    chunks,
+                    matches!(encoding, Encoding::Chunked),
+                    self.declared,
+                )
+                .await;
             }
-            (body::Parts::Stream(stream, _), encoding) => {
-                let chunked = matches!(encoding, Encoding::Chunked);
-                let chunks = stream.map(|chunk| chunk.map_err(Error::body));
-                return write_chunks(connection, head, chunks, chunked, self.declared).await;
+            (request::BodyParts::Stream(stream, _), encoding) => {
+                let chunks = stream.map(|c| c.map_err(Error::body));
+                return write_chunks(
+                    connection,
+                    head,
+                    chunks,
+                    matches!(encoding, Encoding::Chunked),
+                    self.declared,
+                )
+                .await;
             }
         };
         written.map_err(Error::request)?;
@@ -812,8 +1057,7 @@ async fn write_chunks(
     chunked: bool,
     declared: Option<u64>,
 ) -> Result<()> {
-    assert!(chunked || declared.is_some());
-    assert!(!chunked || declared.is_none());
+    assert!(chunked ^ declared.is_some());
     let mut chunks = std::pin::pin!(chunks);
     let mut head = Some(head);
     let mut total = 0u64;
@@ -823,7 +1067,7 @@ async fn write_chunks(
             continue;
         }
         total += chunk.len() as u64;
-        if declared.is_some_and(|declared| total > declared) {
+        if declared.is_some_and(|d| total > d) {
             return Err(Error::body("body length differs from content-length"));
         }
         let framed = if chunked {
@@ -834,10 +1078,7 @@ async fn write_chunks(
         let payload = if chunked { &framed[..] } else { &chunk[..] };
         let pending = head.take().unwrap_or_default();
         connection
-            .write_all_vectored(&mut [
-                std::io::IoSlice::new(pending),
-                std::io::IoSlice::new(payload),
-            ])
+            .write_all_vectored(&mut [io::IoSlice::new(pending), io::IoSlice::new(payload)])
             .await
             .map_err(Error::request)?;
     }
@@ -863,7 +1104,7 @@ fn origin_form(url: &Url) -> String {
         url.path()
     };
     match url.query() {
-        Some(query) => format!("{path}?{query}"),
+        Some(q) => format!("{path}?{q}"),
         None => path.to_owned(),
     }
 }
@@ -888,13 +1129,13 @@ fn drop_payload_headers(headers: &mut HeaderMap) {
 }
 
 fn remove_sensitive_headers(headers: &mut HeaderMap, next: &Url, previous: &[Url]) {
-    let Some(previous) = previous.last() else {
+    let Some(prev) = previous.last() else {
         return;
     };
-    let cross_host = next.host_str() != previous.host_str()
-        || next.port_or_known_default() != previous.port_or_known_default()
-        || next.scheme() != previous.scheme();
-    if cross_host {
+    if next.host_str() != prev.host_str()
+        || next.port_or_known_default() != prev.port_or_known_default()
+        || next.scheme() != prev.scheme()
+    {
         for name in [
             "authorization",
             "cookie",

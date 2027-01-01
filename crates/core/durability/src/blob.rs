@@ -1,10 +1,9 @@
-use std::sync::Arc;
+use std::{fmt, sync::Arc};
 
 use nanocode_platform::{MaybeSend, MaybeSync};
-
 use nanocode_sys::base64::STANDARD;
 
-use crate::{StoreError, StoreFuture};
+use crate::{EncodedPayload, StoreError, StoreFuture};
 
 const KEY_PREFIX: &str = "b3:";
 const URL_SCHEME: &str = "nanocode-blob:";
@@ -17,36 +16,28 @@ impl BlobKey {
     pub fn of(bytes: &[u8]) -> Self {
         Self::from_hash(&nanocode_digest::blake3(bytes))
     }
-
     #[must_use]
     pub fn from_hash(hash: &nanocode_digest::Hash) -> Self {
         Self(format!("{KEY_PREFIX}{}", hash.to_hex()).into())
     }
-
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
         let hash = text.strip_prefix(KEY_PREFIX)?;
-        (hash.len() == 64
-            && hash
-                .bytes()
-                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f')))
-        .then(|| Self(text.into()))
+        EncodedPayload::is_key(hash).then(|| Self(text.into()))
     }
-
     #[must_use]
     pub fn as_str(&self) -> &str {
         &self.0
     }
-
     #[must_use]
     pub fn matches(&self, bytes: &[u8]) -> bool {
         *self == Self::of(bytes)
     }
 }
 
-impl std::fmt::Display for BlobKey {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str(&self.0)
+impl fmt::Display for BlobKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
     }
 }
 
@@ -56,7 +47,6 @@ pub trait BlobStore: MaybeSend + MaybeSync {
         key: &'a BlobKey,
         bytes: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>>;
-
     fn get<'a>(&'a self, key: &'a BlobKey) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>>;
 }
 
@@ -84,8 +74,7 @@ pub struct BlobUrl {
 impl BlobUrl {
     #[must_use]
     pub fn parse(url: &str) -> Option<Self> {
-        let rest = url.strip_prefix(URL_SCHEME)?;
-        let (media_type, key) = rest.rsplit_once(';')?;
+        let (media_type, key) = url.strip_prefix(URL_SCHEME)?.rsplit_once(';')?;
         if media_type.is_empty() || media_type.contains([',', ';']) {
             return None;
         }
@@ -94,22 +83,18 @@ impl BlobUrl {
             key: BlobKey::parse(key)?,
         })
     }
-
     #[must_use]
     pub fn is_blob_url(url: &str) -> bool {
         url.starts_with(URL_SCHEME)
     }
-
     #[must_use]
     pub fn media_type(&self) -> &str {
         &self.media_type
     }
-
     #[must_use]
     pub const fn key(&self) -> &BlobKey {
         &self.key
     }
-
     #[must_use]
     pub fn from_data_url(url: &str) -> Option<(Self, Vec<u8>)> {
         let (media_type, data) = base64_data_url(url)?;
@@ -120,7 +105,6 @@ impl BlobUrl {
         };
         Some((blob, bytes))
     }
-
     pub async fn store_data_url(
         store: &dyn BlobStore,
         url: &str,
@@ -131,7 +115,6 @@ impl BlobUrl {
         store.put(&blob.key, &bytes).await?;
         Ok(Some(blob))
     }
-
     pub async fn load_data_url(&self, store: &dyn BlobStore) -> Result<String, StoreError> {
         let bytes = get_blob(store, &self.key).await?;
         let mut url = String::with_capacity(
@@ -145,9 +128,9 @@ impl BlobUrl {
     }
 }
 
-impl std::fmt::Display for BlobUrl {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{URL_SCHEME}{};{}", self.media_type, self.key)
+impl fmt::Display for BlobUrl {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{URL_SCHEME}{};{}", self.media_type, self.key)
     }
 }
 

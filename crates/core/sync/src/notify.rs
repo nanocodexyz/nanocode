@@ -34,29 +34,9 @@ struct State {
 pub struct Notify(Atom<State>);
 
 impl fmt::Debug for Notify {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Notify").finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Notify").finish_non_exhaustive()
     }
-}
-
-#[derive(Clone, Copy)]
-enum Strategy {
-    First,
-    Last,
-}
-
-impl Strategy {
-    const fn mark(self) -> u8 {
-        match self {
-            Self::First => NOTIFIED_FIRST,
-            Self::Last => NOTIFIED_LAST,
-        }
-    }
-}
-
-enum Picked {
-    Stored,
-    Waiter(u64, Arc<Cell>),
 }
 
 impl Notify {
@@ -74,42 +54,37 @@ impl Notify {
     }
 
     pub fn notify_one(&self) {
-        self.notify_with(Strategy::First);
+        self.notify_with(false);
     }
 
     pub fn notify_last(&self) {
-        self.notify_with(Strategy::Last);
+        self.notify_with(true);
     }
 
-    fn notify_with(&self, strategy: Strategy) {
+    fn notify_with(&self, last: bool) {
+        let mark = if last { NOTIFIED_LAST } else { NOTIFIED_FIRST };
         loop {
             let picked = self.0.modify(|state| {
-                let chosen = match strategy {
-                    Strategy::First => state.waiters.get_min(),
-                    Strategy::Last => state.waiters.get_max(),
+                let chosen = if last {
+                    state.waiters.get_max()
+                } else {
+                    state.waiters.get_min()
                 };
                 match chosen {
-                    Some((ticket, cell)) => Err(Picked::Waiter(*ticket, Arc::clone(cell))),
-                    None if state.permit => Err(Picked::Stored),
+                    Some((ticket, cell)) => Err(Some((*ticket, Arc::clone(cell)))),
+                    None if state.permit => Err(None),
                     None => {
                         state.permit = true;
-                        Ok(Picked::Stored)
+                        Ok(())
                     }
                 }
             });
-            let (ticket, cell) = match picked {
-                Ok(Picked::Stored) | Err(Picked::Stored) => return,
-                Ok(Picked::Waiter(..)) => unreachable!("a stored permit picks no waiter"),
-                Err(Picked::Waiter(ticket, cell)) => (ticket, cell),
+            let Err(Some((ticket, cell))) = picked else {
+                return;
             };
             let claimed = cell
                 .state
-                .compare_exchange(
-                    WAITING,
-                    strategy.mark(),
-                    Ordering::AcqRel,
-                    Ordering::Acquire,
-                )
+                .compare_exchange(WAITING, mark, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok();
             self.0.update(|state| state.waiters.remove(&ticket));
             if claimed {
@@ -149,14 +124,9 @@ pub struct Notified<'a> {
 }
 
 impl fmt::Debug for Notified<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Notified").finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Notified").finish_non_exhaustive()
     }
-}
-
-enum Entered {
-    Done,
-    Waiting(u64),
 }
 
 impl Notified<'_> {
@@ -167,57 +137,57 @@ impl Notified<'_> {
     fn poll_with(&mut self, waker: Option<&Waker>) -> Poll<()> {
         match &self.phase {
             Phase::Done => Poll::Ready(()),
-            Phase::Init => self.enter(waker),
+            Phase::Init => {
+                let calls = self.calls;
+                if self.notify.0.read(|state| state.calls != calls) {
+                    self.phase = Phase::Done;
+                    return Poll::Ready(());
+                }
+                let cell = Arc::new(Cell {
+                    state: AtomicU8::new(WAITING),
+                    waker: AtomicWaker::new(),
+                });
+                if let Some(waker) = waker {
+                    cell.waker.register(waker);
+                }
+                let entered = self.notify.0.modify(|state| {
+                    if state.calls != calls {
+                        return Err(());
+                    }
+                    if state.permit {
+                        state.permit = false;
+                        return Ok(None);
+                    }
+                    let ticket = state.next;
+                    state.next += 1;
+                    state.waiters.insert(ticket, Arc::clone(&cell));
+                    Ok(Some(ticket))
+                });
+                match entered {
+                    Ok(Some(ticket)) => {
+                        self.phase = Phase::Waiting(ticket, cell);
+                        Poll::Pending
+                    }
+                    Ok(None) | Err(()) => {
+                        self.phase = Phase::Done;
+                        Poll::Ready(())
+                    }
+                }
+            }
             Phase::Waiting(_, cell) => {
                 let cell = Arc::clone(cell);
                 if let Some(waker) = waker {
                     cell.waker.register(waker);
                 }
-                match cell.state.load(Ordering::Acquire) {
-                    NOTIFIED_FIRST | NOTIFIED_LAST | NOTIFIED_ALL => {
-                        self.phase = Phase::Done;
-                        Poll::Ready(())
-                    }
-                    _ => Poll::Pending,
+                if matches!(
+                    cell.state.load(Ordering::Acquire),
+                    NOTIFIED_FIRST | NOTIFIED_LAST | NOTIFIED_ALL
+                ) {
+                    self.phase = Phase::Done;
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
                 }
-            }
-        }
-    }
-
-    fn enter(&mut self, waker: Option<&Waker>) -> Poll<()> {
-        let calls = self.calls;
-        if self.notify.0.read(|state| state.calls != calls) {
-            self.phase = Phase::Done;
-            return Poll::Ready(());
-        }
-        let cell = Arc::new(Cell {
-            state: AtomicU8::new(WAITING),
-            waker: AtomicWaker::new(),
-        });
-        if let Some(waker) = waker {
-            cell.waker.register(waker);
-        }
-        let entered = self.notify.0.modify(|state| {
-            if state.calls != calls {
-                return Err(Entered::Done);
-            }
-            if state.permit {
-                state.permit = false;
-                return Ok(Entered::Done);
-            }
-            let ticket = state.next;
-            state.next += 1;
-            state.waiters.insert(ticket, Arc::clone(&cell));
-            Ok(Entered::Waiting(ticket))
-        });
-        match entered {
-            Ok(Entered::Done) | Err(Entered::Done) => {
-                self.phase = Phase::Done;
-                Poll::Ready(())
-            }
-            Ok(Entered::Waiting(ticket)) | Err(Entered::Waiting(ticket)) => {
-                self.phase = Phase::Waiting(ticket, cell);
-                Poll::Pending
             }
         }
     }
@@ -237,21 +207,16 @@ impl Drop for Notified<'_> {
             return;
         };
         let ticket = *ticket;
-        let previous = match cell.state.compare_exchange(
-            WAITING,
-            CANCELLED,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(previous) | Err(previous) => previous,
-        };
-        if previous == WAITING {
-            self.notify.0.update(|state| state.waiters.remove(&ticket));
-            return;
-        }
+        let previous = cell
+            .state
+            .compare_exchange(WAITING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+            .unwrap_or_else(|prev| prev);
         match previous {
-            NOTIFIED_FIRST => self.notify.notify_with(Strategy::First),
-            NOTIFIED_LAST => self.notify.notify_with(Strategy::Last),
+            WAITING => {
+                self.notify.0.update(|state| state.waiters.remove(&ticket));
+            }
+            NOTIFIED_FIRST => self.notify.notify_with(false),
+            NOTIFIED_LAST => self.notify.notify_with(true),
             _ => {}
         }
     }

@@ -1,6 +1,7 @@
 use std::{
+    marker::PhantomData,
     pin::Pin,
-    task::{Context, Poll},
+    task::{Context, Poll, ready},
 };
 
 pub use crate::sink::{SplitSink, SplitStream};
@@ -24,7 +25,7 @@ impl<S: Stream + Unpin + ?Sized> Stream for &mut S {
     type Item = S::Item;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
-        S::poll_next(Pin::new(&mut **self.get_mut()), context)
+        Pin::new(&mut **self.get_mut()).poll_next(context)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -36,7 +37,7 @@ impl<S: Stream + Unpin + ?Sized> Stream for Box<S> {
     type Item = S::Item;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
-        S::poll_next(Pin::new(&mut **self.get_mut()), context)
+        Pin::new(&mut **self.get_mut()).poll_next(context)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
@@ -44,9 +45,8 @@ impl<S: Stream + Unpin + ?Sized> Stream for Box<S> {
     }
 }
 
-impl<P> Stream for Pin<P>
+impl<P: std::ops::DerefMut + Unpin> Stream for Pin<P>
 where
-    P: std::ops::DerefMut + Unpin,
     P::Target: Stream,
 {
     type Item = <P::Target as Stream>::Item;
@@ -70,9 +70,8 @@ impl<S: FusedStream + Unpin + ?Sized> FusedStream for &mut S {
     }
 }
 
-impl<P> FusedStream for Pin<P>
+impl<P: std::ops::DerefMut + Unpin> FusedStream for Pin<P>
 where
-    P: std::ops::DerefMut + Unpin,
     P::Target: FusedStream,
 {
     fn is_terminated(&self) -> bool {
@@ -90,10 +89,7 @@ pub trait TryStream: Stream {
     ) -> Poll<Option<Result<Self::Ok, Self::Error>>>;
 }
 
-impl<S, T, E> TryStream for S
-where
-    S: Stream<Item = Result<T, E>> + ?Sized,
-{
+impl<S: Stream<Item = Result<T, E>> + ?Sized, T, E> TryStream for S {
     type Ok = T;
     type Error = E;
 
@@ -123,9 +119,8 @@ pub trait StreamExt: Stream {
         Pin::new(self).poll_next(context)
     }
 
-    fn map<T, F>(self, change: F) -> Map<Self, F>
+    fn map<T, F: FnMut(Self::Item) -> T>(self, change: F) -> Map<Self, F>
     where
-        F: FnMut(Self::Item) -> T,
         Self: Sized,
     {
         Map {
@@ -134,10 +129,11 @@ pub trait StreamExt: Stream {
         }
     }
 
-    fn filter<Fut, F>(self, keep: F) -> Filter<Self, Fut, F>
+    fn filter<Fut: Future<Output = bool>, F: FnMut(&Self::Item) -> Fut>(
+        self,
+        keep: F,
+    ) -> Filter<Self, Fut, F>
     where
-        F: FnMut(&Self::Item) -> Fut,
-        Fut: Future<Output = bool>,
         Self: Sized,
     {
         Filter {
@@ -148,10 +144,11 @@ pub trait StreamExt: Stream {
         }
     }
 
-    fn filter_map<Fut, T, F>(self, change: F) -> FilterMap<Self, Fut, F>
+    fn filter_map<Fut: Future<Output = Option<T>>, T, F: FnMut(Self::Item) -> Fut>(
+        self,
+        change: F,
+    ) -> FilterMap<Self, Fut, F>
     where
-        F: FnMut(Self::Item) -> Fut,
-        Fut: Future<Output = Option<T>>,
         Self: Sized,
     {
         FilterMap {
@@ -161,10 +158,8 @@ pub trait StreamExt: Stream {
         }
     }
 
-    fn then<Fut, F>(self, change: F) -> Then<Self, Fut, F>
+    fn then<Fut: Future, F: FnMut(Self::Item) -> Fut>(self, change: F) -> Then<Self, Fut, F>
     where
-        F: FnMut(Self::Item) -> Fut,
-        Fut: Future,
         Self: Sized,
     {
         Then {
@@ -174,9 +169,8 @@ pub trait StreamExt: Stream {
         }
     }
 
-    fn chain<St>(self, second: St) -> Chain<Self, St>
+    fn chain<St: Stream<Item = Self::Item>>(self, second: St) -> Chain<Self, St>
     where
-        St: Stream<Item = Self::Item>,
         Self: Sized,
     {
         Chain {
@@ -185,13 +179,13 @@ pub trait StreamExt: Stream {
         }
     }
 
-    fn take(self, count: usize) -> Take<Self>
+    fn take(self, remaining: usize) -> Take<Self>
     where
         Self: Sized,
     {
         Take {
             stream: Box::pin(self),
-            remaining: count,
+            remaining,
         }
     }
 
@@ -252,9 +246,8 @@ pub trait StreamExt: Stream {
 impl<T: Stream + ?Sized> StreamExt for T {}
 
 pub trait TryStreamExt: TryStream {
-    fn map_ok<T, F>(self, change: F) -> MapOk<Self, F>
+    fn map_ok<T, F: FnMut(Self::Ok) -> T>(self, change: F) -> MapOk<Self, F>
     where
-        F: FnMut(Self::Ok) -> T,
         Self: Sized,
     {
         MapOk {
@@ -263,9 +256,8 @@ pub trait TryStreamExt: TryStream {
         }
     }
 
-    fn map_err<E, F>(self, change: F) -> MapErr<Self, F>
+    fn map_err<E, F: FnMut(Self::Error) -> E>(self, change: F) -> MapErr<Self, F>
     where
-        F: FnMut(Self::Error) -> E,
         Self: Sized,
     {
         MapErr {
@@ -291,10 +283,12 @@ pub trait TryStreamExt: TryStream {
         Pin::new(self).try_poll_next(context)
     }
 
-    fn try_fold<T, Fut, F>(self, init: T, fold: F) -> TryFold<Self, Fut, T, F>
+    fn try_fold<T, Fut: Future<Output = Result<T, Self::Error>>, F: FnMut(T, Self::Ok) -> Fut>(
+        self,
+        init: T,
+        fold: F,
+    ) -> TryFold<Self, Fut, T, F>
     where
-        F: FnMut(T, Self::Ok) -> Fut,
-        Fut: Future<Output = Result<T, Self::Error>>,
         Self: Sized,
     {
         TryFold {
@@ -308,6 +302,33 @@ pub trait TryStreamExt: TryStream {
 
 impl<S: TryStream + ?Sized> TryStreamExt for S {}
 
+fn poll_opt<Fut: Future>(
+    pending: &mut Pin<Box<Option<Fut>>>,
+    context: &mut Context<'_>,
+) -> Poll<Option<Fut::Output>> {
+    let Some(fut) = pending.as_mut().as_pin_mut() else {
+        return Poll::Ready(None);
+    };
+    let out = ready!(fut.poll(context));
+    pending.set(None);
+    Poll::Ready(Some(out))
+}
+
+fn add_hint(
+    (lower, upper): (usize, Option<usize>),
+    extra: usize,
+    keep_lower: bool,
+) -> (usize, Option<usize>) {
+    (
+        if keep_lower {
+            lower.saturating_add(extra)
+        } else {
+            0
+        },
+        upper.and_then(|u| u.checked_add(extra)),
+    )
+}
+
 pub struct Next<'a, S: ?Sized> {
     stream: &'a mut S,
 }
@@ -315,7 +336,7 @@ pub struct Next<'a, S: ?Sized> {
 impl<S: Stream + Unpin + ?Sized> Future for Next<'_, S> {
     type Output = Option<S::Item>;
 
-    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
+    fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         Pin::new(&mut *self.get_mut().stream).poll_next(context)
     }
 }
@@ -410,31 +431,21 @@ pub struct Filter<S: Stream, Fut, F> {
     item: Option<S::Item>,
 }
 
-impl<S, Fut, F> Stream for Filter<S, Fut, F>
-where
-    S: Stream,
-    F: FnMut(&S::Item) -> Fut,
-    Fut: Future<Output = bool>,
+impl<S: Stream, Fut: Future<Output = bool>, F: FnMut(&S::Item) -> Fut> Stream
+    for Filter<S, Fut, F>
 {
     type Item = S::Item;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S::Item>> {
         let this = self.get_mut();
         loop {
-            if let Some(pending) = this.pending.as_mut().as_pin_mut() {
-                let Poll::Ready(kept) = pending.poll(context) else {
-                    return Poll::Pending;
-                };
-                this.pending.set(None);
+            if let Some(kept) = ready!(poll_opt(&mut this.pending, context)) {
+                let item = this.item.take();
                 if kept {
-                    return Poll::Ready(this.item.take());
+                    return Poll::Ready(item);
                 }
-                this.item = None;
             } else {
-                let Poll::Ready(item) = this.stream.as_mut().poll_next(context) else {
-                    return Poll::Pending;
-                };
-                let Some(item) = item else {
+                let Some(item) = ready!(this.stream.as_mut().poll_next(context)) else {
                     return Poll::Ready(None);
                 };
                 this.pending.set(Some((this.keep)(&item)));
@@ -444,9 +455,11 @@ where
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let pending = usize::from(self.item.is_some());
-        let (_, upper) = self.stream.size_hint();
-        (0, upper.and_then(|upper| upper.checked_add(pending)))
+        add_hint(
+            self.stream.size_hint(),
+            usize::from(self.item.is_some()),
+            false,
+        )
     }
 }
 
@@ -482,30 +495,20 @@ impl<S: Sink<Item>, Fut, F, Item> Sink<Item> for FilterMap<S, Fut, F> {
     }
 }
 
-impl<S, Fut, F, T> Stream for FilterMap<S, Fut, F>
-where
-    S: Stream,
-    F: FnMut(S::Item) -> Fut,
-    Fut: Future<Output = Option<T>>,
+impl<S: Stream, Fut: Future<Output = Option<T>>, F: FnMut(S::Item) -> Fut, T> Stream
+    for FilterMap<S, Fut, F>
 {
     type Item = T;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<T>> {
         let this = self.get_mut();
         loop {
-            if let Some(pending) = this.pending.as_mut().as_pin_mut() {
-                let Poll::Ready(item) = pending.poll(context) else {
-                    return Poll::Pending;
-                };
-                this.pending.set(None);
+            if let Some(item) = ready!(poll_opt(&mut this.pending, context)) {
                 if let Some(item) = item {
                     return Poll::Ready(Some(item));
                 }
             } else {
-                let Poll::Ready(item) = this.stream.as_mut().poll_next(context) else {
-                    return Poll::Pending;
-                };
-                let Some(item) = item else {
+                let Some(item) = ready!(this.stream.as_mut().poll_next(context)) else {
                     return Poll::Ready(None);
                 };
                 this.pending.set(Some((this.change)(item)));
@@ -514,9 +517,11 @@ where
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let pending = usize::from(self.pending.is_some());
-        let (_, upper) = self.stream.size_hint();
-        (0, upper.and_then(|upper| upper.checked_add(pending)))
+        add_hint(
+            self.stream.size_hint(),
+            usize::from(self.pending.is_some()),
+            false,
+        )
     }
 }
 
@@ -526,28 +531,16 @@ pub struct Then<S, Fut, F> {
     pending: Pin<Box<Option<Fut>>>,
 }
 
-impl<S, Fut, F> Stream for Then<S, Fut, F>
-where
-    S: Stream,
-    F: FnMut(S::Item) -> Fut,
-    Fut: Future,
-{
+impl<S: Stream, Fut: Future, F: FnMut(S::Item) -> Fut> Stream for Then<S, Fut, F> {
     type Item = Fut::Output;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Fut::Output>> {
         let this = self.get_mut();
         loop {
-            if let Some(pending) = this.pending.as_mut().as_pin_mut() {
-                let Poll::Ready(item) = pending.poll(context) else {
-                    return Poll::Pending;
-                };
-                this.pending.set(None);
+            if let Some(item) = ready!(poll_opt(&mut this.pending, context)) {
                 return Poll::Ready(Some(item));
             }
-            let Poll::Ready(item) = this.stream.as_mut().poll_next(context) else {
-                return Poll::Pending;
-            };
-            let Some(item) = item else {
+            let Some(item) = ready!(this.stream.as_mut().poll_next(context)) else {
                 return Poll::Ready(None);
             };
             this.pending.set(Some((this.change)(item)));
@@ -555,11 +548,10 @@ where
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let pending = usize::from(self.pending.is_some());
-        let (lower, upper) = self.stream.size_hint();
-        (
-            lower.saturating_add(pending),
-            upper.and_then(|upper| upper.checked_add(pending)),
+        add_hint(
+            self.stream.size_hint(),
+            usize::from(self.pending.is_some()),
+            true,
         )
     }
 }
@@ -575,11 +567,8 @@ impl<S1: Stream, S2: Stream<Item = S1::Item>> Stream for Chain<S1, S2> {
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<S1::Item>> {
         let this = self.get_mut();
         if let Some(first) = this.first.as_mut() {
-            let Poll::Ready(item) = first.as_mut().poll_next(context) else {
-                return Poll::Pending;
-            };
-            if item.is_some() {
-                return Poll::Ready(item);
+            if let Some(item) = ready!(first.as_mut().poll_next(context)) {
+                return Poll::Ready(Some(item));
             }
             this.first = None;
         }
@@ -590,13 +579,11 @@ impl<S1: Stream, S2: Stream<Item = S1::Item>> Stream for Chain<S1, S2> {
         let Some(first) = self.first.as_ref() else {
             return self.second.size_hint();
         };
-        let (first_lower, first_upper) = first.size_hint();
-        let (second_lower, second_upper) = self.second.size_hint();
-        let upper = match (first_upper, second_upper) {
-            (Some(first), Some(second)) => first.checked_add(second),
-            _ => None,
-        };
-        (first_lower.saturating_add(second_lower), upper)
+        let ((fl, fu), (sl, su)) = (first.size_hint(), self.second.size_hint());
+        (
+            fl.saturating_add(sl),
+            fu.zip(su).and_then(|(a, b)| a.checked_add(b)),
+        )
     }
 }
 
@@ -613,14 +600,12 @@ impl<S: Stream> Stream for Take<S> {
         if this.remaining == 0 {
             return Poll::Ready(None);
         }
-        let Poll::Ready(item) = this.stream.as_mut().poll_next(context) else {
-            return Poll::Pending;
-        };
-        if item.is_some() {
-            this.remaining -= 1;
+        let item = ready!(this.stream.as_mut().poll_next(context));
+        this.remaining = if item.is_some() {
+            this.remaining - 1
         } else {
-            this.remaining = 0;
-        }
+            0
+        };
         Poll::Ready(item)
     }
 
@@ -629,12 +614,10 @@ impl<S: Stream> Stream for Take<S> {
             return (0, Some(0));
         }
         let (lower, upper) = self.stream.size_hint();
-        let lower = lower.min(self.remaining);
-        let upper = match upper {
-            Some(upper) if upper < self.remaining => Some(upper),
-            _ => Some(self.remaining),
-        };
-        (lower, upper)
+        (
+            lower.min(self.remaining),
+            Some(upper.map_or(self.remaining, |u| u.min(self.remaining))),
+        )
     }
 }
 
@@ -658,12 +641,8 @@ impl<S: Stream> Stream for Fuse<S> {
         if this.done {
             return Poll::Ready(None);
         }
-        let Poll::Ready(item) = this.stream.as_mut().poll_next(context) else {
-            return Poll::Pending;
-        };
-        if item.is_none() {
-            this.done = true;
-        }
+        let item = ready!(this.stream.as_mut().poll_next(context));
+        this.done = item.is_none();
         Poll::Ready(item)
     }
 
@@ -693,10 +672,7 @@ impl<S: Stream, C: Default + Extend<S::Item>> Future for Collect<S, C> {
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<C> {
         let this = self.get_mut();
         loop {
-            let Poll::Ready(item) = this.stream.as_mut().poll_next(context) else {
-                return Poll::Pending;
-            };
-            match item {
+            match ready!(this.stream.as_mut().poll_next(context)) {
                 Some(item) => this.collection.extend(Some(item)),
                 None => return Poll::Ready(std::mem::take(&mut this.collection)),
             }
@@ -727,26 +703,15 @@ where
                 Poll::Ready(None) | Poll::Pending => break,
             }
         }
-        let Poll::Ready(item) = Pin::new(&mut this.queue).poll_next(context) else {
-            return Poll::Pending;
-        };
-        if item.is_some() {
-            return Poll::Ready(item);
-        }
-        if this.stream.is_done() {
-            Poll::Ready(None)
-        } else {
-            Poll::Pending
+        match ready!(Pin::new(&mut this.queue).poll_next(context)) {
+            Some(item) => Poll::Ready(Some(item)),
+            None if this.stream.is_done() => Poll::Ready(None),
+            None => Poll::Pending,
         }
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        let queued = self.queue.len();
-        let (lower, upper) = self.stream.size_hint();
-        (
-            lower.saturating_add(queued),
-            upper.and_then(|upper| upper.checked_add(queued)),
-        )
+        add_hint(self.stream.size_hint(), self.queue.len(), true)
     }
 }
 
@@ -757,51 +722,49 @@ pub struct TryFold<S, Fut, T, F> {
     pending: Pin<Box<Option<Fut>>>,
 }
 
-impl<S, Fut, T, F> Future for TryFold<S, Fut, T, F>
-where
-    S: TryStream,
-    F: FnMut(T, S::Ok) -> Fut,
-    Fut: Future<Output = Result<T, S::Error>>,
+impl<S: TryStream, Fut: Future<Output = Result<T, S::Error>>, T, F: FnMut(T, S::Ok) -> Fut> Future
+    for TryFold<S, Fut, T, F>
 {
     type Output = Result<T, S::Error>;
 
     fn poll(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         loop {
-            if let Some(pending) = this.pending.as_mut().as_pin_mut() {
-                let Poll::Ready(folded) = pending.poll(context) else {
-                    return Poll::Pending;
-                };
-                this.pending.set(None);
+            if let Some(folded) = ready!(poll_opt(&mut this.pending, context)) {
                 match folded {
-                    Ok(accumulated) => this.accumulated = Some(accumulated),
+                    Ok(acc) => this.accumulated = Some(acc),
                     Err(error) => return Poll::Ready(Err(error)),
                 }
-            } else if this.accumulated.is_some() {
-                let Poll::Ready(item) = this.stream.as_mut().try_poll_next(context) else {
-                    return Poll::Pending;
-                };
-                let accumulated = this
-                    .accumulated
-                    .take()
-                    .expect("the accumulator is there between items");
-                match item {
-                    Some(Ok(item)) => this.pending.set(Some((this.fold)(accumulated, item))),
-                    Some(Err(error)) => return Poll::Ready(Err(error)),
-                    None => return Poll::Ready(Ok(accumulated)),
-                }
             } else {
-                panic!("Fold polled after completion");
+                assert!(this.accumulated.is_some(), "Fold polled after completion");
+                let item = ready!(this.stream.as_mut().try_poll_next(context));
+                let acc = this.accumulated.take().expect("accumulator present");
+                match item {
+                    Some(Ok(item)) => this.pending.set(Some((this.fold)(acc, item))),
+                    Some(Err(error)) => return Poll::Ready(Err(error)),
+                    None => return Poll::Ready(Ok(acc)),
+                }
             }
         }
     }
 }
 
-pub fn unfold<T, F, Fut, Item>(init: T, step: F) -> Unfold<T, F, Fut>
-where
-    F: FnMut(T) -> Fut,
-    Fut: Future<Output = Option<(Item, T)>>,
-{
+fn poll_unfold<T, Fut: Future>(
+    state: &mut Option<T>,
+    step: &mut impl FnMut(T) -> Fut,
+    pending: &mut Pin<Box<Option<Fut>>>,
+    context: &mut Context<'_>,
+) -> Poll<Option<Fut::Output>> {
+    if let Some(value) = state.take() {
+        pending.set(Some(step(value)));
+    }
+    poll_opt(pending, context)
+}
+
+pub fn unfold<T, F: FnMut(T) -> Fut, Fut: Future<Output = Option<(Item, T)>>, Item>(
+    init: T,
+    step: F,
+) -> Unfold<T, F, Fut> {
     Unfold {
         step,
         state: Some(init),
@@ -815,48 +778,45 @@ pub struct Unfold<T, F, Fut> {
     pending: Pin<Box<Option<Fut>>>,
 }
 
-impl<T, F, Fut, Item> Stream for Unfold<T, F, Fut>
-where
-    F: FnMut(T) -> Fut,
-    Fut: Future<Output = Option<(Item, T)>>,
+impl<T, F: FnMut(T) -> Fut, Fut: Future<Output = Option<(Item, T)>>, Item> Stream
+    for Unfold<T, F, Fut>
 {
     type Item = Item;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Item>> {
         let this = self.get_mut();
-        if let Some(state) = this.state.take() {
-            this.pending.set(Some((this.step)(state)));
-        }
-        let Some(pending) = this.pending.as_mut().as_pin_mut() else {
-            panic!("Unfold must not be polled after it returned `Poll::Ready(None)`");
-        };
-        let Poll::Ready(step) = pending.poll(context) else {
-            return Poll::Pending;
-        };
-        this.pending.set(None);
-        let Some((item, state)) = step else {
-            return Poll::Ready(None);
-        };
-        this.state = Some(state);
-        Poll::Ready(Some(item))
+        let step = ready!(poll_unfold(
+            &mut this.state,
+            &mut this.step,
+            &mut this.pending,
+            context
+        ))
+        .expect("Unfold must not be polled after it returned `Poll::Ready(None)`");
+        Poll::Ready(step.map(|(item, state)| {
+            this.state = Some(state);
+            item
+        }))
     }
 }
 
-impl<T, F, Fut, Item> FusedStream for Unfold<T, F, Fut>
-where
-    F: FnMut(T) -> Fut,
-    Fut: Future<Output = Option<(Item, T)>>,
+impl<T, F: FnMut(T) -> Fut, Fut: Future<Output = Option<(Item, T)>>, Item> FusedStream
+    for Unfold<T, F, Fut>
 {
     fn is_terminated(&self) -> bool {
         self.state.is_none() && self.pending.is_none()
     }
 }
 
-pub fn try_unfold<T, F, Fut, Item, E>(init: T, step: F) -> TryUnfold<T, F, Fut>
-where
+pub fn try_unfold<
+    T,
     F: FnMut(T) -> Fut,
     Fut: Future<Output = Result<Option<(Item, T)>, E>>,
-{
+    Item,
+    E,
+>(
+    init: T,
+    step: F,
+) -> TryUnfold<T, F, Fut> {
     TryUnfold {
         step,
         state: Some(init),
@@ -870,33 +830,29 @@ pub struct TryUnfold<T, F, Fut> {
     pending: Pin<Box<Option<Fut>>>,
 }
 
-impl<T, F, Fut, Item, E> Stream for TryUnfold<T, F, Fut>
-where
-    F: FnMut(T) -> Fut,
-    Fut: Future<Output = Result<Option<(Item, T)>, E>>,
+impl<T, F: FnMut(T) -> Fut, Fut: Future<Output = Result<Option<(Item, T)>, E>>, Item, E> Stream
+    for TryUnfold<T, F, Fut>
 {
     type Item = Result<Item, E>;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
-        if let Some(state) = this.state.take() {
-            this.pending.set(Some((this.step)(state)));
-        }
-        let Some(pending) = this.pending.as_mut().as_pin_mut() else {
+        let Some(step) = ready!(poll_unfold(
+            &mut this.state,
+            &mut this.step,
+            &mut this.pending,
+            context
+        )) else {
             return Poll::Ready(None);
         };
-        let Poll::Ready(step) = pending.poll(context) else {
-            return Poll::Pending;
-        };
-        this.pending.set(None);
-        match step {
+        Poll::Ready(match step {
             Ok(Some((item, state))) => {
                 this.state = Some(state);
-                Poll::Ready(Some(Ok(item)))
+                Some(Ok(item))
             }
-            Ok(None) => Poll::Ready(None),
-            Err(error) => Poll::Ready(Some(Err(error))),
-        }
+            Ok(None) => None,
+            Err(error) => Some(Err(error)),
+        })
     }
 }
 
@@ -914,23 +870,12 @@ impl<Fut: Future> Stream for Once<Fut> {
     type Item = Fut::Output;
 
     fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Fut::Output>> {
-        let this = self.get_mut();
-        let Some(pending) = this.pending.as_mut().as_pin_mut() else {
-            return Poll::Ready(None);
-        };
-        let Poll::Ready(output) = pending.poll(context) else {
-            return Poll::Pending;
-        };
-        this.pending.set(None);
-        Poll::Ready(Some(output))
+        poll_opt(&mut self.get_mut().pending, context)
     }
 
     fn size_hint(&self) -> (usize, Option<usize>) {
-        if self.pending.is_some() {
-            (1, Some(1))
-        } else {
-            (0, Some(0))
-        }
+        let n = usize::from(self.pending.is_some());
+        (n, Some(n))
     }
 }
 
@@ -966,13 +911,11 @@ impl<I: Iterator> Stream for Iter<I> {
 
 #[must_use]
 pub const fn empty<T>() -> Empty<T> {
-    Empty {
-        item: std::marker::PhantomData,
-    }
+    Empty { item: PhantomData }
 }
 
 pub struct Empty<T> {
-    item: std::marker::PhantomData<T>,
+    item: PhantomData<T>,
 }
 
 impl<T> Unpin for Empty<T> {}

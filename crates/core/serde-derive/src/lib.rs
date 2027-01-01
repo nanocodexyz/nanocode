@@ -2,20 +2,14 @@ extern crate proc_macro;
 
 mod internals;
 
-use nanocode_macro_support::{DeriveInput, Ident, Span, ToTokens, Tokens, parse_stream};
+use nanocode_macro_support::{DeriveInput, Ident, Result, Span, ToTokens, Tokens, parse_stream};
 use proc_macro::TokenStream;
 
 #[macro_use]
+mod support;
 mod bound;
-#[macro_use]
-mod fragment;
-
 mod de;
-mod deprecated;
-mod dummy;
-mod pretend;
 mod ser;
-mod this;
 
 #[allow(non_camel_case_types)]
 struct private;
@@ -35,24 +29,22 @@ impl ToTokens for private {
     }
 }
 
-#[proc_macro_derive(Serialize, attributes(serde))]
-pub fn derive_serialize(input: TokenStream) -> TokenStream {
+fn expand(input: TokenStream, f: fn(&mut DeriveInput) -> Result<Tokens>) -> TokenStream {
     let mut input: DeriveInput = match parse_stream(input) {
         Ok(input) => input,
         Err(error) => return error.into_compile_error().into_stream(),
     };
-    ser::expand_derive_serialize(&mut input)
+    f(&mut input)
         .unwrap_or_else(nanocode_macro_support::Error::into_compile_error)
         .into_stream()
 }
 
+#[proc_macro_derive(Serialize, attributes(serde))]
+pub fn derive_serialize(input: TokenStream) -> TokenStream {
+    expand(input, ser::expand_derive_serialize)
+}
+
 #[proc_macro_derive(Deserialize, attributes(serde))]
 pub fn derive_deserialize(input: TokenStream) -> TokenStream {
-    let mut input: DeriveInput = match parse_stream(input) {
-        Ok(input) => input,
-        Err(error) => return error.into_compile_error().into_stream(),
-    };
-    de::expand_derive_deserialize(&mut input)
-        .unwrap_or_else(nanocode_macro_support::Error::into_compile_error)
-        .into_stream()
+    expand(input, de::expand_derive_deserialize)
 }

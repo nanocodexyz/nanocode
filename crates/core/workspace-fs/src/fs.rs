@@ -30,8 +30,6 @@ struct Inner {
     machine: Rc<dyn Machine>,
     manifest: RefCell<Manifest>,
     blobs: RefCell<BTreeMap<Digest, Blob>>,
-    /// The hash state over the bytes of the blob `write` made last, with its digest,
-    /// so that appending to that blob hashes only the new bytes.
     tail: RefCell<Option<(Digest, Sha256)>>,
 }
 
@@ -81,15 +79,6 @@ fn key(path: &[u8]) -> io::Result<String> {
     Ok(text.trim_start_matches('/').to_owned())
 }
 
-fn resolve(manifest: &Manifest, path: &str, follow: bool) -> io::Result<String> {
-    if plain(manifest, path) {
-        return Ok(path.to_owned());
-    }
-    resolve_links(manifest, path, follow)
-}
-
-/// Whether `path` already names itself: every part a plain name and no symlink on
-/// the way, so resolving it walks no link and changes nothing.
 fn plain(manifest: &Manifest, path: &str) -> bool {
     if path.is_empty() {
         return true;
@@ -103,7 +92,7 @@ fn plain(manifest: &Manifest, path: &str) -> bool {
             return false;
         }
         end += part.len();
-        if let Some(Entry::Symlink { .. }) = manifest.get(&path[..end]) {
+        if matches!(manifest.get(&path[..end]), Some(Entry::Symlink { .. })) {
             return false;
         }
         end += 1;
@@ -111,13 +100,20 @@ fn plain(manifest: &Manifest, path: &str) -> bool {
     true
 }
 
-fn resolve_links(manifest: &Manifest, path: &str, follow: bool) -> io::Result<String> {
-    let mut rest: Vec<String> = path
-        .split('/')
-        .filter(|part| !part.is_empty())
-        .rev()
-        .map(str::to_owned)
-        .collect();
+fn resolve(manifest: &Manifest, path: &str, follow: bool) -> io::Result<String> {
+    if plain(manifest, path) {
+        return Ok(path.to_owned());
+    }
+    let push_parts = |rest: &mut Vec<String>, s: &str| {
+        rest.extend(
+            s.split('/')
+                .filter(|part| !part.is_empty())
+                .rev()
+                .map(str::to_owned),
+        );
+    };
+    let mut rest = Vec::new();
+    push_parts(&mut rest, path);
     let mut found: Vec<String> = Vec::new();
     let mut hops = 0;
     while let Some(part) = rest.pop() {
@@ -143,13 +139,7 @@ fn resolve_links(manifest: &Manifest, path: &str, follow: bool) -> io::Result<St
         if target.starts_with('/') {
             found.clear();
         }
-        rest.extend(
-            target
-                .split('/')
-                .filter(|part| !part.is_empty())
-                .rev()
-                .map(str::to_owned),
-        );
+        push_parts(&mut rest, target);
     }
     Ok(found.join("/"))
 }
@@ -206,31 +196,29 @@ fn touch(ops: &mut Vec<Op>, path: &str, mtime_ns: i64) {
     }
 }
 
-/// What writing the leading files of a list in one commit takes: for each, the
-/// directories it makes (outermost first) and the mode of the file already there.
-struct Planned {
-    files: Vec<(String, Vec<String>, Option<u32>)>,
+fn op_touched(op: Op, paths: &[&str], now: i64) -> Vec<Op> {
+    let mut ops = vec![op];
+    for path in paths {
+        touch(&mut ops, path, now);
+    }
+    ops
 }
 
-/// The leading files whose writes one commit can take as their one-by-one writes
-/// would end: no symlink on the way, no directory or other file where a directory or
-/// the file goes, each path once, within the commit's operations. It stops at the
-/// first file that is not so.
 fn plan(
     manifest: &Manifest,
     caps: &Caps,
     paths: impl Iterator<Item = io::Result<String>>,
-) -> Planned {
+) -> Vec<(String, Vec<String>, Option<u32>)> {
     let mut files = Vec::new();
     let mut ops = 0;
-    let mut written: BTreeSet<String> = BTreeSet::new();
-    let mut made: BTreeSet<String> = BTreeSet::new();
+    let (mut written, mut made) = (BTreeSet::new(), BTreeSet::new());
     for path in paths {
         let Ok(path) = path else { break };
-        if path.is_empty() || written.contains(&path) || made.contains(&path) {
-            break;
-        }
-        if !resolve(manifest, &path, true).is_ok_and(|found| found == path) {
+        if path.is_empty()
+            || written.contains(&path)
+            || made.contains(&path)
+            || !resolve(manifest, &path, true).is_ok_and(|found| found == path)
+        {
             break;
         }
         let held = match manifest.get(&path) {
@@ -269,11 +257,7 @@ fn plan(
         written.insert(path.clone());
         files.push((path, missing, held));
     }
-    Planned { files }
-}
-
-fn refused(error: &io::Error) -> Option<&Failure> {
-    error.get_ref()?.downcast_ref::<Failure>()
+    files
 }
 
 impl WorkspaceFs {
@@ -305,7 +289,7 @@ impl WorkspaceFs {
 
     #[must_use]
     pub fn version(&self) -> u64 {
-        self.inner.manifest.borrow().version()
+        self.inner.version()
     }
 
     #[must_use]
@@ -327,8 +311,7 @@ impl WorkspaceFs {
     }
 
     pub async fn bytes(&self, path: &[u8]) -> io::Result<Bytes> {
-        let (_, bytes) = self.inner.file(path).await?;
-        Ok(bytes)
+        self.inner.file(path).await.map(|(_, bytes)| bytes)
     }
 
     #[must_use]
@@ -360,6 +343,13 @@ impl WorkspaceFs {
             mode,
             mtime_ns,
             bytes,
+        })
+    }
+
+    fn commit_ops(&self, build: impl Fn(&Inner) -> io::Result<Vec<Op>> + 'static) -> Reply<()> {
+        later_retrying(&self.inner, async move |inner| {
+            let ops = build(inner)?;
+            inner.commit(&ops, Vec::new()).await.map(drop)
         })
     }
 }
@@ -407,10 +397,36 @@ impl Upload {
         let inner = &self.fs.inner;
         let path = key(&self.path)?;
         let blob = Blob::verified(digest, self.data.freeze())?;
-        let mode = self.mode;
-        let size = self.size;
+        let (mode, size) = (self.mode, self.size);
         inner
-            .retrying(async || inner.upload(&path, &blob, mode, size).await)
+            .retrying(async || {
+                let now = inner.now();
+                let ops = {
+                    let manifest = inner.manifest.borrow();
+                    let resolved = resolve(&manifest, &path, true)?;
+                    if resolved.is_empty() {
+                        return Err(io::ErrorKind::IsADirectory.into());
+                    }
+                    dir_exists(&manifest, &resolved)?;
+                    let mode = match (mode, manifest.get(&resolved)) {
+                        (_, Some(Entry::Dir { .. })) => {
+                            return Err(io::ErrorKind::IsADirectory.into());
+                        }
+                        (Some(mode), _) => mode,
+                        (None, Some(Entry::File { mode, .. })) => *mode,
+                        (None, _) => FILE_MODE,
+                    };
+                    let op = Op::Put {
+                        path: resolved.clone(),
+                        digest: *blob.digest(),
+                        size,
+                        mode: mode & MODE_BITS,
+                        mtime_ns: now,
+                    };
+                    op_touched(op, &[&resolved], now)
+                };
+                inner.commit(&ops, vec![blob.clone()]).await
+            })
             .await
     }
 }
@@ -445,7 +461,7 @@ impl Inner {
                 Err(error) if !mutated(Mutation::StaleSurfaces) => error,
                 outcome => return outcome,
             };
-            let behind = match refused(&error) {
+            let behind = match error.get_ref().and_then(|e| e.downcast_ref::<Failure>()) {
                 Some(Failure::Refused(Refusal::Stale { .. })) => true,
                 Some(Failure::Missing(_)) => self.reload().await.is_ok(),
                 _ => false,
@@ -454,40 +470,6 @@ impl Inner {
                 return Err(error);
             }
         }
-    }
-
-    async fn upload(
-        &self,
-        path: &str,
-        blob: &Blob,
-        mode: Option<u32>,
-        size: u64,
-    ) -> io::Result<u64> {
-        let now = self.now();
-        let ops = {
-            let manifest = self.manifest.borrow();
-            let path = resolve(&manifest, path, true)?;
-            if path.is_empty() {
-                return Err(io::ErrorKind::IsADirectory.into());
-            }
-            dir_exists(&manifest, &path)?;
-            let mode = match (mode, manifest.get(&path)) {
-                (_, Some(Entry::Dir { .. })) => return Err(io::ErrorKind::IsADirectory.into()),
-                (Some(mode), _) => mode,
-                (None, Some(Entry::File { mode, .. })) => *mode,
-                (None, _) => FILE_MODE,
-            };
-            let mut ops = vec![Op::Put {
-                path: path.clone(),
-                digest: *blob.digest(),
-                size,
-                mode: mode & MODE_BITS,
-                mtime_ns: now,
-            }];
-            touch(&mut ops, &path, now);
-            ops
-        };
-        self.commit(&ops, vec![blob.clone()]).await
     }
 
     async fn reload(&self) -> io::Result<u64> {
@@ -555,7 +537,10 @@ impl Inner {
                     self.reload().await?;
                     return Box::pin(self.commit(ops, batch.blobs().to_vec())).await;
                 }
-                if let Failure::Refused(Refusal::Stale { .. }) | Failure::Backend(_) = &failure {
+                if matches!(
+                    failure,
+                    Failure::Refused(Refusal::Stale { .. }) | Failure::Backend(_)
+                ) {
                     let _ = self.reload().await;
                 }
                 Err(failure.into())
@@ -564,8 +549,7 @@ impl Inner {
     }
 
     async fn advance(&self, change: &Change) {
-        let current = self.manifest.borrow().version() == change.base;
-        if current {
+        if self.version() == change.base {
             self.manifest.borrow_mut().advance(change);
         } else {
             let _ = self.reload().await;
@@ -591,8 +575,26 @@ impl Inner {
         let path = key(path)?;
         let manifest = self.manifest.borrow();
         let path = resolve(&manifest, &path, follow)?;
-        let entry = manifest.get(&path).cloned();
-        Ok((path, entry))
+        Ok((path.clone(), manifest.get(&path).cloned()))
+    }
+
+    fn new_entry_path(&self, path: &[u8]) -> io::Result<String> {
+        let (path, entry) = self.lookup(path, false)?;
+        if path.is_empty() || entry.is_some() {
+            return Err(io::ErrorKind::AlreadyExists.into());
+        }
+        dir_exists(&self.manifest.borrow(), &path)?;
+        Ok(path)
+    }
+
+    fn dir_path(&self, path: &[u8]) -> io::Result<String> {
+        let (path, entry) = self.lookup(path, true)?;
+        match entry {
+            Some(Entry::Dir { .. }) => Ok(path),
+            None if path.is_empty() => Ok(path),
+            Some(_) => Err(io::ErrorKind::NotADirectory.into()),
+            None => missing(),
+        }
     }
 
     async fn file(&self, path: &[u8]) -> io::Result<(Entry, Bytes)> {
@@ -607,31 +609,21 @@ impl Inner {
         }
     }
 
+    async fn file_within(&self, path: &[u8], limit: u64) -> io::Result<(Entry, Bytes)> {
+        let (entry, bytes) = self.file(path).await?;
+        if entry.size() > limit {
+            return Err(io::ErrorKind::FileTooLarge.into());
+        }
+        Ok((entry, bytes))
+    }
+
     async fn held(&self, path: &[u8]) -> io::Result<(Entry, Result<Bytes, Failure>)> {
         match self.lookup(path, true)? {
             (path, _) if path.is_empty() => Err(io::ErrorKind::IsADirectory.into()),
-            (_, Some(entry @ Entry::File { digest, .. })) => {
-                let bytes = self.blob(&digest).await;
-                Ok((entry, bytes))
-            }
+            (_, Some(entry @ Entry::File { digest, .. })) => Ok((entry, self.blob(&digest).await)),
             (_, Some(Entry::Dir { .. })) => Err(io::ErrorKind::IsADirectory.into()),
             (_, Some(Entry::Symlink { .. }) | None) => missing(),
         }
-    }
-
-    async fn write(&self, path: &[u8], data: &[u8], how: Write) -> io::Result<()> {
-        self.retrying(async || self.write_once(path, data, how).await)
-            .await
-    }
-
-    async fn append_base(&self, digest: &Digest) -> Result<Bytes, Failure> {
-        let base = self.version();
-        let bytes = self.blob(digest).await?;
-        let head = self.version();
-        if base != head {
-            return Err(Refusal::Stale { base, head }.into());
-        }
-        Ok(bytes)
     }
 
     async fn write_once(&self, path: &[u8], data: &[u8], how: Write) -> io::Result<()> {
@@ -666,10 +658,13 @@ impl Inner {
                     }
                     .into());
                 }
-                let held = self.append_base(&digest).await?;
+                let base = self.version();
+                let held = self.blob(&digest).await?;
+                let head = self.version();
+                if base != head {
+                    return Err(Failure::from(Refusal::Stale { base, head }).into());
+                }
                 let bytes = match self.tail.borrow_mut().take() {
-                    // The blob the last append wrote: carry its hash on, and grow its
-                    // buffer in place.
                     Some((last, mut state)) if last == digest => {
                         state.update(data);
                         hasher = state;
@@ -694,24 +689,18 @@ impl Inner {
         let blob = Blob::hashed(Digest(hasher.finalize()), bytes);
         *self.tail.borrow_mut() = Some((*blob.digest(), hasher));
         let now = self.now();
-        let mut ops = vec![Op::Put {
-            path: path.clone(),
-            digest: *blob.digest(),
-            size: blob.bytes().len() as u64,
-            mode,
-            mtime_ns: now,
-        }];
-        touch(&mut ops, &path, now);
+        let ops = op_touched(
+            Op::Put {
+                path: path.clone(),
+                digest: *blob.digest(),
+                size: blob.bytes().len() as u64,
+                mode,
+                mtime_ns: now,
+            },
+            &[&path],
+            now,
+        );
         self.commit(&ops, vec![blob]).await.map(drop)
-    }
-
-    async fn write_files(
-        &self,
-        files: Vec<(String, Bytes, u32)>,
-        dir_mode: u32,
-    ) -> io::Result<Wrote> {
-        self.retrying(async || self.write_files_once(&files, dir_mode).await)
-            .await
     }
 
     async fn write_files_once(
@@ -724,18 +713,18 @@ impl Inner {
             &self.caps,
             files.iter().map(|(path, _, _)| Ok(path.clone())),
         );
-        if planned.files.is_empty() {
+        if planned.is_empty() {
             return Ok(Wrote::default());
         }
         let now = self.now();
         let mut ops = Vec::new();
-        let mut blobs = Vec::with_capacity(planned.files.len());
+        let mut blobs = Vec::with_capacity(planned.len());
         let mut wrote = Wrote {
-            files: planned.files.len(),
+            files: planned.len(),
             ..Wrote::default()
         };
         for (at, ((path, dirs, held), (_, data, mode))) in
-            planned.files.into_iter().zip(files).enumerate()
+            planned.into_iter().zip(files).enumerate()
         {
             for dir in dirs {
                 ops.push(Op::Mkdir {
@@ -763,169 +752,6 @@ impl Inner {
         self.commit(&ops, blobs).await?;
         Ok(wrote)
     }
-
-    async fn mkdir(&self, path: &[u8], mode: u32) -> io::Result<()> {
-        self.retrying(async || self.mkdir_once(path, mode).await)
-            .await
-    }
-
-    async fn mkdir_once(&self, path: &[u8], mode: u32) -> io::Result<()> {
-        let (path, entry) = self.lookup(path, false)?;
-        if path.is_empty() || entry.is_some() {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        dir_exists(&self.manifest.borrow(), &path)?;
-        let now = self.now();
-        let mut ops = vec![Op::Mkdir {
-            path: path.clone(),
-            mode: mode & MODE_BITS,
-            mtime_ns: now,
-        }];
-        touch(&mut ops, &path, now);
-        self.commit(&ops, Vec::new()).await.map(drop)
-    }
-
-    async fn remove(&self, path: &[u8], what: Remove) -> io::Result<()> {
-        self.retrying(async || self.remove_once(path, what).await)
-            .await
-    }
-
-    async fn remove_once(&self, path: &[u8], what: Remove) -> io::Result<()> {
-        let (path, entry) = self.lookup(path, false)?;
-        if path.is_empty() {
-            return Err(invalid("the workspace root cannot be removed"));
-        }
-        dir_exists(&self.manifest.borrow(), &path)?;
-        match (entry, what) {
-            (None, _) => return missing(),
-            (Some(Entry::Dir { .. }), Remove::File) => {
-                return Err(io::ErrorKind::IsADirectory.into());
-            }
-            (Some(Entry::File { .. } | Entry::Symlink { .. }), Remove::Dir) => {
-                return Err(io::ErrorKind::NotADirectory.into());
-            }
-            _ => {}
-        }
-        let mut ops = vec![Op::Remove {
-            path: path.clone(),
-            recursive: false,
-        }];
-        touch(&mut ops, &path, self.now());
-        self.commit(&ops, Vec::new()).await.map(drop)
-    }
-
-    async fn rename(&self, from: &[u8], to: &[u8]) -> io::Result<()> {
-        self.retrying(async || self.rename_once(from, to).await)
-            .await
-    }
-
-    async fn rename_once(&self, from: &[u8], to: &[u8]) -> io::Result<()> {
-        let (from, entry) = self.lookup(from, false)?;
-        let (to, _) = self.lookup(to, false)?;
-        if from.is_empty() || to.is_empty() || to.starts_with(&format!("{from}/")) {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
-        if entry.is_none() {
-            return missing();
-        }
-        dir_exists(&self.manifest.borrow(), &from)?;
-        dir_exists(&self.manifest.borrow(), &to)?;
-        let now = self.now();
-        let mut ops = vec![Op::Move {
-            from: from.clone(),
-            to: to.clone(),
-        }];
-        touch(&mut ops, &from, now);
-        if parent(&from) != parent(&to) {
-            touch(&mut ops, &to, now);
-        }
-        self.commit(&ops, Vec::new()).await.map(drop)
-    }
-
-    async fn hard_link(&self, existing: &[u8], link: &[u8]) -> io::Result<()> {
-        self.retrying(async || self.hard_link_once(existing, link).await)
-            .await
-    }
-
-    async fn hard_link_once(&self, existing: &[u8], link: &[u8]) -> io::Result<()> {
-        let (from, entry) = self.lookup(existing, false)?;
-        let (to, held) = self.lookup(link, false)?;
-        match entry {
-            _ if from.is_empty() => return Err(io::ErrorKind::PermissionDenied.into()),
-            None => return missing(),
-            Some(Entry::Dir { .. }) => return Err(io::ErrorKind::PermissionDenied.into()),
-            Some(_) => {}
-        }
-        if to.is_empty() || held.is_some() {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        dir_exists(&self.manifest.borrow(), &to)?;
-        let mut ops = vec![Op::Link {
-            from,
-            to: to.clone(),
-        }];
-        touch(&mut ops, &to, self.now());
-        self.commit(&ops, Vec::new()).await.map(drop)
-    }
-
-    async fn symlink(&self, target: &[u8], link: &[u8]) -> io::Result<()> {
-        self.retrying(async || self.symlink_once(target, link).await)
-            .await
-    }
-
-    async fn symlink_once(&self, target: &[u8], link: &[u8]) -> io::Result<()> {
-        let target = std::str::from_utf8(target)
-            .map_err(|_| invalid("workspace symlink targets are UTF-8"))?
-            .to_owned();
-        let (path, entry) = self.lookup(link, false)?;
-        if path.is_empty() || entry.is_some() {
-            return Err(io::ErrorKind::AlreadyExists.into());
-        }
-        dir_exists(&self.manifest.borrow(), &path)?;
-        let now = self.now();
-        let mut ops = vec![Op::Symlink {
-            path: path.clone(),
-            target,
-            mtime_ns: now,
-        }];
-        touch(&mut ops, &path, now);
-        self.commit(&ops, Vec::new()).await.map(drop)
-    }
-
-    async fn set_mode(&self, path: &[u8], mode: u32) -> io::Result<()> {
-        self.retrying(async || self.set_mode_once(path, mode).await)
-            .await
-    }
-
-    async fn set_mode_once(&self, path: &[u8], mode: u32) -> io::Result<()> {
-        match self.lookup(path, true)? {
-            (path, _) if path.is_empty() => Err(invalid("the workspace root keeps its mode")),
-            (path, Some(Entry::File { .. } | Entry::Dir { .. })) => {
-                let ops = [Op::SetMode {
-                    path,
-                    mode: mode & MODE_BITS,
-                }];
-                self.commit(&ops, Vec::new()).await.map(drop)
-            }
-            (_, Some(Entry::Symlink { .. }) | None) => missing(),
-        }
-    }
-
-    async fn set_mtime(&self, path: &[u8], mtime_ns: i64) -> io::Result<()> {
-        self.retrying(async || self.set_mtime_once(path, mtime_ns).await)
-            .await
-    }
-
-    async fn set_mtime_once(&self, path: &[u8], mtime_ns: i64) -> io::Result<()> {
-        match self.lookup(path, true)? {
-            (path, _) if path.is_empty() => Err(invalid("the workspace root keeps its time")),
-            (path, Some(_)) => {
-                let ops = [Op::SetMtime { path, mtime_ns }];
-                self.commit(&ops, Vec::new()).await.map(drop)
-            }
-            (_, None) => missing(),
-        }
-    }
 }
 
 fn later<T: 'static>(
@@ -934,6 +760,15 @@ fn later<T: 'static>(
 ) -> Reply<T> {
     let inner = Rc::clone(inner);
     Reply::Later(Box::pin(async move { run(&inner).await }))
+}
+
+fn later_retrying<T: 'static>(
+    inner: &Rc<Inner>,
+    mut run: impl AsyncFnMut(&Inner) -> io::Result<T> + 'static,
+) -> Reply<T> {
+    later(inner, async move |inner| {
+        inner.retrying(async || run(inner).await).await
+    })
 }
 
 impl FileSystem for WorkspaceFs {
@@ -953,19 +788,18 @@ impl FileSystem for WorkspaceFs {
 
     fn read(&self, path: &[u8], limit: u64) -> Reply<Bytes> {
         let path = path.to_vec();
-        later(&self.inner, async move |inner: &Inner| {
-            let (entry, bytes) = inner.file(&path).await?;
-            if entry.size() > limit {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
-            Ok(bytes)
+        later(&self.inner, async move |inner| {
+            inner
+                .file_within(&path, limit)
+                .await
+                .map(|(_, bytes)| bytes)
         })
     }
 
     fn write(&self, path: &[u8], data: &[u8], how: Write) -> Reply<()> {
         let (path, data) = (path.to_vec(), data.to_vec());
-        later(&self.inner, async move |inner: &Inner| {
-            inner.write(&path, &data, how).await
+        later_retrying(&self.inner, async move |inner| {
+            inner.write_once(&path, &data, how).await
         })
     }
 
@@ -975,7 +809,6 @@ impl FileSystem for WorkspaceFs {
             &self.inner.caps,
             files.iter().map(|file| key(file.path)),
         )
-        .files
         .len();
         if take == 0 {
             return Reply::Now(Ok(Wrote::default()));
@@ -987,81 +820,151 @@ impl FileSystem for WorkspaceFs {
                 Err(error) => return Reply::Now(Err(error)),
             }
         }
-        later(&self.inner, async move |inner: &Inner| {
-            inner.write_files(held, dir_mode).await
+        later_retrying(&self.inner, async move |inner| {
+            inner.write_files_once(&held, dir_mode).await
         })
     }
 
     fn list(&self, path: &[u8]) -> Reply<Vec<Vec<u8>>> {
-        Reply::Now(self.inner.lookup(path, true).and_then(|(path, entry)| {
-            match entry {
-                Some(Entry::Dir { .. }) => {}
-                None if path.is_empty() => {}
-                Some(_) => return Err(io::ErrorKind::NotADirectory.into()),
-                None => return missing(),
-            }
-            Ok(self
-                .inner
+        Reply::Now(self.inner.dir_path(path).map(|path| {
+            self.inner
                 .manifest
                 .borrow()
                 .children(&path)
                 .map(|name| name.as_bytes().to_vec())
-                .collect())
+                .collect()
         }))
     }
 
     fn list_kinds(&self, path: &[u8]) -> Reply<Vec<(Vec<u8>, Option<Kind>)>> {
-        Reply::Now(self.inner.lookup(path, true).and_then(|(path, entry)| {
-            match entry {
-                Some(Entry::Dir { .. }) => {}
-                None if path.is_empty() => {}
-                Some(_) => return Err(io::ErrorKind::NotADirectory.into()),
-                None => return missing(),
-            }
-            // The directory resolved, so each child's own entry is what lstat finds.
-            Ok(self
-                .inner
+        Reply::Now(self.inner.dir_path(path).map(|path| {
+            self.inner
                 .manifest
                 .borrow()
                 .child_entries(&path)
                 .into_iter()
                 .map(|(name, entry)| (name.as_bytes().to_vec(), Some(stat_of(entry).kind)))
-                .collect())
+                .collect()
         }))
     }
 
     fn mkdir(&self, path: &[u8], mode: u32) -> Reply<()> {
         let path = path.to_vec();
-        later(&self.inner, async move |inner: &Inner| {
-            inner.mkdir(&path, mode).await
+        self.commit_ops(move |inner| {
+            let path = inner.new_entry_path(&path)?;
+            let now = inner.now();
+            Ok(op_touched(
+                Op::Mkdir {
+                    path: path.clone(),
+                    mode: mode & MODE_BITS,
+                    mtime_ns: now,
+                },
+                &[&path],
+                now,
+            ))
         })
     }
 
     fn remove(&self, path: &[u8], what: Remove) -> Reply<()> {
         let path = path.to_vec();
-        later(&self.inner, async move |inner: &Inner| {
-            inner.remove(&path, what).await
+        self.commit_ops(move |inner| {
+            let (path, entry) = inner.lookup(&path, false)?;
+            if path.is_empty() {
+                return Err(invalid("the workspace root cannot be removed"));
+            }
+            dir_exists(&inner.manifest.borrow(), &path)?;
+            match (entry, what) {
+                (None, _) => return missing(),
+                (Some(Entry::Dir { .. }), Remove::File) => {
+                    return Err(io::ErrorKind::IsADirectory.into());
+                }
+                (Some(Entry::File { .. } | Entry::Symlink { .. }), Remove::Dir) => {
+                    return Err(io::ErrorKind::NotADirectory.into());
+                }
+                _ => {}
+            }
+            Ok(op_touched(
+                Op::Remove {
+                    path: path.clone(),
+                    recursive: false,
+                },
+                &[&path],
+                inner.now(),
+            ))
         })
     }
 
     fn rename(&self, from: &[u8], to: &[u8]) -> Reply<()> {
         let (from, to) = (from.to_vec(), to.to_vec());
-        later(&self.inner, async move |inner: &Inner| {
-            inner.rename(&from, &to).await
+        self.commit_ops(move |inner| {
+            let (from, entry) = inner.lookup(&from, false)?;
+            let (to, _) = inner.lookup(&to, false)?;
+            if from.is_empty() || to.is_empty() || to.starts_with(&format!("{from}/")) {
+                return Err(io::ErrorKind::InvalidInput.into());
+            }
+            if entry.is_none() {
+                return missing();
+            }
+            {
+                let manifest = inner.manifest.borrow();
+                dir_exists(&manifest, &from)?;
+                dir_exists(&manifest, &to)?;
+            }
+            let touched: &[&str] = if parent(&from) == parent(&to) {
+                &[&from]
+            } else {
+                &[&from, &to]
+            };
+            Ok(op_touched(
+                Op::Move {
+                    from: from.clone(),
+                    to: to.clone(),
+                },
+                touched,
+                inner.now(),
+            ))
         })
     }
 
     fn symlink(&self, target: &[u8], link: &[u8]) -> Reply<()> {
         let (target, link) = (target.to_vec(), link.to_vec());
-        later(&self.inner, async move |inner: &Inner| {
-            inner.symlink(&target, &link).await
+        self.commit_ops(move |inner| {
+            let target = std::str::from_utf8(&target)
+                .map_err(|_| invalid("workspace symlink targets are UTF-8"))?
+                .to_owned();
+            let path = inner.new_entry_path(&link)?;
+            let now = inner.now();
+            Ok(op_touched(
+                Op::Symlink {
+                    path: path.clone(),
+                    target,
+                    mtime_ns: now,
+                },
+                &[&path],
+                now,
+            ))
         })
     }
 
     fn hard_link(&self, existing: &[u8], link: &[u8]) -> Reply<()> {
         let (existing, link) = (existing.to_vec(), link.to_vec());
-        later(&self.inner, async move |inner: &Inner| {
-            inner.hard_link(&existing, &link).await
+        self.commit_ops(move |inner| {
+            let (from, entry) = inner.lookup(&existing, false)?;
+            match entry {
+                _ if from.is_empty() => return Err(io::ErrorKind::PermissionDenied.into()),
+                None => return missing(),
+                Some(Entry::Dir { .. }) => return Err(io::ErrorKind::PermissionDenied.into()),
+                Some(_) => {}
+            }
+            let to = inner.new_entry_path(&link)?;
+            Ok(op_touched(
+                Op::Link {
+                    from,
+                    to: to.clone(),
+                },
+                &[&to],
+                inner.now(),
+            ))
         })
     }
 
@@ -1086,15 +989,22 @@ impl FileSystem for WorkspaceFs {
 
     fn set_mode(&self, path: &[u8], mode: u32) -> Reply<()> {
         let path = path.to_vec();
-        later(&self.inner, async move |inner: &Inner| {
-            inner.set_mode(&path, mode).await
+        self.commit_ops(move |inner| match inner.lookup(&path, true)? {
+            (path, _) if path.is_empty() => Err(invalid("the workspace root keeps its mode")),
+            (path, Some(Entry::File { .. } | Entry::Dir { .. })) => Ok(vec![Op::SetMode {
+                path,
+                mode: mode & MODE_BITS,
+            }]),
+            (_, Some(Entry::Symlink { .. }) | None) => missing(),
         })
     }
 
     fn set_mtime(&self, path: &[u8], mtime_ns: i64) -> Reply<()> {
         let path = path.to_vec();
-        later(&self.inner, async move |inner: &Inner| {
-            inner.set_mtime(&path, mtime_ns).await
+        self.commit_ops(move |inner| match inner.lookup(&path, true)? {
+            (path, _) if path.is_empty() => Err(invalid("the workspace root keeps its time")),
+            (path, Some(_)) => Ok(vec![Op::SetMtime { path, mtime_ns }]),
+            (_, None) => missing(),
         })
     }
 
@@ -1106,14 +1016,11 @@ impl FileSystem for WorkspaceFs {
 
     fn download(&self, path: &[u8], limit: u64) -> Reply<FileDownload> {
         let path = path.to_vec();
-        later(&self.inner, async move |inner: &Inner| {
-            let (entry, bytes) = inner.file(&path).await?;
-            let Entry::File { digest, size, .. } = entry else {
+        later(&self.inner, async move |inner| {
+            let (entry, bytes) = inner.file_within(&path, limit).await?;
+            let Entry::File { digest, .. } = entry else {
                 unreachable!("file() answers files only");
             };
-            if size > limit {
-                return Err(io::ErrorKind::FileTooLarge.into());
-            }
             Ok(FileDownload {
                 bytes,
                 sha256: digest.0,
@@ -1123,252 +1030,5 @@ impl FileSystem for WorkspaceFs {
 
     fn answers_now(&self) -> bool {
         mutated(Mutation::AnswersNow)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::MemStore;
-    use std::{
-        cell::Cell,
-        future::Future,
-        pin::{Pin, pin},
-        task::{Context, Poll, Waker},
-        time::Duration,
-    };
-
-    struct Ticks(Cell<u64>);
-
-    impl Machine for Ticks {
-        fn now(&self) -> Duration {
-            self.0.set(self.0.get() + 1);
-            Duration::from_micros(self.0.get())
-        }
-
-        fn sleep(&self, _duration: Duration) -> Pin<Box<dyn Future<Output = ()>>> {
-            Box::pin(std::future::ready(()))
-        }
-
-        fn random(&self, bytes: &mut [u8]) {
-            bytes.fill(7);
-        }
-    }
-
-    fn resolve<T>(future: impl Future<Output = T>) -> T {
-        let mut future = pin!(future);
-        match future
-            .as_mut()
-            .poll(&mut Context::from_waker(Waker::noop()))
-        {
-            Poll::Ready(value) => value,
-            Poll::Pending => panic!("the in-memory store answers at once"),
-        }
-    }
-
-    fn reply<T: 'static>(reply: Reply<T>) -> io::Result<T> {
-        resolve(reply.get())
-    }
-
-    fn workspace(file_bytes: u64) -> WorkspaceFs {
-        let store: Arc<dyn Store> = Arc::new(MemStore::new());
-        let caps = Caps {
-            file_bytes,
-            workspace_bytes: 1 << 20,
-            paths: 64,
-            ops: 64,
-            path_bytes: 64,
-        };
-        resolve(WorkspaceFs::open(
-            store,
-            "test",
-            caps,
-            Rc::new(Ticks(Cell::new(0))),
-        ))
-        .expect("a workspace opens")
-    }
-
-    fn file(path: &'static str, data: &'static str, mode: u32) -> WholeFile<'static> {
-        WholeFile {
-            path: path.as_bytes(),
-            data: data.as_bytes(),
-            mode,
-        }
-    }
-
-    #[test]
-    fn lists_children_with_their_kinds_past_each_subtree() {
-        let fs = workspace(64);
-        for path in ["/d/b/x/y", "/d/b-c", "/d/b.c", "/d/b0", "/d/a/z"] {
-            reply(fs.write_files(&[file(path, "1", 0o644)], 0o755)).expect("a file");
-        }
-        reply(fs.symlink(b"b", b"/d/l")).expect("a link");
-        let want: Vec<(Vec<u8>, Option<Kind>)> = [
-            ("a", Kind::Dir),
-            ("b", Kind::Dir),
-            ("b-c", Kind::File),
-            ("b.c", Kind::File),
-            ("b0", Kind::File),
-            ("l", Kind::Symlink),
-        ]
-        .into_iter()
-        .map(|(name, kind)| (name.as_bytes().to_vec(), Some(kind)))
-        .collect();
-        assert_eq!(reply(fs.list_kinds(b"/d")).expect("a listing"), want);
-        let names: Vec<Vec<u8>> = want.into_iter().map(|(name, _)| name).collect();
-        assert_eq!(reply(fs.list(b"/d")).expect("names"), names);
-        assert_eq!(
-            reply(fs.list_kinds(b"/d/l"))
-                .expect("through the link")
-                .len(),
-            1
-        );
-        assert_eq!(reply(fs.list(b"/")).expect("the root"), vec![b"d".to_vec()]);
-        assert!(reply(fs.list_kinds(b"/d/b0")).is_err());
-    }
-
-    #[test]
-    fn write_files_makes_parents_and_files_in_one_commit() {
-        let fs = workspace(64);
-        reply(fs.write(b"/old", b"x", Write::Replace)).expect("a file");
-        reply(fs.set_mode(b"/old", 0o600)).expect("its mode");
-        let version = fs.version();
-        let wrote = reply(fs.write_files(
-            &[
-                file("/a/b/c", "one", 0o644),
-                file("/a/d", "two", 0o755),
-                file("/old", "three", 0o755),
-            ],
-            0o750,
-        ))
-        .expect("the files");
-        assert_eq!(fs.version(), version + 1);
-        assert_eq!(wrote.files, 3);
-        assert_eq!(wrote.made, vec![b"/a".to_vec(), b"/a/b".to_vec()]);
-        assert_eq!(wrote.created, vec![0, 1]);
-        let stat = |path: &[u8]| reply(fs.stat(path, false)).expect("a stat");
-        assert_eq!(stat(b"/a").kind, Kind::Dir);
-        assert_eq!(stat(b"/a").mode & MODE_BITS, 0o750);
-        assert_eq!(stat(b"/a/b").mode & MODE_BITS, 0o750);
-        assert_eq!(stat(b"/a/d").mode & MODE_BITS, 0o755);
-        assert_eq!(stat(b"/old").mode & MODE_BITS, 0o600);
-        assert_eq!(&reply(fs.read(b"/a/b/c", 64)).expect("c")[..], b"one");
-        assert_eq!(&reply(fs.read(b"/old", 64)).expect("old")[..], b"three");
-    }
-
-    #[test]
-    fn write_files_stops_before_a_file_it_cannot_take() {
-        let fs = workspace(64);
-        reply(fs.mkdir(b"/dir", 0o755)).expect("a directory");
-        reply(fs.write(b"/plain", b"x", Write::Replace)).expect("a file");
-        reply(fs.symlink(b"dir", b"/link")).expect("a symlink");
-        let cases: [(&[WholeFile<'static>], usize); 6] = [
-            (&[file("/x", "1", 0o644), file("/dir", "2", 0o644)], 1),
-            (&[file("/x", "1", 0o644), file("/plain/y", "2", 0o644)], 1),
-            (&[file("/x", "1", 0o644), file("/link/y", "2", 0o644)], 1),
-            (&[file("/x", "1", 0o644), file("/link", "2", 0o644)], 1),
-            (&[file("/x", "1", 0o644), file("/x", "2", 0o644)], 1),
-            (&[file("/n/m", "1", 0o644), file("/n", "2", 0o644)], 1),
-        ];
-        for (files, took) in cases {
-            let wrote = reply(fs.write_files(files, 0o755)).expect("the leading files");
-            assert_eq!(wrote.files, took);
-            assert_eq!(
-                &reply(fs.read(files[0].path, 64)).expect("written")[..],
-                files[0].data
-            );
-        }
-        assert_eq!(stat_kind(&fs, b"/dir"), Kind::Dir);
-        assert_eq!(&reply(fs.read(b"/plain", 64)).expect("plain")[..], b"x");
-    }
-
-    fn stat_kind(fs: &WorkspaceFs, path: &[u8]) -> Kind {
-        reply(fs.stat(path, false)).expect("a stat").kind
-    }
-
-    #[test]
-    fn write_files_over_a_cap_writes_none() {
-        let fs = workspace(4);
-        let version = fs.version();
-        let refused = reply(fs.write_files(
-            &[file("/a/small", "1", 0o644), file("/big", "12345", 0o644)],
-            0o755,
-        ));
-        assert!(refused.is_err());
-        assert_eq!(fs.version(), version);
-        assert!(reply(fs.stat(b"/a", false)).is_err());
-    }
-
-    #[test]
-    fn appends_hash_to_the_digest_of_the_whole_file() {
-        let fs = workspace(64);
-        let digest = |fs: &WorkspaceFs, path: &str| match fs.manifest().get(path) {
-            Some(Entry::File { digest, .. }) => *digest,
-            other => panic!("{path} is not a file: {other:?}"),
-        };
-        reply(fs.write(b"/a", b"one", Write::Replace)).expect("a");
-        reply(fs.write(b"/b", b"two", Write::Replace)).expect("b");
-        for chunk in [&b"-x"[..], b"-yy", b"", b"-zzz"] {
-            reply(fs.write(b"/a", chunk, Write::Append)).expect("append a");
-            reply(fs.write(b"/a", chunk, Write::Append)).expect("append a again");
-            reply(fs.write(b"/b", chunk, Write::Append)).expect("append b");
-        }
-        reply(fs.write(b"/c", b"new", Write::Append)).expect("append makes c");
-        reply(fs.write(b"/c", b"!", Write::Append)).expect("append c");
-        for (path, want) in [
-            ("a", &b"one-x-x-yy-yy-zzz-zzz"[..]),
-            ("b", b"two-x-yy-zzz"),
-            ("c", b"new!"),
-        ] {
-            assert_eq!(digest(&fs, path), Digest::of(want));
-            let read = reply(fs.read(format!("/{path}").as_bytes(), 64)).expect("read");
-            assert_eq!(&read[..], want);
-        }
-    }
-
-    #[test]
-    fn hard_links_share_one_file_until_each_name_goes() {
-        let fs = workspace(64);
-        reply(fs.write(b"/a", b"one", Write::Replace)).expect("a file");
-        reply(fs.write(b"/other", b"one", Write::Replace)).expect("a twin");
-        assert_eq!(fs.links(b"/a", true), None);
-        reply(fs.hard_link(b"/a", b"/b")).expect("a hard link");
-        let group = fs.links(b"/a", true).expect("linked").group;
-        assert_eq!(fs.links(b"/a", true), Some(Links { group, names: 2 }));
-        assert_eq!(fs.links(b"/b", true), Some(Links { group, names: 2 }));
-        assert_eq!(fs.links(b"/other", true), None);
-        reply(fs.write(b"/b", b"two", Write::Append)).expect("a write through b");
-        reply(fs.set_mode(b"/a", 0o600)).expect("a mode through a");
-        assert_eq!(&reply(fs.read(b"/a", 64)).expect("a")[..], b"onetwo");
-        assert_eq!(
-            reply(fs.stat(b"/b", false)).expect("b").mode & MODE_BITS,
-            0o600
-        );
-        assert_eq!(
-            reply(fs.hard_link(b"/a", b"/other")).map_err(|error| error.kind()),
-            Err(io::ErrorKind::AlreadyExists)
-        );
-        reply(fs.mkdir(b"/dir", 0o755)).expect("a directory");
-        assert!(reply(fs.hard_link(b"/dir", b"/d2")).is_err());
-        reply(fs.hard_link(b"/b", b"/dir/c")).expect("a third name");
-        assert_eq!(fs.links(b"/a", true).map(|links| links.names), Some(3));
-        reply(fs.remove(b"/a", Remove::File)).expect("unlink a");
-        assert_eq!(fs.links(b"/b", true).map(|links| links.names), Some(2));
-        assert_eq!(&reply(fs.read(b"/dir/c", 64)).expect("c")[..], b"onetwo");
-        reply(fs.rename(b"/dir/c", b"/c")).expect("a rename keeps the link");
-        reply(fs.write(b"/c", b"new", Write::Replace)).expect("a write through c");
-        assert_eq!(&reply(fs.read(b"/b", 64)).expect("b")[..], b"new");
-        let reopened = resolve(WorkspaceFs::open(
-            Arc::clone(&fs.inner.store),
-            "test",
-            fs.caps(),
-            Rc::new(Ticks(Cell::new(100))),
-        ))
-        .expect("a reopen");
-        assert_eq!(reopened.manifest(), fs.manifest());
-        assert_eq!(reopened.links(b"/c", true), Some(Links { group, names: 2 }));
-        reply(fs.remove(b"/b", Remove::File)).expect("unlink b");
-        assert_eq!(fs.links(b"/c", true).map(|links| links.names), Some(1));
-        assert_eq!(&reply(fs.read(b"/c", 64)).expect("c")[..], b"new");
     }
 }

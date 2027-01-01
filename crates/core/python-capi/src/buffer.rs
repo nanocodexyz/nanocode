@@ -1,12 +1,15 @@
 use std::{
-    ffi::c_int,
+    borrow::Cow,
+    cell::RefCell,
+    ffi::{CStr, CString, c_int, c_void},
     ptr::null_mut,
     slice,
     sync::atomic::{AtomicPtr, Ordering},
 };
 
 use rustpython_vm::{
-    PyObject, PyPayload, PyResult, VirtualMachine,
+    PyObject, PyObjectRef, PyPayload, PyResult, VirtualMachine,
+    builtins::PyMemoryView,
     common::borrow::{BorrowedValue, BorrowedValueMut},
     protocol::{BufferDescriptor, BufferFlags, BufferMethods, PyBuffer},
     pyclass,
@@ -14,7 +17,7 @@ use rustpython_vm::{
 
 use crate::{
     abi::*,
-    bridge::{borrowed, take_error, xdecref},
+    bridge::{arg, borrowed, guard, take_error, xdecref},
 };
 
 #[pyclass(module = "_capi", name = "buffer")]
@@ -40,6 +43,10 @@ pub fn procs(ty: *mut Type) -> Option<&'static BufferProcs> {
     (!procs.is_null())
         .then(|| unsafe { &*procs })
         .filter(|procs| procs.getbuffer.is_some())
+}
+
+pub fn same_layout(a: &BufferDescriptor, b: &BufferDescriptor) -> bool {
+    a.len == b.len && a.offset == b.offset && a.format == b.format && a.dim_desc == b.dim_desc
 }
 
 fn bytes(buffer: &PyBuffer) -> (*mut u8, usize) {
@@ -85,8 +92,6 @@ static METHODS: BufferMethods = BufferMethods {
     retain: |_| {},
 };
 
-/// The exporter's shape, strides and format, so a memoryview of it looks as
-/// it does in CPython; a view without them is one run of bytes.
 fn describe(view: *mut Buffer, length: usize, readonly: bool) -> BufferDescriptor {
     let view = unsafe { &*view };
     let ndim = view.ndim.max(0) as usize;
@@ -95,13 +100,13 @@ fn describe(view: *mut Buffer, length: usize, readonly: bool) -> BufferDescripto
     }
     let shape = unsafe { slice::from_raw_parts(view.shape, ndim) };
     let itemsize = view.itemsize as usize;
-    let mut dim_desc = Vec::with_capacity(ndim);
-    let mut stride = itemsize as isize;
     let mut contiguous = vec![0isize; ndim];
+    let mut stride = itemsize as isize;
     for i in (0..ndim).rev() {
         contiguous[i] = stride;
         stride *= shape[i];
     }
+    let mut dim_desc = Vec::with_capacity(ndim);
     for i in 0..ndim {
         let step = if view.strides.is_null() {
             contiguous[i]
@@ -114,10 +119,10 @@ fn describe(view: *mut Buffer, length: usize, readonly: bool) -> BufferDescripto
         dim_desc.push((shape[i] as usize, step, 0));
     }
     let format = if view.format.is_null() {
-        std::borrow::Cow::Borrowed("B")
+        Cow::Borrowed("B")
     } else {
-        std::borrow::Cow::Owned(
-            unsafe { std::ffi::CStr::from_ptr(view.format) }
+        Cow::Owned(
+            unsafe { CStr::from_ptr(view.format) }
                 .to_string_lossy()
                 .into_owned(),
         )
@@ -159,18 +164,13 @@ pub fn export(object: &PyObject, flags: BufferFlags, vm: &VirtualMachine) -> PyR
     ))
 }
 
-/// A C view of a memoryview the runtime made, kept as long as the memoryview.
 struct BuiltView {
     view: Buffer,
     _dims: Vec<isize>,
-    _format: std::ffi::CString,
-    _keep: rustpython_vm::PyObjectRef,
+    _format: CString,
+    _keep: PyObjectRef,
 }
 
-/// Views per thread: each holds a runtime object of that thread's interpreter,
-/// whose refcounts aren't atomic, so no other thread may drop or read it. At
-/// thread exit the views are leaked rather than dropped, since the
-/// interpreters that own their objects are gone by then.
 struct Built(Vec<(usize, Box<BuiltView>)>);
 
 impl Drop for Built {
@@ -180,46 +180,28 @@ impl Drop for Built {
 }
 
 thread_local! {
-    static BUILT: std::cell::RefCell<Built> = const { std::cell::RefCell::new(Built(Vec::new())) };
+    static BUILT: RefCell<Built> = const { RefCell::new(Built(Vec::new())) };
 }
 
-/// What PyMemoryView_GET_BUFFER reads: memoryviews are runtime objects, not
-/// CPython's struct, so numpy and others get the exporter's own C view when a
-/// C type exported it unchanged, and otherwise a C view built from the
-/// memoryview's shape and format (kept while the memoryview lives).
 #[unsafe(no_mangle)]
 pub extern "C" fn _PyMemoryView_GetBuffer(pointer: *mut Object) -> *mut Buffer {
-    crate::bridge::guard(null_mut(), |vm| {
-        let object = crate::bridge::arg(vm, pointer)?;
-        let Some(memoryview) = object.downcast_ref::<rustpython_vm::builtins::PyMemoryView>()
-        else {
+    guard(null_mut(), |vm| {
+        let object = arg(vm, pointer)?;
+        let Some(memoryview) = object.downcast_ref::<PyMemoryView>() else {
             return Err(vm.new_type_error("expected a memoryview".to_owned()));
         };
         let buffer = memoryview.exporter_buffer();
         let desc = memoryview.view_desc();
         if let Some(holder) = buffer.obj.downcast_ref::<CBuffer>()
-            && desc.len == buffer.desc.len
-            && desc.offset == buffer.desc.offset
-            && desc.format == buffer.desc.format
-            && desc.dim_desc == buffer.desc.dim_desc
+            && same_layout(desc, &buffer.desc)
             && !holder.view().is_null()
         {
             return Ok(holder.view());
         }
         let key = pointer as usize;
-        // C reads a view through the memoryview's C object, so a view is
-        // dead once that object has no C references: drop those, so views
-        // don't pile up for the run (the bridge parks a proxy whose object
-        // this table still holds, which kept both forever). _keep holds the
-        // object, so the bridge hasn't freed the C object and its count is
-        // still readable. They drop outside the borrow, as a drop may run
-        // Python that comes back here.
         let dead: Vec<_> = BUILT.with_borrow_mut(|Built(built)| {
             built
-                .extract_if(
-                    ..,
-                    |(key, _)| unsafe { (*(*key as *mut Object)).refcnt } == 0,
-                )
+                .extract_if(.., |(k, _)| unsafe { (*(*k as *mut Object)).refcnt } == 0)
                 .collect()
         });
         drop(dead);
@@ -231,7 +213,7 @@ fn built_view(
     built: &mut Vec<(usize, Box<BuiltView>)>,
     key: usize,
     pointer: *mut Object,
-    object: &rustpython_vm::PyObjectRef,
+    object: &PyObjectRef,
     buffer: &PyBuffer,
     desc: &BufferDescriptor,
 ) -> PyResult<*mut Buffer> {
@@ -242,16 +224,15 @@ fn built_view(
     let ndim = desc.dim_desc.len();
     let mut dims: Vec<isize> = desc.dim_desc.iter().map(|d| d.0 as isize).collect();
     dims.extend(desc.dim_desc.iter().map(|d| d.1));
-    let format = std::ffi::CString::new(desc.format.as_bytes()).unwrap_or_default();
     let mut entry = Box::new(BuiltView {
         view: unsafe { std::mem::zeroed() },
         _dims: dims,
-        _format: format,
+        _format: CString::new(desc.format.as_bytes()).unwrap_or_default(),
         _keep: object.clone(),
     });
     let dims_ptr = entry._dims.as_mut_ptr();
     entry.view = Buffer {
-        buf: base as *mut std::ffi::c_void,
+        buf: base as *mut c_void,
         obj: pointer,
         len: desc.len as isize,
         itemsize: desc.itemsize as isize,
@@ -264,6 +245,5 @@ fn built_view(
         internal: null_mut(),
     };
     built.push((key, entry));
-    let view = &raw mut built.last_mut().unwrap().1.view;
-    Ok(view)
+    Ok(&raw mut built.last_mut().unwrap().1.view)
 }

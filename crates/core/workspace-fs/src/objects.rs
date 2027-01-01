@@ -46,8 +46,8 @@ mod dir {
     use nanocode_bytes::Bytes;
     use nanocode_durability_core::StoreFuture;
     use std::{
-        fs, io,
-        io::Write,
+        fs,
+        io::{self, Write},
         path::{Path, PathBuf},
         time::UNIX_EPOCH,
     };
@@ -62,19 +62,21 @@ mod dir {
             Self { root: root.into() }
         }
 
-        fn path(&self, key: &str) -> Result<PathBuf, Failure> {
-            if plain_key(key) {
-                Ok(self.root.join(key))
-            } else {
-                Err(Failure::Backend(format!(
-                    "object key {key:?} is not a path of plain names"
-                )))
-            }
+        fn run_path<'a, T: Send + 'static>(
+            &'a self,
+            key: &'a str,
+            work: impl FnOnce(PathBuf) -> io::Result<T> + Send + 'static,
+        ) -> StoreFuture<'a, Result<T, Failure>> {
+            Box::pin(async move {
+                if !plain_key(key) {
+                    return Err(Failure::Backend(format!(
+                        "object key {key:?} is not a path of plain names"
+                    )));
+                }
+                let path = self.root.join(key);
+                blocking(move || work(path)).await
+            })
         }
-    }
-
-    fn backend(error: io::Error) -> Failure {
-        Failure::Backend(format!("object directory: {error}"))
     }
 
     async fn blocking<T: Send + 'static>(
@@ -83,7 +85,7 @@ mod dir {
         nanocode_platform::spawn_blocking(work)
             .await
             .map_err(|_| Failure::Backend("an object directory worker stopped".to_owned()))?
-            .map_err(backend)
+            .map_err(|error| Failure::Backend(format!("object directory: {error}")))
     }
 
     fn write(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -123,12 +125,10 @@ mod dir {
                 .ok()
                 .and_then(Path::to_str)
                 .map(|key| key.replace(std::path::MAIN_SEPARATOR, "/"))
+                .filter(|key| plain_key(key))
             else {
                 continue;
             };
-            if !plain_key(&key) {
-                continue;
-            }
             let kind = entry.file_type()?;
             if kind.is_dir() {
                 if key.starts_with(prefix) || prefix.starts_with(&format!("{key}/")) {
@@ -156,33 +156,22 @@ mod dir {
             key: &'a str,
             bytes: &'a Bytes,
         ) -> StoreFuture<'a, Result<(), Failure>> {
-            Box::pin(async move {
-                let path = self.path(key)?;
-                let bytes = bytes.clone();
-                blocking(move || write(&path, &bytes)).await
-            })
+            let bytes = bytes.clone();
+            self.run_path(key, move |path| write(&path, &bytes))
         }
 
         fn get<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<Option<Bytes>, Failure>> {
-            Box::pin(async move {
-                let path = self.path(key)?;
-                blocking(move || match fs::read(&path) {
-                    Ok(bytes) => Ok(Some(Bytes::from(bytes))),
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
-                    Err(error) => Err(error),
-                })
-                .await
+            self.run_path(key, |path| match fs::read(&path) {
+                Ok(bytes) => Ok(Some(Bytes::from(bytes))),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(error),
             })
         }
 
         fn delete<'a>(&'a self, key: &'a str) -> StoreFuture<'a, Result<(), Failure>> {
-            Box::pin(async move {
-                let path = self.path(key)?;
-                blocking(move || match fs::remove_file(&path) {
-                    Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-                    _ => Ok(()),
-                })
-                .await
+            self.run_path(key, |path| match fs::remove_file(&path) {
+                Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+                _ => Ok(()),
             })
         }
 

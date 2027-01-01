@@ -1,15 +1,16 @@
+use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 #[cfg(not(nanocode_gates_only))]
 use std::sync::atomic::AtomicU8;
 
 use nanocode_durability_core::{
-    Migration, Schema, Sql, SqlDialect, StoreError, StoreFuture, migrate_format,
+    Migration, Schema, Settle, Sql, SqlAccess, SqlDialect, SqlParam, SqlQuery, StoreError,
+    StoreFuture, migrate_format,
 };
-#[cfg(not(target_family = "wasm"))]
-use nanocode_durability_core::{Settle, SqlAccess, SqlParam, SqlQuery};
 use nanocode_sync::{Atom, AtomMap};
 
+use crate::delta::{Undone, keyframed};
 use crate::formats::FAMILY;
 #[cfg(not(nanocode_gates_only))]
 use crate::formats::LOG_FAMILY;
@@ -17,7 +18,7 @@ use crate::store::{
     ChunkKey, ChunkSink, GateError, GateStore, Head, LiveSink, Opened, OpenedLive, Session,
     SnapshotRows, SnapshotSink, Tip, cells_key,
 };
-use crate::wire::{Encoded, Hash};
+use crate::wire::{Encoded, Hash, Kind};
 
 #[cfg(nanocode_gates_only)]
 const SCHEMA_PG: &[&str] = &[];
@@ -76,7 +77,7 @@ pub(crate) fn unhex(digits: &[u8]) -> Result<Vec<u8>, StoreError> {
         .as_chunks::<2>()
         .0
         .iter()
-        .map(|[high, low]| Ok((nibble(*high)? << 4) | nibble(*low)?))
+        .map(|[h, l]| Ok((nibble(*h)? << 4) | nibble(*l)?))
         .collect()
 }
 
@@ -99,6 +100,62 @@ pub(crate) fn present<'c>(columns: &[Option<&'c [u8]>], at: usize) -> Result<&'c
         .ok_or_else(|| invalid(format!("a mws row's column {at} is NULL")))
 }
 
+pub(crate) fn q<'a>(sql: &'static str, params: impl Into<Vec<SqlParam<'a>>>) -> SqlQuery<'a> {
+    SqlQuery {
+        sql,
+        params: params.into(),
+    }
+}
+
+pub(crate) fn seq_json_list(keys: &[ChunkKey]) -> (Vec<u64>, String) {
+    let mut seqs: Vec<u64> = keys.iter().map(|c| c.seq).collect();
+    seqs.sort_unstable();
+    seqs.dedup();
+    let mut list = String::from("[");
+    for (at, seq) in seqs.iter().enumerate() {
+        if at > 0 {
+            list.push(',');
+        }
+        let _ = write!(list, "{seq}");
+    }
+    list.push(']');
+    (seqs, list)
+}
+
+pub(crate) fn map_gate_write_err(error: StoreError) -> GateError {
+    match error {
+        StoreError::Unadmitted { .. } | StoreError::Queued { .. } => GateError::Backend(
+            StoreError::NotCommitted("the gate was never sent".to_owned()),
+        ),
+        _ => GateError::Uncertain,
+    }
+}
+
+pub(crate) fn deliver_undone(
+    seq: u64,
+    undone: Undone<'_>,
+    sink: &mut dyn LiveSink,
+) -> Result<(), StoreError> {
+    match undone {
+        Undone::Record(record) => sink.gate(seq, record),
+        Undone::Plain(gate) => sink.gate_plain(seq, gate),
+    }
+}
+
+pub(crate) fn snapshot_suffix<'a>(digest: &'a [u8], prefix: usize) -> Result<&'a [u8], StoreError> {
+    digest
+        .get(prefix..)
+        .ok_or_else(|| invalid("a snapshot row's key is shorter than its session's"))
+}
+
+pub(crate) fn rows_of<H: Sql + ?Sized>(host: &H) -> Rows {
+    if host.binary_rows() {
+        Rows::Binary
+    } else {
+        Rows::Text
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Rows {
     Text,
@@ -115,7 +172,7 @@ impl Rows {
                 .map_err(|_| invalid(format!("a mws row's column {at} is not an int8"))),
             Self::Text => std::str::from_utf8(bytes)
                 .ok()
-                .and_then(|text| text.parse().ok())
+                .and_then(|t| t.parse().ok())
                 .ok_or_else(|| invalid(format!("a mws row's column {at} is not an integer"))),
         }
     }
@@ -166,34 +223,27 @@ impl<H: Sql + ?Sized + 'static> nanocode_sync::RowSource for SqlRowSource<H> {
         let mut copied = false;
         let layout = self.layout;
         let fut = async {
-            let hex_key = match layout {
-                Layout::Sole(Rows::Text) | Layout::Sqlite(Rows::Text) => Some(hex_encode(key)),
-                _ => None,
-            };
-            let sql = match layout {
+            let (sql, hex_key) = match layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => crate::log::TEMPLATE,
+                Layout::Log(_) => (crate::log::TEMPLATE, None),
                 Layout::Sole(Rows::Text) | Layout::Sqlite(Rows::Text) => {
-                    crate::sqlite::HEX.template
+                    (crate::sqlite::HEX.template, Some(hex_encode(key)))
                 }
                 Layout::Sole(Rows::Binary) | Layout::Sqlite(Rows::Binary) => {
-                    crate::sqlite::RAW.template
+                    (crate::sqlite::RAW.template, None)
                 }
             };
             let param = match &hex_key {
                 Some(text) => SqlParam::Text(text),
                 None => SqlParam::Bytes(key),
             };
-            let statements = [SqlQuery {
-                sql,
-                params: vec![param],
-            }];
-            let mut each = |_: usize, columns: &[Option<&[u8]>]| {
+            let stmts = [q(sql, vec![param])];
+            let mut each = |_: usize, cols: &[Option<&[u8]>]| {
                 let body = match layout {
                     #[cfg(not(nanocode_gates_only))]
-                    Layout::Log(rows) => rows.bytes(columns, 0)?,
+                    Layout::Log(rows) => rows.bytes(cols, 0)?,
                     Layout::Sole(rows) | Layout::Sqlite(rows) => {
-                        crate::sqlite::blob(rows, columns, 0)?
+                        crate::sqlite::blob(rows, cols, 0)?
                     }
                 };
                 if body.len() == out.len() {
@@ -207,7 +257,7 @@ impl<H: Sql + ?Sized + 'static> nanocode_sync::RowSource for SqlRowSource<H> {
                     SqlAccess::Read,
                     Settle::Durable,
                     "mws_row_read",
-                    &statements,
+                    &stmts,
                     &mut each,
                 )
                 .await
@@ -235,13 +285,12 @@ impl<H: Sql + ?Sized + 'static> nanocode_sync::RowSource for SqlRowSource<H> {
                     for (idx, &k) in keys.iter().enumerate() {
                         by_key.entry(k).or_default().push(idx);
                     }
-                    let statements = [SqlQuery {
-                        sql: crate::log::SNAPSHOT_ROWS_BY_KEYS,
-                        params: vec![SqlParam::BytesArray(keys)],
-                    }];
-                    let mut each = |_: usize, columns: &[Option<&[u8]>]| {
-                        let key = rows.bytes(columns, 0)?;
-                        let body = rows.bytes(columns, 1)?;
+                    let stmts = [q(
+                        crate::log::SNAPSHOT_ROWS_BY_KEYS,
+                        vec![SqlParam::BytesArray(keys)],
+                    )];
+                    let mut each = |_: usize, cols: &[Option<&[u8]>]| {
+                        let (key, body) = (rows.bytes(cols, 0)?, rows.bytes(cols, 1)?);
                         if let Some(indices) = by_key.get(key.as_ref()) {
                             for &idx in indices {
                                 if body.len() == lens[idx] {
@@ -257,7 +306,7 @@ impl<H: Sql + ?Sized + 'static> nanocode_sync::RowSource for SqlRowSource<H> {
                             SqlAccess::Read,
                             Settle::Durable,
                             "mws_row_read_many",
-                            &statements,
+                            &stmts,
                             &mut each,
                         )
                         .await
@@ -271,26 +320,20 @@ impl<H: Sql + ?Sized + 'static> nanocode_sync::RowSource for SqlRowSource<H> {
                         Rows::Text => crate::sqlite::HEX.template,
                         Rows::Binary => crate::sqlite::RAW.template,
                     };
-                    let statements: Vec<SqlQuery<'_>> = match rows {
+                    let stmts: Vec<SqlQuery<'_>> = match rows {
                         Rows::Text => hex_keys
                             .iter()
-                            .map(|text| SqlQuery {
-                                sql,
-                                params: vec![SqlParam::Text(text)],
-                            })
+                            .map(|t| q(sql, vec![SqlParam::Text(t)]))
                             .collect(),
                         Rows::Binary => keys
                             .iter()
-                            .map(|&k| SqlQuery {
-                                sql,
-                                params: vec![SqlParam::Bytes(k)],
-                            })
+                            .map(|&k| q(sql, vec![SqlParam::Bytes(k)]))
                             .collect(),
                     };
-                    let mut each = |statement: usize, columns: &[Option<&[u8]>]| {
-                        let body = crate::sqlite::blob(rows, columns, 0)?;
-                        if statement < lens.len() && body.len() == lens[statement] {
-                            sink(statement, body.into_owned());
+                    let mut each = |stmt: usize, cols: &[Option<&[u8]>]| {
+                        let body = crate::sqlite::blob(rows, cols, 0)?;
+                        if stmt < lens.len() && body.len() == lens[stmt] {
+                            sink(stmt, body.into_owned());
                             count += 1;
                         }
                         Ok(())
@@ -300,7 +343,7 @@ impl<H: Sql + ?Sized + 'static> nanocode_sync::RowSource for SqlRowSource<H> {
                             SqlAccess::Read,
                             Settle::Durable,
                             "mws_row_read_many",
-                            &statements,
+                            &stmts,
                             &mut each,
                         )
                         .await
@@ -344,30 +387,20 @@ impl<H: ?Sized> SqlGates<H> {
 }
 
 impl<H: Sql + ?Sized + 'static> SqlGates<H> {
-    pub async fn sole(host: Arc<H>) -> Result<Self, StoreError> {
-        crate::install_native_external_store();
-        if host.dialect() != SqlDialect::Sqlite {
-            return Err(invalid("a sole writer's gate layout runs only on SQLite"));
-        }
-        migrate_format(host.as_ref(), FAMILY, &LAZY_MIGRATIONS).await?;
-        crate::sqlite::carry_roots(host.as_ref()).await?;
-        let rows = if host.binary_rows() {
-            Rows::Binary
-        } else {
-            Rows::Text
-        };
-        let layout = Layout::Sole(rows);
+    fn build(host: Arc<H>, layout: Layout, checked: bool) -> Self {
+        #[cfg(nanocode_gates_only)]
+        let _ = checked;
         #[cfg(not(target_family = "wasm"))]
         let row_reader = Some(nanocode_sync::Rows::new(Arc::new(SqlRowSource {
             host: Arc::clone(&host),
             layout,
         })));
-        Ok(Self {
+        Self {
             layout,
             host,
             slots: AtomMap::new(),
             #[cfg(not(nanocode_gates_only))]
-            checked: AtomicBool::new(true),
+            checked: AtomicBool::new(checked),
             #[cfg(not(nanocode_gates_only))]
             has_partitioned: AtomicU8::new(0),
             known_templates: AtomMap::new(),
@@ -379,7 +412,18 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
             retired_log: AtomicBool::new(false),
             #[cfg(not(target_family = "wasm"))]
             row_reader,
-        })
+        }
+    }
+
+    pub async fn sole(host: Arc<H>) -> Result<Self, StoreError> {
+        crate::install_native_external_store();
+        if host.dialect() != SqlDialect::Sqlite {
+            return Err(invalid("a sole writer's gate layout runs only on SQLite"));
+        }
+        migrate_format(host.as_ref(), FAMILY, &LAZY_MIGRATIONS).await?;
+        crate::sqlite::carry_roots(host.as_ref()).await?;
+        let layout = Layout::Sole(rows_of(host.as_ref()));
+        Ok(Self::build(host, layout, true))
     }
 
     #[cfg(not(nanocode_gates_only))]
@@ -390,32 +434,8 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
                 "the append-only gate log layout runs only on Postgres",
             ));
         }
-        let rows = if host.binary_rows() {
-            Rows::Binary
-        } else {
-            Rows::Text
-        };
-        let layout = Layout::Log(rows);
-        #[cfg(not(target_family = "wasm"))]
-        let row_reader = Some(nanocode_sync::Rows::new(Arc::new(SqlRowSource {
-            host: Arc::clone(&host),
-            layout,
-        })));
-        Ok(Self {
-            layout,
-            host,
-            slots: AtomMap::new(),
-            checked: AtomicBool::new(false),
-            has_partitioned: AtomicU8::new(0),
-            known_templates: AtomMap::new(),
-            last_template: Atom::new(None),
-            deltas: AtomMap::new(),
-            last_stored: AtomMap::new(),
-            spill: AtomicBool::new(false),
-            retired_log: AtomicBool::new(false),
-            #[cfg(not(target_family = "wasm"))]
-            row_reader,
-        })
+        let layout = Layout::Log(rows_of(host.as_ref()));
+        Ok(Self::build(host, layout, false))
     }
 
     pub fn reader(host: Arc<H>) -> Result<Self, StoreError> {
@@ -424,35 +444,8 @@ impl<H: Sql + ?Sized + 'static> SqlGates<H> {
                 "a gate log reader without migrations runs only on SQLite",
             ));
         }
-        let rows = if host.binary_rows() {
-            Rows::Binary
-        } else {
-            Rows::Text
-        };
-        let layout = Layout::Sqlite(rows);
-        #[cfg(not(target_family = "wasm"))]
-        let row_reader = Some(nanocode_sync::Rows::new(Arc::new(SqlRowSource {
-            host: Arc::clone(&host),
-            layout,
-        })));
-        Ok(Self {
-            layout,
-            host,
-            slots: AtomMap::new(),
-            #[cfg(not(nanocode_gates_only))]
-            checked: AtomicBool::new(true),
-            #[cfg(not(nanocode_gates_only))]
-            has_partitioned: AtomicU8::new(0),
-            known_templates: AtomMap::new(),
-            last_template: Atom::new(None),
-            deltas: AtomMap::new(),
-            last_stored: AtomMap::new(),
-            spill: AtomicBool::new(false),
-            #[cfg(not(nanocode_gates_only))]
-            retired_log: AtomicBool::new(false),
-            #[cfg(not(target_family = "wasm"))]
-            row_reader,
-        })
+        let layout = Layout::Sqlite(rows_of(host.as_ref()));
+        Ok(Self::build(host, layout, true))
     }
 }
 
@@ -504,7 +497,7 @@ impl<H: Sql + ?Sized> SqlGates<H> {
             for suffix in write
                 .dropped
                 .iter()
-                .chain(write.rows.iter().map(|(suffix, _)| suffix))
+                .chain(write.rows.iter().map(|(s, _)| s))
             {
                 source.retire(&[key, suffix.as_slice()].concat());
             }
@@ -515,6 +508,91 @@ impl<H: Sql + ?Sized> SqlGates<H> {
         #[cfg(not(target_family = "wasm"))]
         if let Some(local) = &self.row_reader {
             retire_one(local);
+        }
+    }
+
+    pub(crate) async fn stream_noop(
+        &self,
+        access: SqlAccess,
+        settle: Settle,
+        operation: &'static str,
+        statements: &[SqlQuery<'_>],
+    ) -> Result<(), StoreError> {
+        let mut sink = |_: usize, _: &[Option<&[u8]>]| Ok(());
+        self.host
+            .stream(access, settle, operation, statements, &mut sink)
+            .await
+    }
+
+    pub(crate) fn encode_delta(
+        &self,
+        key: u64,
+        seq: u64,
+        gate: &Encoded,
+    ) -> Option<crate::delta::Delta> {
+        crate::formats::gate_deltas_written().then(|| {
+            let whole = (keyframed(seq)
+                && !crate::sim::mutated(crate::sim::Mutation::DeltaKeyframeSkipped))
+                || (gate.header.kind == Kind::Compaction
+                    && !crate::sim::mutated(crate::sim::Mutation::DeltaCompactionChained));
+            crate::delta::encode_next(
+                &self.deltas,
+                key,
+                seq,
+                whole,
+                &gate.bytes,
+                gate.plain_bytes
+                    .as_ref()
+                    .map(|(lvl, buf)| (*lvl, buf.as_slice())),
+            )
+        })
+    }
+
+    pub(crate) fn finish_delta(
+        &self,
+        key: u64,
+        seq: u64,
+        landed: bool,
+        stored_len: u64,
+        delta: Option<crate::delta::Delta>,
+    ) {
+        if landed {
+            self.last_stored.insert(key, stored_len);
+        }
+        match (landed, delta) {
+            (
+                true,
+                Some(crate::delta::Delta {
+                    row,
+                    plain: Some(plain),
+                }),
+            ) => crate::delta::remember(&self.deltas, key, seq, row.is_some(), &plain),
+            (_, None) => {}
+            _ => {
+                self.deltas.remove_if(&key, |_| true);
+            }
+        }
+    }
+
+    fn seal_missing_templates<'a>(
+        &self,
+        uploads: &'a [(Hash, &'a [u8])],
+    ) -> Result<Vec<(&'a Hash, Vec<u8>)>, GateError> {
+        let mut missing = Vec::with_capacity(uploads.len());
+        for (digest, body) in uploads {
+            if self.known_templates.get(digest).is_none() {
+                missing.push((
+                    digest,
+                    Self::sealed_template(body).map_err(GateError::Backend)?,
+                ));
+            }
+        }
+        Ok(missing)
+    }
+
+    fn remember_templates(&self, missing: &[(&Hash, Vec<u8>)]) {
+        for (digest, _) in missing {
+            self.known_templates.insert(**digest, ());
         }
     }
 
@@ -533,8 +611,8 @@ impl<H: Sql + ?Sized> SqlGates<H> {
 }
 
 impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
-    fn forget<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<bool, StoreError>> {
-        Box::pin(SqlGates::forget(self, session))
+    fn forget<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<bool, StoreError>> {
+        Box::pin(SqlGates::forget(self, s))
     }
 
     fn keeps_records(&self) -> bool {
@@ -543,12 +621,12 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn put_record<'a>(
         &'a self,
-        session: &'a Session,
-        body: &'a [u8],
+        s: &'a Session,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             match self.layout {
-                Layout::Sole(_) => self.put_record_sqlite(session, body).await,
+                Layout::Sole(_) => self.put_record_sqlite(s, b).await,
                 _ => Err(invalid(
                     "session records live only in the sole writer's gate layout",
                 )),
@@ -588,14 +666,14 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn put_snapshot<'a>(
         &'a self,
-        session: &'a Session,
-        body: &'a [u8],
+        s: &'a Session,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             match self.layout {
-                Layout::Sole(_) => self.put_snapshot_sqlite(session, body).await,
+                Layout::Sole(_) => self.put_snapshot_sqlite(s, b).await,
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.put_snapshot_log(session, body).await,
+                Layout::Log(_) => self.put_snapshot_log(s, b).await,
                 Layout::Sqlite(_) => Ok(()),
             }
         })
@@ -603,27 +681,27 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn snapshot<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
     ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
             match self.layout {
-                Layout::Sole(_) | Layout::Sqlite(_) => self.snapshot_sqlite(session).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.snapshot_sqlite(s).await,
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.snapshot_log(session).await,
+                Layout::Log(_) => self.snapshot_log(s).await,
             }
         })
     }
 
     fn put_snapshot_rows<'a>(
         &'a self,
-        session: &'a Session,
-        write: SnapshotRows<'a>,
+        s: &'a Session,
+        w: SnapshotRows<'a>,
     ) -> StoreFuture<'a, Result<bool, StoreError>> {
         Box::pin(async move {
             match self.layout {
-                Layout::Sole(_) => self.put_snapshot_rows_sqlite(session, write).await,
+                Layout::Sole(_) => self.put_snapshot_rows_sqlite(s, w).await,
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.put_snapshot_rows_log(session, write).await,
+                Layout::Log(_) => self.put_snapshot_rows_log(s, w).await,
                 Layout::Sqlite(_) => Ok(false),
             }
         })
@@ -631,32 +709,30 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn snapshot_rows<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         sink: &'a mut dyn SnapshotSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             match self.layout {
-                Layout::Sole(_) | Layout::Sqlite(_) => {
-                    self.snapshot_rows_sqlite(session, sink).await
-                }
+                Layout::Sole(_) | Layout::Sqlite(_) => self.snapshot_rows_sqlite(s, sink).await,
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.snapshot_rows_log(session, sink).await,
+                Layout::Log(_) => self.snapshot_rows_log(s, sink).await,
             }
         })
     }
 
     fn snapshot_rows_and_tip<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         sink: &'a mut dyn SnapshotSink,
     ) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) | Layout::Sqlite(_) => {
-                    self.snapshot_rows_and_tip_sqlite(session, sink).await
+                    self.snapshot_rows_and_tip_sqlite(s, sink).await
                 }
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.snapshot_rows_and_tip_log(session, sink).await,
+                Layout::Log(_) => self.snapshot_rows_and_tip_log(s, sink).await,
             }
         })
     }
@@ -667,13 +743,13 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn put_cells<'a>(
         &'a self,
-        session: &'a Session,
-        body: &'a [u8],
+        s: &'a Session,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => {
-                    self.put_keyed_sqlite(&cells_key(session), body, "mws_put_cells")
+                    self.put_keyed_sqlite(&cells_key(s), b, "mws_put_cells")
                         .await
                 }
                 _ => Err(invalid(
@@ -690,10 +766,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => {
-                    let keyed: Vec<(Vec<u8>, &[u8])> = entries
-                        .iter()
-                        .map(|(session, body)| (cells_key(session), *body))
-                        .collect();
+                    let keyed: Vec<_> = entries.iter().map(|(s, b)| (cells_key(s), *b)).collect();
                     self.put_keyed_many_sqlite(&keyed, "mws_put_cells_many")
                         .await
                 }
@@ -704,13 +777,10 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         })
     }
 
-    fn cells<'a>(
-        &'a self,
-        session: &'a Session,
-    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+    fn cells<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
             match self.layout {
-                Layout::Sole(_) => self.keyed_sqlite(&cells_key(session), "mws_cells").await,
+                Layout::Sole(_) => self.keyed_sqlite(&cells_key(s), "mws_cells").await,
                 _ => Ok(None),
             }
         })
@@ -723,7 +793,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         Box::pin(async move {
             match self.layout {
                 Layout::Sole(_) => {
-                    let keys: Vec<Vec<u8>> = sessions.iter().map(cells_key).collect();
+                    let keys: Vec<_> = sessions.iter().map(cells_key).collect();
                     self.keyed_many_sqlite(&keys, "mws_cells_many").await
                 }
                 _ => Ok(vec![None; sessions.len()]),
@@ -731,41 +801,41 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
         })
     }
 
-    fn claim<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
+    fn claim<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.claim_log(session).await,
-                Layout::Sole(_) | Layout::Sqlite(_) => self.claim_sqlite(session).await,
+                Layout::Log(_) => self.claim_log(s).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.claim_sqlite(s).await,
             }
         })
     }
 
-    fn tip<'a>(&'a self, session: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
+    fn tip<'a>(&'a self, s: &'a Session) -> StoreFuture<'a, Result<Option<Tip>, StoreError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.tip_log(session).await,
-                Layout::Sole(_) | Layout::Sqlite(_) => self.tip_sqlite(session).await,
+                Layout::Log(_) => self.tip_log(s).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.tip_sqlite(s).await,
             }
         })
     }
 
     fn open<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Opened, StoreError>> {
         Box::pin(async move {
             #[cfg(not(nanocode_gates_only))]
             if let Layout::Log(_) = self.layout {
-                return self.open_log(session, sink).await;
+                return self.open_log(s, sink).await;
             }
-            let claimed = self.claim(session).await?;
+            let claimed = self.claim(s).await?;
             let stored = if self.sole_writer() {
-                self.live_tip_sqlite(session, sink).await
+                self.live_tip_sqlite(s, sink).await
             } else {
-                self.live(session, sink).await
+                self.live(s, sink).await
             };
             Ok(Opened { claimed, stored })
         })
@@ -773,51 +843,37 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn append<'a>(
         &'a self,
-        session: &'a Session,
-        head: Head,
-        gate: &'a Encoded,
+        s: &'a Session,
+        h: Head,
+        g: &'a Encoded,
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.append_log(session, head, gate, &[], &[]).await,
-                Layout::Sole(_) | Layout::Sqlite(_) => {
-                    self.append_sqlite(session, head, gate, &[]).await
-                }
+                Layout::Log(_) => self.append_log(s, h, g, &[], &[]).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.append_sqlite(s, h, g, &[]).await,
             }
         })
     }
 
     fn append_templated<'a>(
         &'a self,
-        session: &'a Session,
-        head: Head,
-        gate: &'a Encoded,
-        templates: &'a [Hash],
-        uploads: &'a [(Hash, &'a [u8])],
+        s: &'a Session,
+        h: Head,
+        g: &'a Encoded,
+        t: &'a [Hash],
+        u: &'a [(Hash, &'a [u8])],
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
             #[cfg(not(nanocode_gates_only))]
             if let Layout::Log(_) = self.layout {
-                return self
-                    .append_log(session, head, gate, templates, uploads)
-                    .await;
+                return self.append_log(s, h, g, t, u).await;
             }
             #[cfg(nanocode_gates_only)]
-            let _ = templates;
-            let mut missing = Vec::with_capacity(uploads.len());
-            for (digest, body) in uploads {
-                if self.known_templates.get(digest).is_none() {
-                    missing.push((
-                        digest,
-                        Self::sealed_template(body).map_err(GateError::Backend)?,
-                    ));
-                }
-            }
-            let committed = self.append_sqlite(session, head, gate, &missing).await?;
-            for (digest, _) in &missing {
-                self.known_templates.insert(**digest, ());
-            }
+            let _ = t;
+            let missing = self.seal_missing_templates(u)?;
+            let committed = self.append_sqlite(s, h, g, &missing).await?;
+            self.remember_templates(&missing);
             Ok(committed)
         })
     }
@@ -842,39 +898,26 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn claim_and_append<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         expected: Head,
-        gate: &'a Encoded,
-        templates: &'a [Hash],
-        uploads: &'a [(Hash, &'a [u8])],
+        g: &'a Encoded,
+        t: &'a [Hash],
+        u: &'a [(Hash, &'a [u8])],
     ) -> StoreFuture<'a, Result<Head, GateError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => {
-                    self.claim_and_append_log(session, expected, gate, templates, uploads)
-                        .await
-                }
+                Layout::Log(_) => self.claim_and_append_log(s, expected, g, t, u).await,
                 Layout::Sole(_) => {
-                    let mut missing = Vec::with_capacity(uploads.len());
-                    for (digest, body) in uploads {
-                        if self.known_templates.get(digest).is_none() {
-                            missing.push((
-                                digest,
-                                Self::sealed_template(body).map_err(GateError::Backend)?,
-                            ));
-                        }
-                    }
+                    let missing = self.seal_missing_templates(u)?;
                     let committed = self
-                        .claim_and_append_sqlite(session, expected, gate, &missing)
+                        .claim_and_append_sqlite(s, expected, g, &missing)
                         .await?;
-                    for (digest, _) in &missing {
-                        self.known_templates.insert(**digest, ());
-                    }
+                    self.remember_templates(&missing);
                     Ok(committed)
                 }
                 Layout::Sqlite(_) => {
-                    let claimed = self.claim_sqlite(session).await.map_err(GateError::Backend)?;
+                    let claimed = self.claim_sqlite(s).await.map_err(GateError::Backend)?;
                     if claimed.last != expected.last || claimed.root != expected.root {
                         return Err(GateError::Fenced { head: claimed });
                     }
@@ -882,8 +925,7 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
                         deferred_base: expected.deferred_base,
                         ..claimed
                     };
-                    self.append_templated(session, head, gate, templates, uploads)
-                        .await
+                    self.append_templated(s, head, g, t, u).await
                 }
             }
         })
@@ -891,69 +933,64 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn open_live<'a>(
         &'a self,
-        session: &'a Session,
-        snapshot: &'a mut dyn SnapshotSink,
+        s: &'a Session,
+        snap: &'a mut dyn SnapshotSink,
         live: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<OpenedLive, StoreError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.open_live_log(session, snapshot, live).await,
-                Layout::Sole(_) | Layout::Sqlite(_) => {
-                    self.open_live_sqlite(session, snapshot, live).await
-                }
+                Layout::Log(_) => self.open_live_log(s, snap, live).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.open_live_sqlite(s, snap, live).await,
             }
         })
     }
 
     fn live<'a>(
         &'a self,
-        session: &'a Session,
+        s: &'a Session,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.live_log(session, sink).await,
+                Layout::Log(_) => self.live_log(s, sink).await,
                 Layout::Sole(_) if crate::sim::mutated(crate::sim::Mutation::SoleLiveTip) => {
-                    self.live_tip_sqlite(session, sink).await
+                    self.live_tip_sqlite(s, sink).await
                 }
-                Layout::Sole(_) | Layout::Sqlite(_) => self.live_sqlite(session, sink).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.live_sqlite(s, sink).await,
             }
         })
     }
 
     fn live_after<'a>(
         &'a self,
-        session: &'a Session,
-        after: u64,
+        s: &'a Session,
+        a: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.live_after_log(session, after, sink).await,
-                Layout::Sole(_) | Layout::Sqlite(_) => {
-                    self.live_after_sqlite(session, after, sink).await
-                }
+                Layout::Log(_) => self.live_after_log(s, a, sink).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.live_after_sqlite(s, a, sink).await,
             }
         })
     }
 
     fn live_range<'a>(
         &'a self,
-        session: &'a Session,
-        after: u64,
-        until: u64,
+        s: &'a Session,
+        a: u64,
+        u: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.live_range_log(session, after, until, sink).await,
+                Layout::Log(_) => self.live_range_log(s, a, u, sink).await,
                 Layout::Sole(_) | Layout::Sqlite(_) => {
-                    self.live_range_sqlite(session, after, Some(until), sink)
-                        .await
+                    self.live_range_sqlite(s, a, Some(u), sink).await
                 }
             }
         })
@@ -961,18 +998,16 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn gates_after<'a>(
         &'a self,
-        session: &'a Session,
-        after: u64,
-        limit: u64,
+        s: &'a Session,
+        a: u64,
+        l: u64,
         sink: &'a mut dyn LiveSink,
     ) -> StoreFuture<'a, Result<Head, StoreError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.gates_after_log(session, after, limit, sink).await,
-                Layout::Sole(_) | Layout::Sqlite(_) => {
-                    self.gates_after_sqlite(session, after, limit, sink).await
-                }
+                Layout::Log(_) => self.gates_after_log(s, a, l, sink).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.gates_after_sqlite(s, a, l, sink).await,
             }
         })
     }
@@ -989,29 +1024,24 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn chunks<'a>(
         &'a self,
-        session: &'a Session,
-        keys: &'a [ChunkKey],
+        s: &'a Session,
+        k: &'a [ChunkKey],
         sink: &'a mut dyn ChunkSink,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.chunks_log(session, keys, sink).await,
-                Layout::Sole(_) | Layout::Sqlite(_) => {
-                    self.chunks_sqlite(session, keys, sink).await
-                }
+                Layout::Log(_) => self.chunks_log(s, k, sink).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.chunks_sqlite(s, k, sink).await,
             }
         })
     }
 
-    fn template<'a>(
-        &'a self,
-        digest: &'a Hash,
-    ) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
+    fn template<'a>(&'a self, d: &'a Hash) -> StoreFuture<'a, Result<Option<Vec<u8>>, StoreError>> {
         Box::pin(async move {
             let last = self.last_template.read(|last| {
                 last.as_ref()
-                    .filter(|(known, _)| known == digest)
+                    .filter(|(known, _)| known == d)
                     .map(|(_, body)| body.to_vec())
             });
             if last.is_some() {
@@ -1019,12 +1049,12 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
             }
             let body = match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.template_log(digest).await?,
-                Layout::Sole(_) | Layout::Sqlite(_) => self.template_sqlite(digest).await?,
+                Layout::Log(_) => self.template_log(d).await?,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.template_sqlite(d).await?,
             };
             if let Some(body) = &body {
                 self.last_template
-                    .set(Some((*digest, Arc::from(body.as_slice()))));
+                    .set(Some((*d, Arc::from(body.as_slice()))));
             }
             Ok(body)
         })
@@ -1032,14 +1062,14 @@ impl<H: Sql + ?Sized> GateStore for SqlGates<H> {
 
     fn put_template<'a>(
         &'a self,
-        digest: &'a Hash,
-        body: &'a [u8],
+        d: &'a Hash,
+        b: &'a [u8],
     ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             match self.layout {
                 #[cfg(not(nanocode_gates_only))]
-                Layout::Log(_) => self.put_template_log(digest, body).await,
-                Layout::Sole(_) | Layout::Sqlite(_) => self.put_template_sqlite(digest, body).await,
+                Layout::Log(_) => self.put_template_log(d, b).await,
+                Layout::Sole(_) | Layout::Sqlite(_) => self.put_template_sqlite(d, b).await,
             }
         })
     }

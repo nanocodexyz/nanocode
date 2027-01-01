@@ -1,8 +1,6 @@
-use crate::{
-    EventRow, LogQueryError, ProjectedBatch, SCHEMA, ScopeMeta, ScopeRow, SessionDelta, TurnDelta,
-    sim,
-};
+use crate::{LogQueryError, ProjectedBatch, SCHEMA, ScopeMeta, sim};
 use nanocode_durability_core::{Settle, Sql, SqlDialect, SqlStatement, migrate_format};
+use std::sync::OnceLock;
 
 type Dialects = [&'static str; 2];
 
@@ -16,371 +14,189 @@ const UPSERT_CURSOR: Dialects = [
     "INSERT INTO nanocode_log_cursor (part, reader, pos) VALUES (CAST($1::text AS INTEGER), $2::text, CAST($3::text AS BIGINT)) ON CONFLICT (part, reader) DO UPDATE SET pos = GREATEST(nanocode_log_cursor.pos, EXCLUDED.pos)",
 ];
 
-macro_rules! guarded_dialects {
- ($name:ident, $sqlite_head:literal, $sqlite_tail:literal, $pg_head:literal, $pg_tail:literal) => {
- const $name: Dialects = [
- concat!(
- $sqlite_head,
- " WHERE COALESCE((SELECT pos FROM nanocode_log_cursor WHERE part = CAST(?2 AS INTEGER) AND reader = ?3), 0) < CAST(?4 AS INTEGER)",
- $sqlite_tail
- ),
- concat!(
- $pg_head,
- " WHERE COALESCE((SELECT pos FROM nanocode_log_cursor WHERE part = CAST($2::text AS INTEGER) AND reader = $3::text), 0) < CAST($4::text AS BIGINT)",
- $pg_tail
- ),
- ];
- };
-}
-
-guarded_dialects!(
-    UPSERT_SCOPES_GUARDED,
-    "INSERT INTO nanocode_log_scopes (scope, tenant, kind, excluded, updated_at_ms) SELECT json_extract(value, '$.scope'), json_extract(value, '$.tenant'), json_extract(value, '$.kind'), CASE WHEN json_extract(value, '$.excluded') THEN 1 ELSE 0 END, CAST(json_extract(value, '$.updated_at_ms') AS INTEGER) FROM json_each(?1)",
-    " ON CONFLICT(scope) DO UPDATE SET updated_at_ms = MAX(nanocode_log_scopes.updated_at_ms, excluded.updated_at_ms) WHERE nanocode_log_scopes.updated_at_ms < excluded.updated_at_ms",
-    "INSERT INTO nanocode_log_scopes (scope, tenant, kind, excluded, updated_at_ms) SELECT x.scope, x.tenant, x.kind, x.excluded, x.updated_at_ms FROM jsonb_to_recordset($1::jsonb) AS x(scope TEXT, tenant TEXT, kind TEXT, excluded BOOLEAN, updated_at_ms BIGINT)",
-    " ON CONFLICT (scope) DO UPDATE SET updated_at_ms = GREATEST(nanocode_log_scopes.updated_at_ms, EXCLUDED.updated_at_ms) WHERE nanocode_log_scopes.updated_at_ms < EXCLUDED.updated_at_ms"
-);
-
-guarded_dialects!(
-    UPSERT_SESSIONS_GUARDED,
-    "INSERT INTO nanocode_log_sessions (scope, tenant, kind, excluded, parent_scope, title, harness, model, turn_count, event_count, first_at_ms, updated_at_ms) SELECT json_extract(value, '$.scope'), COALESCE(NULLIF(json_extract(value, '$.tenant'), ''), s.tenant, ''), COALESCE(NULLIF(json_extract(value, '$.kind'), ''), s.kind, ''), CASE WHEN COALESCE(json_extract(value, '$.excluded'), s.excluded, 0) THEN 1 ELSE 0 END, json_extract(value, '$.parent_scope'), json_extract(value, '$.title'), json_extract(value, '$.harness'), json_extract(value, '$.model'), CAST(json_extract(value, '$.turn_count') AS INTEGER), CAST(json_extract(value, '$.event_count') AS INTEGER), CAST(json_extract(value, '$.first_at_ms') AS INTEGER), CAST(json_extract(value, '$.updated_at_ms') AS INTEGER) FROM json_each(?1) LEFT JOIN nanocode_log_scopes s ON s.scope = json_extract(value, '$.scope')",
-    " ON CONFLICT(scope) DO UPDATE SET tenant = CASE WHEN excluded.tenant <> '' THEN excluded.tenant ELSE nanocode_log_sessions.tenant END, kind = CASE WHEN excluded.kind <> '' THEN excluded.kind ELSE nanocode_log_sessions.kind END, parent_scope = COALESCE(excluded.parent_scope, nanocode_log_sessions.parent_scope), title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE nanocode_log_sessions.title END, harness = CASE WHEN excluded.harness <> '' THEN excluded.harness ELSE nanocode_log_sessions.harness END, model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE nanocode_log_sessions.model END, turn_count = nanocode_log_sessions.turn_count + excluded.turn_count, event_count = nanocode_log_sessions.event_count + excluded.event_count, first_at_ms = CASE WHEN nanocode_log_sessions.first_at_ms = 0 THEN excluded.first_at_ms WHEN excluded.first_at_ms = 0 THEN nanocode_log_sessions.first_at_ms ELSE MIN(nanocode_log_sessions.first_at_ms, excluded.first_at_ms) END, updated_at_ms = MAX(nanocode_log_sessions.updated_at_ms, excluded.updated_at_ms)",
-    "INSERT INTO nanocode_log_sessions (scope, tenant, kind, excluded, parent_scope, title, harness, model, turn_count, event_count, first_at_ms, updated_at_ms) SELECT x.scope, COALESCE(NULLIF(x.tenant, ''), s.tenant, ''), COALESCE(NULLIF(x.kind, ''), s.kind, ''), COALESCE(x.excluded, s.excluded, FALSE), x.parent_scope, x.title, x.harness, x.model, x.turn_count, x.event_count, x.first_at_ms, x.updated_at_ms FROM jsonb_to_recordset($1::jsonb) AS x(scope TEXT, tenant TEXT, kind TEXT, excluded BOOLEAN, parent_scope TEXT, title TEXT, harness TEXT, model TEXT, turn_count BIGINT, event_count BIGINT, first_at_ms BIGINT, updated_at_ms BIGINT) LEFT JOIN nanocode_log_scopes s ON s.scope = x.scope",
-    " ON CONFLICT (scope) DO UPDATE SET tenant = CASE WHEN EXCLUDED.tenant <> '' THEN EXCLUDED.tenant ELSE nanocode_log_sessions.tenant END, kind = CASE WHEN EXCLUDED.kind <> '' THEN EXCLUDED.kind ELSE nanocode_log_sessions.kind END, parent_scope = COALESCE(EXCLUDED.parent_scope, nanocode_log_sessions.parent_scope), title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE nanocode_log_sessions.title END, harness = CASE WHEN EXCLUDED.harness <> '' THEN EXCLUDED.harness ELSE nanocode_log_sessions.harness END, model = CASE WHEN EXCLUDED.model <> '' THEN EXCLUDED.model ELSE nanocode_log_sessions.model END, turn_count = nanocode_log_sessions.turn_count + EXCLUDED.turn_count, event_count = nanocode_log_sessions.event_count + EXCLUDED.event_count, first_at_ms = CASE WHEN nanocode_log_sessions.first_at_ms = 0 THEN EXCLUDED.first_at_ms WHEN EXCLUDED.first_at_ms = 0 THEN nanocode_log_sessions.first_at_ms ELSE LEAST(nanocode_log_sessions.first_at_ms, EXCLUDED.first_at_ms) END, updated_at_ms = GREATEST(nanocode_log_sessions.updated_at_ms, EXCLUDED.updated_at_ms)"
-);
-
-guarded_dialects!(
-    UPSERT_SESSIONS_FAST_GUARDED,
-    "INSERT INTO nanocode_log_sessions (scope, tenant, kind, excluded, parent_scope, title, harness, model, turn_count, event_count, first_at_ms, updated_at_ms) SELECT json_extract(value, '$.scope'), COALESCE(json_extract(value, '$.tenant'), ''), COALESCE(json_extract(value, '$.kind'), ''), CASE WHEN json_extract(value, '$.excluded') THEN 1 ELSE 0 END, json_extract(value, '$.parent_scope'), json_extract(value, '$.title'), json_extract(value, '$.harness'), json_extract(value, '$.model'), CAST(json_extract(value, '$.turn_count') AS INTEGER), CAST(json_extract(value, '$.event_count') AS INTEGER), CAST(json_extract(value, '$.first_at_ms') AS INTEGER), CAST(json_extract(value, '$.updated_at_ms') AS INTEGER) FROM json_each(?1)",
-    " ON CONFLICT(scope) DO UPDATE SET tenant = CASE WHEN excluded.tenant <> '' THEN excluded.tenant ELSE nanocode_log_sessions.tenant END, kind = CASE WHEN excluded.kind <> '' THEN excluded.kind ELSE nanocode_log_sessions.kind END, parent_scope = COALESCE(excluded.parent_scope, nanocode_log_sessions.parent_scope), title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE nanocode_log_sessions.title END, harness = CASE WHEN excluded.harness <> '' THEN excluded.harness ELSE nanocode_log_sessions.harness END, model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE nanocode_log_sessions.model END, turn_count = nanocode_log_sessions.turn_count + excluded.turn_count, event_count = nanocode_log_sessions.event_count + excluded.event_count, first_at_ms = CASE WHEN nanocode_log_sessions.first_at_ms = 0 THEN excluded.first_at_ms WHEN excluded.first_at_ms = 0 THEN nanocode_log_sessions.first_at_ms ELSE MIN(nanocode_log_sessions.first_at_ms, excluded.first_at_ms) END, updated_at_ms = MAX(nanocode_log_sessions.updated_at_ms, excluded.updated_at_ms)",
-    "INSERT INTO nanocode_log_sessions (scope, tenant, kind, excluded, parent_scope, title, harness, model, turn_count, event_count, first_at_ms, updated_at_ms) SELECT x.scope, COALESCE(x.tenant, ''), COALESCE(x.kind, ''), COALESCE(x.excluded, FALSE), x.parent_scope, x.title, x.harness, x.model, x.turn_count, x.event_count, x.first_at_ms, x.updated_at_ms FROM jsonb_to_recordset($1::jsonb) AS x(scope TEXT, tenant TEXT, kind TEXT, excluded BOOLEAN, parent_scope TEXT, title TEXT, harness TEXT, model TEXT, turn_count BIGINT, event_count BIGINT, first_at_ms BIGINT, updated_at_ms BIGINT)",
-    " ON CONFLICT (scope) DO UPDATE SET tenant = CASE WHEN EXCLUDED.tenant <> '' THEN EXCLUDED.tenant ELSE nanocode_log_sessions.tenant END, kind = CASE WHEN EXCLUDED.kind <> '' THEN EXCLUDED.kind ELSE nanocode_log_sessions.kind END, parent_scope = COALESCE(EXCLUDED.parent_scope, nanocode_log_sessions.parent_scope), title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE nanocode_log_sessions.title END, harness = CASE WHEN EXCLUDED.harness <> '' THEN EXCLUDED.harness ELSE nanocode_log_sessions.harness END, model = CASE WHEN EXCLUDED.model <> '' THEN EXCLUDED.model ELSE nanocode_log_sessions.model END, turn_count = nanocode_log_sessions.turn_count + EXCLUDED.turn_count, event_count = nanocode_log_sessions.event_count + EXCLUDED.event_count, first_at_ms = CASE WHEN nanocode_log_sessions.first_at_ms = 0 THEN EXCLUDED.first_at_ms WHEN EXCLUDED.first_at_ms = 0 THEN nanocode_log_sessions.first_at_ms ELSE LEAST(nanocode_log_sessions.first_at_ms, EXCLUDED.first_at_ms) END, updated_at_ms = GREATEST(nanocode_log_sessions.updated_at_ms, EXCLUDED.updated_at_ms)"
-);
-
-guarded_dialects!(
-    UPSERT_TURNS_FAST_GUARDED,
-    "INSERT INTO nanocode_log_turns (scope, turn_id, tenant, scope_kind, excluded, seq, status, outcome, actor, prompt, response, started_at_ms, ended_at_ms) SELECT json_extract(value, '$.scope'), json_extract(value, '$.turn_id'), COALESCE(json_extract(value, '$.tenant'), ''), COALESCE(json_extract(value, '$.scope_kind'), ''), CASE WHEN json_extract(value, '$.excluded') THEN 1 ELSE 0 END, CAST(json_extract(value, '$.seq') AS INTEGER), json_extract(value, '$.status'), json_extract(value, '$.outcome'), json_extract(value, '$.actor'), json_extract(value, '$.prompt'), json_extract(value, '$.response'), CAST(json_extract(value, '$.started_at_ms') AS INTEGER), CAST(json_extract(value, '$.ended_at_ms') AS INTEGER) FROM json_each(?1)",
-    " ON CONFLICT(scope, turn_id) DO UPDATE SET tenant = CASE WHEN excluded.tenant <> '' THEN excluded.tenant ELSE nanocode_log_turns.tenant END, scope_kind = CASE WHEN excluded.scope_kind <> '' THEN excluded.scope_kind ELSE nanocode_log_turns.scope_kind END, seq = CASE WHEN nanocode_log_turns.seq = 0 THEN excluded.seq ELSE nanocode_log_turns.seq END, status = CASE WHEN excluded.status <> '' THEN excluded.status ELSE nanocode_log_turns.status END, outcome = CASE WHEN excluded.outcome <> '' THEN excluded.outcome ELSE nanocode_log_turns.outcome END, actor = CASE WHEN excluded.actor <> '' THEN excluded.actor ELSE nanocode_log_turns.actor END, prompt = CASE WHEN excluded.prompt <> '' THEN excluded.prompt ELSE nanocode_log_turns.prompt END, response = CASE WHEN excluded.response <> '' THEN CASE WHEN nanocode_log_turns.response = '' THEN excluded.response ELSE nanocode_log_turns.response || excluded.response END ELSE nanocode_log_turns.response END, started_at_ms = CASE WHEN nanocode_log_turns.started_at_ms = 0 THEN excluded.started_at_ms ELSE nanocode_log_turns.started_at_ms END, ended_at_ms = MAX(nanocode_log_turns.ended_at_ms, excluded.ended_at_ms)",
-    "INSERT INTO nanocode_log_turns (scope, turn_id, tenant, scope_kind, excluded, seq, status, outcome, actor, prompt, response, started_at_ms, ended_at_ms) SELECT x.scope, x.turn_id, COALESCE(x.tenant, ''), COALESCE(x.scope_kind, ''), COALESCE(x.excluded, FALSE), x.seq, x.status, x.outcome, x.actor, x.prompt, x.response, x.started_at_ms, x.ended_at_ms FROM jsonb_to_recordset($1::jsonb) AS x(scope TEXT, turn_id TEXT, tenant TEXT, scope_kind TEXT, excluded BOOLEAN, seq BIGINT, status TEXT, outcome TEXT, actor TEXT, prompt TEXT, response TEXT, started_at_ms BIGINT, ended_at_ms BIGINT)",
-    " ON CONFLICT (scope, turn_id) DO UPDATE SET tenant = CASE WHEN EXCLUDED.tenant <> '' THEN EXCLUDED.tenant ELSE nanocode_log_turns.tenant END, scope_kind = CASE WHEN EXCLUDED.scope_kind <> '' THEN EXCLUDED.scope_kind ELSE nanocode_log_turns.scope_kind END, seq = CASE WHEN nanocode_log_turns.seq = 0 THEN EXCLUDED.seq ELSE nanocode_log_turns.seq END, status = CASE WHEN EXCLUDED.status <> '' THEN EXCLUDED.status ELSE nanocode_log_turns.status END, outcome = CASE WHEN EXCLUDED.outcome <> '' THEN EXCLUDED.outcome ELSE nanocode_log_turns.outcome END, actor = CASE WHEN EXCLUDED.actor <> '' THEN EXCLUDED.actor ELSE nanocode_log_turns.actor END, prompt = CASE WHEN EXCLUDED.prompt <> '' THEN EXCLUDED.prompt ELSE nanocode_log_turns.prompt END, response = CASE WHEN EXCLUDED.response <> '' THEN CASE WHEN nanocode_log_turns.response = '' THEN EXCLUDED.response ELSE left(nanocode_log_turns.response || EXCLUDED.response, 65536) END ELSE nanocode_log_turns.response END, started_at_ms = CASE WHEN nanocode_log_turns.started_at_ms = 0 THEN EXCLUDED.started_at_ms ELSE nanocode_log_turns.started_at_ms END, ended_at_ms = GREATEST(nanocode_log_turns.ended_at_ms, EXCLUDED.ended_at_ms)"
-);
-
-guarded_dialects!(
-    UPSERT_TURNS_LOOKUP_GUARDED,
-    "INSERT INTO nanocode_log_turns (scope, turn_id, tenant, scope_kind, excluded, seq, status, outcome, actor, prompt, response, started_at_ms, ended_at_ms) SELECT json_extract(value, '$.scope'), json_extract(value, '$.turn_id'), COALESCE(NULLIF(json_extract(value, '$.tenant'), ''), s.tenant, ''), COALESCE(NULLIF(json_extract(value, '$.scope_kind'), ''), s.kind, ''), CASE WHEN COALESCE(json_extract(value, '$.excluded'), s.excluded, 0) THEN 1 ELSE 0 END, CAST(json_extract(value, '$.seq') AS INTEGER), json_extract(value, '$.status'), json_extract(value, '$.outcome'), json_extract(value, '$.actor'), json_extract(value, '$.prompt'), json_extract(value, '$.response'), CAST(json_extract(value, '$.started_at_ms') AS INTEGER), CAST(json_extract(value, '$.ended_at_ms') AS INTEGER) FROM json_each(?1) LEFT JOIN nanocode_log_scopes s ON s.scope = json_extract(value, '$.scope')",
-    " ON CONFLICT(scope, turn_id) DO UPDATE SET tenant = CASE WHEN excluded.tenant <> '' THEN excluded.tenant ELSE nanocode_log_turns.tenant END, scope_kind = CASE WHEN excluded.scope_kind <> '' THEN excluded.scope_kind ELSE nanocode_log_turns.scope_kind END, seq = CASE WHEN nanocode_log_turns.seq = 0 THEN excluded.seq ELSE nanocode_log_turns.seq END, status = CASE WHEN excluded.status <> '' THEN excluded.status ELSE nanocode_log_turns.status END, outcome = CASE WHEN excluded.outcome <> '' THEN excluded.outcome ELSE nanocode_log_turns.outcome END, actor = CASE WHEN excluded.actor <> '' THEN excluded.actor ELSE nanocode_log_turns.actor END, prompt = CASE WHEN excluded.prompt <> '' THEN excluded.prompt ELSE nanocode_log_turns.prompt END, response = CASE WHEN excluded.response <> '' THEN CASE WHEN nanocode_log_turns.response = '' THEN excluded.response ELSE nanocode_log_turns.response || excluded.response END ELSE nanocode_log_turns.response END, started_at_ms = CASE WHEN nanocode_log_turns.started_at_ms = 0 THEN excluded.started_at_ms ELSE nanocode_log_turns.started_at_ms END, ended_at_ms = MAX(nanocode_log_turns.ended_at_ms, excluded.ended_at_ms)",
-    "INSERT INTO nanocode_log_turns (scope, turn_id, tenant, scope_kind, excluded, seq, status, outcome, actor, prompt, response, started_at_ms, ended_at_ms) SELECT x.scope, x.turn_id, COALESCE(NULLIF(x.tenant, ''), s.tenant, ''), COALESCE(NULLIF(x.scope_kind, ''), s.kind, ''), COALESCE(s.excluded, x.excluded, FALSE), x.seq, x.status, x.outcome, x.actor, x.prompt, x.response, x.started_at_ms, x.ended_at_ms FROM jsonb_to_recordset($1::jsonb) AS x(scope TEXT, turn_id TEXT, tenant TEXT, scope_kind TEXT, excluded BOOLEAN, seq BIGINT, status TEXT, outcome TEXT, actor TEXT, prompt TEXT, response TEXT, started_at_ms BIGINT, ended_at_ms BIGINT) LEFT JOIN nanocode_log_scopes s ON s.scope = x.scope",
-    " ON CONFLICT (scope, turn_id) DO UPDATE SET tenant = CASE WHEN EXCLUDED.tenant <> '' THEN EXCLUDED.tenant ELSE nanocode_log_turns.tenant END, scope_kind = CASE WHEN EXCLUDED.scope_kind <> '' THEN EXCLUDED.scope_kind ELSE nanocode_log_turns.scope_kind END, seq = CASE WHEN nanocode_log_turns.seq = 0 THEN EXCLUDED.seq ELSE nanocode_log_turns.seq END, status = CASE WHEN EXCLUDED.status <> '' THEN EXCLUDED.status ELSE nanocode_log_turns.status END, outcome = CASE WHEN EXCLUDED.outcome <> '' THEN EXCLUDED.outcome ELSE nanocode_log_turns.outcome END, actor = CASE WHEN EXCLUDED.actor <> '' THEN EXCLUDED.actor ELSE nanocode_log_turns.actor END, prompt = CASE WHEN EXCLUDED.prompt <> '' THEN EXCLUDED.prompt ELSE nanocode_log_turns.prompt END, response = CASE WHEN EXCLUDED.response <> '' THEN CASE WHEN nanocode_log_turns.response = '' THEN EXCLUDED.response ELSE left(nanocode_log_turns.response || EXCLUDED.response, 65536) END ELSE nanocode_log_turns.response END, started_at_ms = CASE WHEN nanocode_log_turns.started_at_ms = 0 THEN EXCLUDED.started_at_ms ELSE nanocode_log_turns.started_at_ms END, ended_at_ms = GREATEST(nanocode_log_turns.ended_at_ms, EXCLUDED.ended_at_ms)"
-);
-
-guarded_dialects!(
-    INSERT_EVENTS_FAST_GUARDED,
-    "INSERT INTO nanocode_log_events (scope, seq, ordinal, tenant, scope_kind, excluded, turn_id, kind, tool, call_id, status, text, payload, at_ms) SELECT json_extract(value, '$.scope'), CAST(json_extract(value, '$.seq') AS INTEGER), CAST(json_extract(value, '$.ordinal') AS INTEGER), COALESCE(json_extract(value, '$.tenant'), ''), COALESCE(json_extract(value, '$.scope_kind'), ''), CASE WHEN json_extract(value, '$.excluded') THEN 1 ELSE 0 END, json_extract(value, '$.turn_id'), json_extract(value, '$.kind'), json_extract(value, '$.tool'), json_extract(value, '$.call_id'), json_extract(value, '$.status'), json_extract(value, '$.text'), json_extract(value, '$.payload'), CAST(json_extract(value, '$.at_ms') AS INTEGER) FROM json_each(?1)",
-    " ON CONFLICT(scope, seq, ordinal) DO NOTHING",
-    "INSERT INTO nanocode_log_events (scope, seq, ordinal, tenant, scope_kind, excluded, turn_id, kind, tool, call_id, status, text, payload, at_ms) SELECT x.scope, x.seq, x.ordinal, COALESCE(x.tenant, ''), COALESCE(x.scope_kind, ''), COALESCE(x.excluded, FALSE), x.turn_id, x.kind, x.tool, x.call_id, x.status, x.text, x.payload, x.at_ms FROM jsonb_to_recordset($1::jsonb) AS x(scope TEXT, seq BIGINT, ordinal INTEGER, tenant TEXT, scope_kind TEXT, excluded BOOLEAN, turn_id TEXT, kind TEXT, tool TEXT, call_id TEXT, status TEXT, text TEXT, payload TEXT, at_ms BIGINT)",
-    " ON CONFLICT (scope, seq, ordinal, at_ms) DO NOTHING"
-);
-
-guarded_dialects!(
-    INSERT_EVENTS_LOOKUP_GUARDED,
-    "INSERT INTO nanocode_log_events (scope, seq, ordinal, tenant, scope_kind, excluded, turn_id, kind, tool, call_id, status, text, payload, at_ms) SELECT json_extract(value, '$.scope'), CAST(json_extract(value, '$.seq') AS INTEGER), CAST(json_extract(value, '$.ordinal') AS INTEGER), COALESCE(NULLIF(json_extract(value, '$.tenant'), ''), s.tenant, ''), COALESCE(NULLIF(json_extract(value, '$.scope_kind'), ''), s.kind, ''), CASE WHEN COALESCE(json_extract(value, '$.excluded'), s.excluded, 0) THEN 1 ELSE 0 END, json_extract(value, '$.turn_id'), json_extract(value, '$.kind'), json_extract(value, '$.tool'), json_extract(value, '$.call_id'), json_extract(value, '$.status'), json_extract(value, '$.text'), json_extract(value, '$.payload'), CAST(json_extract(value, '$.at_ms') AS INTEGER) FROM json_each(?1) LEFT JOIN nanocode_log_scopes s ON s.scope = json_extract(value, '$.scope')",
-    " ON CONFLICT(scope, seq, ordinal) DO NOTHING",
-    "INSERT INTO nanocode_log_events (scope, seq, ordinal, tenant, scope_kind, excluded, turn_id, kind, tool, call_id, status, text, payload, at_ms) SELECT x.scope, x.seq, x.ordinal, COALESCE(NULLIF(x.tenant, ''), s.tenant, ''), COALESCE(NULLIF(x.scope_kind, ''), s.kind, ''), COALESCE(s.excluded, x.excluded, FALSE), x.turn_id, x.kind, x.tool, x.call_id, x.status, x.text, x.payload, x.at_ms FROM jsonb_to_recordset($1::jsonb) AS x(scope TEXT, seq BIGINT, ordinal INTEGER, tenant TEXT, scope_kind TEXT, excluded BOOLEAN, turn_id TEXT, kind TEXT, tool TEXT, call_id TEXT, status TEXT, text TEXT, payload TEXT, at_ms BIGINT) LEFT JOIN nanocode_log_scopes s ON s.scope = x.scope",
-    " ON CONFLICT (scope, seq, ordinal, at_ms) DO NOTHING"
-);
-
-const UPSERT_SCOPES: Dialects = [
-    "INSERT INTO nanocode_log_scopes (scope, tenant, kind, excluded, updated_at_ms) \
-     SELECT json_extract(value, '$.scope'), json_extract(value, '$.tenant'), \
-     json_extract(value, '$.kind'), CASE WHEN json_extract(value, '$.excluded') THEN 1 ELSE 0 END, \
-     CAST(json_extract(value, '$.updated_at_ms') AS INTEGER) FROM json_each(?1) WHERE true \
-     ON CONFLICT(scope) DO UPDATE SET \
-     updated_at_ms = MAX(nanocode_log_scopes.updated_at_ms, excluded.updated_at_ms) \
-     WHERE nanocode_log_scopes.updated_at_ms < excluded.updated_at_ms",
-    "INSERT INTO nanocode_log_scopes (scope, tenant, kind, excluded, updated_at_ms) \
-     SELECT x.scope, x.tenant, x.kind, x.excluded, x.updated_at_ms \
-     FROM jsonb_to_recordset($1::jsonb) AS x(\
-       scope TEXT, tenant TEXT, kind TEXT, excluded BOOLEAN, updated_at_ms BIGINT\
-     ) \
-     ON CONFLICT (scope) DO UPDATE SET \
-     updated_at_ms = GREATEST(nanocode_log_scopes.updated_at_ms, EXCLUDED.updated_at_ms) \
-     WHERE nanocode_log_scopes.updated_at_ms < EXCLUDED.updated_at_ms",
-];
-
 const SET_SCOPE_META: Dialects = [
-    "INSERT INTO nanocode_log_scopes (scope, tenant, kind, excluded, updated_at_ms) \
-     VALUES (?1, ?2, ?3, CAST(?4 AS INTEGER), CAST(?5 AS INTEGER)) \
-     ON CONFLICT(scope) DO UPDATE SET \
-     tenant = excluded.tenant, kind = excluded.kind, excluded = excluded.excluded, \
-     updated_at_ms = MAX(nanocode_log_scopes.updated_at_ms, excluded.updated_at_ms)",
-    "INSERT INTO nanocode_log_scopes (scope, tenant, kind, excluded, updated_at_ms) \
-     VALUES ($1::text, $2::text, $3::text, $4::boolean, CAST($5::text AS BIGINT)) \
-     ON CONFLICT (scope) DO UPDATE SET \
-     tenant = EXCLUDED.tenant, kind = EXCLUDED.kind, excluded = EXCLUDED.excluded, \
-     updated_at_ms = GREATEST(nanocode_log_scopes.updated_at_ms, EXCLUDED.updated_at_ms)",
+    "INSERT INTO nanocode_log_scopes (scope, tenant, kind, excluded, updated_at_ms) VALUES (?1, ?2, ?3, CAST(?4 AS INTEGER), CAST(?5 AS INTEGER)) ON CONFLICT(scope) DO UPDATE SET tenant = excluded.tenant, kind = excluded.kind, excluded = excluded.excluded, updated_at_ms = MAX(nanocode_log_scopes.updated_at_ms, excluded.updated_at_ms)",
+    "INSERT INTO nanocode_log_scopes (scope, tenant, kind, excluded, updated_at_ms) VALUES ($1::text, $2::text, $3::text, $4::boolean, CAST($5::text AS BIGINT)) ON CONFLICT (scope) DO UPDATE SET tenant = EXCLUDED.tenant, kind = EXCLUDED.kind, excluded = EXCLUDED.excluded, updated_at_ms = GREATEST(nanocode_log_scopes.updated_at_ms, EXCLUDED.updated_at_ms)",
 ];
 
 const SYNC_SESSION_META: Dialects = [
-    "UPDATE nanocode_log_sessions SET tenant = ?2, kind = ?3, excluded = CAST(?4 AS INTEGER), \
-     updated_at_ms = MAX(updated_at_ms, CAST(?5 AS INTEGER)) WHERE scope = ?1",
-    "UPDATE nanocode_log_sessions SET tenant = $2::text, kind = $3::text, excluded = $4::boolean, \
-     updated_at_ms = GREATEST(updated_at_ms, CAST($5::text AS BIGINT)) WHERE scope = $1::text",
+    "UPDATE nanocode_log_sessions SET tenant = ?2, kind = ?3, excluded = CAST(?4 AS INTEGER), updated_at_ms = MAX(updated_at_ms, CAST(?5 AS INTEGER)) WHERE scope = ?1",
+    "UPDATE nanocode_log_sessions SET tenant = $2::text, kind = $3::text, excluded = $4::boolean, updated_at_ms = GREATEST(updated_at_ms, CAST($5::text AS BIGINT)) WHERE scope = $1::text",
 ];
 
 const SYNC_TURNS_META: Dialects = [
-    "UPDATE nanocode_log_turns SET tenant = ?2, scope_kind = ?3, excluded = CAST(?4 AS INTEGER) \
-     WHERE scope = ?1 AND (tenant <> ?2 OR scope_kind <> ?3 OR excluded <> CAST(?4 AS INTEGER))",
-    "UPDATE nanocode_log_turns SET tenant = $2::text, scope_kind = $3::text, excluded = $4::boolean \
-     WHERE scope = $1::text AND (tenant <> $2::text OR scope_kind <> $3::text OR excluded <> $4::boolean)",
+    "UPDATE nanocode_log_turns SET tenant = ?2, scope_kind = ?3, excluded = CAST(?4 AS INTEGER) WHERE scope = ?1 AND (tenant <> ?2 OR scope_kind <> ?3 OR excluded <> CAST(?4 AS INTEGER))",
+    "UPDATE nanocode_log_turns SET tenant = $2::text, scope_kind = $3::text, excluded = $4::boolean WHERE scope = $1::text AND (tenant <> $2::text OR scope_kind <> $3::text OR excluded <> $4::boolean)",
 ];
 
 const SYNC_EVENTS_META: Dialects = [
-    "UPDATE nanocode_log_events SET tenant = ?2, scope_kind = ?3, excluded = CAST(?4 AS INTEGER) \
-     WHERE scope = ?1 AND (tenant <> ?2 OR scope_kind <> ?3 OR excluded <> CAST(?4 AS INTEGER))",
-    "UPDATE nanocode_log_events SET tenant = $2::text, scope_kind = $3::text, excluded = $4::boolean \
-     WHERE scope = $1::text AND (tenant <> $2::text OR scope_kind <> $3::text OR excluded <> $4::boolean)",
-];
-
-const UPSERT_SESSIONS: Dialects = [
-    "INSERT INTO nanocode_log_sessions (\
-       scope, tenant, kind, excluded, parent_scope, title, harness, model, \
-       turn_count, event_count, first_at_ms, updated_at_ms\
-     ) \
-     SELECT json_extract(value, '$.scope'), \
-     COALESCE(NULLIF(json_extract(value, '$.tenant'), ''), s.tenant, ''), \
-     COALESCE(NULLIF(json_extract(value, '$.kind'), ''), s.kind, ''), \
-     CASE WHEN COALESCE(json_extract(value, '$.excluded'), s.excluded, 0) THEN 1 ELSE 0 END, \
-     json_extract(value, '$.parent_scope'), json_extract(value, '$.title'), \
-     json_extract(value, '$.harness'), json_extract(value, '$.model'), \
-     CAST(json_extract(value, '$.turn_count') AS INTEGER), \
-     CAST(json_extract(value, '$.event_count') AS INTEGER), \
-     CAST(json_extract(value, '$.first_at_ms') AS INTEGER), \
-     CAST(json_extract(value, '$.updated_at_ms') AS INTEGER) \
-     FROM json_each(?1) LEFT JOIN nanocode_log_scopes s ON s.scope = json_extract(value, '$.scope') WHERE true \
-     ON CONFLICT(scope) DO UPDATE SET \
-     tenant = CASE WHEN excluded.tenant <> '' THEN excluded.tenant ELSE nanocode_log_sessions.tenant END, \
-     kind = CASE WHEN excluded.kind <> '' THEN excluded.kind ELSE nanocode_log_sessions.kind END, \
-     parent_scope = COALESCE(excluded.parent_scope, nanocode_log_sessions.parent_scope), \
-     title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE nanocode_log_sessions.title END, \
-     harness = CASE WHEN excluded.harness <> '' THEN excluded.harness ELSE nanocode_log_sessions.harness END, \
-     model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE nanocode_log_sessions.model END, \
-     turn_count = nanocode_log_sessions.turn_count + excluded.turn_count, \
-     event_count = nanocode_log_sessions.event_count + excluded.event_count, \
-     first_at_ms = CASE WHEN nanocode_log_sessions.first_at_ms = 0 THEN excluded.first_at_ms \
-       WHEN excluded.first_at_ms = 0 THEN nanocode_log_sessions.first_at_ms \
-       ELSE MIN(nanocode_log_sessions.first_at_ms, excluded.first_at_ms) END, \
-     updated_at_ms = MAX(nanocode_log_sessions.updated_at_ms, excluded.updated_at_ms)",
-    "INSERT INTO nanocode_log_sessions (\
-       scope, tenant, kind, excluded, parent_scope, title, harness, model, \
-       turn_count, event_count, first_at_ms, updated_at_ms\
-     ) \
-     SELECT x.scope, COALESCE(NULLIF(x.tenant, ''), s.tenant, ''), \
-     COALESCE(NULLIF(x.kind, ''), s.kind, ''), COALESCE(x.excluded, s.excluded, FALSE), \
-     x.parent_scope, x.title, x.harness, x.model, x.turn_count, x.event_count, \
-     x.first_at_ms, x.updated_at_ms \
-     FROM jsonb_to_recordset($1::jsonb) AS x(\
-       scope TEXT, tenant TEXT, kind TEXT, excluded BOOLEAN, parent_scope TEXT, title TEXT, \
-       harness TEXT, model TEXT, turn_count BIGINT, event_count BIGINT, first_at_ms BIGINT, \
-       updated_at_ms BIGINT\
-     ) LEFT JOIN nanocode_log_scopes s ON s.scope = x.scope \
-     ON CONFLICT (scope) DO UPDATE SET \
-     tenant = CASE WHEN EXCLUDED.tenant <> '' THEN EXCLUDED.tenant ELSE nanocode_log_sessions.tenant END, \
-     kind = CASE WHEN EXCLUDED.kind <> '' THEN EXCLUDED.kind ELSE nanocode_log_sessions.kind END, \
-     parent_scope = COALESCE(EXCLUDED.parent_scope, nanocode_log_sessions.parent_scope), \
-     title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE nanocode_log_sessions.title END, \
-     harness = CASE WHEN EXCLUDED.harness <> '' THEN EXCLUDED.harness ELSE nanocode_log_sessions.harness END, \
-     model = CASE WHEN EXCLUDED.model <> '' THEN EXCLUDED.model ELSE nanocode_log_sessions.model END, \
-     turn_count = nanocode_log_sessions.turn_count + EXCLUDED.turn_count, \
-     event_count = nanocode_log_sessions.event_count + EXCLUDED.event_count, \
-     first_at_ms = CASE WHEN nanocode_log_sessions.first_at_ms = 0 THEN EXCLUDED.first_at_ms \
-       WHEN EXCLUDED.first_at_ms = 0 THEN nanocode_log_sessions.first_at_ms \
-       ELSE LEAST(nanocode_log_sessions.first_at_ms, EXCLUDED.first_at_ms) END, \
-     updated_at_ms = GREATEST(nanocode_log_sessions.updated_at_ms, EXCLUDED.updated_at_ms)",
-];
-
-const UPSERT_SESSIONS_FAST: Dialects = [
-    "INSERT INTO nanocode_log_sessions (       scope, tenant, kind, excluded, parent_scope, title, harness, model,        turn_count, event_count, first_at_ms, updated_at_ms     )      SELECT json_extract(value, '$.scope'),      COALESCE(json_extract(value, '$.tenant'), ''),      COALESCE(json_extract(value, '$.kind'), ''),      CASE WHEN json_extract(value, '$.excluded') THEN 1 ELSE 0 END,      json_extract(value, '$.parent_scope'), json_extract(value, '$.title'),      json_extract(value, '$.harness'), json_extract(value, '$.model'),      CAST(json_extract(value, '$.turn_count') AS INTEGER),      CAST(json_extract(value, '$.event_count') AS INTEGER),      CAST(json_extract(value, '$.first_at_ms') AS INTEGER),      CAST(json_extract(value, '$.updated_at_ms') AS INTEGER)      FROM json_each(?1) WHERE true      ON CONFLICT(scope) DO UPDATE SET      tenant = CASE WHEN excluded.tenant <> '' THEN excluded.tenant ELSE nanocode_log_sessions.tenant END,      kind = CASE WHEN excluded.kind <> '' THEN excluded.kind ELSE nanocode_log_sessions.kind END,      parent_scope = COALESCE(excluded.parent_scope, nanocode_log_sessions.parent_scope),      title = CASE WHEN excluded.title <> '' THEN excluded.title ELSE nanocode_log_sessions.title END,      harness = CASE WHEN excluded.harness <> '' THEN excluded.harness ELSE nanocode_log_sessions.harness END,      model = CASE WHEN excluded.model <> '' THEN excluded.model ELSE nanocode_log_sessions.model END,      turn_count = nanocode_log_sessions.turn_count + excluded.turn_count,      event_count = nanocode_log_sessions.event_count + excluded.event_count,      first_at_ms = CASE WHEN nanocode_log_sessions.first_at_ms = 0 THEN excluded.first_at_ms        WHEN excluded.first_at_ms = 0 THEN nanocode_log_sessions.first_at_ms        ELSE MIN(nanocode_log_sessions.first_at_ms, excluded.first_at_ms) END,      updated_at_ms = MAX(nanocode_log_sessions.updated_at_ms, excluded.updated_at_ms)",
-    "INSERT INTO nanocode_log_sessions (       scope, tenant, kind, excluded, parent_scope, title, harness, model,        turn_count, event_count, first_at_ms, updated_at_ms     )      SELECT x.scope, COALESCE(x.tenant, ''), COALESCE(x.kind, ''), COALESCE(x.excluded, FALSE),      x.parent_scope, x.title, x.harness, x.model, x.turn_count, x.event_count,      x.first_at_ms, x.updated_at_ms      FROM jsonb_to_recordset($1::jsonb) AS x(       scope TEXT, tenant TEXT, kind TEXT, excluded BOOLEAN, parent_scope TEXT, title TEXT,        harness TEXT, model TEXT, turn_count BIGINT, event_count BIGINT, first_at_ms BIGINT,        updated_at_ms BIGINT     )      ON CONFLICT (scope) DO UPDATE SET      tenant = CASE WHEN EXCLUDED.tenant <> '' THEN EXCLUDED.tenant ELSE nanocode_log_sessions.tenant END,      kind = CASE WHEN EXCLUDED.kind <> '' THEN EXCLUDED.kind ELSE nanocode_log_sessions.kind END,      parent_scope = COALESCE(EXCLUDED.parent_scope, nanocode_log_sessions.parent_scope),      title = CASE WHEN EXCLUDED.title <> '' THEN EXCLUDED.title ELSE nanocode_log_sessions.title END,      harness = CASE WHEN EXCLUDED.harness <> '' THEN EXCLUDED.harness ELSE nanocode_log_sessions.harness END,      model = CASE WHEN EXCLUDED.model <> '' THEN EXCLUDED.model ELSE nanocode_log_sessions.model END,      turn_count = nanocode_log_sessions.turn_count + EXCLUDED.turn_count,      event_count = nanocode_log_sessions.event_count + EXCLUDED.event_count,      first_at_ms = CASE WHEN nanocode_log_sessions.first_at_ms = 0 THEN EXCLUDED.first_at_ms        WHEN EXCLUDED.first_at_ms = 0 THEN nanocode_log_sessions.first_at_ms        ELSE LEAST(nanocode_log_sessions.first_at_ms, EXCLUDED.first_at_ms) END,      updated_at_ms = GREATEST(nanocode_log_sessions.updated_at_ms, EXCLUDED.updated_at_ms)",
-];
-
-const UPSERT_TURNS_FAST: Dialects = [
-    "INSERT INTO nanocode_log_turns (\
-       scope, turn_id, tenant, scope_kind, excluded, seq, status, outcome, actor, \
-       prompt, response, started_at_ms, ended_at_ms\
-     ) \
-     SELECT json_extract(value, '$.scope'), json_extract(value, '$.turn_id'), \
-     COALESCE(json_extract(value, '$.tenant'), ''), \
-     COALESCE(json_extract(value, '$.scope_kind'), ''), \
-     CASE WHEN json_extract(value, '$.excluded') THEN 1 ELSE 0 END, \
-     CAST(json_extract(value, '$.seq') AS INTEGER), json_extract(value, '$.status'), \
-     json_extract(value, '$.outcome'), json_extract(value, '$.actor'), \
-     json_extract(value, '$.prompt'), json_extract(value, '$.response'), \
-     CAST(json_extract(value, '$.started_at_ms') AS INTEGER), \
-     CAST(json_extract(value, '$.ended_at_ms') AS INTEGER) FROM json_each(?1) WHERE true \
-     ON CONFLICT(scope, turn_id) DO UPDATE SET \
-     tenant = CASE WHEN excluded.tenant <> '' THEN excluded.tenant ELSE nanocode_log_turns.tenant END, \
-     scope_kind = CASE WHEN excluded.scope_kind <> '' THEN excluded.scope_kind ELSE nanocode_log_turns.scope_kind END, \
-     seq = CASE WHEN nanocode_log_turns.seq = 0 THEN excluded.seq ELSE nanocode_log_turns.seq END, \
-     status = CASE WHEN excluded.status <> '' THEN excluded.status ELSE nanocode_log_turns.status END, \
-     outcome = CASE WHEN excluded.outcome <> '' THEN excluded.outcome ELSE nanocode_log_turns.outcome END, \
-     actor = CASE WHEN excluded.actor <> '' THEN excluded.actor ELSE nanocode_log_turns.actor END, \
-     prompt = CASE WHEN excluded.prompt <> '' THEN excluded.prompt ELSE nanocode_log_turns.prompt END, \
-     response = CASE WHEN excluded.response <> '' THEN \
-       CASE WHEN nanocode_log_turns.response = '' THEN excluded.response \
-       ELSE nanocode_log_turns.response || excluded.response END \
-       ELSE nanocode_log_turns.response END, \
-     started_at_ms = CASE WHEN nanocode_log_turns.started_at_ms = 0 THEN excluded.started_at_ms \
-       ELSE nanocode_log_turns.started_at_ms END, \
-     ended_at_ms = MAX(nanocode_log_turns.ended_at_ms, excluded.ended_at_ms)",
-    "INSERT INTO nanocode_log_turns (\
-       scope, turn_id, tenant, scope_kind, excluded, seq, status, outcome, actor, \
-       prompt, response, started_at_ms, ended_at_ms\
-     ) \
-     SELECT x.scope, x.turn_id, COALESCE(x.tenant, ''), COALESCE(x.scope_kind, ''), \
-     COALESCE(x.excluded, FALSE), x.seq, x.status, x.outcome, x.actor, \
-     x.prompt, x.response, x.started_at_ms, x.ended_at_ms \
-     FROM jsonb_to_recordset($1::jsonb) AS x(\
-       scope TEXT, turn_id TEXT, tenant TEXT, scope_kind TEXT, excluded BOOLEAN, seq BIGINT, \
-       status TEXT, outcome TEXT, actor TEXT, prompt TEXT, response TEXT, \
-       started_at_ms BIGINT, ended_at_ms BIGINT\
-     ) \
-     ON CONFLICT (scope, turn_id) DO UPDATE SET \
-     tenant = CASE WHEN EXCLUDED.tenant <> '' THEN EXCLUDED.tenant ELSE nanocode_log_turns.tenant END, \
-     scope_kind = CASE WHEN EXCLUDED.scope_kind <> '' THEN EXCLUDED.scope_kind ELSE nanocode_log_turns.scope_kind END, \
-     seq = CASE WHEN nanocode_log_turns.seq = 0 THEN EXCLUDED.seq ELSE nanocode_log_turns.seq END, \
-     status = CASE WHEN EXCLUDED.status <> '' THEN EXCLUDED.status ELSE nanocode_log_turns.status END, \
-     outcome = CASE WHEN EXCLUDED.outcome <> '' THEN EXCLUDED.outcome ELSE nanocode_log_turns.outcome END, \
-     actor = CASE WHEN EXCLUDED.actor <> '' THEN EXCLUDED.actor ELSE nanocode_log_turns.actor END, \
-     prompt = CASE WHEN EXCLUDED.prompt <> '' THEN EXCLUDED.prompt ELSE nanocode_log_turns.prompt END, \
-     response = CASE WHEN EXCLUDED.response <> '' THEN \
-       CASE WHEN nanocode_log_turns.response = '' THEN EXCLUDED.response \
-       ELSE left(nanocode_log_turns.response || EXCLUDED.response, 65536) END \
-       ELSE nanocode_log_turns.response END, \
-     started_at_ms = CASE WHEN nanocode_log_turns.started_at_ms = 0 THEN EXCLUDED.started_at_ms \
-       ELSE nanocode_log_turns.started_at_ms END, \
-     ended_at_ms = GREATEST(nanocode_log_turns.ended_at_ms, EXCLUDED.ended_at_ms)",
-];
-
-const UPSERT_TURNS_LOOKUP: Dialects = [
-    "INSERT INTO nanocode_log_turns (\
-       scope, turn_id, tenant, scope_kind, excluded, seq, status, outcome, actor, \
-       prompt, response, started_at_ms, ended_at_ms\
-     ) \
-     SELECT json_extract(value, '$.scope'), json_extract(value, '$.turn_id'), \
-     COALESCE(NULLIF(json_extract(value, '$.tenant'), ''), s.tenant, ''), \
-     COALESCE(NULLIF(json_extract(value, '$.scope_kind'), ''), s.kind, ''), \
-     CASE WHEN COALESCE(json_extract(value, '$.excluded'), s.excluded, 0) THEN 1 ELSE 0 END, \
-     CAST(json_extract(value, '$.seq') AS INTEGER), json_extract(value, '$.status'), \
-     json_extract(value, '$.outcome'), json_extract(value, '$.actor'), \
-     json_extract(value, '$.prompt'), json_extract(value, '$.response'), \
-     CAST(json_extract(value, '$.started_at_ms') AS INTEGER), \
-     CAST(json_extract(value, '$.ended_at_ms') AS INTEGER) \
-     FROM json_each(?1) LEFT JOIN nanocode_log_scopes s ON s.scope = json_extract(value, '$.scope') WHERE true \
-     ON CONFLICT(scope, turn_id) DO UPDATE SET \
-     tenant = CASE WHEN excluded.tenant <> '' THEN excluded.tenant ELSE nanocode_log_turns.tenant END, \
-     scope_kind = CASE WHEN excluded.scope_kind <> '' THEN excluded.scope_kind ELSE nanocode_log_turns.scope_kind END, \
-     seq = CASE WHEN nanocode_log_turns.seq = 0 THEN excluded.seq ELSE nanocode_log_turns.seq END, \
-     status = CASE WHEN excluded.status <> '' THEN excluded.status ELSE nanocode_log_turns.status END, \
-     outcome = CASE WHEN excluded.outcome <> '' THEN excluded.outcome ELSE nanocode_log_turns.outcome END, \
-     actor = CASE WHEN excluded.actor <> '' THEN excluded.actor ELSE nanocode_log_turns.actor END, \
-     prompt = CASE WHEN excluded.prompt <> '' THEN excluded.prompt ELSE nanocode_log_turns.prompt END, \
-     response = CASE WHEN excluded.response <> '' THEN \
-       CASE WHEN nanocode_log_turns.response = '' THEN excluded.response \
-       ELSE nanocode_log_turns.response || excluded.response END \
-       ELSE nanocode_log_turns.response END, \
-     started_at_ms = CASE WHEN nanocode_log_turns.started_at_ms = 0 THEN excluded.started_at_ms \
-       ELSE nanocode_log_turns.started_at_ms END, \
-     ended_at_ms = MAX(nanocode_log_turns.ended_at_ms, excluded.ended_at_ms)",
-    "INSERT INTO nanocode_log_turns (\
-       scope, turn_id, tenant, scope_kind, excluded, seq, status, outcome, actor, \
-       prompt, response, started_at_ms, ended_at_ms\
-     ) \
-     SELECT x.scope, x.turn_id, COALESCE(NULLIF(x.tenant, ''), s.tenant, ''), \
-     COALESCE(NULLIF(x.scope_kind, ''), s.kind, ''), COALESCE(s.excluded, x.excluded, FALSE), \
-     x.seq, x.status, x.outcome, x.actor, x.prompt, x.response, x.started_at_ms, x.ended_at_ms \
-     FROM jsonb_to_recordset($1::jsonb) AS x(\
-       scope TEXT, turn_id TEXT, tenant TEXT, scope_kind TEXT, excluded BOOLEAN, seq BIGINT, \
-       status TEXT, outcome TEXT, actor TEXT, prompt TEXT, response TEXT, \
-       started_at_ms BIGINT, ended_at_ms BIGINT\
-     ) LEFT JOIN nanocode_log_scopes s ON s.scope = x.scope \
-     ON CONFLICT (scope, turn_id) DO UPDATE SET \
-     tenant = CASE WHEN EXCLUDED.tenant <> '' THEN EXCLUDED.tenant ELSE nanocode_log_turns.tenant END, \
-     scope_kind = CASE WHEN EXCLUDED.scope_kind <> '' THEN EXCLUDED.scope_kind ELSE nanocode_log_turns.scope_kind END, \
-     seq = CASE WHEN nanocode_log_turns.seq = 0 THEN EXCLUDED.seq ELSE nanocode_log_turns.seq END, \
-     status = CASE WHEN EXCLUDED.status <> '' THEN EXCLUDED.status ELSE nanocode_log_turns.status END, \
-     outcome = CASE WHEN EXCLUDED.outcome <> '' THEN EXCLUDED.outcome ELSE nanocode_log_turns.outcome END, \
-     actor = CASE WHEN EXCLUDED.actor <> '' THEN EXCLUDED.actor ELSE nanocode_log_turns.actor END, \
-     prompt = CASE WHEN EXCLUDED.prompt <> '' THEN EXCLUDED.prompt ELSE nanocode_log_turns.prompt END, \
-     response = CASE WHEN EXCLUDED.response <> '' THEN \
-       CASE WHEN nanocode_log_turns.response = '' THEN EXCLUDED.response \
-       ELSE left(nanocode_log_turns.response || EXCLUDED.response, 65536) END \
-       ELSE nanocode_log_turns.response END, \
-     started_at_ms = CASE WHEN nanocode_log_turns.started_at_ms = 0 THEN EXCLUDED.started_at_ms \
-       ELSE nanocode_log_turns.started_at_ms END, \
-     ended_at_ms = GREATEST(nanocode_log_turns.ended_at_ms, EXCLUDED.ended_at_ms)",
-];
-
-const INSERT_EVENTS_FAST: Dialects = [
-    "INSERT INTO nanocode_log_events (\
-       scope, seq, ordinal, tenant, scope_kind, excluded, turn_id, kind, tool, \
-       call_id, status, text, payload, at_ms\
-     ) \
-     SELECT json_extract(value, '$.scope'), CAST(json_extract(value, '$.seq') AS INTEGER), \
-     CAST(json_extract(value, '$.ordinal') AS INTEGER), \
-     COALESCE(json_extract(value, '$.tenant'), ''), \
-     COALESCE(json_extract(value, '$.scope_kind'), ''), \
-     CASE WHEN json_extract(value, '$.excluded') THEN 1 ELSE 0 END, \
-     json_extract(value, '$.turn_id'), json_extract(value, '$.kind'), \
-     json_extract(value, '$.tool'), json_extract(value, '$.call_id'), \
-     json_extract(value, '$.status'), json_extract(value, '$.text'), \
-     json_extract(value, '$.payload'), CAST(json_extract(value, '$.at_ms') AS INTEGER) \
-     FROM json_each(?1) WHERE true ON CONFLICT(scope, seq, ordinal) DO NOTHING",
-    "INSERT INTO nanocode_log_events (\
-       scope, seq, ordinal, tenant, scope_kind, excluded, turn_id, kind, tool, \
-       call_id, status, text, payload, at_ms\
-     ) \
-     SELECT x.scope, x.seq, x.ordinal, COALESCE(x.tenant, ''), COALESCE(x.scope_kind, ''), \
-     COALESCE(x.excluded, FALSE), x.turn_id, x.kind, x.tool, x.call_id, x.status, \
-     x.text, x.payload, x.at_ms \
-     FROM jsonb_to_recordset($1::jsonb) AS x(\
-       scope TEXT, seq BIGINT, ordinal INTEGER, tenant TEXT, scope_kind TEXT, excluded BOOLEAN, \
-       turn_id TEXT, kind TEXT, tool TEXT, call_id TEXT, status TEXT, text TEXT, \
-       payload TEXT, at_ms BIGINT\
-     ) ON CONFLICT (scope, seq, ordinal, at_ms) DO NOTHING",
-];
-
-const INSERT_EVENTS_LOOKUP: Dialects = [
-    "INSERT INTO nanocode_log_events (\
-       scope, seq, ordinal, tenant, scope_kind, excluded, turn_id, kind, tool, \
-       call_id, status, text, payload, at_ms\
-     ) \
-     SELECT json_extract(value, '$.scope'), CAST(json_extract(value, '$.seq') AS INTEGER), \
-     CAST(json_extract(value, '$.ordinal') AS INTEGER), \
-     COALESCE(NULLIF(json_extract(value, '$.tenant'), ''), s.tenant, ''), \
-     COALESCE(NULLIF(json_extract(value, '$.scope_kind'), ''), s.kind, ''), \
-     CASE WHEN COALESCE(s.excluded, json_extract(value, '$.excluded'), 0) THEN 1 ELSE 0 END, \
-     json_extract(value, '$.turn_id'), json_extract(value, '$.kind'), \
-     json_extract(value, '$.tool'), json_extract(value, '$.call_id'), \
-     json_extract(value, '$.status'), json_extract(value, '$.text'), \
-     json_extract(value, '$.payload'), CAST(json_extract(value, '$.at_ms') AS INTEGER) \
-     FROM json_each(?1) LEFT JOIN nanocode_log_scopes s ON s.scope = json_extract(value, '$.scope') WHERE true \
-     ON CONFLICT(scope, seq, ordinal) DO NOTHING",
-    "INSERT INTO nanocode_log_events (\
-       scope, seq, ordinal, tenant, scope_kind, excluded, turn_id, kind, tool, \
-       call_id, status, text, payload, at_ms\
-     ) \
-     SELECT x.scope, x.seq, x.ordinal, COALESCE(NULLIF(x.tenant, ''), s.tenant, ''), \
-     COALESCE(NULLIF(x.scope_kind, ''), s.kind, ''), COALESCE(s.excluded, x.excluded, FALSE), \
-     x.turn_id, x.kind, x.tool, x.call_id, x.status, x.text, x.payload, x.at_ms \
-     FROM jsonb_to_recordset($1::jsonb) AS x(\
-       scope TEXT, seq BIGINT, ordinal INTEGER, tenant TEXT, scope_kind TEXT, excluded BOOLEAN, \
-       turn_id TEXT, kind TEXT, tool TEXT, call_id TEXT, status TEXT, text TEXT, \
-       payload TEXT, at_ms BIGINT\
-     ) LEFT JOIN nanocode_log_scopes s ON s.scope = x.scope \
-     ON CONFLICT (scope, seq, ordinal, at_ms) DO NOTHING",
+    "UPDATE nanocode_log_events SET tenant = ?2, scope_kind = ?3, excluded = CAST(?4 AS INTEGER) WHERE scope = ?1 AND (tenant <> ?2 OR scope_kind <> ?3 OR excluded <> CAST(?4 AS INTEGER))",
+    "UPDATE nanocode_log_events SET tenant = $2::text, scope_kind = $3::text, excluded = $4::boolean WHERE scope = $1::text AND (tenant <> $2::text OR scope_kind <> $3::text OR excluded <> $4::boolean)",
 ];
 
 const ENSURE_EVENT_PARTITIONS_PG: &str = "SELECT nanocode_log_ensure_event_partitions(CAST($1::text AS BIGINT), CAST($2::text AS BIGINT), CAST($3::text AS BIGINT))";
+
+#[derive(Clone, Copy)]
+enum BatchTable {
+    Scopes = 0,
+    Sessions = 1,
+    Turns = 2,
+    Events = 3,
+}
+
+const TABLE_SPECS: [(&str, &str); 4] = [
+    (
+        "nanocode_log_scopes",
+        "scope,tenant,kind,excluded:b,updated_at_ms:q",
+    ),
+    (
+        "nanocode_log_sessions",
+        "scope,tenant:T,kind:K,excluded:b,parent_scope,title,harness,model,turn_count:q,event_count:q,first_at_ms:q,updated_at_ms:q",
+    ),
+    (
+        "nanocode_log_turns",
+        "scope,turn_id,tenant:T,scope_kind:K,excluded:B,seq:q,status,outcome,actor,prompt,response,started_at_ms:q,ended_at_ms:q",
+    ),
+    (
+        "nanocode_log_events",
+        "scope,seq:q,ordinal:i,tenant:T,scope_kind:K,excluded:B,turn_id,kind,tool,call_id,status,text,payload,at_ms:q",
+    ),
+];
+
+fn select_expr(name: &str, kind: &str, pg: bool, lookup: bool) -> String {
+    let raw = if pg {
+        format!("x.{name}")
+    } else {
+        format!("json_extract(value, '$.{name}')")
+    };
+    match kind {
+        "" => raw,
+        "i" | "q" if pg => raw,
+        "i" | "q" => format!("CAST({raw} AS INTEGER)"),
+        "T" if lookup => format!("COALESCE(NULLIF({raw}, ''), s.tenant, '')"),
+        "K" if lookup => format!("COALESCE(NULLIF({raw}, ''), s.kind, '')"),
+        "T" | "K" => format!("COALESCE({raw}, '')"),
+        "b" | "B" => {
+            let scope_first = kind == "B";
+            match (pg, lookup, scope_first) {
+                (true, false, _) => format!("COALESCE({raw}, FALSE)"),
+                (true, true, true) => format!("COALESCE(s.excluded, {raw}, FALSE)"),
+                (true, true, false) => format!("COALESCE({raw}, s.excluded, FALSE)"),
+                (false, false, _) => format!("CASE WHEN {raw} THEN 1 ELSE 0 END"),
+                (false, true, true) => {
+                    format!("CASE WHEN COALESCE(s.excluded, {raw}, 0) THEN 1 ELSE 0 END")
+                }
+                (false, true, false) => {
+                    format!("CASE WHEN COALESCE({raw}, s.excluded, 0) THEN 1 ELSE 0 END")
+                }
+            }
+        }
+        _ => raw,
+    }
+}
+
+fn non_empty_sets(tbl: &str, ex: &str, cols: &[&str]) -> String {
+    cols.iter()
+        .map(|c| format!("{c} = CASE WHEN {ex}.{c} <> '' THEN {ex}.{c} ELSE {tbl}.{c} END"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn build_batch_sql(table: BatchTable, dialect: SqlDialect, guarded: bool, lookup: bool) -> String {
+    let pg = dialect == SqlDialect::Postgres;
+    let (tbl, spec) = TABLE_SPECS[table as usize];
+    let lookup = lookup && !matches!(table, BatchTable::Scopes);
+    let cols: Vec<(&str, &str)> = spec
+        .split(',')
+        .map(|item| item.split_once(':').unwrap_or((item, "")))
+        .collect();
+    let col_names = cols.iter().map(|(c, _)| *c).collect::<Vec<_>>().join(", ");
+    let selects = cols
+        .iter()
+        .map(|(c, k)| select_expr(c, k, pg, lookup))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let from = if pg {
+        let defs = cols
+            .iter()
+            .map(|(c, k)| {
+                let ty = match *k {
+                    "b" | "B" => "BOOLEAN",
+                    "i" => "INTEGER",
+                    "q" => "BIGINT",
+                    _ => "TEXT",
+                };
+                format!("{c} {ty}")
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("jsonb_to_recordset($1::jsonb) AS x({defs})")
+    } else {
+        "json_each(?1)".to_owned()
+    };
+    let join = match (lookup, pg) {
+        (false, _) => "",
+        (true, true) => " LEFT JOIN nanocode_log_scopes s ON s.scope = x.scope",
+        (true, false) => {
+            " LEFT JOIN nanocode_log_scopes s ON s.scope = json_extract(value, '$.scope')"
+        }
+    };
+    let where_clause = match (pg, guarded) {
+        (true, true) => {
+            " WHERE COALESCE((SELECT pos FROM nanocode_log_cursor WHERE part = CAST($2::text AS INTEGER) AND reader = $3::text), 0) < CAST($4::text AS BIGINT)"
+        }
+        (false, true) => {
+            " WHERE COALESCE((SELECT pos FROM nanocode_log_cursor WHERE part = CAST(?2 AS INTEGER) AND reader = ?3), 0) < CAST(?4 AS INTEGER)"
+        }
+        (false, false) => " WHERE true",
+        (true, false) => "",
+    };
+    let (ex, min_fn, max_fn) = if pg {
+        ("EXCLUDED", "LEAST", "GREATEST")
+    } else {
+        ("excluded", "MIN", "MAX")
+    };
+    let conflict = match table {
+        BatchTable::Scopes => format!(
+            " ON CONFLICT (scope) DO UPDATE SET updated_at_ms = {max_fn}({tbl}.updated_at_ms, {ex}.updated_at_ms) WHERE {tbl}.updated_at_ms < {ex}.updated_at_ms"
+        ),
+        BatchTable::Sessions => format!(
+            " ON CONFLICT (scope) DO UPDATE SET {}, parent_scope = COALESCE({ex}.parent_scope, {tbl}.parent_scope), {}, turn_count = {tbl}.turn_count + {ex}.turn_count, event_count = {tbl}.event_count + {ex}.event_count, first_at_ms = CASE WHEN {tbl}.first_at_ms = 0 THEN {ex}.first_at_ms WHEN {ex}.first_at_ms = 0 THEN {tbl}.first_at_ms ELSE {min_fn}({tbl}.first_at_ms, {ex}.first_at_ms) END, updated_at_ms = {max_fn}({tbl}.updated_at_ms, {ex}.updated_at_ms)",
+            non_empty_sets(tbl, ex, &["tenant", "kind"]),
+            non_empty_sets(tbl, ex, &["title", "harness", "model"]),
+        ),
+        BatchTable::Turns => {
+            let concat_resp = if pg {
+                format!("left({tbl}.response || {ex}.response, 65536)")
+            } else {
+                format!("{tbl}.response || {ex}.response")
+            };
+            format!(
+                " ON CONFLICT (scope, turn_id) DO UPDATE SET {}, seq = CASE WHEN {tbl}.seq = 0 THEN {ex}.seq ELSE {tbl}.seq END, {}, response = CASE WHEN {ex}.response <> '' THEN CASE WHEN {tbl}.response = '' THEN {ex}.response ELSE {concat_resp} END ELSE {tbl}.response END, started_at_ms = CASE WHEN {tbl}.started_at_ms = 0 THEN {ex}.started_at_ms ELSE {tbl}.started_at_ms END, ended_at_ms = {max_fn}({tbl}.ended_at_ms, {ex}.ended_at_ms)",
+                non_empty_sets(tbl, ex, &["tenant", "scope_kind"]),
+                non_empty_sets(tbl, ex, &["status", "outcome", "actor", "prompt"]),
+            )
+        }
+        BatchTable::Events if pg => {
+            " ON CONFLICT (scope, seq, ordinal, at_ms) DO NOTHING".to_owned()
+        }
+        BatchTable::Events => " ON CONFLICT(scope, seq, ordinal) DO NOTHING".to_owned(),
+    };
+    format!(
+        "INSERT INTO {tbl} ({col_names}) SELECT {selects} FROM {from}{join}{where_clause}{conflict}"
+    )
+}
+
+fn batch_sql(table: BatchTable, dialect: SqlDialect, guarded: bool, lookup: bool) -> &'static str {
+    static CACHE: [OnceLock<String>; 32] = [const { OnceLock::new() }; 32];
+    let idx = (table as usize) * 8
+        + usize::from(dialect == SqlDialect::Postgres) * 4
+        + usize::from(guarded) * 2
+        + usize::from(lookup);
+    CACHE[idx]
+        .get_or_init(|| build_batch_sql(table, dialect, guarded, lookup))
+        .as_str()
+}
 
 pub struct LogIndexWriter;
 
@@ -405,19 +221,17 @@ impl LogIndexWriter {
         if sql.dialect() != SqlDialect::Postgres {
             return Ok(());
         }
-        let start = start_ms.to_string();
-        let end = end_ms.to_string();
-        let step = step_ms.to_string();
-        let statement = SqlStatement {
+        let (start, end, step) = (
+            start_ms.to_string(),
+            end_ms.to_string(),
+            step_ms.to_string(),
+        );
+        let stmt = [SqlStatement {
             sql: ENSURE_EVENT_PARTITIONS_PG,
             params: vec![start.as_str(), end.as_str(), step.as_str()],
-        };
-        sql.write(
-            Settle::Durable,
-            "log_query.ensure_event_partitions",
-            &[statement],
-        )
-        .await?;
+        }];
+        sql.write(Settle::Durable, "log_query.ensure_event_partitions", &stmt)
+            .await?;
         Ok(())
     }
 
@@ -425,10 +239,6 @@ impl LogIndexWriter {
         Self::flush_inner(sql, batch, None).await
     }
 
-    /// Atomically flush a projected batch and advance `nanocode_log_cursor` in one transaction.
-    /// If `nanocode_log_cursor` for `(part, reader)` is already at or past `pos`, every
-    /// mutation in the transaction is skipped so crash-replays never inflate counts or duplicate
-    /// concatenated turn responses.
     pub async fn flush_batch_at(
         sql: &dyn Sql,
         batch: &ProjectedBatch,
@@ -438,16 +248,7 @@ impl LogIndexWriter {
     ) -> Result<(), LogQueryError> {
         if sim::mutated(sim::Mutation::ReplayNonIdempotent) {
             Self::flush_batch(sql, batch).await?;
-            let dialect = sql.dialect();
-            let part_s = part.to_string();
-            let pos_s = pos.to_string();
-            let statements = [SqlStatement {
-                sql: dialect.pick(&UPSERT_CURSOR),
-                params: vec![part_s.as_str(), reader, pos_s.as_str()],
-            }];
-            sql.write(Settle::Ordered, "log_query.flush_batch", &statements)
-                .await?;
-            return Ok(());
+            return write_cursor(sql, part, reader, pos).await;
         }
         Self::flush_inner(sql, batch, Some((part, reader, pos))).await
     }
@@ -460,120 +261,56 @@ impl LogIndexWriter {
         let dialect = sql.dialect();
         if batch.is_empty() {
             if let Some((part, reader, pos)) = cursor {
-                let part_s = part.to_string();
-                let pos_s = pos.to_string();
-                let statements = [SqlStatement {
-                    sql: dialect.pick(&UPSERT_CURSOR),
-                    params: vec![part_s.as_str(), reader, pos_s.as_str()],
-                }];
-                sql.write(Settle::Ordered, "log_query.flush_batch", &statements)
-                    .await?;
+                write_cursor(sql, part, reader, pos).await?;
             }
             return Ok(());
         }
-        let scopes: Vec<&ScopeRow> = batch.scopes.values().collect();
-        let sessions: Vec<&SessionDelta> = batch.sessions.values().collect();
-        let turns: Vec<&TurnDelta> = batch.turns.values().collect();
-        let events: &[EventRow] = &batch.events;
-
-        let turns_need_lookup = turns.iter().any(|row| row.tenant.is_empty());
-        let events_need_lookup = events.iter().any(|row| row.tenant.is_empty());
-        let sessions_need_lookup = sessions.iter().any(|row| row.tenant.is_empty());
-
-        let scopes_json = encode_json(&scopes)?;
-        let sessions_json = encode_json(&sessions)?;
-        let turns_json = encode_json(&turns)?;
-        let events_json = encode_json(events)?;
-
-        let (part_s, reader_s, pos_s) = match cursor {
-            Some((part, reader, pos)) => (part.to_string(), reader, pos.to_string()),
-            None => (String::new(), "", String::new()),
-        };
+        let encoded = [
+            (
+                BatchTable::Scopes,
+                false,
+                (!batch.scopes.is_empty())
+                    .then(|| encode_json(&batch.scopes.values().collect::<Vec<_>>()))
+                    .transpose()?,
+            ),
+            (
+                BatchTable::Sessions,
+                batch.sessions.values().any(|r| r.tenant.is_empty()),
+                (!batch.sessions.is_empty())
+                    .then(|| encode_json(&batch.sessions.values().collect::<Vec<_>>()))
+                    .transpose()?,
+            ),
+            (
+                BatchTable::Turns,
+                batch.turns.values().any(|r| r.tenant.is_empty()),
+                (!batch.turns.is_empty())
+                    .then(|| encode_json(&batch.turns.values().collect::<Vec<_>>()))
+                    .transpose()?,
+            ),
+            (
+                BatchTable::Events,
+                batch.events.iter().any(|r| r.tenant.is_empty()),
+                (!batch.events.is_empty())
+                    .then(|| encode_json(&batch.events))
+                    .transpose()?,
+            ),
+        ];
+        let (part_s, reader_s, pos_s) = cursor
+            .map(|(part, reader, pos)| (part.to_string(), reader, pos.to_string()))
+            .unwrap_or_default();
         let guarded = cursor.is_some();
-        let scopes_sql = dialect.pick(if guarded {
-            &UPSERT_SCOPES_GUARDED
-        } else {
-            &UPSERT_SCOPES
-        });
-        let sessions_sql = dialect.pick(match (guarded, sessions_need_lookup) {
-            (true, true) => &UPSERT_SESSIONS_GUARDED,
-            (true, false) => &UPSERT_SESSIONS_FAST_GUARDED,
-            (false, true) => &UPSERT_SESSIONS,
-            (false, false) => &UPSERT_SESSIONS_FAST,
-        });
-        let turns_sql = dialect.pick(match (guarded, turns_need_lookup) {
-            (true, true) => &UPSERT_TURNS_LOOKUP_GUARDED,
-            (true, false) => &UPSERT_TURNS_FAST_GUARDED,
-            (false, true) => &UPSERT_TURNS_LOOKUP,
-            (false, false) => &UPSERT_TURNS_FAST,
-        });
-        let events_sql = dialect.pick(match (guarded, events_need_lookup) {
-            (true, true) => &INSERT_EVENTS_LOOKUP_GUARDED,
-            (true, false) => &INSERT_EVENTS_FAST_GUARDED,
-            (false, true) => &INSERT_EVENTS_LOOKUP,
-            (false, false) => &INSERT_EVENTS_FAST,
-        });
-
         let mut statements = Vec::with_capacity(5);
-        if !scopes.is_empty() {
-            statements.push(SqlStatement {
-                sql: scopes_sql,
-                params: if guarded {
-                    vec![
-                        scopes_json.as_str(),
-                        part_s.as_str(),
-                        reader_s,
-                        pos_s.as_str(),
-                    ]
-                } else {
-                    vec![scopes_json.as_str()]
-                },
-            });
-        }
-        if !sessions.is_empty() {
-            statements.push(SqlStatement {
-                sql: sessions_sql,
-                params: if guarded {
-                    vec![
-                        sessions_json.as_str(),
-                        part_s.as_str(),
-                        reader_s,
-                        pos_s.as_str(),
-                    ]
-                } else {
-                    vec![sessions_json.as_str()]
-                },
-            });
-        }
-        if !turns.is_empty() {
-            statements.push(SqlStatement {
-                sql: turns_sql,
-                params: if guarded {
-                    vec![
-                        turns_json.as_str(),
-                        part_s.as_str(),
-                        reader_s,
-                        pos_s.as_str(),
-                    ]
-                } else {
-                    vec![turns_json.as_str()]
-                },
-            });
-        }
-        if !events.is_empty() {
-            statements.push(SqlStatement {
-                sql: events_sql,
-                params: if guarded {
-                    vec![
-                        events_json.as_str(),
-                        part_s.as_str(),
-                        reader_s,
-                        pos_s.as_str(),
-                    ]
-                } else {
-                    vec![events_json.as_str()]
-                },
-            });
+        for (table, lookup, json) in &encoded {
+            if let Some(json) = json {
+                statements.push(SqlStatement {
+                    sql: batch_sql(*table, dialect, guarded, *lookup),
+                    params: if guarded {
+                        vec![json.as_str(), part_s.as_str(), reader_s, pos_s.as_str()]
+                    } else {
+                        vec![json.as_str()]
+                    },
+                });
+            }
         }
         if guarded {
             statements.push(SqlStatement {
@@ -600,28 +337,45 @@ impl LogIndexWriter {
             (SqlDialect::Sqlite, false) => "0",
         };
         let updated = updated_at_ms.to_string();
+        let p5 = [scope, &meta.tenant, &meta.kind, excluded, &updated];
         let statements = [
             SqlStatement {
                 sql: dialect.pick(&SET_SCOPE_META),
-                params: vec![scope, &meta.tenant, &meta.kind, excluded, &updated],
+                params: p5.to_vec(),
             },
             SqlStatement {
                 sql: dialect.pick(&SYNC_SESSION_META),
-                params: vec![scope, &meta.tenant, &meta.kind, excluded, &updated],
+                params: p5.to_vec(),
             },
             SqlStatement {
                 sql: dialect.pick(&SYNC_TURNS_META),
-                params: vec![scope, &meta.tenant, &meta.kind, excluded],
+                params: p5[..4].to_vec(),
             },
             SqlStatement {
                 sql: dialect.pick(&SYNC_EVENTS_META),
-                params: vec![scope, &meta.tenant, &meta.kind, excluded],
+                params: p5[..4].to_vec(),
             },
         ];
         sql.write(Settle::Durable, "log_query.set_scope_meta", &statements)
             .await?;
         Ok(())
     }
+}
+
+async fn write_cursor(
+    sql: &dyn Sql,
+    part: u32,
+    reader: &str,
+    pos: u64,
+) -> Result<(), LogQueryError> {
+    let (part_s, pos_s) = (part.to_string(), pos.to_string());
+    let stmt = [SqlStatement {
+        sql: sql.dialect().pick(&UPSERT_CURSOR),
+        params: vec![part_s.as_str(), reader, pos_s.as_str()],
+    }];
+    sql.write(Settle::Ordered, "log_query.flush_batch", &stmt)
+        .await?;
+    Ok(())
 }
 
 fn encode_json<T: serde::Serialize + ?Sized>(value: &T) -> Result<String, LogQueryError> {

@@ -1,25 +1,29 @@
 use std::{
     collections::{BTreeMap, HashMap},
+    future::Future,
     sync::Arc,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
-use nanocode_executor::JoinHandle;
-use nanocode_executor::TcpListener;
-use nanocode_http::types::{HeaderName, HeaderValue};
-use nanocode_http::{StatusCode, Url};
+use nanocode_executor::{JoinHandle, TcpListener};
+use nanocode_http::{
+    StatusCode, Url,
+    header::{
+        ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, PROXY_AUTHORIZATION, WWW_AUTHENTICATE,
+    },
+    types::{HeaderName, HeaderValue},
+};
 use nanocode_io::{AsyncReadExt, AsyncWriteExt};
 use nanocode_mcp::oauth::{
-    AuthorizationCallback, AuthorizationMetadata, AuthorizationUrl, ClientAuthentication,
-    ClientRegistrationRequest, ClientRegistrationResponse, DISCOVERY_PROTOCOL_VERSION,
-    OFFLINE_ACCESS, PKCE_VERIFIER_BYTES, Pkce, ProtectedResourceMetadata, STATE_BYTES, TokenError,
-    TokenRequest, TokenResponse, WwwAuthenticate,
+    self as mcp_oauth, AuthorizationCallback, AuthorizationMetadata, AuthorizationUrl,
+    ClientAuthentication, ClientRegistrationRequest, ClientRegistrationResponse,
+    DISCOVERY_PROTOCOL_VERSION, OFFLINE_ACCESS, PKCE_VERIFIER_BYTES, Pkce,
+    ProtectedResourceMetadata, STATE_BYTES, TokenError, TokenRequest, TokenResponse,
+    WwwAuthenticate,
 };
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
-
 use nanocode_sync::{Swap, SwapOption};
 use nanocode_trace::{Instrument, info_span};
+use serde::{Deserialize, Serialize};
 
 use crate::SecretSource;
 
@@ -31,8 +35,8 @@ const MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES: usize = 1024 * 1024;
 const OAUTH_CLIENT_NAME: &str = "Nanocode";
 
 type MetadataEntries = HashMap<(String, String), AuthorizationMetadata>;
-
 pub type UrlCheck = Arc<dyn Fn(&Url) -> Result<(), String> + Send + Sync>;
+pub type HttpClient = nanocode_http::Client;
 
 #[derive(Clone)]
 pub struct DiscoveryPolicy {
@@ -79,14 +83,14 @@ pub struct OAuthMetadataCache {
 }
 
 impl OAuthMetadataCache {
-    async fn get(&self, server_name: &str, server_url: &str) -> Option<AuthorizationMetadata> {
+    fn get(&self, server_name: &str, server_url: &str) -> Option<AuthorizationMetadata> {
         self.entries
             .load()
             .get(&(server_name.to_owned(), server_url.to_owned()))
             .cloned()
     }
 
-    async fn insert(&self, server_name: &str, server_url: &str, metadata: AuthorizationMetadata) {
+    fn insert(&self, server_name: &str, server_url: &str, metadata: AuthorizationMetadata) {
         let key = (server_name.to_owned(), server_url.to_owned());
         self.entries.rcu(|entries| {
             let mut entries = MetadataEntries::clone(entries);
@@ -111,7 +115,6 @@ pub struct McpOAuthCredentials {
 }
 
 pub trait McpOAuthRefreshGuard: Send {}
-
 impl<T: Send> McpOAuthRefreshGuard for T {}
 
 impl McpOAuthCredentials {
@@ -229,22 +232,18 @@ impl McpOAuthCredentials {
         response: &TokenResponse,
         issuer: Option<String>,
     ) -> Self {
-        let expires_at_millis = response
-            .expires_in
-            .and_then(|expires_in| now_millis().checked_add(expires_in.checked_mul(1000)?));
         Self {
-            client_id,
-            client_secret: None,
-            secret_in_body: false,
-            access_token: response.access_token.clone(),
             refresh_token: response.refresh_token.clone(),
             issuer,
-            expires_at_millis,
+            expires_at_millis: expires_at_from(response.expires_in),
             scopes: response.scopes().unwrap_or_default(),
-            token_endpoint: None,
-            resource: None,
+            ..Self::new(client_id, &response.access_token)
         }
     }
+}
+
+fn expires_at_from(expires_in: Option<u64>) -> Option<u64> {
+    expires_in.and_then(|secs| now_millis().checked_add(secs.checked_mul(1000)?))
 }
 
 pub trait McpOAuthStore: Send + Sync {
@@ -283,10 +282,7 @@ pub trait McpOAuthStore: Send + Sync {
         'life2: 'async_trait,
         Self: 'async_trait,
     {
-        Box::pin(async move {
-            let output: Result<Box<dyn McpOAuthRefreshGuard>, String> = { Ok(Box::new(())) };
-            output
-        })
+        Box::pin(async move { Ok(Box::new(()) as Box<dyn McpOAuthRefreshGuard>) })
     }
 
     fn authorization_required<'life0, 'life1, 'life2, 'async_trait>(
@@ -319,6 +315,25 @@ pub struct OAuthRuntime {
 }
 
 impl OAuthRuntime {
+    fn new_arc(
+        server_name: impl Into<String>,
+        server_url: impl Into<String>,
+        base_url: Option<Url>,
+        http: nanocode_http::Client,
+        store: Arc<dyn McpOAuthStore>,
+        credentials: McpOAuthCredentials,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            server_name: server_name.into(),
+            server_url: server_url.into(),
+            base_url,
+            http,
+            store,
+            credentials: SwapOption::from_pointee(credentials),
+            settled: SwapOption::empty(),
+        })
+    }
+
     pub fn stored(
         server_name: impl Into<String>,
         server_url: impl Into<String>,
@@ -329,15 +344,14 @@ impl OAuthRuntime {
         if credentials.token_endpoint.is_none() {
             return Err("OAuth credentials do not name their token endpoint".to_owned());
         }
-        Ok(Arc::new(Self {
-            server_name: server_name.into(),
-            server_url: server_url.into(),
-            base_url: None,
+        Ok(Self::new_arc(
+            server_name,
+            server_url,
+            None,
             http,
             store,
-            credentials: SwapOption::from_pointee(credentials),
-            settled: SwapOption::empty(),
-        }))
+            credentials,
+        ))
     }
 
     pub fn access_token<'call>(
@@ -353,7 +367,7 @@ impl OAuthRuntime {
         self.credentials
             .load()
             .as_ref()
-            .map(|credentials| credentials.access_token.clone())
+            .map(|c| c.access_token.clone())
             .ok_or_else(|| {
                 format!(
                     "OAuth credentials for `{}` were removed; authorization required",
@@ -368,18 +382,6 @@ pub struct OAuthTransport {
     pub metadata_cache_hit: bool,
 }
 
-fn credentials_for_manager(
-    credentials: &McpOAuthCredentials,
-    authorization_issuer: Option<&str>,
-) -> McpOAuthCredentials {
-    let mut staged = credentials.clone();
-    if validate_refresh_token_issuer(credentials, authorization_issuer).is_err() {
-        staged.refresh_token = None;
-        staged.issuer = None;
-    }
-    staged
-}
-
 fn validate_refresh_token_issuer(
     credentials: &McpOAuthCredentials,
     authorization_issuer: Option<&str>,
@@ -387,57 +389,45 @@ fn validate_refresh_token_issuer(
     if credentials.refresh_token.is_none() {
         return Ok(());
     }
-    let Some(stored_issuer) = credentials.issuer.as_deref() else {
-        return Err("OAuth refresh credentials are missing an authorization server issuer; authorization required".to_owned());
-    };
-    let Some(authorization_issuer) = authorization_issuer else {
-        return Err(
-            "OAuth metadata did not include an authorization server issuer; authorization required"
-                .to_owned(),
-        );
-    };
-    if stored_issuer != authorization_issuer {
+    let stored = credentials.issuer.as_deref().ok_or_else(|| {
+        "OAuth refresh credentials are missing an authorization server issuer; authorization required"
+            .to_owned()
+    })?;
+    let current = authorization_issuer.ok_or_else(|| {
+        "OAuth metadata did not include an authorization server issuer; authorization required"
+            .to_owned()
+    })?;
+    if stored != current {
         return Err("OAuth authorization server issuer changed; authorization required".to_owned());
     }
     Ok(())
 }
 
-fn authorization_issuer(metadata: &AuthorizationMetadata) -> Result<Option<String>, String> {
+fn parse_issuer_url(metadata: &AuthorizationMetadata) -> Result<Option<nanocode_url::Url>, String> {
     metadata
         .issuer
         .as_deref()
-        .filter(|issuer| !issuer.trim().is_empty())
-        .map(|issuer| {
-            nanocode_url::Url::parse(issuer).map_err(|error| {
-                format!("OAuth authorization server issuer is invalid: {error}")
-            })?;
-            Ok(issuer.to_owned())
-        })
+        .filter(|i| !i.trim().is_empty())
+        .map(nanocode_url::Url::parse)
         .transpose()
+        .map_err(|error| format!("OAuth authorization server issuer is invalid: {error}"))
+}
+
+fn authorization_issuer(metadata: &AuthorizationMetadata) -> Result<Option<String>, String> {
+    parse_issuer_url(metadata).map(|u| u.map(|_| metadata.issuer.clone().unwrap_or_default()))
 }
 
 fn validate_authorization_server_endpoints(
     metadata: &AuthorizationMetadata,
     any_origin: bool,
 ) -> Result<(), String> {
-    let authorization_endpoint = nanocode_url::Url::parse(&metadata.authorization_endpoint)
+    let auth_ep = nanocode_url::Url::parse(&metadata.authorization_endpoint)
         .map_err(|error| format!("OAuth authorization endpoint is invalid: {error}"))?;
-    let token_endpoint = nanocode_url::Url::parse(&metadata.token_endpoint)
+    let token_ep = nanocode_url::Url::parse(&metadata.token_endpoint)
         .map_err(|error| format!("OAuth token endpoint is invalid: {error}"))?;
-    let issuer = metadata
-        .issuer
-        .as_deref()
-        .filter(|issuer| !issuer.trim().is_empty())
-        .map(nanocode_url::Url::parse)
-        .transpose()
-        .map_err(|error| format!("OAuth authorization server issuer is invalid: {error}"))?;
-    let issuer_bound_callbacks = metadata
-        .additional_fields
-        .get("authorization_response_iss_parameter_supported")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
+    let issuer = parse_issuer_url(metadata)?;
 
-    if issuer_bound_callbacks {
+    if metadata.requires_issuer_in_callback() {
         if issuer.is_none() {
             return Err(
                 "OAuth issuer-bound callbacks require an authorization server issuer".to_owned(),
@@ -447,40 +437,39 @@ fn validate_authorization_server_endpoints(
     }
 
     if let Some(issuer) = issuer {
-        let compatible_provider = matches!(
+        let compatible = matches!(
             (
                 issuer.as_str(),
-                authorization_endpoint
-                    .origin()
-                    .ascii_serialization()
-                    .as_str(),
-                token_endpoint.origin().ascii_serialization().as_str(),
+                auth_ep.origin().ascii_serialization().as_str(),
+                token_ep.origin().ascii_serialization().as_str(),
             ),
             (
                 "https://api.figma.com/",
                 "https://www.figma.com",
-                "https://api.figma.com",
+                "https://api.figma.com"
             ) | (
                 "https://agent.robinhood.com/mcp/trading",
                 "https://robinhood.com",
-                "https://api.robinhood.com",
+                "https://api.robinhood.com"
             )
         );
         if any_origin
-            || authorization_endpoint.origin() == issuer.origin()
-            || authorization_endpoint.origin() == token_endpoint.origin()
-            || compatible_provider
+            || auth_ep.origin() == issuer.origin()
+            || auth_ep.origin() == token_ep.origin()
+            || compatible
         {
             return Ok(());
         }
         return Err(
-            "OAuth authorization endpoint origin does not match the authorization server origin without issuer-bound callbacks".to_owned(),
+            "OAuth authorization endpoint origin does not match the authorization server origin without issuer-bound callbacks"
+                .to_owned(),
         );
     }
 
-    if !any_origin && token_endpoint.origin() != authorization_endpoint.origin() {
+    if !any_origin && token_ep.origin() != auth_ep.origin() {
         return Err(
-            "OAuth token endpoint origin does not match the authorization server origin without issuer-bound callbacks".to_owned(),
+            "OAuth token endpoint origin does not match the authorization server origin without issuer-bound callbacks"
+                .to_owned(),
         );
     }
     Ok(())
@@ -491,7 +480,7 @@ pub fn transport_from_credentials<'call>(
     server_url: &'call str,
     http_client: nanocode_http::Client,
     store: Arc<dyn McpOAuthStore>,
-    credentials: McpOAuthCredentials,
+    mut credentials: McpOAuthCredentials,
     metadata_cache: &'call OAuthMetadataCache,
 ) -> nanocode_sync::future::BoxFuture<'call, Result<OAuthTransport, String>> {
     Box::pin(async move {
@@ -506,32 +495,31 @@ pub fn transport_from_credentials<'call>(
                 metadata_cache_hit: false,
             });
         }
-        let (metadata, metadata_cache_hit) =
-            if let Some(metadata) = metadata_cache.get(server_name, server_url).await {
-                (metadata, true)
-            } else {
+        let (metadata, metadata_cache_hit) = match metadata_cache.get(server_name, server_url) {
+            Some(metadata) => (metadata, true),
+            None => {
                 let metadata = discover(&http_client, &base_url, &DiscoveryPolicy::default())
                     .await
                     .map_err(|error| format!("failed to discover MCP OAuth metadata: {error}"))?
                     .metadata;
-                metadata_cache
-                    .insert(server_name, server_url, metadata.clone())
-                    .await;
+                metadata_cache.insert(server_name, server_url, metadata.clone());
                 (metadata, false)
-            };
+            }
+        };
         validate_authorization_server_endpoints(&metadata, false)?;
-        let authorization_issuer = authorization_issuer(&metadata)?;
-        let staged_credentials =
-            credentials_for_manager(&credentials, authorization_issuer.as_deref());
-        let runtime = Arc::new(OAuthRuntime {
-            server_name: server_name.to_owned(),
-            server_url: server_url.to_owned(),
-            base_url: Some(base_url),
-            http: http_client,
+        let issuer = authorization_issuer(&metadata)?;
+        if validate_refresh_token_issuer(&credentials, issuer.as_deref()).is_err() {
+            credentials.refresh_token = None;
+            credentials.issuer = None;
+        }
+        let runtime = OAuthRuntime::new_arc(
+            server_name,
+            server_url,
+            Some(base_url),
+            http_client,
             store,
-            credentials: SwapOption::from_pointee(staged_credentials),
-            settled: SwapOption::empty(),
-        });
+            credentials,
+        );
         Ok(OAuthTransport {
             runtime,
             metadata_cache_hit,
@@ -548,17 +536,13 @@ pub(crate) struct Discovery {
 
 struct DiscoveryResponse {
     status: StatusCode,
-    headers: nanocode_http::header::HeaderMap,
+    headers: HeaderMap,
     body: Vec<u8>,
 }
 
 async fn read_limited(mut response: nanocode_http::Response) -> Result<Vec<u8>, String> {
     let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| crate::error_chain(&error))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| crate::error_chain(&e))? {
         if chunk.len() > MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES - body.len() {
             return Err(format!(
                 "OAuth HTTP response body exceeds {MAX_OAUTH_HTTP_RESPONSE_BODY_BYTES} bytes"
@@ -569,10 +553,7 @@ async fn read_limited(mut response: nanocode_http::Response) -> Result<Vec<u8>, 
     Ok(body)
 }
 
-async fn discovery_get(
-    http: &nanocode_http::Client,
-    url: &Url,
-) -> Result<DiscoveryResponse, String> {
+async fn discovery_get(http: &HttpClient, url: &Url) -> Result<DiscoveryResponse, String> {
     let failed = |error: String| {
         format!("Metadata error: OAuth metadata discovery failed for {url}\n  Caused by: {error}")
     };
@@ -603,7 +584,7 @@ async fn discovery_get(
 }
 
 pub(crate) async fn discover(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     base_url: &Url,
     policy: &DiscoveryPolicy,
 ) -> Result<Discovery, String> {
@@ -616,17 +597,11 @@ pub(crate) async fn discover(
         challenge_scopes: Vec::new(),
         resource_scopes: Vec::new(),
     };
-    if let Some(resource_metadata_url) =
+    if let Some(url) =
         discover_resource_metadata_url(http, base_url, policy, &mut discovery.challenge_scopes)
             .await?
-        && let Some(metadata) = discover_from_resource_metadata(
-            http,
-            base_url,
-            &resource_metadata_url,
-            policy,
-            &mut discovery,
-        )
-        .await?
+        && let Some(metadata) =
+            discover_from_resource_metadata(http, base_url, &url, policy, &mut discovery).await?
     {
         discovery.metadata = metadata;
         return Ok(discovery);
@@ -646,12 +621,12 @@ pub(crate) async fn discover(
 }
 
 fn challenged_resource_metadata_url(
-    headers: &nanocode_http::header::HeaderMap,
+    headers: &HeaderMap,
     base_url: &Url,
     scopes_without_resource_metadata: bool,
     challenge_scopes: &mut Vec<String>,
 ) -> Option<Url> {
-    for value in headers.get_all(nanocode_http::header::WWW_AUTHENTICATE) {
+    for value in headers.get_all(WWW_AUTHENTICATE) {
         let Ok(value) = value.to_str() else {
             continue;
         };
@@ -671,7 +646,7 @@ fn challenged_resource_metadata_url(
 }
 
 async fn initialize_challenge(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     base_url: &Url,
     policy: &DiscoveryPolicy,
     challenge_scopes: &mut Vec<String>,
@@ -688,11 +663,8 @@ async fn initialize_challenge(
     });
     let response = http
         .post(base_url.as_str())
-        .header(
-            nanocode_http::header::ACCEPT,
-            "application/json, text/event-stream",
-        )
-        .header(nanocode_http::header::CONTENT_TYPE, "application/json")
+        .header(ACCEPT, "application/json, text/event-stream")
+        .header(CONTENT_TYPE, "application/json")
         .header("MCP-Protocol-Version", DISCOVERY_PROTOCOL_VERSION)
         .body(body.to_string())
         .send()
@@ -705,19 +677,18 @@ async fn initialize_challenge(
             );
         })
         .ok()?;
-    if response.status() != StatusCode::UNAUTHORIZED {
-        return None;
-    }
-    challenged_resource_metadata_url(
-        response.headers(),
-        base_url,
-        policy.scopes_without_resource_metadata,
-        challenge_scopes,
-    )
+    (response.status() == StatusCode::UNAUTHORIZED).then(|| {
+        challenged_resource_metadata_url(
+            response.headers(),
+            base_url,
+            policy.scopes_without_resource_metadata,
+            challenge_scopes,
+        )
+    })?
 }
 
 async fn discover_resource_metadata_url(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     base_url: &Url,
     policy: &DiscoveryPolicy,
     challenge_scopes: &mut Vec<String>,
@@ -725,10 +696,9 @@ async fn discover_resource_metadata_url(
     if let Some(url) = initialize_challenge(http, base_url, policy, challenge_scopes).await {
         return Ok(Some(url));
     }
-    let candidates = std::iter::once(base_url.clone()).chain(
-        nanocode_mcp::oauth::protected_resource_metadata_urls(base_url),
-    );
-    for candidate in candidates {
+    for candidate in std::iter::once(base_url.clone())
+        .chain(mcp_oauth::protected_resource_metadata_urls(base_url))
+    {
         let response = discovery_get(http, &candidate).await?;
         match response.status {
             StatusCode::OK => return Ok(Some(candidate)),
@@ -742,18 +712,16 @@ async fn discover_resource_metadata_url(
                     return Ok(Some(url));
                 }
             }
-            status => {
-                nanocode_trace::debug!(
-                    "resource metadata probe returned unexpected status: {status}"
-                );
-            }
+            status => nanocode_trace::debug!(
+                "resource metadata probe returned unexpected status: {status}"
+            ),
         }
     }
     Ok(None)
 }
 
 async fn discover_from_resource_metadata(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     base_url: &Url,
     resource_metadata_url: &Url,
     policy: &DiscoveryPolicy,
@@ -777,21 +745,17 @@ async fn discover_from_resource_metadata(
     if let Some(scopes) = resource_metadata
         .scopes_supported
         .clone()
-        .filter(|scopes| !scopes.is_empty())
+        .filter(|s| !s.is_empty())
     {
         discovery.resource_scopes = scopes;
     }
     for candidate in resource_metadata.authorization_server_candidates() {
-        let url = match Url::parse(&candidate).or_else(|_| resource_metadata_url.join(&candidate)) {
-            Ok(url) => url,
-            Err(error) => {
-                nanocode_trace::debug!(
-                    "Failed to resolve authorization server URL `{candidate}`: {error}"
-                );
-                continue;
-            }
+        let Ok(url) = Url::parse(&candidate).or_else(|_| resource_metadata_url.join(&candidate))
+        else {
+            nanocode_trace::debug!("Failed to resolve authorization server URL `{candidate}`");
+            continue;
         };
-        if !nanocode_mcp::oauth::is_allowed_authorization_server_url(base_url, &url) {
+        if !mcp_oauth::is_allowed_authorization_server_url(base_url, &url) {
             nanocode_trace::warn!("rejecting authorization server metadata URL `{url}`");
             continue;
         }
@@ -812,10 +776,10 @@ async fn discover_from_resource_metadata(
 }
 
 async fn discover_authorization_server(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     base_url: &Url,
 ) -> Result<Option<AuthorizationMetadata>, String> {
-    for url in nanocode_mcp::oauth::authorization_server_metadata_urls(base_url) {
+    for url in mcp_oauth::authorization_server_metadata_urls(base_url) {
         if let Some(metadata) = fetch_authorization_metadata(http, &url).await? {
             return Ok(Some(metadata));
         }
@@ -824,7 +788,7 @@ async fn discover_authorization_server(
 }
 
 async fn fetch_authorization_metadata(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     url: &Url,
 ) -> Result<Option<AuthorizationMetadata>, String> {
     let response = discovery_get(http, url).await?;
@@ -834,10 +798,10 @@ async fn fetch_authorization_metadata(
     match serde_json::from_slice::<AuthorizationMetadata>(&response.body) {
         Ok(mut metadata) => {
             if metadata.issuer.is_none() {
-                metadata.issuer = nanocode_mcp::oauth::expected_issuer(url)
+                metadata.issuer = mcp_oauth::expected_issuer(url)
                     .map(|issuer| issuer.trim_end_matches('/').to_owned());
             }
-            nanocode_mcp::oauth::validate_metadata_issuer(url, &metadata)?;
+            mcp_oauth::validate_metadata_issuer(url, &metadata)?;
             Ok(Some(metadata))
         }
         Err(error) => {
@@ -857,32 +821,31 @@ pub struct OAuthServer {
 impl OAuthServer {
     #[must_use]
     pub fn issuer(&self) -> Option<&str> {
-        let issuer = self.metadata.issuer.as_deref();
-        issuer.map(|issuer| issuer.trim_end_matches('/'))
+        self.metadata
+            .issuer
+            .as_deref()
+            .map(|i| i.trim_end_matches('/'))
     }
 
     pub fn endpoints(&self) -> impl Iterator<Item = &str> {
-        let metadata = &self.metadata;
+        let m = &self.metadata;
         [
-            Some(metadata.authorization_endpoint.as_str()),
-            Some(metadata.token_endpoint.as_str()),
-            metadata.registration_endpoint.as_deref(),
-            metadata.revocation_endpoint(),
+            Some(m.authorization_endpoint.as_str()),
+            Some(m.token_endpoint.as_str()),
+            m.registration_endpoint.as_deref(),
+            m.revocation_endpoint(),
         ]
         .into_iter()
         .flatten()
     }
 }
 
-pub async fn discover_server(
-    http: &nanocode_http::Client,
-    server_url: &Url,
-) -> Result<OAuthServer, String> {
+pub async fn discover_server(http: &HttpClient, server_url: &Url) -> Result<OAuthServer, String> {
     discover_server_with(http, server_url, &DiscoveryPolicy::default()).await
 }
 
 pub async fn discover_server_with(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     server_url: &Url,
     policy: &DiscoveryPolicy,
 ) -> Result<OAuthServer, String> {
@@ -893,8 +856,7 @@ pub async fn discover_server_with(
         resource_scopes,
     } = discover(http, server_url, policy).await?;
     validate_authorization_server_endpoints(&metadata, policy.any_authorization_origin)?;
-    let mut scopes =
-        nanocode_mcp::oauth::select_scopes(&challenge_scopes, &resource_scopes, &metadata);
+    let mut scopes = mcp_oauth::select_scopes(&challenge_scopes, &resource_scopes, &metadata);
     if policy.offline_access_alone && scopes.is_empty() && metadata.supports_offline_access() {
         scopes.push(OFFLINE_ACCESS.to_owned());
     }
@@ -905,15 +867,12 @@ pub async fn discover_server_with(
     })
 }
 
-pub async fn discover_issuer(
-    http: &nanocode_http::Client,
-    issuer: &Url,
-) -> Result<OAuthServer, String> {
+pub async fn discover_issuer(http: &HttpClient, issuer: &Url) -> Result<OAuthServer, String> {
     discover_issuer_with(http, issuer, &DiscoveryPolicy::default()).await
 }
 
 pub async fn discover_issuer_with(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     issuer: &Url,
     policy: &DiscoveryPolicy,
 ) -> Result<OAuthServer, String> {
@@ -932,20 +891,17 @@ pub async fn discover_issuer_with(
 }
 
 async fn send_token_endpoint_request(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     endpoint: &str,
     request: TokenRequest,
 ) -> Result<(u16, Option<String>, Vec<u8>), TokenError> {
     let mut builder = http
         .post(endpoint)
-        .header(nanocode_http::header::ACCEPT, "application/json")
-        .header(
-            nanocode_http::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
+        .header(ACCEPT, "application/json")
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(request.body);
     if let Some(authorization) = request.authorization {
-        builder = builder.header(nanocode_http::header::AUTHORIZATION, authorization);
+        builder = builder.header(AUTHORIZATION, authorization);
     }
     let response = builder
         .send()
@@ -957,8 +913,8 @@ async fn send_token_endpoint_request(
     let status = response.status().as_u16();
     let content_type = response
         .headers()
-        .get(nanocode_http::header::CONTENT_TYPE)
-        .and_then(|value| value.to_str().ok())
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
         .map(str::to_owned);
     let body = read_limited(response)
         .await
@@ -967,35 +923,38 @@ async fn send_token_endpoint_request(
 }
 
 pub async fn token_endpoint_request(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     endpoint: &str,
     request: TokenRequest,
 ) -> Result<TokenResponse, TokenError> {
-    let (status, content_type, body) = send_token_endpoint_request(http, endpoint, request).await?;
-    nanocode_mcp::oauth::parse_token_response(status, content_type.as_deref(), &body)
+    let (status, ct, body) = send_token_endpoint_request(http, endpoint, request).await?;
+    mcp_oauth::parse_token_response(status, ct.as_deref(), &body)
 }
 
 pub async fn revoke_token(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     endpoint: &str,
     request: TokenRequest,
 ) -> Result<(), TokenError> {
     let (status, _, body) = send_token_endpoint_request(http, endpoint, request).await?;
-    nanocode_mcp::oauth::parse_revocation_response(status, &body)
+    mcp_oauth::parse_revocation_response(status, &body)
 }
 
 pub async fn revoke_sign_in(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     endpoint: &str,
     client: &ClientAuthentication,
     access_token: &str,
     refresh_token: Option<&str>,
 ) -> Result<(), TokenError> {
-    let (token, hint) = refresh_token.map_or((access_token, "access_token"), |token| {
-        (token, "refresh_token")
-    });
-    let request = nanocode_mcp::oauth::revocation_request(client, token, Some(hint));
-    revoke_token(http, endpoint, request).await
+    let (token, hint) =
+        refresh_token.map_or((access_token, "access_token"), |t| (t, "refresh_token"));
+    revoke_token(
+        http,
+        endpoint,
+        mcp_oauth::revocation_request(client, token, Some(hint)),
+    )
+    .await
 }
 
 pub struct WebLogin<'a> {
@@ -1032,7 +991,7 @@ impl WebLogin<'_> {
         let state = format!(
             "{}{}",
             self.state_prefix,
-            nanocode_mcp::oauth::state_from_random(&random_bytes::<STATE_BYTES>()?)
+            mcp_oauth::state_from_random(&random_bytes::<STATE_BYTES>()?)
         );
         let authorization_url = AuthorizationUrl {
             metadata,
@@ -1064,7 +1023,7 @@ impl WebLogin<'_> {
 impl PendingWebLogin {
     pub async fn complete(
         &self,
-        http: &nanocode_http::Client,
+        http: &HttpClient,
         client: &ClientAuthentication,
         callback: &AuthorizationCallback,
     ) -> Result<TokenResponse, TokenError> {
@@ -1081,7 +1040,7 @@ impl PendingWebLogin {
         callback
             .validate_issuer(self.issuer.as_deref(), self.require_issuer)
             .map_err(TokenError::Invalid)?;
-        let request = nanocode_mcp::oauth::authorization_code_request(
+        let request = mcp_oauth::authorization_code_request(
             client,
             &callback.code,
             &self.code_verifier,
@@ -1107,7 +1066,7 @@ pub(crate) struct LoginSession {
 
 impl LoginSession {
     async fn start(
-        http: &nanocode_http::Client,
+        http: &HttpClient,
         base_url: &Url,
         discovery: Discovery,
         redirect_uri: &str,
@@ -1118,8 +1077,7 @@ impl LoginSession {
             challenge_scopes,
             resource_scopes,
         } = discovery;
-        let scopes =
-            nanocode_mcp::oauth::select_scopes(&challenge_scopes, &resource_scopes, &metadata);
+        let scopes = mcp_oauth::select_scopes(&challenge_scopes, &resource_scopes, &metadata);
         let request =
             ClientRegistrationRequest::public_client(OAUTH_CLIENT_NAME, redirect_uri, &scopes);
         let client = register_client(http, &metadata, &request)
@@ -1148,12 +1106,8 @@ impl LoginSession {
         })
     }
 
-    async fn exchange(
-        &self,
-        http: &nanocode_http::Client,
-        callback: &str,
-    ) -> Result<TokenResponse, String> {
-        let callback = Url::parse(callback).map_err(|error| format!("URL parse error: {error}"))?;
+    async fn exchange(&self, http: &HttpClient, callback: &str) -> Result<TokenResponse, String> {
+        let callback = Url::parse(callback).map_err(|e| format!("URL parse error: {e}"))?;
         let callback = AuthorizationCallback::from_url(&callback)?;
         self.pending
             .complete(http, &self.client, &callback)
@@ -1163,7 +1117,7 @@ impl LoginSession {
 }
 
 pub async fn register_web_client(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     metadata: &AuthorizationMetadata,
     client_name: &str,
     redirect_uri: &str,
@@ -1172,7 +1126,7 @@ pub async fn register_web_client(
     let methods = metadata.token_endpoint_auth_methods();
     let method = ["client_secret_basic", "client_secret_post", "none"]
         .into_iter()
-        .find(|method| methods.contains(method))
+        .find(|m| methods.contains(m))
         .ok_or_else(|| {
             "Registration failed: no supported token endpoint authentication method".to_owned()
         })?;
@@ -1187,7 +1141,7 @@ pub async fn register_web_client(
 }
 
 async fn register_client(
-    http: &nanocode_http::Client,
+    http: &HttpClient,
     metadata: &AuthorizationMetadata,
     request: &ClientRegistrationRequest,
 ) -> Result<ClientAuthentication, String> {
@@ -1195,54 +1149,71 @@ async fn register_client(
         return Err("Registration failed: Dynamic client registration not supported".to_owned());
     };
     metadata.validate_authorization_code_support()?;
-    let body =
-        serde_json::to_vec(request).map_err(|error| format!("Registration failed: {error}"))?;
+    let body = serde_json::to_vec(request).map_err(|e| format!("Registration failed: {e}"))?;
     let response = http
         .post(endpoint)
-        .header(nanocode_http::header::CONTENT_TYPE, "application/json")
+        .header(CONTENT_TYPE, "application/json")
         .body(body)
         .send()
         .await
         .map(nanocode_http::decode_response)
-        .map_err(|error| {
+        .map_err(|e| {
             format!(
                 "Registration failed: HTTP request error: {}",
-                crate::error_chain(&error)
+                crate::error_chain(&e)
             )
         })?;
     let status = response.status();
     let body = read_limited(response)
         .await
-        .map_err(|error| format!("Registration failed: HTTP request error: {error}"))?;
+        .map_err(|e| format!("Registration failed: HTTP request error: {e}"))?;
     if !status.is_success() {
         return Err(format!(
             "Registration failed: HTTP {status}: {}",
             String::from_utf8_lossy(&body)
         ));
     }
-    let registration = serde_json::from_slice::<ClientRegistrationResponse>(&body)
-        .map_err(|error| format!("Registration failed: analyze response error: {error}"))?;
-    let client_secret = registration
-        .client_secret
-        .filter(|secret| !secret.is_empty());
-    match registration
+    let reg = serde_json::from_slice::<ClientRegistrationResponse>(&body)
+        .map_err(|e| format!("Registration failed: analyze response error: {e}"))?;
+    let client_secret = reg.client_secret.filter(|s| !s.is_empty());
+    match reg
         .token_endpoint_auth_method
         .as_deref()
         .unwrap_or(&request.token_endpoint_auth_method)
     {
         "none" if client_secret.is_some() => Ok(ClientAuthentication {
-            client_id: registration.client_id,
+            client_id: reg.client_id,
             client_secret,
             secret_in_body: metadata.uses_client_secret_post(),
         }),
-        method => ClientAuthentication::with_method(registration.client_id, client_secret, method)
-            .map_err(|error| format!("Registration failed: {error}")),
+        method => ClientAuthentication::with_method(reg.client_id, client_secret, method)
+            .map_err(|e| format!("Registration failed: {e}")),
     }
 }
 
 pub struct OAuthLoginFlow {
     pub authorization_url: String,
     pub completion: JoinHandle<Result<(), String>>,
+}
+
+async fn run_span<T, E>(
+    span: nanocode_trace::Span,
+    fut: impl Future<Output = Result<T, E>>,
+) -> Result<T, E> {
+    let result = fut.instrument(span.clone()).await;
+    span.record(
+        "status",
+        if result.is_ok() {
+            "completed"
+        } else {
+            "failed"
+        },
+    );
+    span.record(
+        "otel.status_code",
+        if result.is_ok() { "OK" } else { "ERROR" },
+    );
+    result
 }
 
 pub fn begin_login(
@@ -1255,50 +1226,34 @@ pub fn begin_login(
         let client = oauth_http_client(headers)?;
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
-            .map_err(|error| format!("failed to bind MCP OAuth callback: {error}"))?;
+            .map_err(|e| format!("failed to bind MCP OAuth callback: {e}"))?;
         let address = listener
             .local_addr()
-            .map_err(|error| format!("failed to inspect MCP OAuth callback: {error}"))?;
+            .map_err(|e| format!("failed to inspect MCP OAuth callback: {e}"))?;
         let redirect_uri = format!("http://{address}/callback");
-        let authorization_span = info_span!(
+        let span = info_span!(
             target: "nanocode_code_mode",
             "mcp.oauth.authorization_start",
             otel.kind = "client",
             otel.status_code = nanocode_trace::field::Empty,
             status = nanocode_trace::field::Empty,
         );
-        let authorization = async {
-            let base_url = Url::parse(&server_url).map_err(|error| {
-                format!("failed to discover MCP OAuth metadata: URL parse error: {error}")
+        let (session, authorization_issuer) = run_span(span, async {
+            let base_url = Url::parse(&server_url).map_err(|e| {
+                format!("failed to discover MCP OAuth metadata: URL parse error: {e}")
             })?;
             let discovery = discover(&client, &base_url, &DiscoveryPolicy::default())
                 .await
-                .map_err(|error| format!("failed to discover MCP OAuth metadata: {error}"))?;
+                .map_err(|e| format!("failed to discover MCP OAuth metadata: {e}"))?;
             validate_authorization_server_endpoints(&discovery.metadata, false)?;
-            let authorization_issuer = authorization_issuer(&discovery.metadata)?;
+            let issuer = authorization_issuer(&discovery.metadata)?;
             let session = LoginSession::start(&client, &base_url, discovery, &redirect_uri)
                 .await
-                .map_err(|error| format!("failed to start MCP OAuth authorization: {error}"))?;
-            Ok::<_, String>((session, authorization_issuer))
-        }
-        .instrument(authorization_span.clone())
-        .await;
-        authorization_span.record(
-            "status",
-            if authorization.is_ok() {
-                "completed"
-            } else {
-                "failed"
-            },
-        );
-        authorization_span.record(
-            "otel.status_code",
-            if authorization.is_ok() { "OK" } else { "ERROR" },
-        );
-        let (session, authorization_issuer) = authorization?;
+                .map_err(|e| format!("failed to start MCP OAuth authorization: {e}"))?;
+            Ok::<_, String>((session, issuer))
+        })
+        .await?;
         let authorization_url = session.authorization_url.clone();
-
-        let parent = nanocode_trace::Span::current();
         let completion = nanocode_platform::spawn_task(
             complete_login(
                 listener,
@@ -1309,7 +1264,7 @@ pub fn begin_login(
                 server_name,
                 server_url,
             )
-            .instrument(parent),
+            .instrument(nanocode_trace::Span::current()),
         );
         Ok(OAuthLoginFlow {
             authorization_url,
@@ -1320,95 +1275,66 @@ pub fn begin_login(
 
 async fn complete_login(
     listener: TcpListener,
-    client: nanocode_http::Client,
+    client: HttpClient,
     session: LoginSession,
     authorization_issuer: Option<String>,
     store: Arc<dyn McpOAuthStore>,
     server_name: String,
     server_url: String,
 ) -> Result<(), String> {
-    let callback_span = info_span!(
-        target: "nanocode_code_mode",
-        "mcp.oauth.callback_wait",
-        otel.kind = "server",
-        otel.status_code = nanocode_trace::field::Empty,
-        status = nanocode_trace::field::Empty,
-    );
-    let callback = match nanocode_platform::timeout(
-        LOGIN_TIMEOUT,
-        receive_callback(listener, &session.pending.redirect_uri),
+    let callback = run_span(
+        info_span!(
+            target: "nanocode_code_mode",
+            "mcp.oauth.callback_wait",
+            otel.kind = "server",
+            otel.status_code = nanocode_trace::field::Empty,
+            status = nanocode_trace::field::Empty,
+        ),
+        async {
+            nanocode_platform::timeout(
+                LOGIN_TIMEOUT,
+                receive_callback(listener, &session.pending.redirect_uri),
+            )
+            .await
+            .unwrap_or_else(|_| Err("timed out waiting for MCP OAuth callback".to_owned()))
+        },
     )
-    .instrument(callback_span.clone())
-    .await
-    {
-        Ok(callback) => callback,
-        Err(_) => Err("timed out waiting for MCP OAuth callback".to_owned()),
-    };
-    callback_span.record(
-        "status",
-        if callback.is_ok() {
-            "completed"
-        } else {
-            "failed"
+    .await?;
+    let response = run_span(
+        info_span!(
+            target: "nanocode_code_mode",
+            "mcp.oauth.code_exchange",
+            otel.kind = "client",
+            otel.status_code = nanocode_trace::field::Empty,
+            status = nanocode_trace::field::Empty,
+        ),
+        async {
+            session
+                .exchange(&client, &callback)
+                .await
+                .map_err(|e| format!("failed to exchange MCP OAuth code: {e}"))
         },
-    );
-    callback_span.record(
-        "otel.status_code",
-        if callback.is_ok() { "OK" } else { "ERROR" },
-    );
-    let callback = callback?;
-    let exchange_span = info_span!(
-        target: "nanocode_code_mode",
-        "mcp.oauth.code_exchange",
-        otel.kind = "client",
-        otel.status_code = nanocode_trace::field::Empty,
-        status = nanocode_trace::field::Empty,
-    );
-    let result = session
-        .exchange(&client, &callback)
-        .instrument(exchange_span.clone())
-        .await
-        .map_err(|error| format!("failed to exchange MCP OAuth code: {error}"));
-    exchange_span.record(
-        "status",
-        if result.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        },
-    );
-    exchange_span.record(
-        "otel.status_code",
-        if result.is_ok() { "OK" } else { "ERROR" },
-    );
-    let response = result?;
+    )
+    .await?;
     let credentials = McpOAuthCredentials::from_token_response(
         session.client.client_id.clone(),
         &response,
         authorization_issuer,
     )
     .client(session.client.clone());
-    let save_span = info_span!(
-        target: "nanocode_code_mode",
-        "mcp.oauth.credentials_save",
-        otel.kind = "internal",
-        otel.status_code = nanocode_trace::field::Empty,
-        reason = "login",
-        status = nanocode_trace::field::Empty,
-    );
-    let saved = store
-        .save(&server_name, &server_url, &credentials)
-        .instrument(save_span.clone())
-        .await;
-    save_span.record("status", if saved.is_ok() { "completed" } else { "failed" });
-    save_span.record(
-        "otel.status_code",
-        if saved.is_ok() { "OK" } else { "ERROR" },
-    );
-    saved
+    run_span(
+        info_span!(
+            target: "nanocode_code_mode",
+            "mcp.oauth.credentials_save",
+            otel.kind = "internal",
+            otel.status_code = nanocode_trace::field::Empty,
+            reason = "login",
+            status = nanocode_trace::field::Empty,
+        ),
+        store.save(&server_name, &server_url, &credentials),
+    )
+    .await
 }
-
-pub type HttpClient = nanocode_http::Client;
 
 pub fn http_client(
     user_agent: &str,
@@ -1421,56 +1347,48 @@ pub fn http_client(
         .redirect(nanocode_http::redirect::Policy::none())
         .https_only(https_only)
         .timeout(timeout)
-        .default_headers(nanocode_http::accept_encoding(
-            nanocode_http::header::HeaderMap::new(),
-        ))
+        .default_headers(nanocode_http::accept_encoding(HeaderMap::new()))
         .build()
 }
 
-fn oauth_http_client(
-    headers: BTreeMap<String, SecretSource>,
-) -> Result<nanocode_http::Client, String> {
-    let mut resolved = nanocode_http::header::HeaderMap::with_capacity(headers.len());
+fn oauth_http_client(headers: BTreeMap<String, SecretSource>) -> Result<HttpClient, String> {
+    let mut resolved = HeaderMap::with_capacity(headers.len());
     for (name, source) in headers {
         let name = name
             .parse::<HeaderName>()
-            .map_err(|error| format!("invalid HTTP header name `{name}`: {error}"))?;
-        let value = source.resolve()?;
-        let mut value = HeaderValue::from_str(&value)
-            .map_err(|error| format!("invalid value for HTTP header `{name}`: {error}"))?;
+            .map_err(|e| format!("invalid HTTP header name `{name}`: {e}"))?;
+        let mut value = HeaderValue::from_str(&source.resolve()?)
+            .map_err(|e| format!("invalid value for HTTP header `{name}`: {e}"))?;
         value.set_sensitive(true);
         resolved.insert(name, value);
     }
-    let replays_plaintext_proxy_credentials =
-        resolved.contains_key(nanocode_http::header::PROXY_AUTHORIZATION);
+    let replays_proxy_auth = resolved.contains_key(PROXY_AUTHORIZATION);
     nanocode_tls::install_default_rustls_crypto_provider();
     nanocode_http::Client::builder()
         .default_headers(nanocode_http::accept_encoding(resolved))
         .pool_max_idle_per_host(0)
-        .redirect(crate::same_origin_redirect_policy(
-            replays_plaintext_proxy_credentials,
-        ))
+        .redirect(crate::same_origin_redirect_policy(replays_proxy_auth))
         .build()
-        .map_err(|error| format!("failed to build MCP OAuth HTTP client: {error}"))
+        .map_err(|e| format!("failed to build MCP OAuth HTTP client: {e}"))
 }
 
 async fn receive_callback(listener: TcpListener, redirect_uri: &str) -> Result<String, String> {
     let (mut stream, _) = listener
         .accept()
         .await
-        .map_err(|error| format!("failed to accept MCP OAuth callback: {error}"))?;
+        .map_err(|e| format!("failed to accept MCP OAuth callback: {e}"))?;
     let mut bytes = Vec::with_capacity(2048);
+    let mut chunk = [0_u8; 1024];
     loop {
-        let mut chunk = [0_u8; 1024];
         let read = stream
             .read(&mut chunk)
             .await
-            .map_err(|error| format!("failed to read MCP OAuth callback: {error}"))?;
+            .map_err(|e| format!("failed to read MCP OAuth callback: {e}"))?;
         if read == 0 {
             break;
         }
         bytes.extend_from_slice(&chunk[..read]);
-        if bytes.windows(4).any(|window| window == b"\r\n\r\n") {
+        if bytes.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
         if bytes.len() > MAX_CALLBACK_BYTES {
@@ -1484,11 +1402,11 @@ async fn receive_callback(listener: TcpListener, redirect_uri: &str) -> Result<S
         .next()
         .and_then(|line| line.split_whitespace().nth(1))
         .ok_or_else(|| "MCP OAuth callback did not contain a request target".to_owned())?;
-    let base = nanocode_http::Url::parse(redirect_uri)
-        .map_err(|error| format!("invalid MCP OAuth redirect URI: {error}"))?;
+    let base =
+        Url::parse(redirect_uri).map_err(|e| format!("invalid MCP OAuth redirect URI: {e}"))?;
     let callback = base
         .join(target)
-        .map_err(|error| format!("invalid MCP OAuth callback target: {error}"))?;
+        .map_err(|e| format!("invalid MCP OAuth callback target: {e}"))?;
     if callback.path() != base.path() {
         let _ = respond(&mut stream, 400, "Invalid OAuth callback path").await;
         return Err("MCP OAuth callback used an unexpected path".to_owned());
@@ -1515,7 +1433,7 @@ async fn respond(
     stream
         .write_all(response.as_bytes())
         .await
-        .map_err(|error| format!("failed to answer MCP OAuth callback: {error}"))
+        .map_err(|e| format!("failed to answer MCP OAuth callback: {e}"))
 }
 
 fn now_millis() -> u64 {

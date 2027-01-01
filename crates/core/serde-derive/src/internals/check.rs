@@ -5,159 +5,118 @@ use nanocode_macro_support as syntax;
 use syntax::{Member, Type};
 
 pub fn check(cx: &Ctxt, cont: &mut Container, derive: Derive) {
-    check_default_on_tuple(cx, cont);
-    check_remote_generic(cx, cont);
-    check_getter(cx, cont);
-    check_flatten(cx, cont);
-    check_identifier(cx, cont);
-    check_variant_skip_attrs(cx, cont);
-    check_internal_tag_field_name_conflict(cx, cont);
-    check_adjacent_tag_conflict(cx, cont);
-    check_transparent(cx, cont, derive);
-    check_from_and_try_from(cx, cont);
-}
-
-fn check_default_on_tuple(cx: &Ctxt, cont: &Container) {
-    if let Default::None = cont.attrs.default()
-        && let Data::Struct(Style::Tuple, fields) = &cont.data
-    {
-        let mut first_default_index = None;
+    if let (Default::None, Data::Struct(Style::Tuple, fields)) = (&cont.attrs.default, &cont.data) {
+        let mut first_default = None;
         for (i, field) in fields.iter().enumerate() {
-            if field.attrs.skip_deserializing() {
+            if field.attrs.skip_deserializing {
                 continue;
             }
-            if let Default::None = field.attrs.default() {
-                if let Some(first) = first_default_index {
+            if field.attrs.default.is_none() {
+                if let Some(first) = first_default {
                     cx.error_spanned_by(
-                            field.ty,
-                            format!("field must have #[serde(default)] because previous field {} has #[serde(default)]", first),
-                        );
+                        field.ty,
+                        format!(
+                            "field must have #[serde(default)] because previous field {} has #[serde(default)]",
+                            first
+                        ),
+                    );
                 }
-                continue;
-            }
-            if first_default_index.is_none() {
-                first_default_index = Some(i);
+            } else if first_default.is_none() {
+                first_default = Some(i);
             }
         }
     }
-}
-
-fn check_remote_generic(cx: &Ctxt, cont: &Container) {
-    if let Some(remote) = cont.attrs.remote() {
-        let local_has_generic = !cont.generics.params.is_empty();
-        let remote_has_generic = !remote.segments.last().unwrap().arguments.is_none();
-        if local_has_generic && remote_has_generic {
-            cx.error_spanned_by(remote, "remove generic parameters from this path");
+    if let Some(remote) = &cont.attrs.remote
+        && !cont.generics.params.is_empty()
+        && !remote.segments.last().unwrap().arguments.is_none()
+    {
+        cx.error_spanned_by(remote, "remove generic parameters from this path");
+    }
+    if cont.data.has_getter() {
+        match cont.data {
+            Data::Enum(_) => cx.error_spanned_by(
+                cont.original,
+                "#[serde(getter = \"...\")] is not allowed in an enum",
+            ),
+            Data::Struct(_, _) if cont.attrs.remote.is_none() => cx.error_spanned_by(
+                cont.original,
+                "#[serde(getter = \"...\")] can only be used in structs that have #[serde(remote = \"...\")]",
+            ),
+            Data::Struct(_, _) => {}
         }
     }
-}
-
-fn check_getter(cx: &Ctxt, cont: &Container) {
-    match cont.data {
-        Data::Enum(_) => {
-            if cont.data.has_getter() {
-                cx.error_spanned_by(
-                    cont.original,
-                    "#[serde(getter = \"...\")] is not allowed in an enum",
-                );
-            }
-        }
-        Data::Struct(_, _) => {
-            if cont.data.has_getter() && cont.attrs.remote().is_none() {
-                cx.error_spanned_by(
-                    cont.original,
-                    "#[serde(getter = \"...\")] can only be used in structs that have #[serde(remote = \"...\")]",
-                );
-            }
-        }
+    if let TagType::Adjacent { tag, content } = &cont.attrs.tag
+        && tag == content
+    {
+        cx.error_spanned_by(
+            cont.original,
+            format!(
+                "enum tags `{}` for type and content conflict with each other",
+                tag
+            ),
+        );
     }
+    if cont.attrs.type_from.is_some() && cont.attrs.type_try_from.is_some() {
+        cx.error_spanned_by(
+            cont.original,
+            "#[serde(from = \"...\")] and #[serde(try_from = \"...\")] conflict with each other",
+        );
+    }
+    check_flatten(cx, cont);
+    check_enum_invariants(cx, cont);
+    check_transparent(cx, cont, derive);
 }
 
 fn check_flatten(cx: &Ctxt, cont: &Container) {
-    match &cont.data {
-        Data::Enum(variants) => {
-            for variant in variants {
-                for field in &variant.fields {
-                    check_flatten_field(cx, variant.style, field);
-                }
-            }
-        }
-        Data::Struct(style, fields) => {
-            for field in fields {
-                check_flatten_field(cx, *style, field);
-            }
-        }
-    }
-}
-
-fn check_flatten_field(cx: &Ctxt, style: Style, field: &Field) {
-    if !field.attrs.flatten() {
-        return;
-    }
-    match style {
-        Style::Tuple => {
+    let check_fields = |style: Style, fields: &[Field]| {
+        let kind = match style {
+            Style::Tuple => "tuple",
+            Style::Newtype => "newtype",
+            _ => return,
+        };
+        for f in fields.iter().filter(|f| f.attrs.flatten) {
             cx.error_spanned_by(
-                field.original,
-                "#[serde(flatten)] cannot be used on tuple structs",
+                f.original,
+                format!("#[serde(flatten)] cannot be used on {} structs", kind),
             );
         }
-        Style::Newtype => {
-            cx.error_spanned_by(
-                field.original,
-                "#[serde(flatten)] cannot be used on newtype structs",
-            );
-        }
-        _ => {}
-    }
-}
-
-fn check_identifier(cx: &Ctxt, cont: &Container) {
-    let variants = match &cont.data {
-        Data::Enum(variants) => variants,
-        Data::Struct(_, _) => return,
     };
+    match &cont.data {
+        Data::Enum(variants) => variants
+            .iter()
+            .for_each(|v| check_fields(v.style, &v.fields)),
+        Data::Struct(style, fields) => check_fields(*style, fields),
+    }
+}
 
+fn check_enum_invariants(cx: &Ctxt, cont: &Container) {
+    let Data::Enum(variants) = &cont.data else {
+        return;
+    };
+    let mut tag_conflict_reported = false;
     for (i, variant) in variants.iter().enumerate() {
-        match (
+        let id_msg = match (
             variant.style,
-            cont.attrs.identifier(),
-            variant.attrs.other(),
-            cont.attrs.tag(),
+            cont.attrs.identifier,
+            variant.attrs.other,
+            &cont.attrs.tag,
         ) {
             (_, Identifier::Variant, true, _) => {
-                cx.error_spanned_by(
-                    variant.original,
-                    "#[serde(other)] may not be used on a variant identifier",
-                );
+                Some("#[serde(other)] may not be used on a variant identifier")
             }
-
-            (_, Identifier::No, true, &TagType::None) => {
-                cx.error_spanned_by(
-                    variant.original,
-                    "#[serde(other)] cannot appear on untagged enum",
-                );
+            (_, Identifier::No, true, TagType::None) => {
+                Some("#[serde(other)] cannot appear on untagged enum")
             }
-
-            (Style::Unit, Identifier::Field, true, _) | (Style::Unit, Identifier::No, true, _) => {
-                if i < variants.len() - 1 {
-                    cx.error_spanned_by(
-                        variant.original,
-                        "#[serde(other)] must be on the last variant",
-                    );
-                }
+            (Style::Unit, Identifier::Field | Identifier::No, true, _)
+                if i < variants.len() - 1 =>
+            {
+                Some("#[serde(other)] must be on the last variant")
             }
-
-            (_, Identifier::Field, true, _) | (_, Identifier::No, true, _) => {
-                cx.error_spanned_by(
-                    variant.original,
-                    "#[serde(other)] must be on a unit variant",
-                );
+            (Style::Unit, Identifier::Field | Identifier::No, true, _) => None,
+            (_, Identifier::Field | Identifier::No, true, _) => {
+                Some("#[serde(other)] must be on a unit variant")
             }
-
-            (_, Identifier::No, false, _) => {}
-
-            (Style::Unit, _, false, _) => {}
-
+            (_, Identifier::No, false, _) | (Style::Unit, _, false, _) => None,
             (Style::Newtype, Identifier::Field, false, _) => {
                 if i < variants.len() - 1 {
                     cx.error_spanned_by(
@@ -165,189 +124,118 @@ fn check_identifier(cx: &Ctxt, cont: &Container) {
                         format!("`{}` must be the last variant", variant.ident),
                     );
                 }
+                None
             }
-
             (_, Identifier::Field, false, _) => {
-                cx.error_spanned_by(
-                    variant.original,
-                    "#[serde(field_identifier)] may only contain unit variants",
-                );
+                Some("#[serde(field_identifier)] may only contain unit variants")
             }
-
             (_, Identifier::Variant, false, _) => {
-                cx.error_spanned_by(
-                    variant.original,
-                    "#[serde(variant_identifier)] may only contain unit variants",
-                );
+                Some("#[serde(variant_identifier)] may only contain unit variants")
             }
-        }
-    }
-}
-
-fn check_variant_skip_attrs(cx: &Ctxt, cont: &Container) {
-    let variants = match &cont.data {
-        Data::Enum(variants) => variants,
-        Data::Struct(_, _) => return,
-    };
-
-    for variant in variants {
-        if variant.attrs.serialize_with().is_some() {
-            if variant.attrs.skip_serializing() {
-                cx.error_spanned_by(
-                    variant.original,
-                    format!(
-                        "variant `{}` cannot have both #[serde(serialize_with)] and #[serde(skip_serializing)]",
-                        variant.ident
-                    ),
-                );
-            }
-
-            for field in &variant.fields {
-                let member = member_message(&field.member);
-
-                if field.attrs.skip_serializing() {
-                    cx.error_spanned_by(
-                        variant.original,
-                        format!(
-                            "variant `{}` cannot have both #[serde(serialize_with)] and a field {} marked with #[serde(skip_serializing)]",
-                            variant.ident, member
-                        ),
-                    );
-                }
-
-                if field.attrs.skip_serializing_if().is_some() {
-                    cx.error_spanned_by(
-                        variant.original,
-                        format!(
-                            "variant `{}` cannot have both #[serde(serialize_with)] and a field {} marked with #[serde(skip_serializing_if)]",
-                            variant.ident, member
-                        ),
-                    );
-                }
-            }
+        };
+        if let Some(msg) = id_msg {
+            cx.error_spanned_by(variant.original, msg);
         }
 
-        if variant.attrs.deserialize_with().is_some() {
-            if variant.attrs.skip_deserializing() {
-                cx.error_spanned_by(
-                    variant.original,
-                    format!(
-                        "variant `{}` cannot have both #[serde(deserialize_with)] and #[serde(skip_deserializing)]",
-                        variant.ident
-                    ),
-                );
-            }
-
-            for field in &variant.fields {
-                if field.attrs.skip_deserializing() {
-                    let member = member_message(&field.member);
-
-                    cx.error_spanned_by(
-                        variant.original,
-                        format!(
-                            "variant `{}` cannot have both #[serde(deserialize_with)] and a field {} marked with #[serde(skip_deserializing)]",
-                            variant.ident, member
-                        ),
-                    );
-                }
-            }
-        }
-    }
-}
-
-fn check_internal_tag_field_name_conflict(cx: &Ctxt, cont: &Container) {
-    let variants = match &cont.data {
-        Data::Enum(variants) => variants,
-        Data::Struct(_, _) => return,
-    };
-
-    let tag = match cont.attrs.tag() {
-        TagType::Internal { tag } => tag.as_str(),
-        TagType::External | TagType::Adjacent { .. } | TagType::None => return,
-    };
-
-    let diagnose_conflict = || {
-        cx.error_spanned_by(
-            cont.original,
-            format!("variant field name `{}` conflicts with internal tag", tag),
-        );
-    };
-
-    for variant in variants {
-        match variant.style {
-            Style::Struct => {
-                if variant.attrs.untagged() {
-                    continue;
-                }
-                for field in &variant.fields {
-                    let check_ser =
-                        !(field.attrs.skip_serializing() || variant.attrs.skip_serializing());
-                    let check_de =
-                        !(field.attrs.skip_deserializing() || variant.attrs.skip_deserializing());
-                    let name = field.attrs.name();
-                    let ser_name = name.serialize_name();
-
-                    if check_ser && ser_name.value == tag {
-                        diagnose_conflict();
-                        return;
-                    }
-
-                    for de_name in field.attrs.aliases() {
-                        if check_de && de_name.value == tag {
-                            diagnose_conflict();
-                            return;
-                        }
-                    }
-                }
-            }
-            Style::Unit | Style::Newtype | Style::Tuple => {}
-        }
-    }
-}
-
-fn check_adjacent_tag_conflict(cx: &Ctxt, cont: &Container) {
-    let (type_tag, content_tag) = match cont.attrs.tag() {
-        TagType::Adjacent { tag, content } => (tag, content),
-        TagType::Internal { .. } | TagType::External | TagType::None => return,
-    };
-
-    if type_tag == content_tag {
-        cx.error_spanned_by(
-            cont.original,
-            format!(
-                "enum tags `{}` for type and content conflict with each other",
-                type_tag
+        for (with_present, with_name, skip_var, skip_name) in [
+            (
+                variant.attrs.serialize_with.is_some(),
+                "serialize_with",
+                variant.attrs.skip_serializing,
+                "skip_serializing",
             ),
-        );
+            (
+                variant.attrs.deserialize_with.is_some(),
+                "deserialize_with",
+                variant.attrs.skip_deserializing,
+                "skip_deserializing",
+            ),
+        ] {
+            if !with_present {
+                continue;
+            }
+            if skip_var {
+                cx.error_spanned_by(
+                    variant.original,
+                    format!(
+                        "variant `{}` cannot have both #[serde({})] and #[serde({})]",
+                        variant.ident, with_name, skip_name
+                    ),
+                );
+            }
+            for field in &variant.fields {
+                let member = match &field.member {
+                    Member::Named(id) => format!("`{}`", id),
+                    Member::Unnamed(idx) => format!("#{}", idx.index),
+                };
+                let check_field = |bad: bool, attr: &str| {
+                    if bad {
+                        cx.error_spanned_by(
+                            variant.original,
+                            format!(
+                                "variant `{}` cannot have both #[serde({})] and a field {} marked with #[serde({})]",
+                                variant.ident, with_name, member, attr
+                            ),
+                        );
+                    }
+                };
+                if with_name == "serialize_with" {
+                    check_field(field.attrs.skip_serializing, "skip_serializing");
+                    check_field(
+                        field.attrs.skip_serializing_if.is_some(),
+                        "skip_serializing_if",
+                    );
+                } else {
+                    check_field(field.attrs.skip_deserializing, "skip_deserializing");
+                }
+            }
+        }
+
+        if !tag_conflict_reported
+            && matches!(variant.style, Style::Struct)
+            && !variant.attrs.untagged
+            && let TagType::Internal { tag } = &cont.attrs.tag
+        {
+            let conflict = variant.fields.iter().any(|f| {
+                (!(f.attrs.skip_serializing || variant.attrs.skip_serializing)
+                    && f.attrs.name.serialize.value == *tag)
+                    || (!(f.attrs.skip_deserializing || variant.attrs.skip_deserializing)
+                        && f.attrs
+                            .name
+                            .deserialize_aliases
+                            .iter()
+                            .any(|n| n.value == *tag))
+            });
+            if conflict {
+                cx.error_spanned_by(
+                    cont.original,
+                    format!("variant field name `{}` conflicts with internal tag", tag),
+                );
+                tag_conflict_reported = true;
+            }
+        }
     }
 }
 
 fn check_transparent(cx: &Ctxt, cont: &mut Container, derive: Derive) {
-    if !cont.attrs.transparent() {
+    if !cont.attrs.transparent {
         return;
     }
-
-    if cont.attrs.type_from().is_some() {
-        cx.error_spanned_by(
-            cont.original,
-            "#[serde(transparent)] is not allowed with #[serde(from = \"...\")]",
-        );
+    for (present, name) in [
+        (cont.attrs.type_from.is_some(), "from"),
+        (cont.attrs.type_try_from.is_some(), "try_from"),
+        (cont.attrs.type_into.is_some(), "into"),
+    ] {
+        if present {
+            cx.error_spanned_by(
+                cont.original,
+                format!(
+                    "#[serde(transparent)] is not allowed with #[serde({} = \"...\")]",
+                    name
+                ),
+            );
+        }
     }
-
-    if cont.attrs.type_try_from().is_some() {
-        cx.error_spanned_by(
-            cont.original,
-            "#[serde(transparent)] is not allowed with #[serde(try_from = \"...\")]",
-        );
-    }
-
-    if cont.attrs.type_into().is_some() {
-        cx.error_spanned_by(
-            cont.original,
-            "#[serde(transparent)] is not allowed with #[serde(into = \"...\")]",
-        );
-    }
-
     let fields = match &mut cont.data {
         Data::Enum(_) => {
             cx.error_spanned_by(
@@ -367,9 +255,19 @@ fn check_transparent(cx: &Ctxt, cont: &mut Container, derive: Derive) {
     };
 
     let mut transparent_field = None;
-
     for field in fields {
-        if allow_transparent(field, derive) {
+        let is_phantom = matches!(
+            ungroup(field.ty),
+            Type::Path(ty) if ty.path.segments.last().is_some_and(|s| s.ident == "PhantomData")
+        );
+        let allowed = !is_phantom
+            && match derive {
+                Derive::Serialize => !field.attrs.skip_serializing,
+                Derive::Deserialize => {
+                    !field.attrs.skip_deserializing && field.attrs.default.is_none()
+                }
+            };
+        if allowed {
             if transparent_field.is_some() {
                 cx.error_spanned_by(
                     cont.original,
@@ -380,52 +278,14 @@ fn check_transparent(cx: &Ctxt, cont: &mut Container, derive: Derive) {
             transparent_field = Some(field);
         }
     }
-
     match transparent_field {
-        Some(transparent_field) => transparent_field.attrs.mark_transparent(),
-        None => match derive {
-            Derive::Serialize => {
-                cx.error_spanned_by(
-                    cont.original,
-                    "#[serde(transparent)] requires at least one field that is not skipped",
-                );
-            }
-            Derive::Deserialize => {
-                cx.error_spanned_by(
-                    cont.original,
-                    "#[serde(transparent)] requires at least one field that is neither skipped nor has a default",
-                );
-            }
-        },
-    }
-}
-
-fn member_message(member: &Member) -> String {
-    match member {
-        Member::Named(ident) => format!("`{}`", ident),
-        Member::Unnamed(i) => format!("#{}", i.index),
-    }
-}
-
-fn allow_transparent(field: &Field, derive: Derive) -> bool {
-    if let Type::Path(ty) = ungroup(field.ty)
-        && let Some(seg) = ty.path.segments.last()
-        && seg.ident == "PhantomData"
-    {
-        return false;
-    }
-
-    match derive {
-        Derive::Serialize => !field.attrs.skip_serializing(),
-        Derive::Deserialize => !field.attrs.skip_deserializing() && field.attrs.default().is_none(),
-    }
-}
-
-fn check_from_and_try_from(cx: &Ctxt, cont: &mut Container) {
-    if cont.attrs.type_from().is_some() && cont.attrs.type_try_from().is_some() {
-        cx.error_spanned_by(
+        Some(field) => field.attrs.transparent = true,
+        None => cx.error_spanned_by(
             cont.original,
-            "#[serde(from = \"...\")] and #[serde(try_from = \"...\")] conflict with each other",
-        );
+            match derive {
+                Derive::Serialize => "#[serde(transparent)] requires at least one field that is not skipped",
+                Derive::Deserialize => "#[serde(transparent)] requires at least one field that is neither skipped nor has a default",
+            },
+        ),
     }
 }

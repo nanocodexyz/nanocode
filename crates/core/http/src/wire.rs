@@ -8,10 +8,10 @@ use nanocode_sync::Duplex;
 pub const HEAD_BYTES_MAX: usize = 8192 + 4096 * 100;
 pub const HEADERS_MAX: usize = 100;
 pub const READ_BYTES: usize = 16 * 1024;
+pub const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
 const CHUNK_LINE_BYTES_MAX: usize = 16 * 1024;
 const TRAILER_BYTES_MAX: usize = 16 * 1024;
 const CRLF: &[u8] = b"\r\n";
-const HEX_RADIX: u32 = 16;
 
 pub type Io = Box<dyn Duplex>;
 
@@ -25,18 +25,18 @@ pub enum WireError {
 }
 
 impl fmt::Display for WireError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(error) => error.fmt(formatter),
+            Self::Io(e) => e.fmt(f),
             Self::Closed { partial: false } => {
-                formatter.write_str("connection closed before a message began")
+                f.write_str("connection closed before a message began")
             }
             Self::Closed { partial: true } => {
-                formatter.write_str("connection closed in the middle of a message head")
+                f.write_str("connection closed in the middle of a message head")
             }
-            Self::HeadTooLarge => write!(formatter, "message head over {HEAD_BYTES_MAX} bytes"),
-            Self::Parse(detail) => write!(formatter, "invalid HTTP message: {detail}"),
-            Self::Truncated => formatter.write_str("connection closed before message completed"),
+            Self::HeadTooLarge => write!(f, "message head over {HEAD_BYTES_MAX} bytes"),
+            Self::Parse(detail) => write!(f, "invalid HTTP message: {detail}"),
+            Self::Truncated => f.write_str("connection closed before message completed"),
         }
     }
 }
@@ -44,7 +44,7 @@ impl fmt::Display for WireError {
 impl std::error::Error for WireError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Io(error) => Some(error),
+            Self::Io(e) => Some(e),
             _ => None,
         }
     }
@@ -155,10 +155,6 @@ impl Connection {
         &mut self,
         parse: impl Fn(&[u8]) -> Result<Option<(T, usize)>, WireError>,
     ) -> Result<T, WireError> {
-        // A head ends at a line break, so bytes without one can't complete it: parse again only
-        // when a read brings a b'\n', and once more before giving up, so the result is the one
-        // parsing after every read would give, at a cost linear in the head's length rather
-        // than quadratic in it when the head arrives in many small reads.
         let (mut parsed, mut closed) = (0, false);
         loop {
             let unread = self.unread();
@@ -218,11 +214,11 @@ const fn version(minor: u8) -> Version {
 
 fn header_map(parsed: &[crate::parse::Header<'_>]) -> Result<HeaderMap, WireError> {
     let mut headers = HeaderMap::with_capacity(parsed.len());
-    for header in parsed {
-        let name = HeaderName::from_bytes(header.name.as_bytes())
-            .map_err(|error| WireError::Parse(error.to_string()))?;
-        let value = HeaderValue::from_bytes(header.value)
-            .map_err(|error| WireError::Parse(format!("header {name}: {error}")))?;
+    for h in parsed {
+        let name = HeaderName::from_bytes(h.name.as_bytes())
+            .map_err(|e| WireError::Parse(e.to_string()))?;
+        let value = HeaderValue::from_bytes(h.value)
+            .map_err(|e| WireError::Parse(format!("header {name}: {e}")))?;
         headers.append(name, value);
     }
     Ok(headers)
@@ -243,21 +239,25 @@ pub fn parse_response(bytes: &[u8]) -> Result<Option<(ResponseHead, usize)>, Wir
     let crate::parse::Status::Complete(length) = response.parse(bytes).map_err(parse_error)? else {
         return Ok(None);
     };
-    let code = response
-        .code
-        .expect("a complete response has a status code");
-    let status = StatusCode::from_u16(code).map_err(|error| WireError::Parse(error.to_string()))?;
+    let status = StatusCode::from_u16(
+        response
+            .code
+            .expect("a complete response has a status code"),
+    )
+    .map_err(|e| WireError::Parse(e.to_string()))?;
     let reason = response
         .reason
-        .filter(|reason| Some(*reason) != status.canonical_reason())
+        .filter(|r| Some(*r) != status.canonical_reason())
         .map(str::to_owned);
-    let head = ResponseHead {
-        status,
-        version: version(response.version.expect("a complete response has a version")),
-        reason,
-        headers: header_map(response.headers)?,
-    };
-    Ok(Some((head, length)))
+    Ok(Some((
+        ResponseHead {
+            status,
+            version: version(response.version.expect("a complete response has a version")),
+            reason,
+            headers: header_map(response.headers)?,
+        },
+        length,
+    )))
 }
 
 pub fn parse_request(bytes: &[u8]) -> Result<Option<(RequestHead, usize)>, WireError> {
@@ -266,18 +266,25 @@ pub fn parse_request(bytes: &[u8]) -> Result<Option<(RequestHead, usize)>, WireE
     let crate::parse::Status::Complete(length) = request.parse(bytes).map_err(parse_error)? else {
         return Ok(None);
     };
-    let method = request.method.expect("a complete request has a method");
-    let head = RequestHead {
-        method: Method::from_bytes(method.as_bytes())
-            .map_err(|error| WireError::Parse(error.to_string()))?,
-        target: request
-            .path
-            .expect("a complete request has a target")
-            .to_owned(),
-        version: version(request.version.expect("a complete request has a version")),
-        headers: header_map(request.headers)?,
-    };
-    Ok(Some((head, length)))
+    let method = Method::from_bytes(
+        request
+            .method
+            .expect("a complete request has a method")
+            .as_bytes(),
+    )
+    .map_err(|e| WireError::Parse(e.to_string()))?;
+    Ok(Some((
+        RequestHead {
+            method,
+            target: request
+                .path
+                .expect("a complete request has a target")
+                .to_owned(),
+            version: version(request.version.expect("a complete request has a version")),
+            headers: header_map(request.headers)?,
+        },
+        length,
+    )))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -295,12 +302,9 @@ fn chunked(headers: &HeaderMap) -> Option<bool> {
             last = Some(false);
             continue;
         };
-        let coding = value
-            .rsplit(',')
-            .map(str::trim)
-            .find(|coding| !coding.is_empty());
-        last = coding.map_or(last.or(Some(false)), |coding| {
-            Some(coding.eq_ignore_ascii_case("chunked"))
+        let coding = value.rsplit(',').map(str::trim).find(|c| !c.is_empty());
+        last = coding.map_or(last.or(Some(false)), |c| {
+            Some(c.eq_ignore_ascii_case("chunked"))
         });
     }
     last
@@ -309,10 +313,13 @@ fn chunked(headers: &HeaderMap) -> Option<bool> {
 #[must_use]
 pub fn decimal(value: &str) -> Option<u64> {
     let value = value.trim();
-    if value.is_empty() || !value.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    value.parse().ok()
+    (!value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| value.parse().ok())
+        .flatten()
+}
+
+pub(crate) fn content_length_header(headers: &HeaderMap) -> Option<u64> {
+    decimal(headers.get(header::CONTENT_LENGTH)?.to_str().ok()?)
 }
 
 fn content_length(headers: &HeaderMap) -> Result<Option<u64>, WireError> {
@@ -321,7 +328,7 @@ fn content_length(headers: &HeaderMap) -> Result<Option<u64>, WireError> {
         for part in value.to_str().unwrap_or_default().split(',') {
             let parsed = decimal(part)
                 .ok_or_else(|| WireError::Parse("invalid content-length".to_owned()))?;
-            if length.is_some_and(|length| length != parsed) {
+            if length.is_some_and(|l| l != parsed) {
                 return Err(WireError::Parse("conflicting content-length".to_owned()));
             }
             length = Some(parsed);
@@ -337,8 +344,7 @@ pub fn response_framing(
 ) -> Result<Framing, WireError> {
     if method == Method::HEAD
         || status.is_informational()
-        || status == StatusCode::NO_CONTENT
-        || status == StatusCode::NOT_MODIFIED
+        || matches!(status, StatusCode::NO_CONTENT | StatusCode::NOT_MODIFIED)
         || (method == Method::CONNECT && status.is_success())
     {
         return Ok(Framing::Empty);
@@ -380,8 +386,7 @@ pub fn request_framing(headers: &HeaderMap) -> Result<Framing, WireError> {
 pub fn keeps_alive(version: Version, headers: &HeaderMap) -> bool {
     let mut close = version == Version::HTTP_10;
     for value in headers.get_all(header::CONNECTION) {
-        for token in value.to_str().unwrap_or_default().split(',') {
-            let token = token.trim();
+        for token in value.to_str().unwrap_or_default().split(',').map(str::trim) {
             if token.eq_ignore_ascii_case("close") {
                 return false;
             }
@@ -393,10 +398,6 @@ pub fn keeps_alive(version: Version, headers: &HeaderMap) -> bool {
     !close
 }
 
-fn line_bytes(parts: &[&[u8]]) -> usize {
-    parts.iter().map(|part| part.len()).sum::<usize>() + CRLF.len()
-}
-
 fn write_line(output: &mut Vec<u8>, parts: &[&[u8]]) {
     for part in parts {
         output.extend_from_slice(part);
@@ -404,22 +405,8 @@ fn write_line(output: &mut Vec<u8>, parts: &[&[u8]]) {
     output.extend_from_slice(CRLF);
 }
 
-const HEADER_SEPARATOR: &[u8] = b": ";
-
-fn headers_bytes(headers: &HeaderMap) -> usize {
-    headers.iter().fold(CRLF.len(), |total, (name, value)| {
-        total + name.as_str().len() + HEADER_SEPARATOR.len() + value.len() + CRLF.len()
-    })
-}
-
-fn write_headers(output: &mut Vec<u8>, headers: &HeaderMap) {
-    for (name, value) in headers {
-        write_line(
-            output,
-            &[name.as_str().as_bytes(), HEADER_SEPARATOR, value.as_bytes()],
-        );
-    }
-    output.extend_from_slice(CRLF);
+fn write_header(output: &mut Vec<u8>, name: &[u8], value: &HeaderValue) {
+    write_line(output, &[name, b": ", value.as_bytes()]);
 }
 
 #[must_use]
@@ -433,35 +420,27 @@ pub(crate) fn request_head_with_order(
     headers: &HeaderMap,
     order: &[(HeaderName, String)],
 ) -> Vec<u8> {
-    let line: [&[u8]; _] = [
-        method.as_str().as_bytes(),
-        b" ",
-        target.as_bytes(),
-        b" HTTP/1.1",
-    ];
-    let mut output = Vec::with_capacity(line_bytes(&line) + headers_bytes(headers));
-    write_line(&mut output, &line);
-    if order.is_empty() {
-        write_headers(&mut output, headers);
-    } else {
-        for (name, spelling) in order {
-            for value in headers.get_all(name) {
-                write_line(
-                    &mut output,
-                    &[spelling.as_bytes(), HEADER_SEPARATOR, value.as_bytes()],
-                );
-            }
+    let mut output = Vec::with_capacity(64 + headers.len() * 32);
+    write_line(
+        &mut output,
+        &[
+            method.as_str().as_bytes(),
+            b" ",
+            target.as_bytes(),
+            b" HTTP/1.1",
+        ],
+    );
+    for (name, spelling) in order {
+        for value in headers.get_all(name) {
+            write_header(&mut output, spelling.as_bytes(), value);
         }
-        for (name, value) in headers {
-            if !order.iter().any(|(ordered, _)| ordered == name) {
-                write_line(
-                    &mut output,
-                    &[name.as_str().as_bytes(), HEADER_SEPARATOR, value.as_bytes()],
-                );
-            }
-        }
-        output.extend_from_slice(CRLF);
     }
+    for (name, value) in headers {
+        if order.is_empty() || !order.iter().any(|(ordered, _)| ordered == name) {
+            write_header(&mut output, name.as_str().as_bytes(), value);
+        }
+    }
+    output.extend_from_slice(CRLF);
     output
 }
 
@@ -470,15 +449,20 @@ pub fn response_head(status: StatusCode, reason: Option<&str>, headers: &HeaderM
     let reason = reason
         .or_else(|| status.canonical_reason())
         .unwrap_or_default();
-    let line: [&[u8]; _] = [
-        b"HTTP/1.1 ",
-        status.as_str().as_bytes(),
-        b" ",
-        reason.as_bytes(),
-    ];
-    let mut output = Vec::with_capacity(line_bytes(&line) + headers_bytes(headers));
-    write_line(&mut output, &line);
-    write_headers(&mut output, headers);
+    let mut output = Vec::with_capacity(64 + headers.len() * 32);
+    write_line(
+        &mut output,
+        &[
+            b"HTTP/1.1 ",
+            status.as_str().as_bytes(),
+            b" ",
+            reason.as_bytes(),
+        ],
+    );
+    for (name, value) in headers {
+        write_header(&mut output, name.as_str().as_bytes(), value);
+    }
+    output.extend_from_slice(CRLF);
     output
 }
 
@@ -490,8 +474,6 @@ pub fn chunk(data: &[u8]) -> Vec<u8> {
     write_line(&mut output, &[data]);
     output
 }
-
-pub const LAST_CHUNK: &[u8] = b"0\r\n\r\n";
 
 #[derive(Clone, Copy, Debug)]
 enum Chunk {
@@ -548,11 +530,13 @@ impl BodyReader {
         Ok(())
     }
 
-    fn part(&mut self, remaining: u64) -> (Bytes, u64) {
+    async fn read_part(&mut self, remaining: u64) -> Result<(Bytes, u64), WireError> {
+        if self.connection.unread().is_empty() {
+            self.more().await?;
+        }
         let available = self.connection.unread().len();
-        let count =
-            usize::try_from(remaining).map_or(available, |remaining| remaining.min(available));
-        (self.connection.take(count), remaining - count as u64)
+        let count = usize::try_from(remaining).map_or(available, |r| r.min(available));
+        Ok((self.connection.take(count), remaining - count as u64))
     }
 
     pub async fn next(&mut self) -> Result<Option<Bytes>, WireError> {
@@ -560,10 +544,7 @@ impl BodyReader {
             match self.state {
                 State::Done => return Ok(None),
                 State::Length(remaining) => {
-                    if self.connection.unread().is_empty() {
-                        self.more().await?;
-                    }
-                    let (bytes, left) = self.part(remaining);
+                    let (bytes, left) = self.read_part(remaining).await?;
                     self.state = if left == 0 {
                         State::Done
                     } else {
@@ -588,11 +569,19 @@ impl BodyReader {
         }
     }
 
-    async fn line(&mut self, limit: usize) -> Result<usize, WireError> {
+    async fn line(&mut self, limit: usize, control_err: &str) -> Result<usize, WireError> {
         loop {
             let unread = self.connection.unread();
-            let over = match find_crlf(unread) {
-                Some(end) if end + CRLF.len() <= limit => return Ok(end),
+            let over = match unread.windows(CRLF.len()).position(|w| w == CRLF) {
+                Some(end) if end + CRLF.len() <= limit => {
+                    if unread[..end]
+                        .iter()
+                        .any(|b| b.is_ascii_control() && *b != b'\t')
+                    {
+                        return Err(WireError::Parse(control_err.to_owned()));
+                    }
+                    return Ok(end);
+                }
                 Some(_) => true,
                 None => unread.len() >= limit,
             };
@@ -606,25 +595,22 @@ impl BodyReader {
     async fn chunked(&mut self, chunk: Chunk) -> Result<Option<Bytes>, WireError> {
         match chunk {
             Chunk::Size => {
-                let end = self.line(CHUNK_LINE_BYTES_MAX).await?;
+                let end = self
+                    .line(CHUNK_LINE_BYTES_MAX, "chunk size line with a control byte")
+                    .await?;
                 let line = &self.connection.unread()[..end];
-                if has_control(line) {
-                    return Err(WireError::Parse(
-                        "chunk size line with a control byte".to_owned(),
-                    ));
-                }
                 let digits = line
                     .iter()
-                    .position(|byte| !byte.is_ascii_hexdigit())
+                    .position(|b| !b.is_ascii_hexdigit())
                     .unwrap_or(line.len());
                 let extension = line[digits..]
                     .iter()
-                    .find(|byte| !matches!(byte, b' ' | b'\t'))
-                    .is_none_or(|byte| *byte == b';');
+                    .find(|b| !matches!(b, b' ' | b'\t'))
+                    .is_none_or(|b| *b == b';');
                 let size = std::str::from_utf8(&line[..digits])
                     .ok()
-                    .filter(|digits| !digits.is_empty() && extension)
-                    .and_then(|digits| u64::from_str_radix(digits, HEX_RADIX).ok())
+                    .filter(|d| !d.is_empty() && extension)
+                    .and_then(|d| u64::from_str_radix(d, 16).ok())
                     .ok_or_else(|| WireError::Parse("invalid chunk size".to_owned()))?;
                 self.connection.consume(end + CRLF.len());
                 self.state = State::Chunked(if size == 0 {
@@ -635,10 +621,7 @@ impl BodyReader {
                 Ok(None)
             }
             Chunk::Data(remaining) => {
-                if self.connection.unread().is_empty() {
-                    self.more().await?;
-                }
-                let (bytes, left) = self.part(remaining);
+                let (bytes, left) = self.read_part(remaining).await?;
                 self.state = State::Chunked(if left == 0 {
                     Chunk::DataEnd
                 } else {
@@ -658,30 +641,17 @@ impl BodyReader {
                 Ok(None)
             }
             Chunk::Trailers(read) => {
-                let end = self.line(TRAILER_BYTES_MAX - read).await?;
-                if has_control(&self.connection.unread()[..end]) {
-                    return Err(WireError::Parse(
-                        "trailer line with a control byte".to_owned(),
-                    ));
-                }
+                let end = self
+                    .line(TRAILER_BYTES_MAX - read, "trailer line with a control byte")
+                    .await?;
                 self.connection.consume(end + CRLF.len());
-                let read = read + end + CRLF.len();
                 self.state = if end == 0 {
                     State::Done
                 } else {
-                    State::Chunked(Chunk::Trailers(read))
+                    State::Chunked(Chunk::Trailers(read + end + CRLF.len()))
                 };
                 Ok(None)
             }
         }
     }
-}
-
-fn has_control(line: &[u8]) -> bool {
-    line.iter()
-        .any(|byte| byte.is_ascii_control() && *byte != b'\t')
-}
-
-fn find_crlf(bytes: &[u8]) -> Option<usize> {
-    bytes.windows(CRLF.len()).position(|window| window == CRLF)
 }

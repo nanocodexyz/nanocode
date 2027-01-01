@@ -18,14 +18,14 @@ pub mod error {
     pub struct SendError<T>(pub T);
 
     impl<T> fmt::Debug for SendError<T> {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.debug_struct("SendError").finish_non_exhaustive()
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.debug_struct("SendError").finish_non_exhaustive()
         }
     }
 
     impl<T> fmt::Display for SendError<T> {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("channel closed")
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("channel closed")
         }
     }
 
@@ -35,8 +35,8 @@ pub mod error {
     pub struct RecvError(pub(super) ());
 
     impl fmt::Display for RecvError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("channel closed")
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("channel closed")
         }
     }
 
@@ -82,8 +82,8 @@ impl<T> Deref for Ref<'_, T> {
 }
 
 impl<T: fmt::Debug> fmt::Debug for Ref<'_, T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.inner.value.fmt(formatter)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.value.fmt(f)
     }
 }
 
@@ -97,14 +97,14 @@ pub struct Receiver<T> {
 }
 
 impl<T> fmt::Debug for Sender<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Sender").finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sender").finish_non_exhaustive()
     }
 }
 
 impl<T> fmt::Debug for Receiver<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Receiver").finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Receiver").finish_non_exhaustive()
     }
 }
 
@@ -139,23 +139,16 @@ impl<T> Shared<T> {
         self.versions.fetch_add(VERSION_STEP, Ordering::AcqRel) + VERSION_STEP
     }
 
-    fn maybe_changed(&self, version: &mut u64) -> Option<Result<(), RecvError>> {
-        let current = self.version();
-        if *version != current {
-            *version = current;
-            return Some(Ok(()));
-        }
-        if self.closed.load(Ordering::Acquire) {
-            return Some(Err(RecvError(())));
-        }
-        None
-    }
-
     async fn changed(&self, version: &mut u64) -> Result<(), RecvError> {
         loop {
             let notified = self.changed.notified();
-            if let Some(outcome) = self.maybe_changed(version) {
-                return outcome;
+            let current = self.version();
+            if *version != current {
+                *version = current;
+                return Ok(());
+            }
+            if self.closed.load(Ordering::Acquire) {
+                return Err(RecvError(()));
             }
             notified.await;
         }
@@ -252,8 +245,7 @@ impl<T> Drop for Receiver<T> {
 impl<T> Sender<T> {
     #[must_use]
     pub fn new(init: T) -> Self {
-        let (sender, _) = channel(init);
-        sender
+        channel(init).0
     }
 
     pub fn send(&self, value: T) -> Result<(), SendError<T>> {
@@ -329,18 +321,20 @@ impl<T: Clone> Sender<T> {
 
     pub fn send_if_modified<F: FnMut(&mut T) -> bool>(&self, mut modify: F) -> bool {
         let shared = &self.shared;
-        let modified = shared.value.modify(|current| {
-            if !modify(&mut current.value) {
-                return Err(());
-            }
-            current.version = shared.next_version();
-            Ok(())
-        });
-        if modified.is_err() {
-            return false;
+        let ok = shared
+            .value
+            .modify(|current| {
+                if !modify(&mut current.value) {
+                    return Err(());
+                }
+                current.version = shared.next_version();
+                Ok(())
+            })
+            .is_ok();
+        if ok {
+            shared.changed.notify_waiters();
         }
-        shared.changed.notify_waiters();
-        true
+        ok
     }
 }
 

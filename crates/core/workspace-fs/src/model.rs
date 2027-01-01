@@ -4,6 +4,7 @@ use nanocode_sync::OrdMap;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fmt, io,
+    ops::Bound,
 };
 
 pub const DIGEST_BYTES: usize = Sha256::OUTPUT_BYTES;
@@ -66,8 +67,6 @@ pub struct Caps {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Entry {
-    /// A file. Names that share a `link` are hard links of one file: they hold the
-    /// same content, mode and time, and a change through one shows through all.
     File {
         digest: Digest,
         size: u64,
@@ -111,7 +110,6 @@ impl Entry {
         }
     }
 
-    /// The hard-link group a file belongs to, if it was ever linked.
     #[must_use]
     pub const fn link(&self) -> Option<u64> {
         match self {
@@ -153,7 +151,6 @@ pub enum Op {
         from: String,
         to: String,
     },
-    /// Makes `to` another name of the file at `from` (a hard link).
     Link {
         from: String,
         to: String,
@@ -325,10 +322,27 @@ pub struct Manifest {
     entries: OrdMap<String, Entry>,
     bytes: u64,
     refs: OrdMap<Digest, u64>,
-    /// Each hard-link group's names.
     links: OrdMap<u64, BTreeSet<String>>,
-    /// How many entries are symbolic links.
     symlinks: u64,
+}
+
+fn below_iter<'a>(
+    base: &'a OrdMap<String, Entry>,
+    changes: &'a BTreeMap<String, Option<Entry>>,
+    prefix: &'a str,
+) -> impl Iterator<Item = &'a String> + 'a {
+    let range = (Bound::Included(prefix), Bound::Unbounded);
+    let held = base
+        .range::<_, str>(range)
+        .map(|(key, _)| key)
+        .take_while(move |key| key.starts_with(prefix))
+        .filter(|key| !matches!(changes.get(key.as_str()), Some(None)));
+    let added = changes
+        .range::<str, _>(range)
+        .take_while(move |(key, _)| key.starts_with(prefix))
+        .filter(|(key, entry)| entry.is_some() && !base.contains_key(key.as_str()))
+        .map(|(key, _)| key);
+    held.chain(added)
 }
 
 struct Draft<'a> {
@@ -357,31 +371,11 @@ impl Draft<'_> {
         old
     }
 
-    fn below<'b>(&'b self, prefix: &'b str) -> impl Iterator<Item = &'b String> + 'b {
-        let held = self
-            .base
-            .range::<_, str>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
-            ))
-            .map(|(key, _)| key)
-            .take_while(move |key| key.starts_with(prefix))
-            .filter(|key| !matches!(self.changes.get(key.as_str()), Some(None)));
-        let added = self
-            .changes
-            .range::<str, _>((
-                std::ops::Bound::Included(prefix),
-                std::ops::Bound::Unbounded,
-            ))
-            .take_while(move |(key, _)| key.starts_with(prefix))
-            .filter(|(key, entry)| entry.is_some() && !self.base.contains_key(key.as_str()))
-            .map(|(key, _)| key);
-        held.chain(added)
-    }
-
     fn subtree(&self, path: &str) -> Vec<String> {
         let prefix = format!("{path}/");
-        let mut below: Vec<String> = self.below(&prefix).cloned().collect();
+        let mut below: Vec<String> = below_iter(self.base, &self.changes, &prefix)
+            .cloned()
+            .collect();
         below.sort_unstable();
         let mut paths = vec![path.to_owned()];
         paths.extend(below);
@@ -390,7 +384,9 @@ impl Draft<'_> {
 
     fn has_children(&self, path: &str) -> bool {
         let prefix = format!("{path}/");
-        self.below(&prefix).next().is_some()
+        below_iter(self.base, &self.changes, &prefix)
+            .next()
+            .is_some()
     }
 
     fn make_parents(&mut self, path: &str, mtime_ns: i64) -> Result<(), Refusal> {
@@ -417,43 +413,37 @@ impl Draft<'_> {
         Ok(())
     }
 
-    /// The names of hard-link group `link` as the draft holds them.
-    fn members(&self, link: u64) -> Vec<String> {
-        let held = self.links.get(&link).into_iter().flatten().cloned();
-        let added = self
-            .changes
-            .iter()
-            .filter(|(_, entry)| entry.as_ref().and_then(Entry::link) == Some(link))
-            .map(|(path, _)| path.clone());
-        let names: BTreeSet<String> = held.chain(added).collect();
-        names
-            .into_iter()
-            .filter(|path| self.get(path).and_then(Entry::link) == Some(link))
-            .collect()
-    }
-
-    /// Puts `entry` at `path` and, when it is a linked file, at every other name of
-    /// its file, as one file seen through each.
     fn put_file(&mut self, path: String, entry: Entry) {
-        match entry.link() {
-            Some(link) => {
-                for name in self.members(link) {
-                    if name != path {
-                        self.insert(name, entry.clone());
-                    }
+        if let Some(link) = entry.link() {
+            let names: BTreeSet<String> = self
+                .links
+                .get(&link)
+                .into_iter()
+                .flatten()
+                .cloned()
+                .chain(
+                    self.changes
+                        .iter()
+                        .filter(|(_, e)| e.as_ref().and_then(Entry::link) == Some(link))
+                        .map(|(p, _)| p.clone()),
+                )
+                .collect();
+            for name in names {
+                if name != path && self.get(&name).and_then(Entry::link) == Some(link) {
+                    self.insert(name, entry.clone());
                 }
-                self.insert(path, entry);
             }
-            None => self.insert(path, entry),
         }
+        self.insert(path, entry);
     }
 
     fn not_a_dir(&self, path: &str) -> Result<(), Refusal> {
-        match self.get(path) {
-            Some(Entry::Dir { .. }) => Err(Refusal::IsADirectory {
+        if self.get(path).is_some_and(Entry::is_dir) {
+            Err(Refusal::IsADirectory {
                 path: path.to_owned(),
-            }),
-            _ => Ok(()),
+            })
+        } else {
+            Ok(())
         }
     }
 
@@ -480,149 +470,143 @@ impl Draft<'_> {
                 size,
                 mode,
                 mtime_ns,
-            } => self.put(path, *digest, *size, *mode, *mtime_ns),
+            } => {
+                let path = self.path(path)?;
+                Self::mode(&path, *mode)?;
+                if *size > self.caps.file_bytes && !mutated(Mutation::FileCapIgnored) {
+                    return Err(Refusal::FileTooLarge {
+                        path,
+                        size: *size,
+                        max: self.caps.file_bytes,
+                    });
+                }
+                self.make_parents(&path, *mtime_ns)?;
+                self.not_a_dir(&path)?;
+                let link = self.get(&path).and_then(Entry::link);
+                self.put_file(
+                    path,
+                    Entry::File {
+                        digest: *digest,
+                        size: *size,
+                        mode: *mode,
+                        mtime_ns: *mtime_ns,
+                        link,
+                    },
+                );
+            }
             Op::Mkdir {
                 path,
                 mode,
                 mtime_ns,
-            } => self.mkdir(path, *mode, *mtime_ns),
+            } => {
+                let path = self.path(path)?;
+                Self::mode(&path, *mode)?;
+                self.make_parents(&path, *mtime_ns)?;
+                match self.get(&path) {
+                    Some(Entry::Dir { .. }) => {}
+                    None => self.insert(
+                        path,
+                        Entry::Dir {
+                            mode: *mode,
+                            mtime_ns: *mtime_ns,
+                        },
+                    ),
+                    Some(_) => return Err(Refusal::NotADirectory { path }),
+                }
+            }
             Op::Symlink {
                 path,
                 target,
                 mtime_ns,
-            } => self.symlink(path, target, *mtime_ns),
-            Op::Remove { path, recursive } => self.remove_path(path, *recursive),
-            Op::Move { from, to } => self.move_path(from, to),
-            Op::Link { from, to } => self.link(from, to),
-            Op::SetMode { path, mode } => self.set_mode(path, *mode),
-            Op::SetMtime { path, mtime_ns } => self.set_mtime(path, *mtime_ns),
-        }
-    }
-
-    fn put(
-        &mut self,
-        path: &str,
-        digest: Digest,
-        size: u64,
-        mode: u32,
-        mtime_ns: i64,
-    ) -> Result<(), Refusal> {
-        let path = self.path(path)?;
-        Self::mode(&path, mode)?;
-        if size > self.caps.file_bytes && !mutated(Mutation::FileCapIgnored) {
-            return Err(Refusal::FileTooLarge {
-                path,
-                size,
-                max: self.caps.file_bytes,
-            });
-        }
-        self.make_parents(&path, mtime_ns)?;
-        self.not_a_dir(&path)?;
-        let link = self.get(&path).and_then(Entry::link);
-        self.put_file(
-            path,
-            Entry::File {
-                digest,
-                size,
-                mode,
-                mtime_ns,
-                link,
-            },
-        );
-        Ok(())
-    }
-
-    fn link(&mut self, from: &str, to: &str) -> Result<(), Refusal> {
-        let from = self.path(from)?;
-        let to = self.path(to)?;
-        let entry = match self.get(&from).cloned() {
-            None => return Err(Refusal::NotFound { path: from }),
-            Some(Entry::Dir { .. }) => return Err(Refusal::IsADirectory { path: from }),
-            Some(entry) => entry,
-        };
-        if self.get(&to).is_some() {
-            return Err(Refusal::Exists { path: to });
-        }
-        self.make_parents(&to, entry.mtime_ns())?;
-        let entry = match entry {
-            Entry::File {
-                digest,
-                size,
-                mode,
-                mtime_ns,
-                link,
             } => {
-                let link = link.unwrap_or_else(|| {
-                    self.next_link += 1;
-                    self.next_link
-                });
-                let file = Entry::File {
-                    digest,
-                    size,
-                    mode,
-                    mtime_ns,
-                    link: Some(link),
+                let path = self.path(path)?;
+                if target.is_empty() || target.len() > self.caps.path_bytes || target.contains('\0')
+                {
+                    return Err(Refusal::BadPath {
+                        path: target.clone(),
+                        why: "not a symlink target",
+                    });
+                }
+                self.make_parents(&path, *mtime_ns)?;
+                self.not_a_dir(&path)?;
+                self.insert(
+                    path,
+                    Entry::Symlink {
+                        target: target.clone(),
+                        mtime_ns: *mtime_ns,
+                    },
+                );
+            }
+            Op::Remove { path, recursive } => {
+                let path = self.path(path)?;
+                if self.get(&path).is_none() {
+                    return Err(Refusal::NotFound { path });
+                }
+                if !recursive && self.has_children(&path) {
+                    return Err(Refusal::DirectoryNotEmpty { path });
+                }
+                for key in self.subtree(&path) {
+                    self.remove(&key);
+                }
+            }
+            Op::Move { from, to } => self.move_path(from, to)?,
+            Op::Link { from, to } => {
+                let (from, to) = (self.path(from)?, self.path(to)?);
+                let mut entry = match self.get(&from).cloned() {
+                    None => return Err(Refusal::NotFound { path: from }),
+                    Some(Entry::Dir { .. }) => return Err(Refusal::IsADirectory { path: from }),
+                    Some(entry) => entry,
                 };
-                self.insert(from, file.clone());
-                file
+                if self.get(&to).is_some() {
+                    return Err(Refusal::Exists { path: to });
+                }
+                self.make_parents(&to, entry.mtime_ns())?;
+                if let Entry::File { link, .. } = &mut entry {
+                    link.get_or_insert_with(|| {
+                        self.next_link += 1;
+                        self.next_link
+                    });
+                    self.insert(from, entry.clone());
+                }
+                self.insert(to, entry);
             }
-            symlink => symlink,
-        };
-        self.insert(to, entry);
-        Ok(())
-    }
-
-    fn mkdir(&mut self, path: &str, mode: u32, mtime_ns: i64) -> Result<(), Refusal> {
-        let path = self.path(path)?;
-        Self::mode(&path, mode)?;
-        self.make_parents(&path, mtime_ns)?;
-        match self.get(&path) {
-            Some(Entry::Dir { .. }) => Ok(()),
-            None => {
-                self.insert(path, Entry::Dir { mode, mtime_ns });
-                Ok(())
+            Op::SetMode { path, mode } => {
+                let path = self.path(path)?;
+                Self::mode(&path, *mode)?;
+                let Some(mut entry) = self.get(&path).cloned() else {
+                    return Err(Refusal::NotFound { path });
+                };
+                match &mut entry {
+                    Entry::File { mode: held, .. } | Entry::Dir { mode: held, .. } => {
+                        *held = *mode;
+                    }
+                    Entry::Symlink { .. } => {
+                        return Err(Refusal::BadPath {
+                            path,
+                            why: "a symlink has no mode",
+                        });
+                    }
+                }
+                self.put_file(path, entry);
             }
-            Some(_) => Err(Refusal::NotADirectory { path }),
-        }
-    }
-
-    fn symlink(&mut self, path: &str, target: &str, mtime_ns: i64) -> Result<(), Refusal> {
-        let path = self.path(path)?;
-        if target.is_empty() || target.len() > self.caps.path_bytes || target.contains('\0') {
-            return Err(Refusal::BadPath {
-                path: target.to_owned(),
-                why: "not a symlink target",
-            });
-        }
-        self.make_parents(&path, mtime_ns)?;
-        self.not_a_dir(&path)?;
-        self.insert(
-            path,
-            Entry::Symlink {
-                target: target.to_owned(),
-                mtime_ns,
-            },
-        );
-        Ok(())
-    }
-
-    fn remove_path(&mut self, path: &str, recursive: bool) -> Result<(), Refusal> {
-        let path = self.path(path)?;
-        if !self.get(&path).is_some() {
-            return Err(Refusal::NotFound { path });
-        }
-        if !recursive && self.has_children(&path) {
-            return Err(Refusal::DirectoryNotEmpty { path });
-        }
-        for key in self.subtree(&path) {
-            self.remove(&key);
+            Op::SetMtime { path, mtime_ns } => {
+                let path = self.path(path)?;
+                let Some(mut entry) = self.get(&path).cloned() else {
+                    return Err(Refusal::NotFound { path });
+                };
+                match &mut entry {
+                    Entry::File { mtime_ns: held, .. }
+                    | Entry::Dir { mtime_ns: held, .. }
+                    | Entry::Symlink { mtime_ns: held, .. } => *held = *mtime_ns,
+                }
+                self.put_file(path, entry);
+            }
         }
         Ok(())
     }
 
     fn move_path(&mut self, from: &str, to: &str) -> Result<(), Refusal> {
-        let from = self.path(from)?;
-        let to = self.path(to)?;
+        let (from, to) = (self.path(from)?, self.path(to)?);
         let Some(moving) = self.get(&from) else {
             return Err(Refusal::NotFound { path: from });
         };
@@ -635,8 +619,7 @@ impl Draft<'_> {
                 why: "moves a directory into itself",
             });
         }
-        let moving_dir = moving.is_dir();
-        let mtime_ns = moving.mtime_ns();
+        let (moving_dir, mtime_ns) = (moving.is_dir(), moving.mtime_ns());
         match self.get(&to) {
             Some(Entry::Dir { .. }) if !moving_dir => {
                 return Err(Refusal::IsADirectory { path: to });
@@ -661,52 +644,6 @@ impl Draft<'_> {
         for (path, entry) in moved {
             self.insert(path, entry);
         }
-        Ok(())
-    }
-
-    fn set_mode(&mut self, path: &str, mode: u32) -> Result<(), Refusal> {
-        let path = self.path(path)?;
-        Self::mode(&path, mode)?;
-        match self.get(&path).cloned() {
-            Some(Entry::File {
-                digest,
-                size,
-                mtime_ns,
-                link,
-                ..
-            }) => self.put_file(
-                path,
-                Entry::File {
-                    digest,
-                    size,
-                    mode,
-                    mtime_ns,
-                    link,
-                },
-            ),
-            Some(Entry::Dir { mtime_ns, .. }) => self.insert(path, Entry::Dir { mode, mtime_ns }),
-            Some(Entry::Symlink { .. }) => {
-                return Err(Refusal::BadPath {
-                    path,
-                    why: "a symlink has no mode",
-                });
-            }
-            None => return Err(Refusal::NotFound { path }),
-        }
-        Ok(())
-    }
-
-    fn set_mtime(&mut self, path: &str, mtime_ns: i64) -> Result<(), Refusal> {
-        let path = self.path(path)?;
-        let Some(mut entry) = self.get(&path).cloned() else {
-            return Err(Refusal::NotFound { path });
-        };
-        match &mut entry {
-            Entry::File { mtime_ns: held, .. }
-            | Entry::Dir { mtime_ns: held, .. }
-            | Entry::Symlink { mtime_ns: held, .. } => *held = mtime_ns,
-        }
-        self.put_file(path, entry);
         Ok(())
     }
 }
@@ -766,8 +703,6 @@ impl Manifest {
         })
     }
 
-    /// Whether any entry is a symbolic link; without one every normalized path names
-    /// itself.
     #[must_use]
     pub const fn has_symlinks(&self) -> bool {
         self.symlinks > 0
@@ -802,7 +737,6 @@ impl Manifest {
         self.refs.keys()
     }
 
-    /// How many names the file at `path` has: 1 for one never hard-linked.
     #[must_use]
     pub fn names(&self, path: &str) -> u64 {
         self.get(path)
@@ -815,8 +749,6 @@ impl Manifest {
         self.child_entries(dir).into_iter().map(|(name, _)| name)
     }
 
-    /// The entries directly in `dir`, by name in order. Each child's own subtree is
-    /// skipped with one seek rather than read key by key.
     #[must_use]
     pub fn child_entries<'a>(&'a self, dir: &str) -> Vec<(&'a str, &'a Entry)> {
         let prefix = if dir.is_empty() {
@@ -835,7 +767,6 @@ impl Manifest {
             match name.find('/') {
                 None => found.push((name, entry)),
                 Some(at) => {
-                    // Every key under "child/" sorts below "child0", '0' being the byte after '/'.
                     let mut past = key[..skip + at].to_owned();
                     past.push('0');
                     keys = self.entries.range(past..);
@@ -868,8 +799,8 @@ impl Manifest {
         for op in ops {
             draft.apply(op)?;
         }
-        let Draft { changes, .. } = draft;
-        let delta: BTreeMap<String, Option<Entry>> = changes
+        let delta: BTreeMap<String, Option<Entry>> = draft
+            .changes
             .into_iter()
             .filter(|(path, new)| self.entries.get(path) != new.as_ref())
             .collect();
@@ -904,12 +835,10 @@ impl Manifest {
                 max: caps.workspace_bytes,
             });
         }
-        let mut added = Vec::new();
-        let mut dropped = Vec::new();
+        let (mut added, mut dropped) = (Vec::new(), Vec::new());
         for (digest, count) in counts {
             let before = self.refs.get(&digest).copied().unwrap_or(0);
-            let after = i128::from(before) + count;
-            match (before > 0, after > 0) {
+            match (before > 0, i128::from(before) + count > 0) {
                 (false, true) => added.push(digest),
                 (true, false) => dropped.push(digest),
                 _ => {}
@@ -944,17 +873,10 @@ impl Manifest {
             }
             if !entry.as_ref().is_some_and(Entry::is_dir) {
                 let prefix = format!("{path}/");
-                let child = self
-                    .entries
-                    .range(prefix.clone()..)
-                    .map(|(key, _)| key)
-                    .take_while(|key| key.starts_with(&prefix))
-                    .any(|key| held(key).is_some())
-                    || delta
-                        .range(prefix.clone()..)
-                        .take_while(|(key, _)| key.starts_with(&prefix))
-                        .any(|(_, entry)| entry.is_some());
-                assert!(!child, "a manifest entry's parent is a directory");
+                assert!(
+                    below_iter(&self.entries, delta, &prefix).next().is_none(),
+                    "a manifest entry's parent is a directory"
+                );
             }
         }
     }
@@ -1005,9 +927,8 @@ impl Manifest {
             if let Some(link) = entry.as_ref().and_then(Entry::link) {
                 self.links.entry(link).or_default().insert(path.clone());
             }
-            let symlink =
-                |entry: Option<&Entry>| u64::from(matches!(entry, Some(Entry::Symlink { .. })));
-            self.symlinks = self.symlinks - symlink(old.as_ref()) + symlink(entry.as_ref());
+            let is_sym = |e: Option<&Entry>| u64::from(matches!(e, Some(Entry::Symlink { .. })));
+            self.symlinks = self.symlinks - is_sym(old.as_ref()) + is_sym(entry.as_ref());
             if let Some(old) = &old {
                 self.bytes -= old.size();
                 if let Some(digest) = old.digest() {
@@ -1031,8 +952,7 @@ impl Manifest {
                 }
             }
         }
-        let mut added = Vec::new();
-        let mut dropped = Vec::new();
+        let (mut added, mut dropped) = (Vec::new(), Vec::new());
         for (digest, before) in held_before {
             match (before, self.refs.contains_key(&digest)) {
                 (false, true) => added.push(digest),

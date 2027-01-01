@@ -1,5 +1,6 @@
 use std::{
     collections::BTreeMap,
+    fmt,
     future::Future,
     pin::Pin,
     sync::{
@@ -18,7 +19,6 @@ impl OwnerId {
     pub fn new() -> Self {
         Self(nanocode_platform::uuid_v7().to_string())
     }
-
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -46,11 +46,9 @@ impl OwnerToken {
     pub const fn new(owner_id: OwnerId, fence: u64) -> Self {
         Self { owner_id, fence }
     }
-
     pub const fn owner_id(&self) -> &OwnerId {
         &self.owner_id
     }
-
     pub const fn fence(&self) -> u64 {
         self.fence
     }
@@ -65,60 +63,48 @@ pub struct Lease {
 #[derive(Clone, Debug, Default, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct StoredState {
     pub revision: u64,
-
     pub payload: Option<String>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub struct OwnedState {
     pub owner: OwnerToken,
-
     pub state: StoredState,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum StoreError {
     Fenced,
-
     Busy,
-
     Unadmitted {
         capacity: u32,
         admit_ms: u64,
     },
-
     Queued {
         ahead: u32,
         depth: u32,
         waited_ms: u64,
     },
-
     Conflict {
         expected: u64,
         actual: u64,
     },
-
     NotCommitted(String),
-
     UnsupportedFormat {
         component: &'static str,
         stored: u64,
         known: u32,
     },
-
     SchemaBehind {
         component: &'static str,
         stored: u64,
         known: u32,
     },
-
     Backend(String),
-
     Compacted {
         after: u64,
         floor: u64,
     },
-
     Unanswered {
         call: &'static str,
         scope: String,
@@ -126,39 +112,36 @@ pub enum StoreError {
     },
 }
 
-impl std::fmt::Display for StoreError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for StoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Fenced => formatter.write_str("durability state owner was fenced"),
-            Self::Busy => formatter.write_str("durability state is held by a live owner"),
+            Self::Fenced => f.write_str("durability state owner was fenced"),
+            Self::Busy => f.write_str("durability state is held by a live owner"),
             Self::Unadmitted { capacity, admit_ms } => write!(
-                formatter,
-                "the read waited {admit_ms} ms for one of {capacity} read admissions \
-                 and did not start"
+                f,
+                "the read waited {admit_ms} ms for one of {capacity} read admissions and did not start"
             ),
             Self::Queued {
                 ahead,
                 depth,
                 waited_ms,
             } => write!(
-                formatter,
-                "the job waited {waited_ms} ms behind {ahead} queued jobs of its log's writer \
-                 and did not start ({depth} still queued)"
+                f,
+                "the job waited {waited_ms} ms behind {ahead} queued jobs of its log's writer and did not start ({depth} still queued)"
             ),
-            Self::Conflict { expected, actual } => write!(
-                formatter,
-                "durability state revision conflict: expected {expected}, found {actual}"
-            ),
-            Self::NotCommitted(value) => write!(
-                formatter,
-                "durability store operation was not committed: {value}"
-            ),
+            Self::Conflict { expected, actual } => {
+                write!(
+                    f,
+                    "durability state revision conflict: expected {expected}, found {actual}"
+                )
+            }
+            Self::NotCommitted(v) => write!(f, "durability store operation was not committed: {v}"),
             Self::UnsupportedFormat {
                 component,
                 stored,
                 known,
             } => write!(
-                formatter,
+                f,
                 "{component} storage format {stored} is newer than this release supports (format {known}); upgrade before opening it"
             ),
             Self::SchemaBehind {
@@ -166,12 +149,12 @@ impl std::fmt::Display for StoreError {
                 stored,
                 known,
             } => write!(
-                formatter,
+                f,
                 "{component} storage format {stored} is older than this release's format {known}; run its migrate step before serving"
             ),
-            Self::Backend(value) => write!(formatter, "durability store failed: {value}"),
+            Self::Backend(v) => write!(f, "durability store failed: {v}"),
             Self::Compacted { after, floor } => write!(
-                formatter,
+                f,
                 "the read starts after {after}, but retention discarded everything through {floor}"
             ),
             Self::Unanswered {
@@ -179,7 +162,7 @@ impl std::fmt::Display for StoreError {
                 scope,
                 within_ms,
             } => write!(
-                formatter,
+                f,
                 "durability store failed: turn log host {call} of {scope} did not answer within {within_ms} ms, so its outcome is unknown"
             ),
         }
@@ -197,7 +180,6 @@ pub type StoreFuture<'a, T> = Pin<Box<dyn Future<Output = T> + 'a>>;
 #[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub struct StoreRecord {
     pub key: String,
-
     pub value: crate::Text,
 }
 
@@ -261,7 +243,6 @@ pub struct BriefState {
 }
 
 const PREVIEW_CHARS: usize = 500;
-
 const PREVIEW_DEPTH: usize = 8;
 
 #[must_use]
@@ -271,7 +252,7 @@ pub fn preview_text(text: &str) -> Option<String> {
 
 #[must_use]
 pub fn prompt_preview(input: &serde_json::Value) -> Option<String> {
-    prompt_text(input).and_then(|text| preview_text(&text))
+    prompt_text(input).and_then(|t| preview_text(&t))
 }
 
 #[must_use]
@@ -281,17 +262,11 @@ pub fn prompt_text(input: &serde_json::Value) -> Option<String> {
             return None;
         }
         match value {
-            serde_json::Value::Object(object) => {
-                for key in ["instruction", "text", "prompt", "message"] {
-                    if let Some(text) = object.get(key).and_then(serde_json::Value::as_str)
-                        && !text.trim().is_empty()
-                    {
-                        return Some(text);
-                    }
-                }
-                object.values().find_map(|value| find(value, depth + 1))
-            }
-            serde_json::Value::Array(items) => items.iter().find_map(|value| find(value, depth + 1)),
+            serde_json::Value::Object(obj) => ["instruction", "text", "prompt", "message"]
+                .into_iter()
+                .find_map(|k| obj.get(k)?.as_str().filter(|t| !t.trim().is_empty()))
+                .or_else(|| obj.values().find_map(|v| find(v, depth + 1))),
+            serde_json::Value::Array(items) => items.iter().find_map(|v| find(v, depth + 1)),
             _ => None,
         }
     }
@@ -449,149 +424,12 @@ pub type StoreUpdate =
 pub type StoreUpdate =
     Box<dyn FnOnce(&StoredState) -> Result<Option<StoreReplacement>, StoreError>>;
 
-async fn acquire_updated<S: StateStore + ?Sized>(
-    store: &mut S,
-    state_id: &str,
-    owner_id: OwnerId,
-    update: StoreUpdate,
-    settle: Settle,
-) -> Result<OwnedState, StoreError> {
-    let mut owned = store.acquire(state_id, owner_id).await?;
-    if let Some(replacement) = update(&owned.state).map_err(|error| {
-        StoreError::Backend(format!(
-            "state update failed after acquiring its owner: {error}"
-        ))
-    })? {
-        let written = match settle {
-            Settle::Durable => {
-                store
-                    .replace(
-                        state_id,
-                        &owned.owner,
-                        owned.state.revision,
-                        &replacement.payload,
-                        &replacement.records,
-                    )
-                    .await
-            }
-            Settle::Ordered => store
-                .commit(
-                    state_id,
-                    &owned.owner,
-                    owned.state.revision,
-                    StateCommit {
-                        payload: &replacement.payload,
-                        records: &replacement.records,
-                        events: &[],
-                        summary: &SummaryUpdate::Unchanged,
-                        settle,
-                    },
-                )
-                .await
-                .map(|committed| committed.revision),
-        };
-        let revision = written.map_err(|error| {
-            StoreError::Backend(format!(
-                "state update failed after acquiring its owner: {error}"
-            ))
-        })?;
-        owned.state = StoredState {
-            revision,
-            payload: Some(replacement.payload),
-        };
-    }
-    Ok(owned)
+fn ready<'a, T: MaybeSend + 'a>(v: T) -> StoreFuture<'a, T> {
+    Box::pin(std::future::ready(v))
 }
 
-async fn commit_replaced<S: StateStore + ?Sized>(
-    store: &mut S,
-    state_id: &str,
-    owner: &OwnerToken,
-    expected_revision: u64,
-    commit: StateCommit<'_>,
-) -> Result<Committed, StoreError> {
-    if !commit.events.is_empty() {
-        return Err(StoreError::NotCommitted(
-            "this store does not record state events".to_owned(),
-        ));
-    }
-    let revision = store
-        .replace(
-            state_id,
-            owner,
-            expected_revision,
-            commit.payload,
-            commit.records,
-        )
-        .await?;
-    Ok(Committed {
-        revision,
-        first_event: None,
-    })
-}
-
-async fn acquire_each<S: StateStore + ?Sized>(
-    store: &mut S,
-    acquisitions: Vec<(String, OwnerId)>,
-) -> Vec<Result<OwnedState, StoreError>> {
-    let mut results = Vec::with_capacity(acquisitions.len());
-    for (state_id, owner_id) in acquisitions {
-        results.push(store.acquire(&state_id, owner_id).await);
-    }
-    results
-}
-
-async fn commit_each<S: StateStore + ?Sized>(
-    store: &mut S,
-    commits: Vec<OwnedCommit>,
-) -> Vec<Result<Committed, StoreError>> {
-    let mut results = Vec::with_capacity(commits.len());
-    for commit in &commits {
-        results.push(
-            store
-                .commit(
-                    &commit.state_id,
-                    &commit.owner,
-                    commit.expected_revision,
-                    commit.commit(),
-                )
-                .await,
-        );
-    }
-    results
-}
-
-async fn acquire_companion<S: StateStore + ?Sized>(
-    store: &mut S,
-    state_id: &str,
-    owner_id: OwnerId,
-    update: StoreUpdate,
-    companion_id: &str,
-    companion_owner: OwnerId,
-) -> Result<(OwnedState, OwnedState), StoreError> {
-    if companion_id == state_id {
-        return Err(StoreError::NotCommitted(
-            "a companion state must differ from its state".to_owned(),
-        ));
-    }
-    let companion = store.acquire(companion_id, companion_owner).await?;
-    let owned = store
-        .acquire_with(state_id, owner_id, update)
-        .await
-        .map_err(|error| {
-            StoreError::Backend(format!(
-                "state acquisition failed after acquiring its companion: {error}"
-            ))
-        })?;
-    Ok((owned, companion))
-}
-
-fn read_only_unsupported() -> StoreError {
+fn read_only_err() -> StoreError {
     StoreError::Backend("this store does not support non-fencing reads".to_owned())
-}
-
-fn record_listing_unsupported() -> StoreError {
-    StoreError::Backend("this store does not list a state's records".to_owned())
 }
 
 pub trait Colocation: Send + Sync {
@@ -630,62 +468,68 @@ impl Loading {
 impl Drop for Loading {
     fn drop(&mut self) {
         if let Some(loads) = &self.loads {
-            let before = loads.fetch_sub(1, Ordering::AcqRel);
-            assert!(before > 0, "a load ends only after it began");
+            assert!(
+                loads.fetch_sub(1, Ordering::AcqRel) > 0,
+                "a load ends only after it began"
+            );
         }
     }
 }
 
 pub trait MemoryBudgeted: Send + Sync {
     fn set_memory_budget(&self, budget: nanocode_sync::Budget);
-
     fn loading(&self, _state_id: &str) -> Loading {
         Loading::default()
     }
-
     fn loaded<'a>(&'a self, _state_id: &'a str) -> StoreFuture<'a, ()> {
-        Box::pin(std::future::ready(()))
+        ready(())
     }
 }
 
-pub trait StateStore: MaybeSend {
-    fn delete_session<'a>(
-        &'a mut self,
-        _state_id: &'a str,
-    ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        Box::pin(async {
-            Err(StoreError::Backend(
-                "this state store cannot delete sessions".to_owned(),
-            ))
-        })
-    }
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct WakeSummary {
+    pub next_due: Option<u64>,
+    pub topics: Vec<String>,
+}
 
+pub type Statements = Vec<(&'static str, Vec<String>)>;
+
+pub trait WakeRider: Send + Sync {
+    fn host(&self) -> usize;
+    fn statements(&self, scope: &str, summary: &WakeSummary) -> Statements;
+    fn prepare(&self) -> StoreFuture<'_, Result<(), StoreError>>;
+    fn write<'a>(
+        &'a self,
+        scope: &'a str,
+        summary: &'a WakeSummary,
+    ) -> StoreFuture<'a, Result<(), StoreError>>;
+}
+
+pub trait StateStore: MaybeSend {
+    fn delete_session<'a>(&'a mut self, _id: &'a str) -> StoreFuture<'a, Result<bool, StoreError>> {
+        ready(Err(StoreError::Backend(
+            "this state store cannot delete sessions".to_owned(),
+        )))
+    }
     fn colocation(&self) -> Option<Arc<dyn Colocation>> {
         None
     }
-
     fn handles(&self) -> Option<Arc<dyn StoreHandles>> {
         None
     }
-
     fn child_scopes(&self) -> Option<Arc<dyn ChildScopes>> {
         None
     }
-
     fn facts(&self) -> Option<Arc<dyn crate::FactLogs>> {
         None
     }
-
     fn facts_only(&self) -> bool {
         false
     }
-
     fn owned_by_caller(&self) -> bool {
         false
     }
-
     fn payload_kept(&mut self, _state_id: &str) {}
-
     fn memory_budgeted(&self) -> Option<Arc<dyn MemoryBudgeted>> {
         None
     }
@@ -702,11 +546,11 @@ pub trait StateStore: MaybeSend {
         keys: &'a [String],
     ) -> StoreFuture<'a, Result<Vec<Option<String>>, StoreError>> {
         Box::pin(async move {
-            let mut records = Vec::with_capacity(keys.len());
+            let mut out = Vec::with_capacity(keys.len());
             for key in keys {
-                records.push(self.read_record(state_id, key).await?);
+                out.push(self.read_record(state_id, key).await?);
             }
-            Ok(records)
+            Ok(out)
         })
     }
 
@@ -720,7 +564,7 @@ pub trait StateStore: MaybeSend {
                 .read_records(state_id, keys)
                 .await?
                 .into_iter()
-                .map(|record| record.map(Arc::from))
+                .map(|r| r.map(Arc::from))
                 .collect())
         })
     }
@@ -729,65 +573,59 @@ pub trait StateStore: MaybeSend {
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<StoredState, StoreError>>;
-
     fn list_states<'a>(
         &'a mut self,
         _limit: usize,
     ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
-        Box::pin(async { Err(read_only_unsupported()) })
+        ready(Err(read_only_err()))
     }
-
     fn list_records<'a>(
         &'a mut self,
-        _state_id: &'a str,
+        _id: &'a str,
     ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
-        Box::pin(async { Err(record_listing_unsupported()) })
+        ready(Err(StoreError::Backend(
+            "this store does not list a state's records".to_owned(),
+        )))
     }
-
     fn list_summaries<'a>(
         &'a mut self,
         _limit: usize,
     ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
-        Box::pin(async { Ok(None) })
+        ready(Ok(None))
     }
-
     fn newest_summaries<'a>(
         &'a mut self,
         _scope: String,
         _limit: usize,
         _keep: SummaryFilter,
     ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
-        Box::pin(async { Ok(None) })
+        ready(Ok(None))
     }
-
     fn list_briefs<'a>(
         &'a mut self,
         _scope: Option<String>,
         _limit: usize,
         _keep: BriefFilter,
     ) -> StoreFuture<'a, Result<Option<Vec<BriefState>>, StoreError>> {
-        Box::pin(async { Ok(None) })
+        ready(Ok(None))
     }
-
     fn remember_summaries<'a>(
         &'a mut self,
         _summaries: Vec<KnownSummary>,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async { Ok(()) })
+        ready(Ok(()))
     }
-
     fn read_summary<'a>(
         &'a mut self,
-        _state_id: &'a str,
+        _id: &'a str,
     ) -> StoreFuture<'a, Result<Option<StateSummary>, StoreError>> {
-        Box::pin(async { Ok(None) })
+        ready(Ok(None))
     }
-
     fn owner<'a>(
         &'a mut self,
-        _state_id: &'a str,
+        _id: &'a str,
     ) -> StoreFuture<'a, Result<Option<OwnerToken>, StoreError>> {
-        Box::pin(async { Err(read_only_unsupported()) })
+        ready(Err(read_only_err()))
     }
 
     fn acquire<'a>(
@@ -800,15 +638,21 @@ pub trait StateStore: MaybeSend {
         &mut self,
         acquisitions: Vec<(String, OwnerId)>,
     ) -> StoreFuture<'_, Vec<Result<OwnedState, StoreError>>> {
-        Box::pin(acquire_each(self, acquisitions))
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(acquisitions.len());
+            for (id, owner) in acquisitions {
+                out.push(self.acquire(&id, owner).await);
+            }
+            out
+        })
     }
 
     fn release<'a>(
         &'a mut self,
-        _state_id: &'a str,
+        _id: &'a str,
         _owner: &'a OwnerToken,
     ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        Box::pin(async { Ok(false) })
+        ready(Ok(false))
     }
 
     fn acquire_with<'a>(
@@ -817,13 +661,7 @@ pub trait StateStore: MaybeSend {
         owner_id: OwnerId,
         update: StoreUpdate,
     ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        Box::pin(acquire_updated(
-            self,
-            state_id,
-            owner_id,
-            update,
-            Settle::Durable,
-        ))
+        self.acquire_with_settle(state_id, owner_id, update, Settle::Durable)
     }
 
     fn acquire_with_settle<'a>(
@@ -833,17 +671,56 @@ pub trait StateStore: MaybeSend {
         update: StoreUpdate,
         settle: Settle,
     ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        Box::pin(acquire_updated(self, state_id, owner_id, update, settle))
+        Box::pin(async move {
+            let mut owned = self.acquire(state_id, owner_id).await?;
+            let fail = |e| {
+                StoreError::Backend(format!(
+                    "state update failed after acquiring its owner: {e}"
+                ))
+            };
+            if let Some(r) = update(&owned.state).map_err(fail)? {
+                let written = match settle {
+                    Settle::Durable => {
+                        self.replace(
+                            state_id,
+                            &owned.owner,
+                            owned.state.revision,
+                            &r.payload,
+                            &r.records,
+                        )
+                        .await
+                    }
+                    Settle::Ordered => self
+                        .commit(
+                            state_id,
+                            &owned.owner,
+                            owned.state.revision,
+                            StateCommit {
+                                payload: &r.payload,
+                                records: &r.records,
+                                events: &[],
+                                summary: &SummaryUpdate::Unchanged,
+                                settle,
+                            },
+                        )
+                        .await
+                        .map(|c| c.revision),
+                };
+                owned.state = StoredState {
+                    revision: written.map_err(fail)?,
+                    payload: Some(r.payload),
+                };
+            }
+            Ok(owned)
+        })
     }
 
     fn batches_companion_acquisition(&self) -> bool {
         false
     }
-
     fn supports_events(&self) -> bool {
         false
     }
-
     fn supports_summaries(&self) -> bool {
         false
     }
@@ -856,14 +733,23 @@ pub trait StateStore: MaybeSend {
         companion_id: &'a str,
         companion_owner: OwnerId,
     ) -> StoreFuture<'a, Result<(OwnedState, OwnedState), StoreError>> {
-        Box::pin(acquire_companion(
-            self,
-            state_id,
-            owner_id,
-            update,
-            companion_id,
-            companion_owner,
-        ))
+        Box::pin(async move {
+            if companion_id == state_id {
+                return Err(StoreError::NotCommitted(
+                    "a companion state must differ from its state".to_owned(),
+                ));
+            }
+            let companion = self.acquire(companion_id, companion_owner).await?;
+            let owned = self
+                .acquire_with(state_id, owner_id, update)
+                .await
+                .map_err(|e| {
+                    StoreError::Backend(format!(
+                        "state acquisition failed after acquiring its companion: {e}"
+                    ))
+                })?;
+            Ok((owned, companion))
+        })
     }
 
     fn replace<'a>(
@@ -872,38 +758,34 @@ pub trait StateStore: MaybeSend {
         owner: &'a OwnerToken,
         expected_revision: u64,
         payload: &'a str,
-        records: &'a [crate::StoreRecord],
+        records: &'a [StoreRecord],
     ) -> StoreFuture<'a, Result<u64, StoreError>>;
-
     fn replaces_to(&self) -> bool {
         false
     }
-
     fn replace_to<'a>(
         &'a mut self,
-        _state_id: &'a str,
+        _id: &'a str,
         _owner: &'a OwnerToken,
-        _expected_revision: u64,
-        _revision: u64,
+        _exp: u64,
+        _rev: u64,
         _payload: &'a str,
-        _records: &'a [crate::StoreRecord],
+        _records: &'a [StoreRecord],
     ) -> StoreFuture<'a, Result<Option<u64>, StoreError>> {
-        Box::pin(async { Ok(None) })
+        ready(Ok(None))
     }
-
     fn put_records<'a>(
         &'a mut self,
-        _state_id: &'a str,
-        _records: &'a [crate::StoreRecord],
+        _id: &'a str,
+        _records: &'a [StoreRecord],
     ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        Box::pin(async { Ok(false) })
+        ready(Ok(false))
     }
-
     fn collect_unreachable<'a>(
         &'a mut self,
-        _state_id: &'a str,
+        _id: &'a str,
     ) -> StoreFuture<'a, Result<(), StoreError>> {
-        Box::pin(async { Ok(()) })
+        ready(Ok(()))
     }
 
     fn commit<'a>(
@@ -913,34 +795,53 @@ pub trait StateStore: MaybeSend {
         expected_revision: u64,
         commit: StateCommit<'a>,
     ) -> StoreFuture<'a, Result<Committed, StoreError>> {
-        Box::pin(commit_replaced(
-            self,
-            state_id,
-            owner,
-            expected_revision,
-            commit,
-        ))
+        Box::pin(async move {
+            if !commit.events.is_empty() {
+                return Err(StoreError::NotCommitted(
+                    "this store does not record state events".to_owned(),
+                ));
+            }
+            let revision = self
+                .replace(
+                    state_id,
+                    owner,
+                    expected_revision,
+                    commit.payload,
+                    commit.records,
+                )
+                .await?;
+            Ok(Committed {
+                revision,
+                first_event: None,
+            })
+        })
     }
 
     fn commit_many(
         &mut self,
         commits: Vec<OwnedCommit>,
     ) -> StoreFuture<'_, Vec<Result<Committed, StoreError>>> {
-        Box::pin(commit_each(self, commits))
+        Box::pin(async move {
+            let mut out = Vec::with_capacity(commits.len());
+            for c in &commits {
+                out.push(
+                    self.commit(&c.state_id, &c.owner, c.expected_revision, c.commit())
+                        .await,
+                );
+            }
+            out
+        })
     }
 
     fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
-        Box::pin(async { Ok(()) })
+        ready(Ok(()))
     }
-
     fn concurrent_handle(&self) -> Option<Box<dyn StateStore>> {
         None
     }
-
     fn pipeline_handle(&self) -> Option<Box<dyn StateStore>> {
         None
     }
-
     fn group_writers(&self) -> usize {
         1
     }
@@ -951,7 +852,6 @@ pub trait StateReader: MaybeSend {
         &'a mut self,
         state_id: &'a str,
     ) -> StoreFuture<'a, Result<StoredState, StoreError>>;
-
     fn read_records<'a>(
         &'a mut self,
         state_id: &'a str,
@@ -968,7 +868,7 @@ pub trait StateReader: MaybeSend {
                 .read_records(state_id, keys)
                 .await?
                 .into_iter()
-                .map(|record| record.map(Arc::from))
+                .map(|r| r.map(Arc::from))
                 .collect())
         })
     }
@@ -978,12 +878,10 @@ pub trait StateReader: MaybeSend {
         state_id: &'a str,
         range: &'a EventRange,
     ) -> StoreFuture<'a, Result<EventPage, StoreError>>;
-
     fn query_states<'a>(
         &'a mut self,
         query: &'a StateQuery,
     ) -> StoreFuture<'a, Result<StatePage, StoreError>>;
-
     fn query_events<'a>(
         &'a mut self,
         query: &'a EventQuery,

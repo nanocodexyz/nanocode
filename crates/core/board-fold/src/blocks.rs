@@ -1,6 +1,7 @@
 use nanocode_schema::{Compiler, Draft, Schemas};
 use serde_json::Value;
 
+use crate::ensure_with;
 use crate::messages::{Block, Refusal};
 
 const LOCATION: &str = "board-schema:///";
@@ -10,7 +11,7 @@ const SUBSCHEMAS: u64 = 64;
 const INDENT: usize = 3;
 const BACKTICK: u8 = 0x60;
 
-const KEYWORDS: [&str; 26] = [
+const KEYWORDS: &[&str] = &[
     "type",
     "properties",
     "required",
@@ -39,7 +40,7 @@ const KEYWORDS: [&str; 26] = [
     "$schema",
 ];
 
-const FORMATS: [&str; 9] = [
+const FORMATS: &[&str] = &[
     "date-time",
     "date",
     "time",
@@ -58,34 +59,30 @@ struct Size {
 }
 
 fn walk(schema: &Value, depth: u64, size: &mut Size) -> Result<(), String> {
-    if depth > LEVELS {
-        return Err(format!("a schema nests deeper than {LEVELS} levels"));
-    }
+    ensure_with(depth <= LEVELS, || {
+        format!("a schema nests deeper than {LEVELS} levels")
+    })?;
     let Value::Object(map) = schema else {
         return Err(format!("a subschema at depth {depth} is not an object"));
     };
     size.schemas += 1;
     for (key, value) in map {
-        if !KEYWORDS.contains(&key.as_str()) {
-            return Err(format!("{key} is not a structural keyword"));
-        }
+        ensure_with(KEYWORDS.contains(&key.as_str()), || {
+            format!("{key} is not a structural keyword")
+        })?;
         size.nodes += 1;
         match key.as_str() {
             "properties" => {
-                let Value::Object(properties) = value else {
+                let Value::Object(props) = value else {
                     return Err("properties is not an object".to_owned());
                 };
-                for property in properties.values() {
-                    walk(property, depth + 1, size)?;
-                }
+                props.values().try_for_each(|p| walk(p, depth + 1, size))?;
             }
             "items" | "not" => walk(value, depth + 1, size)?,
             "additionalProperties" if !value.is_boolean() => walk(value, depth + 1, size)?,
             "oneOf" | "anyOf" | "allOf" => match value {
-                Value::Array(options) if !options.is_empty() => {
-                    for option in options {
-                        walk(option, depth + 1, size)?;
-                    }
+                Value::Array(opts) if !opts.is_empty() => {
+                    opts.iter().try_for_each(|o| walk(o, depth + 1, size))?;
                 }
                 _ => return Err(format!("{key} is not a list of schemas")),
             },
@@ -93,37 +90,31 @@ fn walk(schema: &Value, depth: u64, size: &mut Size) -> Result<(), String> {
                 Value::Array(values) => size.nodes += values.len() as u64,
                 _ => return Err("enum is not a list".to_owned()),
             },
-            "required" => {
-                if !value
+            "required" => ensure_with(
+                value
                     .as_array()
-                    .is_some_and(|names| names.iter().all(Value::is_string))
-                {
-                    return Err("required is not a list of names".to_owned());
-                }
-            }
-            "format"
-                if !value
-                    .as_str()
-                    .is_some_and(|format| FORMATS.contains(&format)) =>
-            {
-                return Err(format!("format {value} is not one the board checks"));
-            }
+                    .is_some_and(|a| a.iter().all(Value::is_string)),
+                || "required is not a list of names".to_owned(),
+            )?,
+            "format" => ensure_with(value.as_str().is_some_and(|f| FORMATS.contains(&f)), || {
+                format!("format {value} is not one the board checks")
+            })?,
             _ => {}
         }
     }
-    if size.nodes > NODES {
-        return Err(format!("a schema holds more than {NODES} nodes"));
-    }
-    if size.schemas > SUBSCHEMAS {
-        return Err(format!("a schema holds more than {SUBSCHEMAS} subschemas"));
-    }
-    Ok(())
+    ensure_with(size.nodes <= NODES, || {
+        format!("a schema holds more than {NODES} nodes")
+    })?;
+    ensure_with(size.schemas <= SUBSCHEMAS, || {
+        format!("a schema holds more than {SUBSCHEMAS} subschemas")
+    })
 }
 
 pub(crate) fn definition(definition: &Value) -> Result<(), String> {
-    if definition.get("type").and_then(Value::as_str) != Some("object") {
-        return Err("a schema describes an object".to_owned());
-    }
+    ensure_with(
+        definition.get("type").and_then(Value::as_str) == Some("object"),
+        || "a schema describes an object".to_owned(),
+    )?;
     walk(definition, 0, &mut Size::default())?;
     compile(definition).map(drop)
 }
@@ -134,11 +125,11 @@ fn compile(definition: &Value) -> Result<(Schemas, nanocode_schema::SchemaIndex)
     compiler.enable_format_assertions();
     compiler
         .add_resource(LOCATION, definition.clone())
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     let mut schemas = Schemas::new();
     let index = compiler
         .compile(LOCATION, &mut schemas)
-        .map_err(|error| error.to_string())?;
+        .map_err(|e| e.to_string())?;
     Ok((schemas, index))
 }
 
@@ -157,18 +148,15 @@ struct Fence<'a> {
 }
 
 fn indent(line: &str) -> usize {
-    line.bytes().take_while(|byte| *byte == b' ').count()
+    line.bytes().take_while(|&b| b == b' ').count()
 }
-
 fn dedent(line: &str, width: usize) -> Option<&str> {
     (indent(line) >= width).then(|| &line[width..])
 }
 
 fn quote(line: &str) -> Option<&str> {
-    if indent(line) > INDENT {
-        return None;
-    }
-    let rest = line.trim_start_matches(' ').strip_prefix('>')?;
+    let rest =
+        (indent(line) <= INDENT).then(|| line.trim_start_matches(' ').strip_prefix('>'))??;
     Some(rest.strip_prefix(' ').unwrap_or(rest))
 }
 
@@ -206,15 +194,15 @@ fn opener(line: &str) -> Option<(u8, usize, &str)> {
     if mark != BACKTICK && mark != b'~' {
         return None;
     }
-    let len = rest.bytes().take_while(|byte| *byte == mark).count();
+    let len = rest.bytes().take_while(|&b| b == mark).count();
     let info = rest[len..].trim();
-    (len >= 3 && !(mark == BACKTICK && info.bytes().any(|byte| byte == BACKTICK)))
+    (len >= 3 && !(mark == BACKTICK && info.bytes().any(|b| b == BACKTICK)))
         .then_some((mark, len, info))
 }
 
 fn closes(line: &str, mark: u8, len: usize) -> bool {
     let rest = line.trim_start_matches(' ');
-    let run = rest.bytes().take_while(|byte| *byte == mark).count();
+    let run = rest.bytes().take_while(|&b| b == mark).count();
     indent(line) <= INDENT && run >= len && rest[run..].trim().is_empty()
 }
 
@@ -229,9 +217,7 @@ fn nested<'a>(nest: Nest, rest: &str) -> Option<Fence<'a>> {
 }
 
 pub(crate) fn fences(text: &str) -> Result<Vec<(String, String)>, String> {
-    let mut found = Vec::new();
-    let mut open: Option<Fence<'_>> = None;
-    let mut list: Option<usize> = None;
+    let (mut found, mut open, mut list) = (Vec::new(), None::<Fence<'_>>, None::<usize>);
     for line in text.lines() {
         if let Some(fence) = &mut open {
             let inner = match fence.nest {
@@ -259,27 +245,23 @@ pub(crate) fn fences(text: &str) -> Result<Vec<(String, String)>, String> {
         if let Some(rest) = quote(line) {
             list = None;
             open = nested(Nest::Quote, rest);
-            continue;
-        }
-        if let Some((width, rest)) = item(line) {
+        } else if let Some((width, rest)) = item(line) {
             list = Some(width);
             open = nested(Nest::Item(width), rest);
-            continue;
-        }
-        if let Some(width) = list
+        } else if let Some(width) = list
             && let Some(rest) = dedent(line, width)
         {
             open = nested(Nest::Item(width), rest);
-            continue;
+        } else {
+            list = None;
+            open = opener(line).map(|(mark, len, info)| Fence {
+                mark,
+                len,
+                block: info.strip_prefix("json#").map(str::to_owned),
+                body: Vec::new(),
+                nest: Nest::Top,
+            });
         }
-        list = None;
-        open = opener(line).map(|(mark, len, info)| Fence {
-            mark,
-            len,
-            block: info.strip_prefix("json#").map(str::to_owned),
-            body: Vec::new(),
-            nest: Nest::Top,
-        });
     }
     match open {
         Some(Fence {
@@ -291,8 +273,7 @@ pub(crate) fn fences(text: &str) -> Result<Vec<(String, String)>, String> {
 
 pub fn split(id: &str) -> Option<(&str, u64)> {
     let (name, version) = id.rsplit_once('@')?;
-    let version = version.parse().ok().filter(|version| *version > 0)?;
-    Some((name, version))
+    Some((name, version.parse().ok().filter(|&v| v > 0)?))
 }
 
 pub fn block(id: &str, data: &Value) -> String {
@@ -309,14 +290,14 @@ pub(crate) fn read(
         let (name, version) = split(&id).ok_or_else(|| Refusal::UnknownSchema(id.clone()))?;
         let schema = lookup(name, version).ok_or_else(|| Refusal::UnknownSchema(id.clone()))?;
         let data: Value = serde_json::from_str(&body)
-            .map_err(|error| Refusal::Block(format!("block {id} is not JSON: {error}")))?;
-        if !data.is_object() {
-            return Err(Refusal::Block(format!("block {id} is not an object")));
-        }
+            .map_err(|e| Refusal::Block(format!("block {id} is not JSON: {e}")))?;
+        ensure_with(data.is_object(), || {
+            Refusal::Block(format!("block {id} is not an object"))
+        })?;
         let (compiled, index) = compile(&schema).map_err(Refusal::Schema)?;
-        if let Err(error) = compiled.validate(&data, index) {
-            return Err(Refusal::Block(format!("block {id}: {error}")));
-        }
+        compiled
+            .validate(&data, index)
+            .map_err(|e| Refusal::Block(format!("block {id}: {e}")))?;
         blocks.push(Block {
             schema: name.to_owned(),
             version,

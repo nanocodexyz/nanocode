@@ -4,17 +4,11 @@ pub mod sim;
 pub mod types;
 
 #[cfg(not(target_family = "wasm"))]
-mod brotli;
-#[cfg(not(target_family = "wasm"))]
 pub mod client;
 #[cfg(not(target_family = "wasm"))]
 mod coding;
 #[cfg(not(target_family = "wasm"))]
 pub mod connect;
-#[cfg(not(target_family = "wasm"))]
-mod flate;
-#[cfg(not(target_family = "wasm"))]
-mod roots;
 #[cfg(not(target_family = "wasm"))]
 mod sender;
 #[cfg(not(target_family = "wasm"))]
@@ -29,8 +23,6 @@ pub use client::{
 };
 #[cfg(not(target_family = "wasm"))]
 pub use coding::*;
-#[cfg(not(target_family = "wasm"))]
-pub use flate::{FlateCoding, decode_body};
 #[cfg(not(target_family = "wasm"))]
 pub use nanocode_url::Url;
 #[cfg(not(target_family = "wasm"))]

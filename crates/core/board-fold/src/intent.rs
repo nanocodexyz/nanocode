@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Change, Event, Fold, NewTask, Op, Outcome, Rejection, TaskId,
     access::{Actor, Can},
+    ensure,
     sim::{Mutation, mutated},
     tasks::TaskOp,
 };
@@ -23,7 +24,6 @@ impl Intent {
     pub const fn is_task(&self) -> bool {
         matches!(self, Self::Task)
     }
-
     pub const fn is_goal(&self) -> bool {
         matches!(self, Self::Goal)
     }
@@ -48,8 +48,8 @@ pub enum Report {
 impl Report {
     fn of(change: &Change) -> Option<Self> {
         match change {
-            Change::Finished(Outcome::Done(result)) => Some(Self::Done(result.clone())),
-            Change::Finished(Outcome::Failed(error)) => Some(Self::Failed(error.clone())),
+            Change::Finished(Outcome::Done(r)) => Some(Self::Done(r.clone())),
+            Change::Finished(Outcome::Failed(e)) => Some(Self::Failed(e.clone())),
             Change::Cancelled { reason } => Some(Self::Cancelled(reason.clone())),
             _ => None,
         }
@@ -81,12 +81,12 @@ impl Intents {
         self.posts.remove(task);
         self.goals.remove(task);
         self.reports.remove(task);
-        if let Some(parent) = parent
-            && let Some(reports) = self.reports.get_mut(parent)
+        if let Some(p) = parent
+            && let Some(r) = self.reports.get_mut(p)
         {
-            reports.remove(task);
-            if reports.is_empty() {
-                self.reports.remove(parent);
+            r.remove(task);
+            if r.is_empty() {
+                self.reports.remove(p);
             }
         }
     }
@@ -101,28 +101,23 @@ impl Intents {
 }
 
 fn digest(task: &NewTask) -> [u64; 2] {
-    let body = serde_json::to_vec(task).unwrap_or_default();
     let mut hash: u128 = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d;
-    for byte in body {
-        hash ^= u128::from(byte);
-        hash = hash.wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
+    for byte in serde_json::to_vec(task).unwrap_or_default() {
+        hash = (hash ^ u128::from(byte)).wrapping_mul(0x0000_0000_0100_0000_0000_0000_0000_013b);
     }
     [(hash >> 64) as u64, hash as u64]
 }
 
 impl Fold {
     pub fn intent(&self, task: &TaskId) -> Option<Intent> {
-        self.tasks.get(task).map(|task| task.spec.terms.intent)
+        self.tasks.get(task).map(|t| t.spec.terms.intent)
     }
-
     pub fn goals(&self) -> impl Iterator<Item = &TaskId> {
         self.intents.goals.iter()
     }
-
     pub fn reports(&self, parent: &TaskId) -> impl Iterator<Item = (&TaskId, &Report)> {
         self.intents.reports.get(parent).into_iter().flatten()
     }
-
     pub fn report(&self, parent: &TaskId, child: &TaskId) -> Option<&Report> {
         self.intents.reports.get(parent)?.get(child)
     }
@@ -130,7 +125,7 @@ impl Fold {
     pub fn unreported(&self, parent: &TaskId) -> usize {
         let reports = self.intents.reports.get(parent);
         self.children(parent)
-            .filter(|child| reports.is_none_or(|reports| !reports.contains_key(*child)))
+            .filter(|c| reports.is_none_or(|r| !r.contains_key(*c)))
             .count()
     }
 
@@ -142,11 +137,10 @@ impl Fold {
     ) -> Option<&TaskId> {
         let me = Actor::parse(actor).ok()?;
         self.intents.goals.iter().find(|id| {
-            self.tasks.get(*id).is_some_and(|task| {
-                labels
-                    .iter()
-                    .all(|(key, value)| task.spec.labels.get(key) == Some(value))
-            }) && self.claimable(id, at_ms).is_ok()
+            self.tasks
+                .get(*id)
+                .is_some_and(|t| labels.iter().all(|(k, v)| t.spec.labels.get(k) == Some(v)))
+                && self.claimable(id, at_ms).is_ok()
                 && self.admits(id, actor).is_ok()
                 && self.access.may(&me, &id.0, Can::Label)
                 && self.access.may(&me, &id.0, Can::Plan)
@@ -170,42 +164,36 @@ impl Fold {
                 .intents
                 .posts
                 .get(&task.id)
-                .is_some_and(|posted| posted.digest == digest(task))
+                .is_some_and(|p| p.digest == digest(task))
     }
 
     pub(crate) fn intended(&self, by: &str, op: &Op) -> Result<(), Rejection> {
-        let refuse = |refusal| Err(Rejection::Intent(refusal));
-        let goal = |task: &TaskId| self.intent(task).is_some_and(|intent| intent.is_goal());
+        let goal = |task: &TaskId| self.intent(task).is_some_and(|i| i.is_goal());
         match op {
             Op::Post { task } if task.terms.intent.is_goal() && task.parent.is_some() => {
-                refuse(Refusal::GoalNotTopLevel)
+                Err(Rejection::Intent(Refusal::GoalNotTopLevel))
             }
             Op::Move {
                 task,
                 parent: Some(_),
-            } if goal(task) => refuse(Refusal::GoalNotTopLevel),
+            } if goal(task) => Err(Rejection::Intent(Refusal::GoalNotTopLevel)),
             Op::Tasks(TaskOp::Batch { tasks, .. })
-                if tasks.iter().any(|task| task.terms.intent.is_goal()) =>
+                if tasks.iter().any(|t| t.terms.intent.is_goal()) =>
             {
-                refuse(Refusal::GoalInBatch)
+                Err(Rejection::Intent(Refusal::GoalInBatch))
             }
             Op::Claim { task, .. } if goal(task) && !mutated(Mutation::GoalClaimedByAnyone) => {
-                let planner =
-                    Actor::parse(by).is_ok_and(|actor| self.access.may(&actor, &task.0, Can::Plan));
-                if planner {
-                    Ok(())
-                } else {
-                    refuse(Refusal::NotPlanner)
-                }
+                ensure(
+                    Actor::parse(by).is_ok_and(|a| self.access.may(&a, &task.0, Can::Plan)),
+                    Rejection::Intent(Refusal::NotPlanner),
+                )
             }
             _ => Ok(()),
         }
     }
 
     pub(crate) fn intend(&mut self, seq: u64, event: &Event) {
-        let Op::Post { task } = &event.op else {
-            return;
-        };
+        let Op::Post { task } = &event.op else { return };
         self.intents.posts.insert(
             task.id.clone(),
             Posted {
@@ -213,12 +201,7 @@ impl Fold {
                 digest: digest(task),
             },
         );
-        if task.terms.intent.is_goal()
-            && self
-                .tasks
-                .get(&task.id)
-                .is_some_and(|task| !task.finished())
-        {
+        if task.terms.intent.is_goal() && self.tasks.get(&task.id).is_some_and(|t| !t.finished()) {
             self.intents.goals.insert(task.id.clone());
         }
     }
@@ -228,11 +211,7 @@ impl Fold {
             return;
         };
         self.intents.goals.remove(task);
-        let Some(parent) = self
-            .tasks
-            .get(task)
-            .and_then(|task| task.spec.parent.clone())
-        else {
+        let Some(parent) = self.tasks.get(task).and_then(|t| t.spec.parent.clone()) else {
             return;
         };
         if mutated(Mutation::ReportsDropped) {

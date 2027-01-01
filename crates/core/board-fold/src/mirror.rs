@@ -1,8 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use serde::{Deserialize, Serialize};
-
 use nanocode_machine::Illegal;
+use serde::{Deserialize, Serialize};
 
 use super::{
     Change, Event, EventId, Fold, Op, Outcome, Phase, Rejection, TaskId,
@@ -39,8 +38,8 @@ impl Target {
 }
 
 impl std::fmt::Display for Target {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(formatter, "{}:{}", self.sync, self.id)
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}:{}", self.sync, self.id)
     }
 }
 
@@ -90,7 +89,7 @@ impl Control {
     fn accepts(&self, values: &BTreeMap<String, String>) -> bool {
         match self {
             Self::Button { .. } => values.is_empty(),
-            Self::Form { fields, .. } => values.keys().all(|key| fields.contains(key)),
+            Self::Form { fields, .. } => values.keys().all(|k| fields.contains(k)),
         }
     }
 }
@@ -227,13 +226,6 @@ pub enum SyncOp {
 impl SyncOp {
     pub const fn task(&self) -> Option<&TaskId> {
         match self {
-            Self::Import { .. }
-            | Self::Edit { .. }
-            | Self::Delete { .. }
-            | Self::React { .. }
-            | Self::Act { .. }
-            | Self::Reword { .. }
-            | Self::Account { .. } => None,
             Self::Link { task, .. }
             | Self::Unlink { task, .. }
             | Self::Mode { task, .. }
@@ -247,6 +239,7 @@ impl SyncOp {
             | Self::Removed { task, .. }
             | Self::Undelivered { task, .. }
             | Self::Throttled { task, .. } => Some(task),
+            _ => None,
         }
     }
 
@@ -466,6 +459,7 @@ impl Write<'_> {
 }
 
 type Parked = (EventId, u64, SyncOp);
+type Tally = BTreeMap<(EventId, Target, u64), u64>;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Mirror {
@@ -486,7 +480,7 @@ pub struct Mirror {
     #[serde(with = "crate::pairs")]
     copies: BTreeMap<(EventId, Target), Copy>,
     #[serde(with = "crate::pairs")]
-    attempts: BTreeMap<(EventId, Target, u64), u64>,
+    attempts: Tally,
     #[serde(with = "crate::pairs")]
     dead: BTreeMap<(EventId, Target), String>,
     #[serde(with = "crate::pairs")]
@@ -503,7 +497,7 @@ pub struct Mirror {
     owned: BTreeMap<(TaskId, String), u64>,
     worded: BTreeMap<TaskId, u64>,
     #[serde(with = "crate::pairs")]
-    throttled: BTreeMap<(EventId, Target, u64), u64>,
+    throttled: Tally,
 }
 
 pub fn spec(title: &str, body: Option<&str>) -> String {
@@ -517,27 +511,28 @@ pub fn mentions(body: &str) -> Vec<String> {
     let mut found = Vec::new();
     for word in body.split(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | ':' | '(' | ')'))
     {
-        let Some(name) = word.strip_prefix('@') else {
+        let Some(name) = word
+            .strip_prefix('@')
+            .map(|s| s.trim_end_matches(['.', '!', '?']))
+        else {
             continue;
         };
-        let name = name.trim_end_matches(['.', '!', '?']);
-        let valid = !name.is_empty()
+        if !name.is_empty()
             && name
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-        if valid && !found.iter().any(|seen: &String| seen == name) {
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+            && !found.iter().any(|s: &String| s == name)
+        {
             found.push(name.to_owned());
         }
     }
     found
 }
 
-type Tally = BTreeMap<(EventId, Target, u64), u64>;
-
 fn sum(tally: &Tally, id: &EventId, target: &Target) -> u64 {
     let low = (id.clone(), target.clone(), 0);
     let high = (id.clone(), target.clone(), u64::MAX);
-    tally.range(low..=high).map(|(_, count)| *count).sum()
+    tally.range(low..=high).map(|(_, n)| *n).sum()
 }
 
 fn tally(tally: &Tally, id: &EventId, target: &Target, action: &Action, revision: u64) -> u64 {
@@ -601,29 +596,23 @@ impl Mirror {
 
     pub fn link_of(&self, task: &TaskId, target: &Target) -> Option<Target> {
         let channel = Self::key(task, target, &Join::Channel);
-        [target.clone(), channel].into_iter().find(|key| {
-            self.links
-                .get(key)
-                .is_some_and(|linked| linked.task == *task)
-        })
+        [target.clone(), channel]
+            .into_iter()
+            .find(|key| self.links.get(key).is_some_and(|l| l.task == *task))
     }
 
     pub const fn links(&self) -> &BTreeMap<Target, Linked> {
         &self.links
     }
-
     pub const fn messages(&self) -> &BTreeMap<EventId, Box<Message>> {
         &self.messages
     }
-
     pub const fn copies(&self) -> &BTreeMap<(EventId, Target), Copy> {
         &self.copies
     }
-
     pub const fn dead(&self) -> &BTreeMap<(EventId, Target), String> {
         &self.dead
     }
-
     pub const fn read(&self) -> &BTreeMap<(TaskId, String), u64> {
         &self.read
     }
@@ -645,9 +634,7 @@ impl Mirror {
     }
 
     pub fn account(&self, member: &str, sync: &str) -> Option<&String> {
-        self.members
-            .get(member)
-            .and_then(|accounts| accounts.get(sync))
+        self.members.get(member)?.get(sync)
     }
 
     pub fn find(&self, thread: &Target, message: &str) -> Option<&EventId> {
@@ -670,13 +657,17 @@ impl Mirror {
         }
     }
 
+    fn root_of(&self, task: &TaskId) -> Option<&EventId> {
+        self.by_task.get(task)?.first()
+    }
+
     fn routable(&self, task: &TaskId, message: &Message, target: &Target) -> bool {
         self.ever.contains(&(task.clone(), target.clone())) || message.dms.contains(target)
     }
 
     fn message(&self, task: &TaskId, id: &EventId) -> Result<&Message, Rejection> {
         match self.messages.get(id) {
-            Some(message) if message.task == *task => Ok(message),
+            Some(m) if m.task == *task => Ok(m),
             _ => Err(Rejection::Sync(Refusal::UnknownMessage(id.clone()))),
         }
     }
@@ -684,17 +675,17 @@ impl Mirror {
     fn delivery(
         &self,
         id: &EventId,
-        message: &Message,
+        m: &Message,
         target: &Target,
         to: Target,
         action: Action,
     ) -> Delivery {
-        let mentions = message
+        let mentions = m
             .mentions
             .iter()
             .map(|member| (member.clone(), self.account(member, &target.sync).cloned()))
             .collect();
-        let sub = message
+        let sub = m
             .reply_to
             .as_ref()
             .and_then(|above| self.messages.get(above))
@@ -702,23 +693,23 @@ impl Mirror {
                 above
                     .origin
                     .as_ref()
-                    .filter(|origin| self.threads.get(&origin.thread) == Some(target))
+                    .filter(|o| self.threads.get(&o.thread) == Some(target))
                     .and(above.sub.clone())
             });
         Delivery {
-            task: message.task.clone(),
+            task: m.task.clone(),
             message: id.clone(),
-            kind: message.kind,
+            kind: m.kind,
             target: target.clone(),
             to,
             sub,
-            author: message.author.clone(),
-            body: message.body.clone(),
-            controls: message.controls.clone(),
+            author: m.author.clone(),
+            body: m.body.clone(),
+            controls: m.controls.clone(),
             mentions,
-            revision: message.revision,
-            attempts: tally(&self.attempts, id, target, &action, message.revision),
-            throttled: tally(&self.throttled, id, target, &action, message.revision),
+            revision: m.revision,
+            attempts: tally(&self.attempts, id, target, &action, m.revision),
+            throttled: tally(&self.throttled, id, target, &action, m.revision),
             action,
         }
     }
@@ -736,18 +727,15 @@ impl Mirror {
         Slot {
             attempts: sum(&self.attempts, id, target),
             throttled: sum(&self.throttled, id, target),
-            copy: self.copies.get(&key).map(|copy| {
-                if copy.removed {
-                    Held::Removed
-                } else {
-                    Held::Live
-                }
-            }),
+            copy: self
+                .copies
+                .get(&key)
+                .map(|c| if c.removed { Held::Removed } else { Held::Live }),
             dead: self.dead.contains_key(&key),
             orphan: self
                 .messages
                 .get(id)
-                .is_some_and(|message| self.rootless(&message.task, target)),
+                .is_some_and(|m| self.rootless(&m.task, target)),
         }
     }
 
@@ -776,7 +764,7 @@ impl Mirror {
                 *self
                     .throttled
                     .entry((id.clone(), target.clone(), revision))
-                    .or_default() += 1
+                    .or_default() += 1;
             }
             Write::Receipt { external, revision } => match self.copies.get_mut(&key) {
                 Some(copy) => copy.revision = revision,
@@ -831,56 +819,43 @@ impl Mirror {
     }
 
     fn rootless(&self, task: &TaskId, target: &Target) -> bool {
-        self.by_task
-            .get(task)
-            .and_then(|ids| ids.first())
-            .is_some_and(|root| {
-                self.messages[root].kind == Kind::Root
-                    && self.dead.contains_key(&(root.clone(), target.clone()))
-            })
+        self.root_of(task).is_some_and(|root| {
+            self.messages[root].kind == Kind::Root
+                && self.dead.contains_key(&(root.clone(), target.clone()))
+        })
     }
 
-    fn action(
-        &self,
-        id: &EventId,
-        message: &Message,
-        target: &Target,
-        eligible: bool,
-    ) -> Option<Action> {
+    fn action(&self, id: &EventId, m: &Message, target: &Target, eligible: bool) -> Option<Action> {
+        let key = (id.clone(), target.clone());
         let copy = self
             .copies
-            .get(&(id.clone(), target.clone()))
+            .get(&key)
             .filter(|_| !mutated(Mutation::ReceiptsIgnored));
         match copy {
-            Some(copy) if message.deleted => {
-                (!copy.removed && !mutated(Mutation::DeletesNotSynced)).then(|| Action::Delete {
-                    external: copy.external.clone(),
+            Some(c) if m.deleted => {
+                (!c.removed && !mutated(Mutation::DeletesNotSynced)).then(|| Action::Delete {
+                    external: c.external.clone(),
                 })
             }
-            Some(copy) if copy.removed || copy.revision >= message.revision => None,
-            Some(copy) => Some(Action::Edit {
-                external: copy.external.clone(),
+            Some(c) if c.removed || c.revision >= m.revision => None,
+            Some(c) => Some(Action::Edit {
+                external: c.external.clone(),
             }),
-            None if message.deleted || !eligible => {
-                let dead = self.dead.contains_key(&(id.clone(), target.clone()));
-                (!dead && self.tries(id, target) > 0).then_some(Action::Sweep)
-            }
-            None if self.dead.contains_key(&(id.clone(), target.clone()))
-                && !mutated(Mutation::DeadLettersBlock) =>
-            {
-                None
-            }
+            None if m.deleted || !eligible => (!self.dead.contains_key(&key)
+                && self.tries(id, target) > 0)
+                .then_some(Action::Sweep),
+            None if self.dead.contains_key(&key) && !mutated(Mutation::DeadLettersBlock) => None,
             None => Some(Action::Post { starts: false }),
         }
     }
 
-    fn eligible(linked: &Linked, message: &Message) -> bool {
-        let starts = matches!(linked.join, Join::Channel) && message.kind == Kind::Root;
-        match (linked.mode, message.kind) {
+    fn eligible(linked: &Linked, m: &Message) -> bool {
+        let starts = matches!(linked.join, Join::Channel) && m.kind == Kind::Root;
+        match (linked.mode, m.kind) {
             (_, Kind::Status) => linked.mode == Mode::Status,
             (Mode::Status, Kind::Final) => true,
             (Mode::Status, _) if !mutated(Mutation::StatusPostsAll) => starts,
-            _ => starts || message.seq > linked.since,
+            _ => starts || m.seq > linked.since,
         }
     }
 
@@ -890,39 +865,38 @@ impl Mirror {
             let mut order = Vec::new();
             let mut status = self.status.get(&linked.task);
             for id in self.by_task.get(&linked.task).into_iter().flatten() {
-                let message = &self.messages[id];
-                if message.seq > linked.seq
-                    && let Some(status) = status.take()
+                if self.messages[id].seq > linked.seq
+                    && let Some(st) = status.take()
                 {
-                    order.push(status);
+                    order.push(st);
                 }
                 order.push(id);
             }
             order.extend(status);
             let mut blocked = false;
             for id in order {
-                let message = &self.messages[id];
-                let echo = message
+                let m = &self.messages[id];
+                let echo = m
                     .origin
                     .as_ref()
-                    .is_some_and(|origin| self.threads.get(&origin.thread) == Some(target))
+                    .is_some_and(|o| self.threads.get(&o.thread) == Some(target))
                     && !mutated(Mutation::DeliverToOrigin);
                 if echo {
                     continue;
                 }
                 let to = match (&linked.join, &linked.thread) {
                     (Join::Channel, Some(thread)) => thread.clone(),
-                    (Join::Channel, None) if message.kind == Kind::Root => linked.to.clone(),
+                    (Join::Channel, None) if m.kind == Kind::Root => linked.to.clone(),
                     (Join::Channel, None)
                         if self.rootless(&linked.task, target)
                             && !mutated(Mutation::RootDeadIgnored) =>
                     {
                         if let Some(Action::Post { .. }) =
-                            self.action(id, message, target, Self::eligible(linked, message))
+                            self.action(id, m, target, Self::eligible(linked, m))
                         {
                             out.push(self.delivery(
                                 id,
-                                message,
+                                m,
                                 target,
                                 linked.to.clone(),
                                 Action::Orphan,
@@ -936,9 +910,7 @@ impl Mirror {
                     }
                     _ => target.clone(),
                 };
-                let Some(mut action) =
-                    self.action(id, message, target, Self::eligible(linked, message))
-                else {
+                let Some(mut action) = self.action(id, m, target, Self::eligible(linked, m)) else {
                     continue;
                 };
                 if let Action::Post { starts } = &mut action {
@@ -948,13 +920,13 @@ impl Mirror {
                     blocked = true;
                     *starts = to == linked.to && matches!(linked.join, Join::Channel);
                 }
-                out.push(self.delivery(id, message, target, to, action));
+                out.push(self.delivery(id, m, target, to, action));
             }
         }
-        for (id, message) in &self.messages {
-            for target in &message.dms {
-                if let Some(action) = self.action(id, message, target, true) {
-                    out.push(self.delivery(id, message, target, target.clone(), action));
+        for (id, m) in &self.messages {
+            for target in &m.dms {
+                if let Some(action) = self.action(id, m, target, true) {
+                    out.push(self.delivery(id, m, target, target.clone(), action));
                 }
             }
         }
@@ -964,16 +936,15 @@ impl Mirror {
 
 fn status_text(change: &Change) -> Option<String> {
     Some(match change {
-        Change::Posted => "open".to_owned(),
+        Change::Posted | Change::Tasks(Moved::Unblocked | Moved::Reopened) => "open".to_owned(),
         Change::Claimed { worker, .. } => format!("claimed by {worker}"),
         Change::Released { note, .. } => format!("open again: {note}"),
-        Change::Finished(Outcome::Done(result)) => format!("done: {result}"),
-        Change::Finished(Outcome::Failed(error)) => format!("failed: {error}"),
+        Change::Finished(Outcome::Done(r)) => format!("done: {r}"),
+        Change::Finished(Outcome::Failed(e)) => format!("failed: {e}"),
         Change::Cancelled { reason } => format!("cancelled: {reason}"),
         Change::Tasks(Moved::Blocked { kind, reason, .. }) => {
             format!("blocked on {kind}: {reason}")
         }
-        Change::Tasks(Moved::Unblocked | Moved::Reopened) => "open".to_owned(),
         _ => return None,
     })
 }
@@ -1002,17 +973,13 @@ impl Fold {
         } else {
             mentions(&body)
         };
-        let linked = self
-            .mirror
-            .links
-            .values()
-            .any(|linked| linked.task == *task);
+        let linked = self.mirror.links.values().any(|l| l.task == *task);
         let dms = if linked || mutated(Mutation::MentionsNotDm) {
             Vec::new()
         } else {
             named
                 .iter()
-                .filter_map(|member| self.mirror.members.get(member)?.iter().next())
+                .filter_map(|m| self.mirror.members.get(m)?.iter().next())
                 .map(|(sync, user)| Target::dm(sync, user))
                 .collect()
         };
@@ -1057,7 +1024,7 @@ impl Fold {
                 Kind::Root,
                 self.tasks
                     .get(task)
-                    .map(|task| task.spec.spec.clone())
+                    .map(|t| t.spec.spec.clone())
                     .unwrap_or_default(),
             ),
             Change::Replied { body, .. } => (event.id.clone(), Kind::Reply, body.clone()),
@@ -1080,23 +1047,17 @@ impl Fold {
     }
 
     pub(crate) fn check_sync(&self, op: &SyncOp) -> Result<(), Rejection> {
-        let refuse = |refusal| Err(Rejection::Sync(refusal));
-        let known = |task: &TaskId| {
+        let refuse = |r| Err::<(), _>(Rejection::Sync(r));
+        let known = |t: &TaskId| {
             self.tasks
-                .contains_key(task)
+                .contains_key(t)
                 .then_some(())
                 .ok_or(Rejection::UnknownTask)
         };
-        let mirror = &self.mirror;
-        let linked = |task: &TaskId, target: &Target| {
-            mirror
-                .link_of(task, target)
-                .map(drop)
-                .ok_or_else(|| Rejection::Sync(Refusal::NotLinked(target.clone())))
-        };
-        let routable = |task: &TaskId, message: &EventId, target: &Target| {
-            let state = mirror.message(task, message)?;
-            if mirror.routable(task, state, target) {
+        let m = &self.mirror;
+        let routable = |task: &TaskId, msg: &EventId, target: &Target| {
+            let state = m.message(task, msg)?;
+            if m.routable(task, state, target) {
                 Ok(state)
             } else {
                 Err(Rejection::Sync(Refusal::NotLinked(target.clone())))
@@ -1107,14 +1068,15 @@ impl Fold {
                 task, target, join, ..
             } => {
                 known(task)?;
-                if mirror.links.contains_key(&Mirror::key(task, target, join)) {
+                if m.links.contains_key(&Mirror::key(task, target, join)) {
                     return refuse(Refusal::Linked);
                 }
                 Ok(())
             }
-            SyncOp::Unlink { task, target } | SyncOp::Mode { task, target, .. } => {
-                linked(task, target)
-            }
+            SyncOp::Unlink { task, target } | SyncOp::Mode { task, target, .. } => m
+                .link_of(task, target)
+                .map(drop)
+                .ok_or_else(|| Rejection::Sync(Refusal::NotLinked(target.clone()))),
             SyncOp::Account { .. }
             | SyncOp::Import { .. }
             | SyncOp::Edit { .. }
@@ -1125,33 +1087,36 @@ impl Fold {
             SyncOp::Answer { task, reply_to, .. } => {
                 known(task)?;
                 match reply_to {
-                    Some(above) if mirror.message(task, above).is_err() => {
+                    Some(above) if m.message(task, above).is_err() => {
                         refuse(Refusal::UnknownReply(above.clone()))
                     }
                     _ => Ok(()),
                 }
             }
             SyncOp::Revise { task, message, .. } | SyncOp::Retract { task, message } => {
-                let message = mirror.message(task, message)?;
-                let board =
-                    matches!(message.kind, Kind::Root | Kind::Reply) && message.origin.is_none();
-                if !board || message.deleted {
-                    return refuse(Refusal::NotBoardMessage);
+                let msg = m.message(task, message)?;
+                let board = matches!(msg.kind, Kind::Root | Kind::Reply) && msg.origin.is_none();
+                if !board || msg.deleted {
+                    refuse(Refusal::NotBoardMessage)
+                } else {
+                    Ok(())
                 }
-                Ok(())
             }
             SyncOp::Label { task, .. } => known(task),
             SyncOp::Settle { task, .. } => {
-                let state = self.tasks.get(task).ok_or(Rejection::UnknownTask)?;
-                state.may(Act::Settle, self.now_ms)?;
-                let owned = mirror
+                self.tasks
+                    .get(task)
+                    .ok_or(Rejection::UnknownTask)?
+                    .may(Act::Settle, self.now_ms)?;
+                let owned = m
                     .links
                     .values()
-                    .any(|linked| linked.task == *task && matches!(linked.join, Join::Root { .. }));
-                if !owned {
-                    return refuse(Refusal::NotPlatformRoot);
+                    .any(|l| l.task == *task && matches!(l.join, Join::Root { .. }));
+                if owned {
+                    Ok(())
+                } else {
+                    refuse(Refusal::NotPlatformRoot)
                 }
-                Ok(())
             }
             SyncOp::Attempt {
                 task,
@@ -1160,16 +1125,16 @@ impl Fold {
                 revision,
             } => {
                 let state = routable(task, message, target)?;
-                let copy = mirror.copies.get(&(message.clone(), target.clone()));
+                let copy = m.held(message, target);
                 let done = if state.deleted {
-                    copy.is_some_and(|copy| copy.removed)
+                    copy.is_some_and(|c| c.removed)
                 } else {
-                    copy.is_some_and(|copy| copy.revision >= *revision)
+                    copy.is_some_and(|c| c.revision >= *revision)
                 };
                 if *revision > state.revision || done {
                     return refuse(Refusal::Delivered);
                 }
-                mirror.moves(message, target, Signal::Attempt)
+                m.moves(message, target, Signal::Attempt)
             }
             SyncOp::Synced {
                 task,
@@ -1180,17 +1145,17 @@ impl Fold {
                 ..
             } => {
                 let state = routable(task, message, target)?;
-                let echo = state.origin.as_ref().is_some_and(|origin| {
-                    mirror.threads.get(&origin.thread) == Some(target) || origin.thread == *target
+                let echo = state.origin.as_ref().is_some_and(|o| {
+                    m.threads.get(&o.thread) == Some(target) || o.thread == *target
                 });
                 if echo && !mutated(Mutation::DeliverToOrigin) {
                     return refuse(Refusal::Echo);
                 }
-                match mirror.copies.get(&(message.clone(), target.clone())) {
-                    Some(copy) if copy.external != *external => refuse(Refusal::Delivered),
-                    Some(copy) if copy.revision > *revision => refuse(Refusal::Stale),
+                match m.held(message, target) {
+                    Some(c) if c.external != *external => refuse(Refusal::Delivered),
+                    Some(c) if c.revision > *revision => refuse(Refusal::Stale),
                     _ if *revision > state.revision => refuse(Refusal::Stale),
-                    _ => mirror.moves(message, target, Signal::Receipt),
+                    _ => m.moves(message, target, Signal::Receipt),
                 }
             }
             SyncOp::Removed {
@@ -1199,8 +1164,8 @@ impl Fold {
                 target,
             } => {
                 routable(task, message, target)?;
-                match mirror.copies.get(&(message.clone(), target.clone())) {
-                    Some(_) => mirror.moves(message, target, Signal::Remove),
+                match m.held(message, target) {
+                    Some(_) => m.moves(message, target, Signal::Remove),
                     None => refuse(Refusal::NoCopy),
                 }
             }
@@ -1211,16 +1176,13 @@ impl Fold {
                 ..
             } => {
                 routable(task, message, target)?;
-                if mirror
-                    .copies
-                    .contains_key(&(message.clone(), target.clone()))
-                {
+                if m.held(message, target).is_some() {
                     return refuse(Refusal::Delivered);
                 }
-                if mirror.tries(message, target) == 0 && !mirror.rootless(task, target) {
+                if m.tries(message, target) == 0 && !m.rootless(task, target) {
                     return refuse(Refusal::NoAttempt);
                 }
-                mirror.moves(message, target, Signal::GiveUp)
+                m.moves(message, target, Signal::GiveUp)
             }
             SyncOp::Throttled {
                 task,
@@ -1230,11 +1192,12 @@ impl Fold {
             } => {
                 routable(task, message, target)?;
                 let slot = (message.clone(), target.clone(), *revision);
-                let tried = mirror.attempts.get(&slot).copied().unwrap_or_default();
-                if tried <= mirror.throttled.get(&slot).copied().unwrap_or_default() {
+                if m.attempts.get(&slot).copied().unwrap_or_default()
+                    <= m.throttled.get(&slot).copied().unwrap_or_default()
+                {
                     return refuse(Refusal::NoAttempt);
                 }
-                mirror.moves(message, target, Signal::Refund)
+                m.moves(message, target, Signal::Refund)
             }
         }
     }
@@ -1248,16 +1211,52 @@ impl Fold {
             return Err(!self.mirror.gone.contains(thread));
         };
         match message {
-            Some(message)
+            Some(msg)
                 if !self
                     .mirror
                     .external
-                    .contains_key(&(link.clone(), message.clone())) =>
+                    .contains_key(&(link.clone(), msg.clone())) =>
             {
                 Err(true)
             }
             _ => Ok(link.clone()),
         }
+    }
+
+    fn set_mode(&mut self, seq: u64, event: &Event, task: &TaskId, key: Target, mode: Mode) {
+        let Some(linked) = self.mirror.links.get_mut(&key) else {
+            return;
+        };
+        if linked.mode == mode {
+            return;
+        }
+        linked.mode = mode;
+        if mode == Mode::Always {
+            linked.since = linked.since.max(seq);
+        }
+        self.note(seq, event, task, Synced::Moded { target: key, mode });
+    }
+
+    fn edit_body(&mut self, seq: u64, event: &Event, task: &TaskId, id: EventId, body: &str) {
+        let state = self
+            .mirror
+            .messages
+            .get_mut(&id)
+            .expect("a checked message is indexed");
+        if state.body == body {
+            return;
+        }
+        body.clone_into(&mut state.body);
+        state.mentions = mentions(body);
+        state.revision += 1;
+        self.note(seq, event, task, Synced::Edited { message: id });
+    }
+
+    fn resolve_external(&self, thread: &Target, message: &str) -> (Target, EventId, TaskId) {
+        let link = self.mirror.threads[thread].clone();
+        let id = self.mirror.external[&(link.clone(), message.to_owned())].clone();
+        let task = self.mirror.messages[&id].task.clone();
+        (link, id, task)
     }
 
     pub(crate) fn transition_sync(&mut self, seq: u64, event: &Event, op: &SyncOp) {
@@ -1293,24 +1292,21 @@ impl Fold {
                 } else {
                     seq
                 };
-                let linked = Linked {
-                    task: task.clone(),
-                    join: join.clone(),
-                    mode: *mode,
-                    seq,
-                    since,
-                    thread: thread.clone(),
-                    to: target.clone(),
-                };
-                self.mirror.links.insert(key.clone(), linked);
+                self.mirror.links.insert(
+                    key.clone(),
+                    Linked {
+                        task: task.clone(),
+                        join: join.clone(),
+                        mode: *mode,
+                        seq,
+                        since,
+                        thread: thread.clone(),
+                        to: target.clone(),
+                    },
+                );
                 self.mirror.ever.insert((task.clone(), key));
                 if let Join::Root { message } = join
-                    && let Some(root) = self
-                        .mirror
-                        .by_task
-                        .get(task)
-                        .and_then(|ids| ids.first())
-                        .cloned()
+                    && let Some(root) = self.mirror.root_of(task).cloned()
                 {
                     if let Some(state) = self.mirror.messages.get_mut(&root)
                         && state.origin.is_none()
@@ -1368,27 +1364,7 @@ impl Fold {
                     .mirror
                     .link_of(task, target)
                     .expect("a checked link exists");
-                let linked = self
-                    .mirror
-                    .links
-                    .get_mut(&key)
-                    .expect("a checked link exists");
-                if linked.mode == *mode {
-                    return;
-                }
-                linked.mode = *mode;
-                if *mode == Mode::Always {
-                    linked.since = linked.since.max(seq);
-                }
-                self.note(
-                    seq,
-                    event,
-                    task,
-                    Synced::Moded {
-                        target: key,
-                        mode: *mode,
-                    },
-                );
+                self.set_mode(seq, event, task, key, *mode);
             }
             SyncOp::Account {
                 member,
@@ -1412,13 +1388,17 @@ impl Fold {
                 } else {
                     return;
                 }
-                let account = Synced::Account {
-                    member: member.clone(),
-                    sync: sync.clone(),
-                    user: user.clone(),
-                    linked: *linked,
-                };
-                self.note(seq, event, &ROUTED, account);
+                self.note(
+                    seq,
+                    event,
+                    &ROUTED,
+                    Synced::Account {
+                        member: member.clone(),
+                        sync: sync.clone(),
+                        user: user.clone(),
+                        linked: *linked,
+                    },
+                );
             }
             SyncOp::Import { .. } => self.import(seq, event, op),
             SyncOp::Edit {
@@ -1441,13 +1421,7 @@ impl Fold {
                     return;
                 }
                 state.version = *version;
-                if state.body == *body {
-                    return;
-                }
-                state.body.clone_from(body);
-                state.mentions = mentions(body);
-                state.revision += 1;
-                self.note(seq, event, &task, Synced::Edited { message: id });
+                self.edit_body(seq, event, &task, id, body);
             }
             SyncOp::Delete { thread, message } => {
                 if let Some((id, task)) = self.imported(thread, message) {
@@ -1460,23 +1434,23 @@ impl Fold {
                 title,
                 body,
                 version,
-            } => self.reword(
-                seq,
-                event,
-                thread,
-                author,
-                &spec(title, body.as_deref()),
-                *version,
-            ),
+            } => {
+                self.reword(
+                    seq,
+                    event,
+                    thread,
+                    author,
+                    &spec(title, body.as_deref()),
+                    *version,
+                );
+            }
             SyncOp::React {
                 thread,
                 message,
                 author,
                 emoji,
             } => {
-                let link = self.mirror.threads[thread].clone();
-                let id = self.mirror.external[&(link.clone(), message.clone())].clone();
-                let task = self.mirror.messages[&id].task.clone();
+                let (link, id, task) = self.resolve_external(thread, message);
                 let by = self.mirror.author(&link.sync, author);
                 self.note(
                     seq,
@@ -1497,11 +1471,8 @@ impl Fold {
                 control,
                 values,
             } => {
-                let link = self.mirror.threads[thread].clone();
-                let id = self.mirror.external[&(link.clone(), message.clone())].clone();
-                let state = &self.mirror.messages[&id];
-                let task = state.task.clone();
-                let valid = state
+                let (link, id, task) = self.resolve_external(thread, message);
+                let valid = self.mirror.messages[&id]
                     .controls
                     .iter()
                     .any(|known| known.id() == control && known.accepts(values));
@@ -1509,13 +1480,17 @@ impl Fold {
                     return;
                 }
                 let by = self.mirror.author(&link.sync, author);
-                let acted = Synced::Acted {
-                    message: id.clone(),
-                    by,
-                    control: control.clone(),
-                    values: values.clone(),
-                };
-                self.note(seq, event, &task, acted);
+                self.note(
+                    seq,
+                    event,
+                    &task,
+                    Synced::Acted {
+                        message: id.clone(),
+                        by,
+                        control: control.clone(),
+                        values: values.clone(),
+                    },
+                );
                 self.mark_read(seq, event, &task, &link.sync, author, &id);
             }
             SyncOp::Answer {
@@ -1524,18 +1499,7 @@ impl Fold {
                 reply_to,
                 controls,
             } => {
-                if let Some(state) = self.tasks.get_mut(task) {
-                    state.replies.push((event.by.clone(), body.clone()));
-                }
-                self.record(
-                    seq,
-                    event,
-                    task,
-                    Change::Replied {
-                        by: event.by.clone(),
-                        body: body.clone(),
-                    },
-                );
+                self.reply_task(seq, event, task, event.by.clone(), body.clone());
                 if let Some(state) = self.mirror.messages.get_mut(&event.id) {
                     state.reply_to.clone_from(reply_to);
                     state.controls.clone_from(controls);
@@ -1546,44 +1510,28 @@ impl Fold {
                 message,
                 body,
             } => {
-                let state = self
-                    .mirror
-                    .messages
-                    .get_mut(message)
-                    .expect("a checked message is indexed");
-                if state.body == *body {
-                    return;
-                }
-                state.body.clone_from(body);
-                state.mentions = mentions(body);
-                state.revision += 1;
-                self.note(
-                    seq,
-                    event,
-                    task,
-                    Synced::Edited {
-                        message: message.clone(),
-                    },
-                );
+                self.edit_body(seq, event, task, message.clone(), body);
             }
             SyncOp::Retract { task, message } => self.delete(seq, event, task, message.clone()),
             SyncOp::Label { .. } => self.label(seq, event, op),
             SyncOp::Settle { task, outcome } => match outcome {
                 Settle::Done(result) => {
-                    let now = self.now_ms;
-                    let done = Phase::Done {
-                        result: result.clone(),
-                        worker: None,
-                    };
-                    if !self.enter(task, done, None, now) {
-                        return;
-                    }
-                    self.record(
-                        seq,
-                        event,
+                    if self.enter(
                         task,
-                        Change::Finished(Outcome::Done(result.clone())),
-                    );
+                        Phase::Done {
+                            result: result.clone(),
+                            worker: None,
+                        },
+                        None,
+                        self.now_ms,
+                    ) {
+                        self.record(
+                            seq,
+                            event,
+                            task,
+                            Change::Finished(Outcome::Done(result.clone())),
+                        );
+                    }
                 }
                 Settle::Cancelled(reason) => self.cancel(seq, event, task, reason.clone()),
             },
@@ -1625,12 +1573,16 @@ impl Fold {
                 error,
             } => {
                 self.mirror.step(message, target, Write::GiveUp { error });
-                let dead = Synced::Undelivered {
-                    message: message.clone(),
-                    target: target.clone(),
-                    error: error.clone(),
-                };
-                self.note(seq, event, task, dead);
+                self.note(
+                    seq,
+                    event,
+                    task,
+                    Synced::Undelivered {
+                        message: message.clone(),
+                        target: target.clone(),
+                        error: error.clone(),
+                    },
+                );
             }
             SyncOp::Throttled {
                 message,
@@ -1673,18 +1625,14 @@ impl Fold {
         let key = (task.clone(), member.clone());
         let held = self.mirror.read.get(&key).copied().unwrap_or_default();
         let upto = if mutated(Mutation::ReadRegresses) {
-            self.mirror
-                .messages
-                .get(at)
-                .map_or(latest, |message| message.seq)
+            self.mirror.messages.get(at).map_or(latest, |m| m.seq)
         } else {
             held.max(latest)
         };
-        if upto == held {
-            return;
+        if upto != held {
+            self.mirror.read.insert(key, upto);
+            self.note(seq, event, task, Synced::Read { member, upto });
         }
-        self.mirror.read.insert(key, upto);
-        self.note(seq, event, task, Synced::Read { member, upto });
     }
 
     fn import(&mut self, seq: u64, event: &Event, op: &SyncOp) {
@@ -1707,33 +1655,34 @@ impl Fold {
             return;
         }
         if author.bot && !mutated(Mutation::EchoImported) {
-            let ours = marker.as_ref().filter(|marker| {
+            let ours = marker.as_ref().filter(|mk| {
                 self.mirror
                     .messages
-                    .get(*marker)
-                    .is_some_and(|state| state.task == task)
-                    && !self
-                        .mirror
-                        .copies
-                        .contains_key(&((*marker).clone(), link.clone()))
+                    .get(*mk)
+                    .is_some_and(|s| s.task == task)
+                    && self.mirror.held(mk, &link).is_none()
             });
-            if let Some(marker) = ours.cloned() {
+            if let Some(mk) = ours.cloned() {
                 self.mirror.step(
-                    &marker,
+                    &mk,
                     &link,
                     Write::Receipt {
                         external: message,
                         revision: 0,
                     },
                 );
-                self.mirror.external.insert(key, marker.clone());
-                let delivered = Synced::Delivered {
-                    message: marker.clone(),
-                    target: link.clone(),
-                    external: message.clone(),
-                };
-                self.note(seq, event, &task, delivered);
-                self.mark_read(seq, event, &task, &link.sync, author, &marker);
+                self.mirror.external.insert(key, mk.clone());
+                self.note(
+                    seq,
+                    event,
+                    &task,
+                    Synced::Delivered {
+                        message: mk.clone(),
+                        target: link.clone(),
+                        external: message.clone(),
+                    },
+                );
+                self.mark_read(seq, event, &task, &link.sync, author, &mk);
                 self.unpark(seq, &(thread.clone(), Some(message.clone())));
             }
             return;
@@ -1749,36 +1698,10 @@ impl Fold {
         state.context.clone_from(context);
         self.add(event.id.clone(), state);
         self.mirror.external.insert(key, event.id.clone());
-        if let Some(state) = self.tasks.get_mut(&task) {
-            state.replies.push((by.clone(), body.clone()));
-        }
-        self.record(
-            seq,
-            event,
-            &task,
-            Change::Replied {
-                by,
-                body: body.clone(),
-            },
-        );
+        self.reply_task(seq, event, &task, by, body.clone());
         self.mark_read(seq, event, &task, &link.sync, author, &event.id);
-        let follow =
-            body.trim().eq_ignore_ascii_case("follow") && !mutated(Mutation::FollowIgnored);
-        if follow
-            && let Some(linked) = self.mirror.links.get_mut(&link)
-            && linked.mode == Mode::Status
-        {
-            linked.mode = Mode::Always;
-            linked.since = linked.since.max(seq);
-            self.note(
-                seq,
-                event,
-                &task,
-                Synced::Moded {
-                    target: link.clone(),
-                    mode: Mode::Always,
-                },
-            );
+        if body.trim().eq_ignore_ascii_case("follow") && !mutated(Mutation::FollowIgnored) {
+            self.set_mode(seq, event, &task, link, Mode::Always);
         }
         self.unpark(seq, &(thread.clone(), Some(message.clone())));
     }
@@ -1795,8 +1718,7 @@ impl Fold {
         else {
             return;
         };
-        let key = (message.clone(), target.clone());
-        let held = self.mirror.copies.get(&key).map(|copy| copy.revision);
+        let held = self.mirror.held(message, target).map(|c| c.revision);
         if held == Some(*revision) && !mutated(Mutation::DeliveryReceiptsRenote) {
             return;
         }
@@ -1813,17 +1735,21 @@ impl Fold {
                 .external
                 .insert((target.clone(), external.clone()), message.clone());
         }
-        let delivered = Synced::Delivered {
-            message: message.clone(),
-            target: target.clone(),
-            external: external.clone(),
-        };
-        self.note(seq, event, task, delivered);
+        self.note(
+            seq,
+            event,
+            task,
+            Synced::Delivered {
+                message: message.clone(),
+                target: target.clone(),
+                external: external.clone(),
+            },
+        );
         let root = self
             .mirror
             .messages
             .get(message)
-            .is_some_and(|state| state.kind == Kind::Root);
+            .is_some_and(|s| s.kind == Kind::Root);
         if let Some(thread) = thread
             && root
             && let Some(linked) = self.mirror.links.get_mut(target)
@@ -1834,12 +1760,7 @@ impl Fold {
             linked.thread = Some(thread.clone());
             self.thread_found(seq, thread, target.clone());
         }
-        let routed = self
-            .mirror
-            .links
-            .get(target)
-            .and_then(|linked| linked.thread.clone());
-        if let Some(thread) = routed {
+        if let Some(thread) = self.mirror.links.get(target).and_then(|l| l.thread.clone()) {
             self.unpark(seq, &(thread, Some(external.clone())));
         }
     }
@@ -1873,8 +1794,8 @@ impl Fold {
             return;
         }
         state.spec.spec = spec.to_owned();
-        let root = self.mirror.by_task.get(&task).and_then(|ids| ids.first());
-        if let Some(root) = root.and_then(|id| self.mirror.messages.get_mut(id))
+        if let Some(root) = self.mirror.root_of(&task).cloned()
+            && let Some(root) = self.mirror.messages.get_mut(&root)
             && root.kind == Kind::Root
         {
             spec.clone_into(&mut root.body);
@@ -1901,7 +1822,7 @@ impl Fold {
         let origin = state
             .origin
             .as_ref()
-            .is_some_and(|origin| origin.thread == *thread || origin.thread == *link);
+            .is_some_and(|o| o.thread == *thread || o.thread == *link);
         origin.then(|| (id.clone(), state.task.clone()))
     }
 
@@ -1909,11 +1830,10 @@ impl Fold {
         let Some(state) = self.mirror.messages.get_mut(&id) else {
             return;
         };
-        if state.deleted {
-            return;
+        if !state.deleted {
+            state.deleted = true;
+            self.note(seq, event, task, Synced::Deleted { message: id });
         }
-        state.deleted = true;
-        self.note(seq, event, task, Synced::Deleted { message: id });
     }
 
     fn label(&mut self, seq: u64, event: &Event, op: &SyncOp) {
@@ -1930,13 +1850,13 @@ impl Fold {
         let Some(state) = self.tasks.get(task) else {
             return;
         };
-        let owned = state
+        let owned: Vec<_> = state
             .spec
             .labels
             .keys()
-            .filter(|key| own.iter().any(|prefix| key.starts_with(prefix.as_str())))
+            .filter(|k| own.iter().any(|p| k.starts_with(p.as_str())))
             .cloned()
-            .collect::<Vec<_>>();
+            .collect();
         let stale = mutated(Mutation::StaleLabels);
         for prefix in own {
             let seen = self
@@ -1946,39 +1866,31 @@ impl Fold {
                 .or_default();
             *seen = (*seen).max(*version);
         }
-        let owned_map = &self.mirror.owned;
-        let floor = |key: &str| {
-            owned_map
-                .range((task.clone(), String::new())..)
-                .take_while(|((held, _), _)| held == task)
-                .filter(|((_, prefix), _)| key.starts_with(prefix.as_str()))
-                .map(|(_, seen)| *seen)
-                .max()
-                .unwrap_or_default()
-        };
-        let floors = set
-            .keys()
-            .map(|key| (key.clone(), floor(key)))
-            .collect::<BTreeMap<_, _>>();
         let mut added = BTreeMap::new();
         let mut removed = BTreeSet::new();
         for (key, value) in set {
+            let floor = self
+                .mirror
+                .owned
+                .range((task.clone(), String::new())..)
+                .take_while(|((held, _), _)| held == task)
+                .filter(|((_, p), _)| key.starts_with(p.as_str()))
+                .map(|(_, seen)| *seen)
+                .max()
+                .unwrap_or_default();
             let seen = self
                 .mirror
                 .labels
                 .entry((task.clone(), key.clone()))
                 .or_default();
-            if (*version >= *seen && *version >= floors[key]) || stale {
+            if (*version >= *seen && *version >= floor) || stale {
                 *seen = *version;
                 if state.spec.labels.get(key) != Some(value) {
                     added.insert(key.clone(), value.clone());
                 }
             }
         }
-        for key in unset.iter().chain(&owned) {
-            if set.contains_key(key) {
-                continue;
-            }
+        for key in unset.iter().chain(&owned).filter(|k| !set.contains_key(*k)) {
             let seen = self
                 .mirror
                 .labels
@@ -2022,8 +1934,7 @@ impl Fold {
     }
 
     fn unpark(&mut self, seq: u64, key: &(Target, Option<String>)) {
-        let waiting = self.mirror.parked.remove(key).unwrap_or_default();
-        for (id, at_ms, op) in waiting {
+        for (id, at_ms, op) in self.mirror.parked.remove(key).unwrap_or_default() {
             let event = Event {
                 id,
                 by: String::new(),

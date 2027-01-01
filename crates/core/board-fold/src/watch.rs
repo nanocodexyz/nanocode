@@ -5,6 +5,7 @@ use serde::{Deserialize, Serialize};
 use crate::{
     Change, Entry, Event, EventId, Fold, Op, Phase, Rejection, Task, TaskId,
     access::{Actor, Denied},
+    ensure,
     sim::{Mutation, mutated},
 };
 
@@ -89,10 +90,8 @@ pub struct Policy {
 
 impl Policy {
     pub fn backoff(&self, tries: u64) -> u64 {
-        let doubled = u32::try_from(tries.saturating_sub(1))
-            .ok()
-            .and_then(|shift| 1_u64.checked_shl(shift))
-            .unwrap_or(u64::MAX);
+        let shift = u32::try_from(tries.saturating_sub(1)).ok();
+        let doubled = shift.and_then(|s| 1_u64.checked_shl(s)).unwrap_or(u64::MAX);
         self.backoff_ms
             .saturating_mul(doubled)
             .min(self.backoff_cap_ms)
@@ -198,7 +197,6 @@ impl Attempt {
 }
 
 pub const BATCH: usize = 16;
-
 const FRESH: Attempt = Attempt::Idle {
     tries: 0,
     not_before_ms: 0,
@@ -219,9 +217,26 @@ impl Lane {
 
     pub fn head(&self) -> Option<u64> {
         if mutated(Mutation::WatchOutOfOrder) {
-            return self.pending.back().copied();
+            self.pending.back().copied()
+        } else {
+            self.pending.front().copied()
         }
-        self.pending.front().copied()
+    }
+
+    fn check_head(&self, at: u64) -> Result<(), Refusal> {
+        ensure(
+            self.head() == Some(at),
+            Refusal::NotHead { head: self.head() },
+        )
+    }
+
+    fn check_lease(&self, lease: &EventId) -> Result<u64, Refusal> {
+        match &self.attempt {
+            Attempt::Leased {
+                lease: held, upto, ..
+            } if held == lease || mutated(Mutation::AckIgnoresLease) => Ok(*upto),
+            _ => Err(Refusal::NotLease),
+        }
     }
 }
 
@@ -264,28 +279,26 @@ impl Schedule {
     }
 
     pub fn due_ms(&self) -> Option<u64> {
-        if self.ended.is_some() {
-            return None;
-        }
         let stops = !mutated(Mutation::FireIgnoresStop);
-        if stops && self.times.is_some_and(|times| self.sent >= times) {
+        if self.ended.is_some() || (stops && self.times.is_some_and(|t| self.sent >= t)) {
             return None;
         }
         let due = self.slot_ms(self.slot)?;
-        if stops && self.until_ms.is_some_and(|until| due > until) {
+        if stops && self.until_ms.is_some_and(|u| due > u) {
             return None;
         }
-        if mutated(Mutation::FireEarly) {
-            return Some(self.first_ms);
-        }
-        Some(due)
+        Some(if mutated(Mutation::FireEarly) {
+            self.first_ms
+        } else {
+            due
+        })
     }
 
     fn after(&self, now_ms: u64) -> u64 {
         let next = self.slot + 1;
         match self.every_ms {
-            Some(every) if now_ms >= self.first_ms && !mutated(Mutation::FireReplays) => {
-                next.max((now_ms - self.first_ms) / every + 1)
+            Some(e) if now_ms >= self.first_ms && !mutated(Mutation::FireReplays) => {
+                next.max((now_ms - self.first_ms) / e + 1)
             }
             _ => next,
         }
@@ -305,7 +318,7 @@ impl Schedule {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Marks {
-    #[serde(with = "pairs")]
+    #[serde(with = "crate::pairs")]
     cursors: BTreeMap<Key, u64>,
     watchers: BTreeMap<String, Watcher>,
     schedules: BTreeMap<String, Schedule>,
@@ -316,9 +329,7 @@ pub struct Marks {
 
 impl Marks {
     pub(crate) fn lanes_hold(&self, task: &TaskId) -> bool {
-        self.watchers
-            .values()
-            .any(|watcher| watcher.lanes.contains_key(task))
+        self.watchers.values().any(|w| w.lanes.contains_key(task))
     }
 
     pub const fn new() -> Self {
@@ -335,59 +346,48 @@ impl Marks {
     pub const fn watchers(&self) -> &BTreeMap<String, Watcher> {
         &self.watchers
     }
-
     pub const fn schedules(&self) -> &BTreeMap<String, Schedule> {
         &self.schedules
     }
-
     pub fn dead(&self) -> &[DeadLetter] {
         &self.dead
     }
-
     pub fn author(&self, event: &EventId) -> Option<&str> {
         self.authors.get(event).map(String::as_str)
     }
-
     pub fn lane(&self, watcher: &str, thread: &TaskId) -> Option<&Lane> {
         self.watchers.get(watcher)?.lanes.get(thread)
     }
-}
 
-/// Maps with structured keys, written as a list of pairs since JSON object
-/// keys must be strings.
-mod pairs {
-    use std::collections::BTreeMap;
-
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-
-    pub fn serialize<K: Serialize, V: Serialize, S: Serializer>(
-        map: &BTreeMap<K, V>,
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        serializer.collect_seq(map.iter())
+    fn lane_mut(&mut self, watcher: &str, thread: &TaskId) -> Option<&mut Lane> {
+        self.watchers.get_mut(watcher)?.lanes.get_mut(thread)
     }
 
-    pub fn deserialize<'de, K, V, D>(deserializer: D) -> Result<BTreeMap<K, V>, D::Error>
-    where
-        K: Deserialize<'de> + Ord,
-        V: Deserialize<'de>,
-        D: Deserializer<'de>,
-    {
-        Ok(Vec::<(K, V)>::deserialize(deserializer)?
-            .into_iter()
-            .collect())
+    fn bury(&mut self, watcher: &str, thread: &TaskId, error: String) {
+        let Some(lane) = self.lane_mut(watcher, thread) else {
+            return;
+        };
+        let Some(at) = lane.head() else { return };
+        let tries = lane.attempt.tries();
+        lane.done = lane.done.max(at);
+        lane.pending.retain(|&p| p != at);
+        lane.attempt = FRESH;
+        self.dead.push(DeadLetter {
+            watcher: watcher.to_owned(),
+            thread: thread.clone(),
+            at,
+            tries,
+            error,
+        });
     }
 }
 
-/// `id` and the tasks above it, nearest first. The move check keeps parent
-/// links acyclic, so a chain longer than the board has tasks means a move let
-/// a cycle in: stop there with a panic that says so rather than walk it forever.
 pub fn ancestors<'a>(
     tasks: &'a BTreeMap<TaskId, Box<Task>>,
     id: &'a TaskId,
 ) -> impl Iterator<Item = &'a TaskId> + 'a {
     std::iter::successors(Some(id), |at| {
-        tasks.get(*at).and_then(|task| task.spec.parent.as_ref())
+        tasks.get(*at).and_then(|t| t.spec.parent.as_ref())
     })
     .enumerate()
     .map(move |(hop, at)| {
@@ -412,22 +412,24 @@ impl Filter {
         if !self.kinds.is_empty() && !self.kinds.contains(&entry.change.kind()) {
             return false;
         }
-        if let Some(above) = &self.under
-            && !under(tasks, &entry.task, above)
+        if self
+            .under
+            .as_ref()
+            .is_some_and(|above| !under(tasks, &entry.task, above))
         {
             return false;
         }
         if self.labels.is_empty() {
             return true;
         }
-        let labelled = |id: &TaskId| {
-            tasks.get(id).is_some_and(|task| {
+        let has = |id: &TaskId| {
+            tasks.get(id).is_some_and(|t| {
                 self.labels
                     .iter()
-                    .all(|(key, value)| task.spec.labels.get(key) == Some(value))
+                    .all(|(k, v)| t.spec.labels.get(k) == Some(v))
             })
         };
-        labelled(&entry.task) || labelled(&root(tasks, &entry.task))
+        has(&entry.task) || has(&root(tasks, &entry.task))
     }
 }
 
@@ -440,7 +442,7 @@ impl Fold {
         match key {
             Key::Cursor { .. } => self.marks.cursors.get(key).copied().unwrap_or_default(),
             Key::Watcher { watcher, thread } => {
-                self.marks.lane(watcher, thread).map_or(0, |lane| lane.done)
+                self.marks.lane(watcher, thread).map_or(0, |l| l.done)
             }
         }
     }
@@ -455,45 +457,47 @@ impl Fold {
             .marks
             .watchers
             .values()
-            .flat_map(|watcher| watcher.lanes.values())
-            .filter(|lane| !lane.pending.is_empty())
-            .map(|lane| match lane.attempt {
+            .flat_map(|w| w.lanes.values())
+            .filter(|l| !l.pending.is_empty())
+            .map(|l| match l.attempt {
                 Attempt::Idle { not_before_ms, .. } => not_before_ms,
                 Attempt::Leased { until_ms, .. } => until_ms,
             });
-        let leases = self.tasks.values().filter_map(|task| match task.phase {
+        let leases = self.tasks.values().filter_map(|t| match t.phase {
             Phase::Claimed { until_ms, .. } => Some(until_ms),
             _ => None,
         });
         schedules.chain(lanes).chain(leases).min()
     }
 
-    fn lane_of(&self, watcher: &str, thread: &TaskId) -> Result<(&Watcher, &Lane), Rejection> {
+    fn lane_of(&self, watcher: &str, thread: &TaskId) -> Result<(&Watcher, &Lane), Refusal> {
         let found = self
             .marks
             .watchers
             .get(watcher)
-            .ok_or(refused(Refusal::UnknownWatcher))?;
+            .ok_or(Refusal::UnknownWatcher)?;
         let lane = found
             .lanes
             .get(thread)
-            .ok_or(refused(Refusal::NotHead { head: None }))?;
+            .ok_or(Refusal::NotHead { head: None })?;
         Ok((found, lane))
     }
 
-    fn effects(&self, at_ms: u64, effects: &[Op]) -> Result<(), Rejection> {
-        if effects.iter().any(|op| matches!(op, Op::Watch(_))) {
-            return Err(refused(Refusal::Unsendable));
-        }
+    fn effects(&self, at_ms: u64, effects: &[Op]) -> Result<(), Refusal> {
+        ensure(
+            !effects.iter().any(|op| matches!(op, Op::Watch(_))),
+            Refusal::Unsendable,
+        )?;
+        let wrap = |r| Refusal::Effect(Box::new(r));
         match effects {
             [] => Ok(()),
-            [only] => self.check(at_ms, only).map_err(effect),
+            [only] => self.check(at_ms, only).map_err(wrap),
             _ => {
                 let mut scratch = self.clone();
-                for (index, op) in effects.iter().enumerate() {
-                    scratch.check(at_ms, op).map_err(effect)?;
+                for (i, op) in effects.iter().enumerate() {
+                    scratch.check(at_ms, op).map_err(wrap)?;
                     let inner = Event {
-                        id: EventId(format!("check/{index}")),
+                        id: EventId(format!("check/{i}")),
                         by: String::new(),
                         at_ms,
                         op: op.clone(),
@@ -514,58 +518,53 @@ impl Fold {
         if mutated(Mutation::WatchUnchecked) {
             return Ok(());
         }
-        let access = &self.access;
-        let acts = |named: &str| match Actor::parse(named) {
-            Ok(named) if named.covers(actor) || actor.covers(&named) => Ok(()),
-            _ => Err(Rejection::Access(Denied::NotWatcher)),
+        let a = &self.access;
+        let acts = |name: &str| {
+            ensure(
+                Actor::parse(name).is_ok_and(|n| n.covers(actor) || actor.covers(&n)),
+                Rejection::Access(Denied::NotWatcher),
+            )
         };
-        let creator = |made: &str| {
-            if made == by {
-                Ok(())
-            } else {
-                Err(Rejection::Access(Denied::NotCreator))
-            }
-        };
+        let creator = |made: &str| ensure(made == by, Rejection::Access(Denied::NotCreator));
+        let wrap = |r| Rejection::Watch(Refusal::Effect(Box::new(r)));
         match step {
             Step::Consume { key, effects, .. } => {
                 acts(key.actor())?;
-                match key {
-                    Key::Cursor { scope: None, .. } => {}
-                    Key::Cursor {
-                        scope: Some(thread),
-                        ..
-                    }
-                    | Key::Watcher { thread, .. } => access.see(actor, thread)?,
+                if let Key::Cursor { scope: Some(t), .. } | Key::Watcher { thread: t, .. } = key {
+                    a.see(actor, t)?;
                 }
                 effects
                     .iter()
-                    .try_for_each(|op| self.authorize(by, op).map_err(effect))
+                    .try_for_each(|op| self.authorize(by, op).map_err(wrap))
             }
             Step::Watch {
                 watcher, filter, ..
             } => {
                 acts(watcher)?;
-                filter
-                    .under
-                    .as_ref()
-                    .map_or(Ok(()), |under| access.see(actor, under))
+                filter.under.as_ref().map_or(Ok(()), |u| a.see(actor, u))
             }
             Step::Unwatch { watcher } => acts(watcher),
             Step::Take {
-                watcher, thread, ..
+                watcher: w,
+                thread: t,
+                ..
             }
             | Step::Fail {
-                watcher, thread, ..
+                watcher: w,
+                thread: t,
+                ..
             }
             | Step::Bury {
-                watcher, thread, ..
+                watcher: w,
+                thread: t,
+                ..
             } => {
-                acts(watcher)?;
-                access.see(actor, thread)
+                acts(w)?;
+                a.see(actor, t)
             }
             Step::Schedule { by: made, send, .. } => {
                 creator(made)?;
-                self.authorize(by, send).map_err(effect)
+                self.authorize(by, send).map_err(wrap)
             }
             Step::Fire { .. } => Ok(()),
             Step::Unschedule { by: made, .. } => creator(made),
@@ -573,6 +572,10 @@ impl Fold {
     }
 
     pub(crate) fn check_step(&self, at_ms: u64, step: &Step) -> Result<(), Rejection> {
+        self.check_step_inner(at_ms, step).map_err(Rejection::Watch)
+    }
+
+    fn check_step_inner(&self, at_ms: u64, step: &Step) -> Result<(), Refusal> {
         let now = self.now_ms.max(at_ms);
         match step {
             Step::Consume {
@@ -583,118 +586,81 @@ impl Fold {
                 effects,
             } => {
                 let position = self.position(key);
-                if *from != position && !mutated(Mutation::ConsumeIgnoresCursor) {
-                    return Err(refused(Refusal::Stale { position }));
-                }
-                if to <= from {
-                    return Err(refused(Refusal::Backward));
-                }
-                if *to >= self.next {
-                    return Err(refused(Refusal::Ahead));
-                }
+                ensure(
+                    *from == position || mutated(Mutation::ConsumeIgnoresCursor),
+                    Refusal::Stale { position },
+                )?;
+                ensure(to > from, Refusal::Backward)?;
+                ensure(*to < self.next, Refusal::Ahead)?;
                 match (key, lease) {
                     (Key::Cursor { .. }, None) => {}
                     (Key::Watcher { watcher, thread }, Some(lease)) => {
-                        let (_, lane) = self.lane_of(watcher, thread)?;
-                        match &lane.attempt {
-                            Attempt::Leased {
-                                lease: held, upto, ..
-                            } if held == lease || mutated(Mutation::AckIgnoresLease) => {
-                                if upto != to {
-                                    return Err(refused(Refusal::NotHead { head: Some(*upto) }));
-                                }
-                            }
-                            _ => return Err(refused(Refusal::NotLease)),
-                        }
+                        let upto = self.lane_of(watcher, thread)?.1.check_lease(lease)?;
+                        ensure(upto == *to, Refusal::NotHead { head: Some(upto) })?;
                     }
-                    _ => return Err(refused(Refusal::NotLease)),
+                    _ => return Err(Refusal::NotLease),
                 }
                 self.effects(at_ms, effects)
             }
-            Step::Watch { policy, .. } => {
-                if policy.tries == 0 {
-                    return Err(refused(Refusal::Shape));
-                }
-                Ok(())
-            }
-            Step::Unwatch { watcher } => self
-                .marks
-                .watchers
-                .get(watcher)
-                .map(drop)
-                .ok_or(refused(Refusal::UnknownWatcher)),
+            Step::Watch { policy, .. } => ensure(policy.tries > 0, Refusal::Shape),
+            Step::Unwatch { watcher } => ensure(
+                self.marks.watchers.contains_key(watcher),
+                Refusal::UnknownWatcher,
+            ),
             Step::Take {
-                watcher,
-                thread,
+                watcher: w,
+                thread: t,
                 at,
                 upto,
                 ..
             } => {
-                let (found, lane) = self.lane_of(watcher, thread)?;
-                if lane.head() != Some(*at) {
-                    return Err(refused(Refusal::NotHead { head: lane.head() }));
-                }
-                let batched = lane
-                    .pending
-                    .iter()
-                    .take(BATCH)
-                    .any(|pending| pending == upto);
-                if upto < at || !batched || (lane.single(*at) && upto != at) {
-                    return Err(refused(Refusal::Shape));
-                }
-                let bounded = !mutated(Mutation::TriesUnbounded);
+                let (found, lane) = self.lane_of(w, t)?;
+                lane.check_head(*at)?;
+                let batched = lane.pending.iter().take(BATCH).any(|p| p == upto);
+                ensure(
+                    upto >= at && batched && (!lane.single(*at) || upto == at),
+                    Refusal::Shape,
+                )?;
                 match &lane.attempt {
                     Attempt::Leased { until_ms, .. }
                         if *until_ms > now && !mutated(Mutation::TakeIgnoresLease) =>
                     {
-                        Err(refused(Refusal::Leased {
+                        Err(Refusal::Leased {
                             until_ms: *until_ms,
-                        }))
+                        })
                     }
                     Attempt::Idle { not_before_ms, .. }
                         if *not_before_ms > now && !mutated(Mutation::TakeIgnoresBackoff) =>
                     {
-                        Err(refused(Refusal::Backoff {
+                        Err(Refusal::Backoff {
                             until_ms: *not_before_ms,
-                        }))
+                        })
                     }
-                    attempt if bounded && attempt.tries() >= found.policy.tries => {
-                        Err(refused(Refusal::Exhausted))
+                    a if !mutated(Mutation::TriesUnbounded) && a.tries() >= found.policy.tries => {
+                        Err(Refusal::Exhausted)
                     }
                     _ => Ok(()),
                 }
             }
             Step::Fail {
-                watcher,
-                thread,
+                watcher: w,
+                thread: t,
                 lease,
                 ..
-            } => {
-                let (_, lane) = self.lane_of(watcher, thread)?;
-                match &lane.attempt {
-                    Attempt::Leased { lease: held, .. } if held == lease => Ok(()),
-                    Attempt::Leased { .. } if mutated(Mutation::AckIgnoresLease) => Ok(()),
-                    _ => Err(refused(Refusal::NotLease)),
-                }
-            }
+            } => self.lane_of(w, t)?.1.check_lease(lease).map(drop),
             Step::Bury {
-                watcher,
-                thread,
+                watcher: w,
+                thread: t,
                 at,
-                ..
             } => {
-                let (found, lane) = self.lane_of(watcher, thread)?;
-                if lane.head() != Some(*at) {
-                    return Err(refused(Refusal::NotHead { head: lane.head() }));
-                }
+                let (found, lane) = self.lane_of(w, t)?;
+                lane.check_head(*at)?;
                 match &lane.attempt {
-                    Attempt::Leased { until_ms, .. } if *until_ms > now => {
-                        Err(refused(Refusal::Leased {
-                            until_ms: *until_ms,
-                        }))
-                    }
-                    attempt if attempt.tries() >= found.policy.tries => Ok(()),
-                    _ => Err(refused(Refusal::Untried)),
+                    Attempt::Leased { until_ms, .. } if *until_ms > now => Err(Refusal::Leased {
+                        until_ms: *until_ms,
+                    }),
+                    a if a.tries() >= found.policy.tries => Ok(()),
+                    _ => Err(Refusal::Untried),
                 }
             }
             Step::Schedule {
@@ -704,41 +670,34 @@ impl Fold {
                 times,
                 ..
             } => {
-                if self.marks.schedules.contains_key(id) {
-                    return Err(refused(Refusal::Exists));
-                }
-                if !matches!(**send, Op::Post { .. } | Op::Reply { .. }) {
-                    return Err(refused(Refusal::Unsendable));
-                }
-                if *every_ms == Some(0) || *times == Some(0) {
-                    return Err(refused(Refusal::Shape));
-                }
-                Ok(())
+                ensure(!self.marks.schedules.contains_key(id), Refusal::Exists)?;
+                ensure(
+                    matches!(**send, Op::Post { .. } | Op::Reply { .. }),
+                    Refusal::Unsendable,
+                )?;
+                ensure(*every_ms != Some(0) && *times != Some(0), Refusal::Shape)
             }
             Step::Fire { id, n } => {
-                let schedule = self
+                let s = self
                     .marks
                     .schedules
                     .get(id)
-                    .ok_or(refused(Refusal::UnknownSchedule))?;
-                if *n != schedule.sent {
-                    return Err(refused(Refusal::Stale {
-                        position: schedule.sent,
-                    }));
-                }
-                match schedule.due_ms() {
+                    .ok_or(Refusal::UnknownSchedule)?;
+                ensure(*n == s.sent, Refusal::Stale { position: s.sent })?;
+                match s.due_ms() {
                     Some(due) if due <= now => Ok(()),
-                    due_ms => Err(refused(Refusal::NotDue { due_ms })),
+                    due_ms => Err(Refusal::NotDue { due_ms }),
                 }
             }
-            Step::Unschedule { id, by } => match self.marks.schedules.get(id) {
-                None => Err(refused(Refusal::UnknownSchedule)),
-                Some(schedule) if schedule.ended.is_some() => {
-                    Err(refused(Refusal::UnknownSchedule))
-                }
-                Some(schedule) if schedule.by != *by => Err(refused(Refusal::NotCreator)),
-                Some(_) => Ok(()),
-            },
+            Step::Unschedule { id, by } => {
+                let s = self
+                    .marks
+                    .schedules
+                    .get(id)
+                    .filter(|s| s.ended.is_none())
+                    .ok_or(Refusal::UnknownSchedule)?;
+                ensure(s.by == *by, Refusal::NotCreator)
+            }
         }
     }
 
@@ -754,39 +713,14 @@ impl Fold {
         self.transition(seq, &inner);
     }
 
-    fn bury(&mut self, watcher: &str, thread: &TaskId, error: String) {
-        let Some(lane) = self
-            .marks
-            .watchers
-            .get_mut(watcher)
-            .and_then(|found| found.lanes.get_mut(thread))
-        else {
-            return;
-        };
-        let Some(at) = lane.head() else {
-            return;
-        };
-        let tries = lane.attempt.tries();
-        lane.done = lane.done.max(at);
-        lane.pending.retain(|pending| *pending != at);
-        lane.attempt = FRESH;
-        self.marks.dead.push(DeadLetter {
-            watcher: watcher.to_owned(),
-            thread: thread.clone(),
-            at,
-            tries,
-            error,
-        });
-    }
-
     pub(crate) fn apply_step(&mut self, seq: u64, event: &Event, step: &Step) {
         let now = self.now_ms;
         match step {
             Step::Consume {
                 key, to, effects, ..
             } => {
-                for (index, op) in effects.iter().enumerate() {
-                    let id = EventId(format!("{}/{index}", event.id));
+                for (i, op) in effects.iter().enumerate() {
+                    let id = EventId(format!("{}/{i}", event.id));
                     self.marks
                         .authors
                         .insert(id.clone(), key.actor().to_owned());
@@ -797,14 +731,9 @@ impl Fold {
                         self.marks.cursors.insert(key.clone(), *to);
                     }
                     Key::Watcher { watcher, thread } => {
-                        if let Some(lane) = self
-                            .marks
-                            .watchers
-                            .get_mut(watcher)
-                            .and_then(|found| found.lanes.get_mut(thread))
-                        {
+                        if let Some(lane) = self.marks.lane_mut(watcher, thread) {
                             lane.done = *to;
-                            lane.pending.retain(|pending| pending > to);
+                            lane.pending.retain(|p| p > to);
                             lane.attempt = FRESH;
                         }
                     }
@@ -819,7 +748,7 @@ impl Fold {
                     .marks
                     .watchers
                     .get(watcher)
-                    .is_some_and(|found| found.filter == *filter && found.policy == *policy);
+                    .is_some_and(|w| w.filter == *filter && w.policy == *policy);
                 if !same {
                     self.marks.watchers.insert(
                         watcher.clone(),
@@ -836,18 +765,13 @@ impl Fold {
                 self.marks.watchers.remove(watcher);
             }
             Step::Take {
-                watcher,
-                thread,
+                watcher: w,
+                thread: t,
                 upto,
                 lease_ms,
                 ..
             } => {
-                if let Some(lane) = self
-                    .marks
-                    .watchers
-                    .get_mut(watcher)
-                    .and_then(|found| found.lanes.get_mut(thread))
-                {
+                if let Some(lane) = self.marks.lane_mut(w, t) {
                     lane.attempt = Attempt::Leased {
                         lease: event.id.clone(),
                         until_ms: now.saturating_add(*lease_ms),
@@ -857,16 +781,16 @@ impl Fold {
                 }
             }
             Step::Fail {
-                watcher,
-                thread,
+                watcher: w,
+                thread: t,
                 error,
                 ..
             } => {
-                let Some(found) = self.marks.watchers.get_mut(watcher) else {
+                let Some(found) = self.marks.watchers.get_mut(w) else {
                     return;
                 };
                 let policy = found.policy;
-                let Some(lane) = found.lanes.get_mut(thread) else {
+                let Some(lane) = found.lanes.get_mut(t) else {
                     return;
                 };
                 let tries = lane.attempt.tries();
@@ -874,7 +798,7 @@ impl Fold {
                     lane.narrow = lane.narrow.max(upto);
                 }
                 if tries >= policy.tries && !mutated(Mutation::TriesUnbounded) {
-                    self.bury(watcher, thread, error.clone());
+                    self.marks.bury(w, t, error.clone());
                 } else {
                     lane.attempt = Attempt::Idle {
                         tries,
@@ -883,8 +807,10 @@ impl Fold {
                 }
             }
             Step::Bury {
-                watcher, thread, ..
-            } => self.bury(watcher, thread, "exhausted".to_owned()),
+                watcher: w,
+                thread: t,
+                ..
+            } => self.marks.bury(w, t, "exhausted".to_owned()),
             Step::Schedule {
                 id,
                 by,
@@ -910,11 +836,10 @@ impl Fold {
                 );
             }
             Step::Fire { id, n } => {
-                let Some(schedule) = self.marks.schedules.get(id) else {
+                let Some(s) = self.marks.schedules.get(id) else {
                     return;
                 };
-                let send = schedule.send(*n);
-                let by = schedule.by.clone();
+                let (send, by) = (s.send(*n), s.by.clone());
                 let sent = EventId(format!("fire/{id}/{n}"));
                 let verdict = if self.seen.contains_key(&sent) {
                     Err(Rejection::Exists)
@@ -925,19 +850,19 @@ impl Fold {
                 if verdict.is_ok() {
                     self.inner(seq, sent, &by, event.at_ms, send);
                 }
-                if let Some(schedule) = self.marks.schedules.get_mut(id) {
-                    schedule.sent += 1;
-                    schedule.slot = schedule.after(now);
-                    if let Err(rejection) = verdict {
-                        schedule.ended = Some(format!("{rejection:?}"));
+                if let Some(s) = self.marks.schedules.get_mut(id) {
+                    s.sent += 1;
+                    s.slot = s.after(now);
+                    if let Err(r) = verdict {
+                        s.ended = Some(format!("{r:?}"));
                     }
                 }
             }
             Step::Unschedule { id, .. } => {
-                if let Some(schedule) = self.marks.schedules.get_mut(id)
+                if let Some(s) = self.marks.schedules.get_mut(id)
                     && !mutated(Mutation::UnscheduleIgnored)
                 {
-                    schedule.ended = Some("cancelled".to_owned());
+                    s.ended = Some("cancelled".to_owned());
                 }
             }
         }
@@ -956,15 +881,15 @@ impl Fold {
         for entry in &entries[from..] {
             let author = marks.authors.get(&entry.event);
             let thread = root(tasks, &entry.task);
-            for (name, watcher) in &mut marks.watchers {
-                if entry.seq <= watcher.since
+            for (name, w) in &mut marks.watchers {
+                if entry.seq <= w.since
                     || (author == Some(name) && !mutated(Mutation::WatchSeesOwnWrites))
-                    || !watcher.filter.matches(tasks, entry)
-                    || !Actor::parse(name).is_ok_and(|actor| access.reads(&actor, &entry.task.0))
+                    || !w.filter.matches(tasks, entry)
+                    || !Actor::parse(name).is_ok_and(|a| access.reads(&a, &entry.task.0))
                 {
                     continue;
                 }
-                let lane = watcher.lanes.entry(thread.clone()).or_insert(Lane {
+                let lane = w.lanes.entry(thread.clone()).or_insert(Lane {
                     pending: VecDeque::new(),
                     done: 0,
                     attempt: FRESH,
@@ -977,12 +902,4 @@ impl Fold {
         }
         marks.indexed = base + entries.len();
     }
-}
-
-const fn refused(refusal: Refusal) -> Rejection {
-    Rejection::Watch(refusal)
-}
-
-fn effect(rejection: Rejection) -> Rejection {
-    refused(Refusal::Effect(Box::new(rejection)))
 }

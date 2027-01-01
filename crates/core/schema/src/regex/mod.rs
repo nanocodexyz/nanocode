@@ -14,8 +14,8 @@ pub(crate) struct Error {
 }
 
 impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.text)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.text)
     }
 }
 
@@ -23,6 +23,7 @@ impl std::error::Error for Error {}
 
 #[derive(Debug)]
 pub(crate) struct Regex {
+    source: String,
     program: program::Program,
 }
 
@@ -30,11 +31,16 @@ impl Regex {
     pub(crate) fn new(pattern: &str) -> Result<Self, Error> {
         let parsed = parse::parse(pattern)?;
         Ok(Self {
+            source: pattern.to_owned(),
             program: program::compile(parsed),
         })
     }
 
     pub(crate) fn is_match(&self, text: &str) -> bool {
         machine::is_match(&self.program, text)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.source
     }
 }

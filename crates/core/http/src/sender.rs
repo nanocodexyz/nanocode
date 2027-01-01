@@ -25,8 +25,7 @@ impl Sender for ClientSender<'_> {
                 .await
                 .map(crate::decode_flate_response)
                 .map_err(client_error)?;
-            let status = response.status();
-            let headers = response.headers().clone();
+            let (status, headers) = (response.status(), response.headers().clone());
             Ok(Response::new(
                 status,
                 headers,
@@ -75,12 +74,12 @@ pub enum BoundedError {
 }
 
 impl std::fmt::Display for BoundedError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Method(error) => error.fmt(formatter),
-            Self::Http(error) => error.fmt(formatter),
-            Self::Over(limit) => write!(formatter, "response over {limit} bytes"),
-            Self::Text(error) => error.fmt(formatter),
+            Self::Method(e) => e.fmt(f),
+            Self::Http(e) => e.fmt(f),
+            Self::Over(limit) => write!(f, "response over {limit} bytes"),
+            Self::Text(e) => e.fmt(f),
         }
     }
 }
@@ -143,6 +142,6 @@ pub async fn execute(
         headers,
         url,
         body.map_ok(nanocode_bytes::Bytes::from)
-            .map_err(|error| crate::Error::body(layer::Error::new(error.detail()))),
+            .map_err(|e| crate::Error::body(layer::Error::new(e.detail()))),
     ))
 }

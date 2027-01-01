@@ -14,8 +14,8 @@ pub mod error {
     pub struct SendError<T>(pub T);
 
     impl<T> fmt::Display for SendError<T> {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("channel closed")
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+            f.write_str("channel closed")
         }
     }
 
@@ -28,10 +28,10 @@ pub mod error {
     }
 
     impl fmt::Display for RecvError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
-                Self::Closed => formatter.write_str("channel closed"),
-                Self::Lagged(missed) => write!(formatter, "channel lagged by {missed}"),
+                Self::Closed => f.write_str("channel closed"),
+                Self::Lagged(missed) => write!(f, "channel lagged by {missed}"),
             }
         }
     }
@@ -46,11 +46,11 @@ pub mod error {
     }
 
     impl fmt::Display for TryRecvError {
-        fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
             match self {
-                Self::Empty => formatter.write_str("channel empty"),
-                Self::Closed => formatter.write_str("channel closed"),
-                Self::Lagged(missed) => write!(formatter, "channel lagged by {missed}"),
+                Self::Empty => f.write_str("channel empty"),
+                Self::Closed => f.write_str("channel closed"),
+                Self::Lagged(missed) => write!(f, "channel lagged by {missed}"),
             }
         }
     }
@@ -89,7 +89,7 @@ struct Shared<T> {
 
 impl<T> Shared<T> {
     fn index(&self, position: u64) -> usize {
-        usize::try_from(position % self.capacity).expect("a ring index fits usize")
+        usize::try_from(position % self.capacity).expect("ring index fits usize")
     }
 }
 
@@ -107,20 +107,20 @@ pub struct Receiver<T> {
 }
 
 impl<T> fmt::Debug for Sender<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Sender").finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Sender").finish_non_exhaustive()
     }
 }
 
 impl<T> fmt::Debug for Receiver<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("Receiver").finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Receiver").finish_non_exhaustive()
     }
 }
 
 impl<T> fmt::Debug for WeakSender<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.debug_struct("WeakSender").finish_non_exhaustive()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WeakSender").finish_non_exhaustive()
     }
 }
 
@@ -131,18 +131,14 @@ fn shared<T: Clone>(receivers: usize, capacity: usize) -> Arc<Shared<T>> {
         "broadcast channel capacity exceeded `usize::MAX / 2`"
     );
     let capacity = capacity.next_power_of_two();
-    let mut slots = Vector::new();
-    for _ in 0..capacity {
-        slots.push_back(None);
-    }
     Arc::new(Shared {
         ring: Atom::new(Ring {
             tail: 0,
             receivers,
             closed: receivers == 0,
-            slots,
+            slots: (0..capacity).map(|_| None).collect(),
         }),
-        capacity: u64::try_from(capacity).expect("a capacity fits u64"),
+        capacity: u64::try_from(capacity).expect("capacity fits u64"),
         senders: AtomicUsize::new(1),
         weak: AtomicUsize::new(0),
         sent: Notify::new(),
@@ -185,15 +181,14 @@ impl<T: Clone> Sender<T> {
 
     pub fn send(&self, value: T) -> Result<usize, SendError<T>> {
         let shared = &self.shared;
-        let entry = Arc::new((0, value));
         let sent = shared.ring.modify(|ring| {
             if ring.receivers == 0 {
                 return Err(());
             }
             let position = ring.tail;
-            ring.tail = ring.tail.wrapping_add(1);
+            ring.tail = position.wrapping_add(1);
             let index = shared.index(position);
-            ring.slots[index] = Some(Arc::new((position, entry.1.clone())));
+            ring.slots[index] = Some(Arc::new((position, value.clone())));
             Ok(ring.receivers)
         });
         match sent {
@@ -201,9 +196,7 @@ impl<T: Clone> Sender<T> {
                 shared.sent.notify_waiters();
                 Ok(receivers)
             }
-            Err(()) => Err(SendError(
-                Arc::try_unwrap(entry).map_or_else(|entry| entry.1.clone(), |entry| entry.1),
-            )),
+            Err(()) => Err(SendError(value)),
         }
     }
 
@@ -269,25 +262,15 @@ impl<T> Drop for Sender<T> {
 impl<T> WeakSender<T> {
     #[must_use]
     pub fn upgrade(&self) -> Option<Sender<T>> {
-        let mut current = self.shared.senders.load(Ordering::Acquire);
-        loop {
-            if current == 0 {
-                return None;
-            }
-            match self.shared.senders.compare_exchange_weak(
-                current,
-                current + 1,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            ) {
-                Ok(_) => {
-                    return Some(Sender {
-                        shared: Arc::clone(&self.shared),
-                    });
-                }
-                Err(actual) => current = actual,
-            }
-        }
+        self.shared
+            .senders
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+                (n > 0).then_some(n + 1)
+            })
+            .ok()
+            .map(|_| Sender {
+                shared: Arc::clone(&self.shared),
+            })
     }
 
     pub fn strong_count(&self) -> usize {
@@ -317,7 +300,7 @@ impl<T> Drop for WeakSender<T> {
 impl<T> Receiver<T> {
     pub fn len(&self) -> usize {
         let tail = self.shared.ring.read(|ring| ring.tail);
-        usize::try_from(tail.wrapping_sub(self.next)).expect("a backlog fits usize")
+        usize::try_from(tail.wrapping_sub(self.next)).expect("backlog fits usize")
     }
 
     pub fn is_empty(&self) -> bool {
@@ -359,10 +342,10 @@ impl<T: Clone> Receiver<T> {
         });
         let position = slot
             .as_ref()
-            .map_or(next.wrapping_sub(shared.capacity), |slot| slot.0);
+            .map_or(next.wrapping_sub(shared.capacity), |s| s.0);
         if position == next {
             self.next = next.wrapping_add(1);
-            return Ok(slot.expect("a matching slot holds its value").1.clone());
+            return Ok(slot.expect("matching slot").1.clone());
         }
         if position.wrapping_add(shared.capacity) == next {
             return Err(if closed {
@@ -375,7 +358,7 @@ impl<T: Clone> Receiver<T> {
         let missed = oldest.wrapping_sub(next);
         if missed == 0 {
             self.next = next.wrapping_add(1);
-            return Ok(slot.expect("a lagging slot holds a value").1.clone());
+            return Ok(slot.expect("lagging slot").1.clone());
         }
         self.next = oldest;
         Err(TryRecvError::Lagged(missed))
@@ -384,8 +367,7 @@ impl<T: Clone> Receiver<T> {
     pub async fn recv(&mut self) -> Result<T, RecvError> {
         loop {
             let shared = Arc::clone(&self.shared);
-            let notified = shared.sent.notified();
-            let mut notified = std::pin::pin!(notified);
+            let mut notified = std::pin::pin!(shared.sent.notified());
             notified.as_mut().enable();
             match self.try_recv() {
                 Ok(value) => return Ok(value),
@@ -398,7 +380,7 @@ impl<T: Clone> Receiver<T> {
 
     #[cfg(not(target_family = "wasm"))]
     pub fn blocking_recv(&mut self) -> Result<T, RecvError> {
-        crate::blocking::block_on(self.recv())
+        crate::block_on(self.recv())
     }
 }
 

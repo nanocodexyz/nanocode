@@ -4,42 +4,63 @@ use std::{
     mem::{offset_of, size_of},
     ptr::{null, null_mut},
     slice,
+    sync::atomic::AtomicU8,
 };
 
+use nanocode_numeric::Sign;
 use rustpython_vm::{
     AsObject, PyObject, PyObjectRef, PyPayload, PyRef, PyResult, TryFromBorrowedObject,
     VirtualMachine,
     builtins::{
-        PyBaseException, PyBaseExceptionRef, PyDict, PyIntRef, PyList, PyMemoryView, PySlice,
-        PyStr, PyTraceback, PyTuple, PyType,
+        PyBaseException, PyBaseExceptionRef, PyByteArray, PyCapsule, PyDict, PyIntRef, PyList,
+        PyMemoryView, PySlice, PyStr, PyTraceback, PyTuple, PyType,
     },
+    common::wtf8::Wtf8Buf,
     function::FuncArgs,
     protocol::PyBuffer,
+    types::PyComparisonOp,
 };
 
 use crate::{
     abi::*,
+    address::{AddressMap, map},
     bridge::{
-        self, arg, borrowed, current_error, decref, guard, incref, new_ref, none, object,
-        set_error, size, status, take_error, text, truth, xdecref,
+        self, arg, borrowed, borrowed_object, current_error, decref, guard, incref, new_ref, none,
+        object, set_error, size, status, take_error, text, truth, xdecref,
     },
     heap::{self, Kind},
 };
 
+fn set_vm_error(make: impl FnOnce(&VirtualMachine) -> PyBaseExceptionRef) {
+    guard((), |vm| {
+        set_error(make(vm));
+        Ok(())
+    });
+}
+
+fn opt_arg(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyObjectRef> {
+    if pointer.is_null() {
+        Ok(vm.ctx.none())
+    } else {
+        arg(vm, pointer)
+    }
+}
+
+fn clamp_slice(low: isize, high: isize, len: usize) -> (usize, usize) {
+    let low = low.clamp(0, len as isize);
+    let high = high.clamp(low, len as isize);
+    (low.unsigned_abs(), high.unsigned_abs())
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn _Py_Dealloc(pointer: *mut Object) {
     unsafe {
-        // A proxy mirrors an object Python owns: when C code drops its last
-        // reference, only the proxy is released, through the bridge's queue.
-        // A type's own tp_dealloc (pybind11's static property inherits one
-        // that frees) must not free it, or the queue frees it a second time.
-        if crate::heap::header(pointer).kind.get() == crate::heap::Kind::Proxy {
-            crate::bridge::dealloc(pointer);
+        if heap::header(pointer).kind.get() == Kind::Proxy {
+            bridge::dealloc(pointer);
             return;
         }
-        let ty = (*pointer).ty;
-        match (*ty).dealloc {
-            Some(dealloc) => crate::bridge::with_machine(|| crate::cast::call1(dealloc, pointer)),
+        match (*(*pointer).ty).dealloc {
+            Some(dealloc) => bridge::with_machine(|| crate::cast::call1(dealloc, pointer)),
             None => heap::release(pointer.cast()),
         }
     }
@@ -97,15 +118,17 @@ fn exception(
             None => vec![value],
         },
     };
-    let made = class.as_object().call(FuncArgs::from(args), vm)?;
-    made.downcast::<PyBaseException>().map_err(|_| {
-        vm.new_type_error("calling an exception class did not return an exception".to_owned())
-    })
+    class
+        .as_object()
+        .call(FuncArgs::from(args), vm)?
+        .downcast::<PyBaseException>()
+        .map_err(|_| {
+            vm.new_type_error("calling an exception class did not return an exception".to_owned())
+        })
 }
 
 fn raise(vm: &VirtualMachine, ty: *mut Object, value: Option<PyObjectRef>) -> PyResult<()> {
-    let error = exception(vm, arg(vm, ty)?, value)?;
-    set_error(error);
+    set_error(exception(vm, arg(vm, ty)?, value)?);
     Ok(())
 }
 
@@ -122,11 +145,7 @@ pub extern "C" fn PyErr_SetString(ty: *mut Object, message: *const c_char) {
 #[unsafe(no_mangle)]
 pub extern "C" fn PyErr_SetObject(ty: *mut Object, value: *mut Object) {
     guard((), |vm| {
-        let value = if value.is_null() {
-            None
-        } else {
-            Some(arg(vm, value)?)
-        };
+        let value = (!value.is_null()).then(|| arg(vm, value)).transpose()?;
         raise(vm, ty, value)
     });
 }
@@ -189,28 +208,19 @@ pub extern "C" fn PyErr_ExceptionMatches(expected: *mut Object) -> c_int {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyErr_NoMemory() -> *mut Object {
-    guard((), |vm| {
-        set_error(vm.new_memory_error(String::new()));
-        Ok(())
-    });
+    set_vm_error(|vm| vm.new_memory_error(String::new()));
     null_mut()
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyErr_BadArgument() -> c_int {
-    guard((), |vm| {
-        set_error(vm.new_type_error("bad argument type for built-in operation".to_owned()));
-        Ok(())
-    });
+    set_vm_error(|vm| vm.new_type_error("bad argument type for built-in operation".to_owned()));
     0
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyErr_BadInternalCall() {
-    guard((), |vm| {
-        set_error(vm.new_system_error("bad argument to internal function".to_owned()));
-        Ok(())
-    });
+    set_vm_error(|vm| vm.new_system_error("bad argument to internal function".to_owned()));
 }
 
 #[unsafe(no_mangle)]
@@ -218,13 +228,12 @@ pub extern "C" fn _PyErr_BadInternalCall(_file: *const c_char, _line: c_int) {
     PyErr_BadInternalCall();
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_Fetch(
+unsafe fn write_exc_info(
+    error: Option<PyBaseExceptionRef>,
     ty: *mut *mut Object,
     value: *mut *mut Object,
     traceback: *mut *mut Object,
 ) {
-    let error = take_error();
     let (class, error, trace) = match (error, bridge::machine()) {
         (Some(error), Some(vm)) => (
             new_ref(vm, error.class().as_object()),
@@ -242,6 +251,28 @@ pub unsafe extern "C" fn PyErr_Fetch(
     }
 }
 
+fn parse_traceback(
+    vm: &VirtualMachine,
+    traceback: *mut Object,
+) -> PyResult<Option<PyRef<PyTraceback>>> {
+    if traceback.is_null() || traceback == none() {
+        return Ok(None);
+    }
+    arg(vm, traceback)?
+        .downcast::<PyTraceback>()
+        .map(Some)
+        .map_err(|_| vm.new_type_error("__traceback__ must be a traceback or None".to_owned()))
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyErr_Fetch(
+    ty: *mut *mut Object,
+    value: *mut *mut Object,
+    traceback: *mut *mut Object,
+) {
+    unsafe { write_exc_info(take_error(), ty, value, traceback) };
+}
+
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn PyErr_Restore(
     ty: *mut Object,
@@ -251,19 +282,11 @@ pub unsafe extern "C" fn PyErr_Restore(
     take_error();
     if !ty.is_null() {
         guard((), |vm| {
-            let value = if value.is_null() {
-                None
-            } else {
-                Some(arg(vm, value)?)
-            };
+            let value = (!value.is_null()).then(|| arg(vm, value)).transpose()?;
             raise(vm, ty, value)?;
-            if !traceback.is_null()
-                && traceback != none()
+            if let Some(trace) = parse_traceback(vm, traceback)?
                 && let Some(error) = current_error()
             {
-                let trace = arg(vm, traceback)?.downcast::<PyTraceback>().map_err(|_| {
-                    vm.new_type_error("__traceback__ must be a traceback or None".to_owned())
-                })?;
                 error.set_traceback(Some(trace));
             }
             Ok(())
@@ -274,14 +297,6 @@ pub unsafe extern "C" fn PyErr_Restore(
         xdecref(value);
         xdecref(traceback);
     }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyErr_NormalizeException(
-    _ty: *mut *mut Object,
-    _value: *mut *mut Object,
-    _traceback: *mut *mut Object,
-) {
 }
 
 #[unsafe(no_mangle)]
@@ -366,54 +381,52 @@ pub extern "C" fn PyErr_CheckSignals() -> c_int {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyErr_WarnEx(
-    _category: *mut Object,
-    _message: *const c_char,
-    _level: isize,
-) -> c_int {
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyErr_Print() {
-    take_error();
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyErr_WriteUnraisable(_object: *mut Object) {
-    take_error();
-}
-
 fn name(vm: &VirtualMachine, pointer: *const c_char) -> PyResult<&'static str> {
     text(pointer)
         .ok_or_else(|| vm.new_system_error("the C API got a name that is not UTF-8".to_owned()))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyObject_Repr(pointer: *mut Object) -> *mut Object {
-    object(|vm| Ok(arg(vm, pointer)?.repr(vm)?.into()))
+fn attr_str(vm: &VirtualMachine, attribute: *mut Object) -> PyResult<PyRef<PyStr>> {
+    arg(vm, attribute)?
+        .downcast::<PyStr>()
+        .map_err(|_| vm.new_type_error("attribute name must be string".to_owned()))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyObject_Str(pointer: *mut Object) -> *mut Object {
-    object(|vm| Ok(arg(vm, pointer)?.str(vm)?.into()))
+macro_rules! type_call_1 {
+    ($($name:ident => $field:ident,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(pointer: *mut Object) -> *mut Object {
+                object(|vm| vm.ctx.types.$field.as_object().call((arg(vm, pointer)?,), vm))
+            }
+        )*
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyObject_ASCII(pointer: *mut Object) -> *mut Object {
-    object(|vm| Ok(arg(vm, pointer)?.ascii(vm)?.into()))
+macro_rules! unary_obj_methods {
+    ($($name:ident => $method:ident,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(p: *mut Object) -> *mut Object {
+                object(|vm| Ok(arg(vm, p)?.$method(vm)?.into()))
+            }
+        )*
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyObject_Bytes(pointer: *mut Object) -> *mut Object {
-    object(|vm| {
-        vm.ctx
-            .types
-            .bytes_type
-            .as_object()
-            .call((arg(vm, pointer)?,), vm)
-    })
+unary_obj_methods! {
+    PyObject_Repr => repr,
+    PyObject_Str => str,
+    PyObject_ASCII => ascii,
+    PyObject_GetIter => get_iter,
+}
+
+type_call_1! {
+    PyObject_Bytes => bytes_type,
+    PyBytes_FromObject => bytes_type,
+    PySequence_List => list_type,
+    PySequence_Tuple => tuple_type,
+    PyMemoryView_FromObject => memoryview_type,
 }
 
 #[unsafe(no_mangle)]
@@ -431,9 +444,7 @@ pub extern "C" fn PyObject_Format(pointer: *mut Object, spec: *mut Object) -> *m
 #[unsafe(no_mangle)]
 pub extern "C" fn PyObject_GetAttr(pointer: *mut Object, attribute: *mut Object) -> *mut Object {
     object(|vm| {
-        let attribute = arg(vm, attribute)?
-            .downcast::<PyStr>()
-            .map_err(|_| vm.new_type_error("attribute name must be string".to_owned()))?;
+        let attribute = attr_str(vm, attribute)?;
         arg(vm, pointer)?.get_attr(&attribute, vm)
     })
 }
@@ -462,9 +473,7 @@ pub extern "C" fn PyObject_SetAttr(
 ) -> c_int {
     status(|vm| {
         let target = arg(vm, pointer)?;
-        let attribute = arg(vm, attribute)?
-            .downcast::<PyStr>()
-            .map_err(|_| vm.new_type_error("attribute name must be string".to_owned()))?;
+        let attribute = attr_str(vm, attribute)?;
         if value.is_null() {
             target.del_attr(&attribute, vm)
         } else {
@@ -504,9 +513,7 @@ pub extern "C" fn PyObject_SetAttrString(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyObject_HasAttr(pointer: *mut Object, attribute: *mut Object) -> c_int {
-    let result = PyObject_GetAttr(pointer, attribute);
+fn has_attr_result(result: *mut Object) -> c_int {
     take_error();
     if result.is_null() {
         return 0;
@@ -516,14 +523,13 @@ pub extern "C" fn PyObject_HasAttr(pointer: *mut Object, attribute: *mut Object)
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn PyObject_HasAttr(pointer: *mut Object, attribute: *mut Object) -> c_int {
+    has_attr_result(PyObject_GetAttr(pointer, attribute))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn PyObject_HasAttrString(pointer: *mut Object, attribute: *const c_char) -> c_int {
-    let result = PyObject_GetAttrString(pointer, attribute);
-    take_error();
-    if result.is_null() {
-        return 0;
-    }
-    unsafe { decref(result) };
-    1
+    has_attr_result(PyObject_GetAttrString(pointer, attribute))
 }
 
 #[unsafe(no_mangle)]
@@ -550,9 +556,24 @@ pub extern "C" fn PyObject_Size(pointer: *mut Object) -> isize {
     size(|vm| arg(vm, pointer)?.length(vm))
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyObject_Length(pointer: *mut Object) -> isize {
-    PyObject_Size(pointer)
+macro_rules! size_aliases {
+    ($($name:ident,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(pointer: *mut Object) -> isize {
+                PyObject_Size(pointer)
+            }
+        )*
+    };
+}
+
+size_aliases! {
+    PyObject_Length,
+    PySequence_Size,
+    PySequence_Length,
+    PyMapping_Size,
+    PyMapping_Length,
+    PyByteArray_Size,
 }
 
 #[unsafe(no_mangle)]
@@ -589,8 +610,7 @@ pub extern "C" fn PyObject_Not(pointer: *mut Object) -> c_int {
     }
 }
 
-fn comparison(vm: &VirtualMachine, op: c_int) -> PyResult<rustpython_vm::types::PyComparisonOp> {
-    use rustpython_vm::types::PyComparisonOp;
+fn comparison(vm: &VirtualMachine, op: c_int) -> PyResult<PyComparisonOp> {
     Ok(match op {
         LT => PyComparisonOp::Lt,
         LE => PyComparisonOp::Le,
@@ -651,8 +671,8 @@ fn tuple_args(vm: &VirtualMachine, args: *mut Object) -> PyResult<Vec<PyObjectRe
     if args.is_null() {
         return Ok(Vec::new());
     }
-    let args = arg(vm, args)?;
-    args.downcast_ref::<PyTuple>()
+    arg(vm, args)?
+        .downcast_ref::<PyTuple>()
         .map(|tuple| tuple.as_slice().to_vec())
         .ok_or_else(|| vm.new_type_error("argument list must be a tuple".to_owned()))
 }
@@ -689,15 +709,12 @@ fn vector(
     count: usize,
     names: *mut Object,
 ) -> PyResult<FuncArgs> {
-    let items: Vec<PyObjectRef> = (0..count)
+    let names = tuple_args(vm, names)?;
+    let positional = count & !VECTORCALL_OFFSET;
+    let total = positional + names.len();
+    let items: Vec<PyObjectRef> = (0..total)
         .map(|index| arg(vm, unsafe { *args.add(index) }))
         .collect::<PyResult<_>>()?;
-    let names = if names.is_null() {
-        Vec::new()
-    } else {
-        tuple_args(vm, names)?
-    };
-    let positional = count - names.len();
     let mut call = FuncArgs::from(items[..positional].to_vec());
     for (key, value) in names.iter().zip(&items[positional..]) {
         let key = key
@@ -715,15 +732,7 @@ pub extern "C" fn PyObject_Vectorcall(
     count: usize,
     names: *mut Object,
 ) -> *mut Object {
-    object(|vm| {
-        let names_count = if names.is_null() {
-            0
-        } else {
-            tuple_args(vm, names)?.len()
-        };
-        let call = vector(vm, args, (count & !VECTORCALL_OFFSET) + names_count, names)?;
-        arg(vm, callable)?.call(call, vm)
-    })
+    object(|vm| arg(vm, callable)?.call(vector(vm, args, count, names)?, vm))
 }
 
 #[unsafe(no_mangle)]
@@ -749,12 +758,7 @@ pub extern "C" fn PyObject_VectorcallMethod(
     names: *mut Object,
 ) -> *mut Object {
     object(|vm| {
-        let names_count = if names.is_null() {
-            0
-        } else {
-            tuple_args(vm, names)?.len()
-        };
-        let mut call = vector(vm, args, (count & !VECTORCALL_OFFSET) + names_count, names)?;
+        let mut call = vector(vm, args, count, names)?;
         if call.args.is_empty() {
             return Err(vm.new_type_error("a method call needs its object".to_owned()));
         }
@@ -772,11 +776,6 @@ pub extern "C" fn PyCallable_Check(pointer: *mut Object) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyObject_GetIter(pointer: *mut Object) -> *mut Object {
-    object(|vm| Ok(arg(vm, pointer)?.get_iter(vm)?.into()))
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn PyObject_SelfIter(pointer: *mut Object) -> *mut Object {
     unsafe { incref(pointer) };
     pointer
@@ -785,8 +784,7 @@ pub extern "C" fn PyObject_SelfIter(pointer: *mut Object) -> *mut Object {
 #[unsafe(no_mangle)]
 pub extern "C" fn PyIter_Next(pointer: *mut Object) -> *mut Object {
     guard(null_mut(), |vm| {
-        let iterator = arg(vm, pointer)?;
-        match vm.call_method(&iterator, "__next__", ()) {
+        match vm.call_method(&*arg(vm, pointer)?, "__next__", ()) {
             Ok(value) => Ok(new_ref(vm, &value)),
             Err(error)
                 if error
@@ -800,16 +798,25 @@ pub extern "C" fn PyIter_Next(pointer: *mut Object) -> *mut Object {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyIter_Check(pointer: *mut Object) -> c_int {
-    guard(0, |vm| {
-        Ok(c_int::from(
-            arg(vm, pointer)?
-                .class()
-                .get_attr(vm.ctx.intern_str("__next__"))
-                .is_some(),
-        ))
-    })
+macro_rules! has_class_attr_checks {
+    ($($name:ident => $attr:literal,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(pointer: *mut Object) -> c_int {
+                guard(0, |vm| {
+                    Ok(c_int::from(
+                        arg(vm, pointer)?.class().get_attr(vm.ctx.intern_str($attr)).is_some(),
+                    ))
+                })
+            }
+        )*
+    };
+}
+
+has_class_attr_checks! {
+    PyIter_Check => "__next__",
+    PyIndex_Check => "__index__",
+    PyMapping_Check => "__getitem__",
 }
 
 #[unsafe(no_mangle)]
@@ -826,41 +833,28 @@ pub extern "C" fn PyObject_Dir(pointer: *mut Object) -> *mut Object {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyObject_ClearWeakRefs(_pointer: *mut Object) {}
-
 fn index(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyIntRef> {
     arg(vm, pointer)?.try_index(vm)
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_FromLong(value: c_long) -> *mut Object {
-    object(|vm| Ok(vm.ctx.new_int(value).into()))
+macro_rules! long_from {
+    ($($name:ident($ty:ty),)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(value: $ty) -> *mut Object {
+                object(|vm| Ok(vm.ctx.new_int(value).into()))
+            }
+        )*
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_FromUnsignedLong(value: c_ulong) -> *mut Object {
-    object(|vm| Ok(vm.ctx.new_int(value).into()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_FromLongLong(value: c_longlong) -> *mut Object {
-    object(|vm| Ok(vm.ctx.new_int(value).into()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_FromUnsignedLongLong(value: c_ulonglong) -> *mut Object {
-    object(|vm| Ok(vm.ctx.new_int(value).into()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_FromSsize_t(value: isize) -> *mut Object {
-    object(|vm| Ok(vm.ctx.new_int(value).into()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_FromSize_t(value: usize) -> *mut Object {
-    object(|vm| Ok(vm.ctx.new_int(value).into()))
+long_from! {
+    PyLong_FromLong(c_long),
+    PyLong_FromUnsignedLong(c_ulong),
+    PyLong_FromLongLong(c_longlong),
+    PyLong_FromUnsignedLongLong(c_ulonglong),
+    PyLong_FromSsize_t(isize),
+    PyLong_FromSize_t(usize),
 }
 
 #[unsafe(no_mangle)]
@@ -903,57 +897,70 @@ pub extern "C" fn PyLong_FromUnicodeObject(value: *mut Object, base: c_int) -> *
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_AsLong(pointer: *mut Object) -> c_long {
-    guard(-1, |vm| index(vm, pointer)?.try_to_primitive(vm))
+macro_rules! long_as {
+    (signed { $($sname:ident -> $sty:ty,)* } unsigned { $($uname:ident -> $uty:ty,)* } mask { $($mname:ident -> $mty:ty,)* }) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $sname(pointer: *mut Object) -> $sty {
+                guard(-1, |vm| index(vm, pointer)?.try_to_primitive(vm))
+            }
+        )*
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $uname(pointer: *mut Object) -> $uty {
+                guard(<$uty>::MAX, |vm| index(vm, pointer)?.try_to_primitive_in_range(vm))
+            }
+        )*
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $mname(pointer: *mut Object) -> $mty {
+                guard(<$mty>::MAX, |vm| Ok(index(vm, pointer)?.as_u64_mask() as $mty))
+            }
+        )*
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_AsInt(pointer: *mut Object) -> c_int {
-    guard(-1, |vm| index(vm, pointer)?.try_to_primitive(vm))
+long_as! {
+    signed {
+        PyLong_AsLong -> c_long,
+        PyLong_AsInt -> c_int,
+        PyLong_AsLongLong -> c_longlong,
+        PyLong_AsSsize_t -> isize,
+    }
+    unsigned {
+        PyLong_AsSize_t -> usize,
+        PyLong_AsUnsignedLong -> c_ulong,
+        PyLong_AsUnsignedLongLong -> c_ulonglong,
+    }
+    mask {
+        PyLong_AsUnsignedLongMask -> c_ulong,
+        PyLong_AsUnsignedLongLongMask -> c_ulonglong,
+    }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_AsLongLong(pointer: *mut Object) -> c_longlong {
-    guard(-1, |vm| index(vm, pointer)?.try_to_primitive(vm))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_AsSsize_t(pointer: *mut Object) -> isize {
-    guard(-1, |vm| index(vm, pointer)?.try_to_primitive(vm))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_AsSize_t(pointer: *mut Object) -> usize {
-    guard(usize::MAX, |vm| {
-        index(vm, pointer)?.try_to_primitive_in_range(vm)
+unsafe fn long_as_overflow<T: Copy>(
+    pointer: *mut Object,
+    overflow: *mut c_int,
+    neg_one: T,
+    convert: impl FnOnce(&PyIntRef, &VirtualMachine) -> PyResult<T>,
+) -> T {
+    unsafe { *overflow = 0 };
+    guard(neg_one, |vm| {
+        let value = index(vm, pointer)?;
+        match convert(&value, vm) {
+            Ok(v) => Ok(v),
+            Err(_) => {
+                unsafe {
+                    *overflow = if value.as_bigint().sign() == Sign::Minus {
+                        -1
+                    } else {
+                        1
+                    };
+                }
+                Ok(neg_one)
+            }
+        }
     })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_AsUnsignedLong(pointer: *mut Object) -> c_ulong {
-    guard(c_ulong::MAX, |vm| {
-        index(vm, pointer)?.try_to_primitive_in_range(vm)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_AsUnsignedLongLong(pointer: *mut Object) -> c_ulonglong {
-    guard(c_ulonglong::MAX, |vm| {
-        index(vm, pointer)?.try_to_primitive_in_range(vm)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_AsUnsignedLongMask(pointer: *mut Object) -> c_ulong {
-    guard(c_ulong::MAX, |vm| {
-        Ok(index(vm, pointer)?.as_u64_mask() as c_ulong)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyLong_AsUnsignedLongLongMask(pointer: *mut Object) -> c_ulonglong {
-    guard(c_ulonglong::MAX, |vm| Ok(index(vm, pointer)?.as_u64_mask()))
 }
 
 #[unsafe(no_mangle)]
@@ -961,23 +968,7 @@ pub unsafe extern "C" fn PyLong_AsLongAndOverflow(
     pointer: *mut Object,
     overflow: *mut c_int,
 ) -> c_long {
-    unsafe { *overflow = 0 };
-    guard(-1, |vm| {
-        let value = index(vm, pointer)?;
-        match value.try_to_primitive::<c_long>(vm) {
-            Ok(value) => Ok(value),
-            Err(_) => {
-                unsafe {
-                    *overflow = if value.as_bigint().sign() == nanocode_numeric::Sign::Minus {
-                        -1
-                    } else {
-                        1
-                    }
-                };
-                Ok(-1)
-            }
-        }
-    })
+    unsafe { long_as_overflow(pointer, overflow, -1, |v, vm| v.try_to_primitive(vm)) }
 }
 
 #[unsafe(no_mangle)]
@@ -985,23 +976,7 @@ pub unsafe extern "C" fn PyLong_AsLongLongAndOverflow(
     pointer: *mut Object,
     overflow: *mut c_int,
 ) -> c_longlong {
-    unsafe { *overflow = 0 };
-    guard(-1, |vm| {
-        let value = index(vm, pointer)?;
-        match value.try_to_primitive::<c_longlong>(vm) {
-            Ok(value) => Ok(value),
-            Err(_) => {
-                unsafe {
-                    *overflow = if value.as_bigint().sign() == nanocode_numeric::Sign::Minus {
-                        -1
-                    } else {
-                        1
-                    }
-                };
-                Ok(-1)
-            }
-        }
-    })
+    unsafe { long_as_overflow(pointer, overflow, -1, |v, vm| v.try_to_primitive(vm)) }
 }
 
 #[unsafe(no_mangle)]
@@ -1063,14 +1038,11 @@ pub extern "C" fn PyNumber_AsSsize_t(pointer: *mut Object, overflow: *mut Object
         let value = index(vm, pointer)?;
         match value.try_to_primitive::<isize>(vm) {
             Ok(value) => Ok(value),
-            Err(error) if overflow.is_null() => Ok(
-                if value.as_bigint().sign() == nanocode_numeric::Sign::Minus {
-                    isize::MIN
-                } else {
-                    let _ = error;
-                    isize::MAX
-                },
-            ),
+            Err(_) if overflow.is_null() => Ok(if value.as_bigint().sign() == Sign::Minus {
+                isize::MIN
+            } else {
+                isize::MAX
+            }),
             Err(_) => Err(exception(
                 vm,
                 arg(vm, overflow)?,
@@ -1117,18 +1089,6 @@ pub extern "C" fn PyNumber_Check(pointer: *mut Object) -> c_int {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyIndex_Check(pointer: *mut Object) -> c_int {
-    guard(0, |vm| {
-        Ok(c_int::from(
-            arg(vm, pointer)?
-                .class()
-                .get_attr(vm.ctx.intern_str("__index__"))
-                .is_some(),
-        ))
-    })
-}
-
 fn string(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyRef<PyStr>> {
     arg(vm, pointer)?
         .downcast::<PyStr>()
@@ -1138,11 +1098,8 @@ fn string(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyRef<PyStr>> {
 #[unsafe(no_mangle)]
 pub extern "C" fn PyUnicode_New(length: isize, max: u32) -> *mut Object {
     if max > MAX_UNICODE || length < 0 {
-        guard((), |vm| {
-            set_error(
-                vm.new_system_error("invalid maximum character passed to PyUnicode_New".to_owned()),
-            );
-            Ok(())
+        set_vm_error(|vm| {
+            vm.new_system_error("invalid maximum character passed to PyUnicode_New".to_owned())
         });
         return null_mut();
     }
@@ -1154,27 +1111,21 @@ pub extern "C" fn PyUnicode_New(length: isize, max: u32) -> *mut Object {
 fn decode(vm: &VirtualMachine, data: &[u8], errors: *const c_char) -> PyResult {
     match std::str::from_utf8(data) {
         Ok(valid) => Ok(vm.ctx.new_str(valid).into()),
-        Err(_) => {
-            let errors = text(errors).unwrap_or("strict");
-            vm.call_method(
-                vm.ctx.new_bytes(data.to_vec()).as_object(),
-                "decode",
-                ("utf-8", errors),
-            )
-        }
+        Err(_) => vm.call_method(
+            vm.ctx.new_bytes(data.to_vec()).as_object(),
+            "decode",
+            ("utf-8", text(errors).unwrap_or("strict")),
+        ),
     }
+}
+
+fn decoded(bytes: &[u8], errors: *const c_char) -> *mut Object {
+    bridge::decoded(bytes).unwrap_or_else(|| object(|vm| decode(vm, bytes, errors)))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyUnicode_FromString(data: *const c_char) -> *mut Object {
     decoded(unsafe { CStr::from_ptr(data) }.to_bytes(), null())
-}
-
-fn decoded(bytes: &[u8], errors: *const c_char) -> *mut Object {
-    if let Some(pointer) = bridge::decoded(bytes) {
-        return pointer;
-    }
-    object(|vm| decode(vm, bytes, errors))
 }
 
 #[unsafe(no_mangle)]
@@ -1207,15 +1158,11 @@ pub extern "C" fn PyUnicode_DecodeLatin1(
     _errors: *const c_char,
 ) -> *mut Object {
     object(|vm| {
-        Ok(vm
-            .ctx
-            .new_str(
-                unsafe { slice::from_raw_parts(data.cast::<u8>(), length.unsigned_abs()) }
-                    .iter()
-                    .map(|&byte| char::from(byte))
-                    .collect::<String>(),
-            )
-            .into())
+        let s: String = unsafe { slice::from_raw_parts(data.cast::<u8>(), length.unsigned_abs()) }
+            .iter()
+            .map(|&byte| char::from(byte))
+            .collect();
+        Ok(vm.ctx.new_str(s).into())
     })
 }
 
@@ -1227,7 +1174,7 @@ pub extern "C" fn PyUnicode_FromKindAndData(
 ) -> *mut Object {
     object(|vm| {
         let length = length.unsigned_abs();
-        let mut out = rustpython_vm::common::wtf8::Wtf8Buf::with_capacity(length);
+        let mut out = Wtf8Buf::with_capacity(length);
         match kind {
             1 => unsafe { slice::from_raw_parts(buffer.cast::<u8>(), length) }
                 .iter()
@@ -1251,7 +1198,7 @@ pub extern "C" fn PyUnicode_FromOrdinal(ordinal: c_int) -> *mut Object {
             .ok()
             .filter(|&point| point <= MAX_UNICODE)
             .ok_or_else(|| vm.new_value_error("chr() arg not in range(0x110000)".to_owned()))?;
-        let mut out = rustpython_vm::common::wtf8::Wtf8Buf::new();
+        let mut out = Wtf8Buf::new();
         out.push(bridge::code_point(point));
         Ok(vm.ctx.new_str(out).into())
     })
@@ -1305,8 +1252,10 @@ pub extern "C" fn PyUnicode_Substring(
         });
     }
     let head = unsafe { &*pointer.cast::<Ascii>() };
-    let start = start.clamp(0, head.length);
-    let end = end.clamp(start, head.length);
+    let (start, end) = (
+        start.clamp(0, head.length),
+        end.clamp(start.clamp(0, head.length), head.length),
+    );
     let kind = ((head.state & KIND_MASK) >> KIND_SHIFT) as usize;
     let data = bridge::unicode_data(pointer);
     if head.state & ASCII != 0 {
@@ -1332,11 +1281,6 @@ pub extern "C" fn PyUnicode_Join(separator: *mut Object, items: *mut Object) -> 
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyUnicode_Concat(a: *mut Object, b: *mut Object) -> *mut Object {
-    object(|vm| vm._add(&*arg(vm, a)?, &*arg(vm, b)?))
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn PyUnicode_Contains(container: *mut Object, element: *mut Object) -> c_int {
     truth(|vm| {
         vm.call_method(&*arg(vm, container)?, "__contains__", (arg(vm, element)?,))?
@@ -1347,25 +1291,16 @@ pub extern "C" fn PyUnicode_Contains(container: *mut Object, element: *mut Objec
 #[unsafe(no_mangle)]
 pub extern "C" fn PyUnicode_Compare(a: *mut Object, b: *mut Object) -> c_int {
     guard(-1, |vm| {
-        let (a, b) = (string(vm, a)?, string(vm, b)?);
-        Ok(match a.as_wtf8().cmp(b.as_wtf8()) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        })
+        Ok(string(vm, a)?.as_wtf8().cmp(string(vm, b)?.as_wtf8()) as c_int)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyUnicode_CompareWithASCIIString(a: *mut Object, b: *const c_char) -> c_int {
     guard(-1, |vm| {
-        let a = string(vm, a)?;
-        let b = unsafe { CStr::from_ptr(b) }.to_bytes();
-        Ok(match a.as_bytes().cmp(b) {
-            std::cmp::Ordering::Less => -1,
-            std::cmp::Ordering::Equal => 0,
-            std::cmp::Ordering::Greater => 1,
-        })
+        Ok(string(vm, a)?
+            .as_bytes()
+            .cmp(unsafe { CStr::from_ptr(b) }.to_bytes()) as c_int)
     })
 }
 
@@ -1423,7 +1358,7 @@ fn ascii_length(pointer: *mut Object) -> Option<isize> {
         return None;
     }
     let head = unsafe { &*pointer.cast::<Ascii>() };
-    (head.state & ASCII != 0 && head.state & COMPACT != 0).then_some(head.length)
+    (head.state & (ASCII | COMPACT) == ASCII | COMPACT).then_some(head.length)
 }
 
 fn utf8_bytes(pointer: *mut Object) -> Option<*mut Object> {
@@ -1476,10 +1411,8 @@ pub extern "C" fn PyUnicode_AsEncodedString(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyUnicode_AsUTF8String(pointer: *mut Object) -> *mut Object {
-    if let Some(bytes) = utf8_bytes(pointer) {
-        return bytes;
-    }
-    object(|vm| vm.call_method(&*arg(vm, pointer)?, "encode", ("utf-8",)))
+    utf8_bytes(pointer)
+        .unwrap_or_else(|| object(|vm| vm.call_method(&*arg(vm, pointer)?, "encode", ("utf-8",))))
 }
 
 #[unsafe(no_mangle)]
@@ -1500,8 +1433,7 @@ pub extern "C" fn PyUnicode_InternInPlace(pointer: *mut *mut Object) {
         let Ok(text) = arg(vm, unsafe { *pointer })?.downcast_exact::<PyStr>(vm) else {
             return Ok(());
         };
-        let interned = vm.ctx.intern_str(text);
-        let replacement = new_ref(vm, interned.as_object());
+        let replacement = new_ref(vm, vm.ctx.intern_str(text).as_object());
         unsafe {
             decref(*pointer);
             *pointer = replacement;
@@ -1510,11 +1442,10 @@ pub extern "C" fn PyUnicode_InternInPlace(pointer: *mut *mut Object) {
     });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn _PyUnicode_ToLowercase(point: u32) -> u32 {
+fn map_single_char<I: Iterator<Item = char>>(point: u32, f: impl FnOnce(char) -> I) -> u32 {
     char::from_u32(point).map_or(point, |c| {
-        let mut lower = c.to_lowercase();
-        match (lower.next(), lower.next()) {
+        let mut iter = f(c);
+        match (iter.next(), iter.next()) {
             (Some(single), None) => u32::from(single),
             _ => point,
         }
@@ -1522,14 +1453,13 @@ pub extern "C" fn _PyUnicode_ToLowercase(point: u32) -> u32 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn _PyUnicode_ToLowercase(point: u32) -> u32 {
+    map_single_char(point, char::to_lowercase)
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn _PyUnicode_ToUppercase(point: u32) -> u32 {
-    char::from_u32(point).map_or(point, |c| {
-        let mut upper = c.to_uppercase();
-        match (upper.next(), upper.next()) {
-            (Some(single), None) => u32::from(single),
-            _ => point,
-        }
-    })
+    map_single_char(point, char::to_uppercase)
 }
 
 #[unsafe(no_mangle)]
@@ -1601,26 +1531,14 @@ pub unsafe extern "C" fn PyBytes_AsStringAndSize(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyBytes_FromObject(pointer: *mut Object) -> *mut Object {
-    object(|vm| {
-        vm.ctx
-            .types
-            .bytes_type
-            .as_object()
-            .call((arg(vm, pointer)?,), vm)
-    })
-}
-
-#[unsafe(no_mangle)]
 pub unsafe extern "C" fn _PyBytes_Resize(slot: *mut *mut Object, length: isize) -> c_int {
     let pointer = unsafe { *slot };
     if pointer.is_null()
         || unsafe { heap::header(pointer) }.kind.get() != Kind::Pending
         || length < 0
     {
-        guard((), |vm| {
-            set_error(vm.new_system_error("_PyBytes_Resize() works only on new bytes".to_owned()));
-            Ok(())
+        set_vm_error(|vm| {
+            vm.new_system_error("_PyBytes_Resize() works only on new bytes".to_owned())
         });
         return -1;
     }
@@ -1702,10 +1620,7 @@ pub extern "C" fn PyTuple_GetSlice(pointer: *mut Object, low: isize, high: isize
             .downcast::<PyTuple>()
             .map_err(|_| vm.new_system_error("expected a tuple".to_owned()))?;
         let items = tuple.as_slice();
-        let low = low.clamp(0, items.len() as isize).unsigned_abs();
-        let high = high
-            .clamp(low as isize, items.len() as isize)
-            .unsigned_abs();
+        let (low, high) = clamp_slice(low, high, items.len());
         Ok(vm.ctx.new_tuple(items[low..high].to_vec()).into())
     })
 }
@@ -1811,18 +1726,20 @@ pub extern "C" fn PyList_Insert(pointer: *mut Object, at: isize, item: *mut Obje
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyList_Reverse(pointer: *mut Object) -> c_int {
-    list_method(pointer, |vm, list| {
-        vm.call_method(list, "reverse", ()).map(drop)
-    })
+macro_rules! list_noarg_methods {
+    ($($name:ident => $method:literal,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(p: *mut Object) -> c_int {
+                list_method(p, |vm, list| vm.call_method(list, $method, ()).map(drop))
+            }
+        )*
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyList_Sort(pointer: *mut Object) -> c_int {
-    list_method(pointer, |vm, list| {
-        vm.call_method(list, "sort", ()).map(drop)
-    })
+list_noarg_methods! {
+    PyList_Reverse => "reverse",
+    PyList_Sort => "sort",
 }
 
 #[unsafe(no_mangle)]
@@ -1848,16 +1765,18 @@ pub extern "C" fn PyList_SetSlice(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn _Py_FatalErrorFunc(function: *const c_char, message: *const c_char) -> ! {
-    let text = |pointer: *const c_char| {
-        if pointer.is_null() {
+    let lossy = |p: *const c_char| {
+        if p.is_null() {
             String::new()
         } else {
-            unsafe { CStr::from_ptr(pointer) }
-                .to_string_lossy()
-                .into_owned()
+            unsafe { CStr::from_ptr(p) }.to_string_lossy().into_owned()
         }
     };
-    panic!("Fatal Python error: {}: {}", text(function), text(message))
+    panic!(
+        "Fatal Python error: {}: {}",
+        lossy(function),
+        lossy(message)
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -1879,10 +1798,7 @@ pub extern "C" fn PyList_GetSlice(pointer: *mut Object, low: isize, high: isize)
             .downcast::<PyList>()
             .map_err(|_| vm.new_system_error("expected a list".to_owned()))?;
         let items = list.borrow_vec().to_vec();
-        let low = low.clamp(0, items.len() as isize).unsigned_abs();
-        let high = high
-            .clamp(low as isize, items.len() as isize)
-            .unsigned_abs();
+        let (low, high) = clamp_slice(low, high, items.len());
         Ok(vm.ctx.new_list(items[low..high].to_vec()).into())
     })
 }
@@ -1901,58 +1817,35 @@ pub(crate) fn dict_changed(pointer: *mut Object, dict: &PyDict) {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyDict_New() -> *mut Object {
-    object(|vm| Ok(vm.ctx.new_dict().into()))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyDict_GetItemWithError(pointer: *mut Object, key: *mut Object) -> *mut Object {
-    borrowed_lookup(pointer, key)
-}
-
-fn borrowed_lookup(pointer: *mut Object, key: *mut Object) -> *mut Object {
-    guard(null_mut(), |vm| {
-        let found = dict(vm, pointer)?.get_item_opt(&*arg(vm, key)?, vm)?;
-        Ok(found.map_or(null_mut(), |value| borrowed(vm, &value)))
+fn dict_mut(
+    pointer: *mut Object,
+    f: impl FnOnce(&VirtualMachine, &PyRef<PyDict>) -> PyResult<()>,
+) -> c_int {
+    status(|vm| {
+        let target = dict(vm, pointer)?;
+        f(vm, &target)?;
+        dict_changed(pointer, &target);
+        Ok(())
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyDict_GetItem(pointer: *mut Object, key: *mut Object) -> *mut Object {
+fn preserving_error<T>(f: impl FnOnce() -> T) -> T {
     let saved = take_error();
-    let found = borrowed_lookup(pointer, key);
+    let result = f();
     take_error();
     if let Some(saved) = saved {
         set_error(saved);
     }
-    found
+    result
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyDict_GetItemString(pointer: *mut Object, key: *const c_char) -> *mut Object {
-    let saved = take_error();
-    let found = guard(null_mut(), |vm| {
-        let found = dict(vm, pointer)?.get_item_opt(name(vm, key)?, vm)?;
-        Ok(found.map_or(null_mut(), |value| borrowed(vm, &value)))
-    });
-    take_error();
-    if let Some(saved) = saved {
-        set_error(saved);
-    }
-    found
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyDict_GetItemRef(
-    pointer: *mut Object,
-    key: *mut Object,
+unsafe fn write_opt_ref(
     result: *mut *mut Object,
+    f: impl FnOnce(&VirtualMachine) -> PyResult<Option<PyObjectRef>>,
 ) -> c_int {
     unsafe { *result = null_mut() };
     guard(-1, |vm| {
-        let found = dict(vm, pointer)?.get_item_opt(&*arg(vm, key)?, vm)?;
-        Ok(match found {
+        Ok(match f(vm)? {
             Some(value) => {
                 unsafe { *result = new_ref(vm, &value) };
                 1
@@ -1963,16 +1856,56 @@ pub unsafe extern "C" fn PyDict_GetItemRef(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn PyDict_New() -> *mut Object {
+    object(|vm| Ok(vm.ctx.new_dict().into()))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyDict_GetItemWithError(pointer: *mut Object, key: *mut Object) -> *mut Object {
+    guard(null_mut(), |vm| {
+        Ok(dict(vm, pointer)?
+            .get_item_opt(&*arg(vm, key)?, vm)?
+            .map_or(null_mut(), |value| borrowed(vm, &value)))
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyDict_GetItem(pointer: *mut Object, key: *mut Object) -> *mut Object {
+    preserving_error(|| PyDict_GetItemWithError(pointer, key))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyDict_GetItemString(pointer: *mut Object, key: *const c_char) -> *mut Object {
+    preserving_error(|| {
+        guard(null_mut(), |vm| {
+            Ok(dict(vm, pointer)?
+                .get_item_opt(name(vm, key)?, vm)?
+                .map_or(null_mut(), |value| borrowed(vm, &value)))
+        })
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn PyDict_GetItemRef(
+    pointer: *mut Object,
+    key: *mut Object,
+    result: *mut *mut Object,
+) -> c_int {
+    unsafe {
+        write_opt_ref(result, |vm| {
+            dict(vm, pointer)?.get_item_opt(&*arg(vm, key)?, vm)
+        })
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn PyDict_SetItem(
     pointer: *mut Object,
     key: *mut Object,
     value: *mut Object,
 ) -> c_int {
-    status(|vm| {
-        let target = dict(vm, pointer)?;
-        target.set_item(&*arg(vm, key)?, arg(vm, value)?, vm)?;
-        dict_changed(pointer, &target);
-        Ok(())
+    dict_mut(pointer, |vm, target| {
+        target.set_item(&*arg(vm, key)?, arg(vm, value)?, vm)
     })
 }
 
@@ -1982,32 +1915,19 @@ pub extern "C" fn PyDict_SetItemString(
     key: *const c_char,
     value: *mut Object,
 ) -> c_int {
-    status(|vm| {
-        let target = dict(vm, pointer)?;
-        target.set_item(vm.ctx.intern_str(name(vm, key)?), arg(vm, value)?, vm)?;
-        dict_changed(pointer, &target);
-        Ok(())
+    dict_mut(pointer, |vm, target| {
+        target.set_item(vm.ctx.intern_str(name(vm, key)?), arg(vm, value)?, vm)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyDict_DelItem(pointer: *mut Object, key: *mut Object) -> c_int {
-    status(|vm| {
-        let target = dict(vm, pointer)?;
-        target.del_item(&*arg(vm, key)?, vm)?;
-        dict_changed(pointer, &target);
-        Ok(())
-    })
+    dict_mut(pointer, |vm, target| target.del_item(&*arg(vm, key)?, vm))
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyDict_DelItemString(pointer: *mut Object, key: *const c_char) -> c_int {
-    status(|vm| {
-        let target = dict(vm, pointer)?;
-        target.del_item(name(vm, key)?, vm)?;
-        dict_changed(pointer, &target);
-        Ok(())
-    })
+    dict_mut(pointer, |vm, target| target.del_item(name(vm, key)?, vm))
 }
 
 #[unsafe(no_mangle)]
@@ -2031,63 +1951,60 @@ pub extern "C" fn PyDict_Size(pointer: *mut Object) -> isize {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyDict_Clear(pointer: *mut Object) {
-    guard((), |vm| {
-        let target = dict(vm, pointer)?;
+    dict_mut(pointer, |_, target| {
         target.clear();
-        dict_changed(pointer, &target);
         Ok(())
     });
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyDict_Keys(pointer: *mut Object) -> *mut Object {
-    object(|vm| Ok(vm.ctx.new_list(dict(vm, pointer)?.keys_vec()).into()))
+macro_rules! dict_vecs {
+    ($($name:ident => $method:ident,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(p: *mut Object) -> *mut Object {
+                object(|vm| Ok(vm.ctx.new_list(dict(vm, p)?.$method()).into()))
+            }
+        )*
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyDict_Values(pointer: *mut Object) -> *mut Object {
-    object(|vm| Ok(vm.ctx.new_list(dict(vm, pointer)?.values_vec()).into()))
+dict_vecs! {
+    PyDict_Keys => keys_vec,
+    PyDict_Values => values_vec,
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyDict_Items(pointer: *mut Object) -> *mut Object {
     object(|vm| {
-        Ok(vm
-            .ctx
-            .new_list(
-                dict(vm, pointer)?
-                    .items_vec()
-                    .into_iter()
-                    .map(|(key, value)| vm.ctx.new_tuple(vec![key, value]).into())
-                    .collect(),
-            )
-            .into())
+        let items = dict(vm, pointer)?
+            .items_vec()
+            .into_iter()
+            .map(|(k, v)| vm.ctx.new_tuple(vec![k, v]).into())
+            .collect();
+        Ok(vm.ctx.new_list(items).into())
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyDict_Update(pointer: *mut Object, other: *mut Object) -> c_int {
-    status(|vm| {
-        let target = dict(vm, pointer)?;
-        vm.call_method(target.as_object(), "update", (arg(vm, other)?,))?;
-        dict_changed(pointer, &target);
-        Ok(())
+    dict_mut(pointer, |vm, target| {
+        vm.call_method(target.as_object(), "update", (arg(vm, other)?,))
+            .map(drop)
     })
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyDict_Merge(pointer: *mut Object, other: *mut Object, replace: c_int) -> c_int {
-    status(|vm| {
-        let target = dict(vm, pointer)?;
+    dict_mut(pointer, |vm, target| {
         let source = arg(vm, other)?;
-        let keys = vm.call_method(&source, "keys", ())?;
-        for key in keys.try_to_value::<Vec<PyObjectRef>>(vm)? {
+        for key in vm
+            .call_method(&source, "keys", ())?
+            .try_to_value::<Vec<PyObjectRef>>(vm)?
+        {
             if replace != 0 || target.get_item_opt(&*key, vm)?.is_none() {
-                let value = source.get_item(&*key, vm)?;
-                target.set_item(&*key, value, vm)?;
+                target.set_item(&*key, source.get_item(&*key, vm)?, vm)?;
             }
         }
-        dict_changed(pointer, &target);
         Ok(())
     })
 }
@@ -2126,30 +2043,22 @@ pub extern "C" fn PySlice_New(
     step: *mut Object,
 ) -> *mut Object {
     object(|vm| {
-        let part = |pointer: *mut Object| {
-            if pointer.is_null() {
-                Ok(vm.ctx.none())
-            } else {
-                arg(vm, pointer)
-            }
-        };
-        vm.ctx
-            .types
-            .slice_type
-            .as_object()
-            .call((part(start)?, part(stop)?, part(step)?), vm)
+        vm.ctx.types.slice_type.as_object().call(
+            (opt_arg(vm, start)?, opt_arg(vm, stop)?, opt_arg(vm, step)?),
+            vm,
+        )
     })
 }
 
 fn slice_index(vm: &VirtualMachine, value: &PyObjectRef) -> PyResult<isize> {
     let value = value.try_index(vm)?;
-    Ok(value.try_to_primitive::<isize>(vm).unwrap_or(
-        if value.as_bigint().sign() == nanocode_numeric::Sign::Minus {
+    Ok(value
+        .try_to_primitive::<isize>(vm)
+        .unwrap_or(if value.as_bigint().sign() == Sign::Minus {
             isize::MIN
         } else {
             isize::MAX
-        },
-    ))
+        }))
 }
 
 #[unsafe(no_mangle)]
@@ -2215,11 +2124,10 @@ pub unsafe extern "C" fn PySlice_AdjustIndices(
     unsafe {
         adjust(&mut *start);
         adjust(&mut *stop);
-        if step < 0 {
-            if *stop < *start {
-                return (*start - *stop - 1) / (-step) + 1;
-            }
-        } else if *start < *stop {
+        if step < 0 && *stop < *start {
+            return (*start - *stop - 1) / (-step) + 1;
+        }
+        if step > 0 && *start < *stop {
             return (*stop - *start - 1) / step + 1;
         }
     }
@@ -2255,16 +2163,6 @@ pub extern "C" fn PySequence_Check(pointer: *mut Object) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PySequence_Size(pointer: *mut Object) -> isize {
-    PyObject_Size(pointer)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PySequence_Length(pointer: *mut Object) -> isize {
-    PyObject_Size(pointer)
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn PySequence_GetItem(pointer: *mut Object, at: isize) -> *mut Object {
     object(|vm| arg(vm, pointer)?.get_item(vm.ctx.new_int(at).as_object(), vm))
 }
@@ -2287,33 +2185,8 @@ pub extern "C" fn PySequence_GetSlice(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PySequence_Contains(pointer: *mut Object, value: *mut Object) -> c_int {
-    truth(|vm| {
-        vm.call_method(&*arg(vm, pointer)?, "__contains__", (arg(vm, value)?,))?
-            .is_true(vm)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PySequence_List(pointer: *mut Object) -> *mut Object {
-    object(|vm| {
-        vm.ctx
-            .types
-            .list_type
-            .as_object()
-            .call((arg(vm, pointer)?,), vm)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PySequence_Tuple(pointer: *mut Object) -> *mut Object {
-    object(|vm| {
-        vm.ctx
-            .types
-            .tuple_type
-            .as_object()
-            .call((arg(vm, pointer)?,), vm)
-    })
+pub extern "C" fn PySequence_Contains(p: *mut Object, v: *mut Object) -> c_int {
+    PyUnicode_Contains(p, v)
 }
 
 #[unsafe(no_mangle)]
@@ -2334,48 +2207,24 @@ pub extern "C" fn PySequence_Fast(pointer: *mut Object, message: *const c_char) 
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMapping_Check(pointer: *mut Object) -> c_int {
-    guard(0, |vm| {
-        Ok(c_int::from(
-            arg(vm, pointer)?
-                .class()
-                .get_attr(vm.ctx.intern_str("__getitem__"))
-                .is_some(),
-        ))
-    })
+macro_rules! mapping_lists {
+    ($($name:ident => $method:literal,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(pointer: *mut Object) -> *mut Object {
+                object(|vm| {
+                    let view = vm.call_method(&*arg(vm, pointer)?, $method, ())?;
+                    vm.ctx.types.list_type.as_object().call((view,), vm)
+                })
+            }
+        )*
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMapping_Size(pointer: *mut Object) -> isize {
-    PyObject_Size(pointer)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMapping_Length(pointer: *mut Object) -> isize {
-    PyObject_Size(pointer)
-}
-
-fn mapping_list(pointer: *mut Object, method: &'static str) -> *mut Object {
-    object(|vm| {
-        let view = vm.call_method(&*arg(vm, pointer)?, method, ())?;
-        vm.ctx.types.list_type.as_object().call((view,), vm)
-    })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMapping_Keys(pointer: *mut Object) -> *mut Object {
-    mapping_list(pointer, "keys")
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMapping_Values(pointer: *mut Object) -> *mut Object {
-    mapping_list(pointer, "values")
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMapping_Items(pointer: *mut Object) -> *mut Object {
-    mapping_list(pointer, "items")
+mapping_lists! {
+    PyMapping_Keys => "keys",
+    PyMapping_Values => "values",
+    PyMapping_Items => "items",
 }
 
 #[unsafe(no_mangle)]
@@ -2383,22 +2232,39 @@ pub extern "C" fn PyMapping_GetItemString(pointer: *mut Object, key: *const c_ch
     object(|vm| arg(vm, pointer)?.get_item(name(vm, key)?, vm))
 }
 
+fn import(vm: &VirtualMachine, module: &str) -> PyResult {
+    vm.import(&vm.ctx.new_str(module), 0)?;
+    modules(vm)?.get_item(module, vm)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn PyImport_ImportModule(module: *const c_char) -> *mut Object {
     object(|vm| import(vm, name(vm, module)?))
 }
 
-fn import(vm: &VirtualMachine, module: &str) -> PyResult {
-    vm.import(&vm.ctx.new_str(module), 0)?;
-    vm.sys_module.get_attr("modules", vm)?.get_item(module, vm)
-}
-
 #[unsafe(no_mangle)]
 pub extern "C" fn PyImport_Import(module: *mut Object) -> *mut Object {
-    object(|vm| {
-        let module = string(vm, module)?;
-        import(vm, &module.to_string_lossy())
-    })
+    object(|vm| import(vm, &string(vm, module)?.to_string_lossy()))
+}
+
+fn import_level(
+    vm: &VirtualMachine,
+    module: PyObjectRef,
+    globals: *mut Object,
+    locals: *mut Object,
+    fromlist: *mut Object,
+    level: c_int,
+) -> PyResult {
+    vm.builtins.get_attr("__import__", vm)?.call(
+        (
+            module,
+            opt_arg(vm, globals)?,
+            opt_arg(vm, locals)?,
+            opt_arg(vm, fromlist)?,
+            level,
+        ),
+        vm,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2410,23 +2276,22 @@ pub extern "C" fn PyImport_ImportModuleLevel(
     level: c_int,
 ) -> *mut Object {
     object(|vm| {
-        let part = |pointer: *mut Object| {
-            if pointer.is_null() {
-                Ok(vm.ctx.none())
-            } else {
-                arg(vm, pointer)
-            }
-        };
-        vm.builtins.get_attr("__import__", vm)?.call(
-            (
-                vm.ctx.new_str(name(vm, module)?),
-                part(globals)?,
-                part(locals)?,
-                part(fromlist)?,
-                level,
-            ),
-            vm,
-        )
+        let name = vm.ctx.new_str(name(vm, module)?).into();
+        import_level(vm, name, globals, locals, fromlist, level)
+    })
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyImport_ImportModuleLevelObject(
+    module: *mut Object,
+    globals: *mut Object,
+    locals: *mut Object,
+    fromlist: *mut Object,
+    level: c_int,
+) -> *mut Object {
+    object(|vm| {
+        let name = arg(vm, module)?;
+        import_level(vm, name, globals, locals, fromlist, level)
     })
 }
 
@@ -2445,10 +2310,7 @@ pub unsafe extern "C" fn PyBuffer_FillInfo(
     flags: c_int,
 ) -> c_int {
     if flags & BUFFER_WRITABLE != 0 && readonly != 0 {
-        guard((), |vm| {
-            set_error(vm.new_buffer_error("Object is not writable.".to_owned()));
-            Ok(())
-        });
+        set_vm_error(|vm| vm.new_buffer_error("Object is not writable.".to_owned()));
         return -1;
     }
     if !owner.is_null() {
@@ -2503,18 +2365,13 @@ pub unsafe extern "C" fn PyObject_GetBuffer(
             )
         };
     }
-    if !pointer.is_null()
-        && let Some(getbuffer) =
-            crate::buffer::procs(unsafe { (*pointer).ty }).and_then(|procs| procs.getbuffer)
-    {
-        return unsafe { getbuffer(pointer, view, flags) };
-    }
-    let exporter = whole_view_exporter(pointer, flags);
-    if !exporter.is_null()
-        && let Some(getbuffer) =
-            crate::buffer::procs(unsafe { (*exporter).ty }).and_then(|procs| procs.getbuffer)
-    {
-        return unsafe { getbuffer(exporter, view, flags) };
+    for candidate in [pointer, whole_view_exporter(pointer, flags)] {
+        if !candidate.is_null()
+            && let Some(getbuffer) =
+                crate::buffer::procs(unsafe { (*candidate).ty }).and_then(|p| p.getbuffer)
+        {
+            return unsafe { getbuffer(candidate, view, flags) };
+        }
     }
     guard(-1, |vm| {
         let value = arg(vm, pointer)?;
@@ -2549,16 +2406,14 @@ fn whole_view_exporter(pointer: *mut Object, flags: c_int) -> *mut Object {
         };
         let exporter = memory.exporter_buffer();
         let (mine, theirs) = (memory.view_desc(), &exporter.desc);
-        let whole = mine.len == theirs.len
-            && mine.offset == theirs.offset
+        let whole = crate::buffer::same_layout(mine, theirs)
             && mine.itemsize == theirs.itemsize
-            && mine.format == theirs.format
-            && mine.dim_desc == theirs.dim_desc
             && (flags & BUFFER_WRITABLE == 0 || !mine.readonly);
-        let held = match exporter.obj.downcast_ref::<crate::buffer::CBuffer>() {
-            Some(holder) if whole => holder.view(),
-            _ => null_mut(),
-        };
+        let held = exporter
+            .obj
+            .downcast_ref::<crate::buffer::CBuffer>()
+            .filter(|_| whole)
+            .map_or(null_mut(), |h| h.view());
         Ok(if held.is_null() {
             null_mut()
         } else {
@@ -2619,70 +2474,62 @@ pub unsafe extern "C" fn PyThread_free_lock(lock: *mut c_void) {
     unsafe { heap::release(lock) };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyThread_acquire_lock(_lock: *mut c_void, _wait: c_int) -> c_int {
-    1
+macro_rules! const_stubs {
+    ($(pub $(unsafe)? extern "C" fn $name:ident($($arg:ident: $ty:ty),*) $(-> $ret:ty)? = $body:expr;)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name($($arg: $ty),*) $(-> $ret)? {
+                $body
+            }
+        )*
+    };
+}
+
+const_stubs! {
+    pub extern "C" fn PyErr_Print() = { take_error(); };
+    pub extern "C" fn PyErr_WriteUnraisable(_o: *mut Object) = { take_error(); };
+    pub extern "C" fn PyErr_PrintEx(_s: c_int) = { take_error(); };
+    pub extern "C" fn PyErr_WarnEx(_category: *mut Object, _message: *const c_char, _level: isize) -> c_int = 0;
+    pub extern "C" fn PyObject_ClearWeakRefs(_pointer: *mut Object) = ();
+    pub extern "C" fn PyThread_acquire_lock(_lock: *mut c_void, _wait: c_int) -> c_int = 1;
+    pub extern "C" fn PyThread_release_lock(_lock: *mut c_void) = ();
+    pub extern "C" fn PyEval_SaveThread() -> *mut c_void = null_mut();
+    pub extern "C" fn PyEval_RestoreThread(_state: *mut c_void) = ();
+    pub extern "C" fn PyThreadState_Swap(_state: *mut c_void) -> *mut c_void = null_mut();
+    pub extern "C" fn PyGILState_Ensure() -> c_int = 0;
+    pub extern "C" fn PyGILState_Release(_state: c_int) = ();
+    pub extern "C" fn PyGILState_Check() -> c_int = 1;
+    pub extern "C" fn Py_IsInitialized() -> c_int = 1;
+    pub extern "C" fn Py_EnterRecursiveCall(_location: *const c_char) -> c_int = 0;
+    pub extern "C" fn Py_LeaveRecursiveCall() = ();
+    pub extern "C" fn PyInterpreterState_GetID(_interpreter: *mut c_void) -> i64 = 0;
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyThread_release_lock(_lock: *mut c_void) {}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyEval_SaveThread() -> *mut c_void {
-    null_mut()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyEval_RestoreThread(_state: *mut c_void) {}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyThreadState_Swap(_state: *mut c_void) -> *mut c_void {
-    null_mut()
+pub unsafe extern "C" fn PyErr_NormalizeException(
+    _ty: *mut *mut Object,
+    _value: *mut *mut Object,
+    _traceback: *mut *mut Object,
+) {
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyFile_WriteString(data: *const c_char, file: *mut Object) -> c_int {
     status(|vm| {
         let data = name(vm, data)?;
-        let write = arg(vm, file)?.get_attr("write", vm)?;
-        write.call((vm.ctx.new_str(data),), vm)?;
+        arg(vm, file)?
+            .get_attr("write", vm)?
+            .call((vm.ctx.new_str(data),), vm)?;
         Ok(())
     })
 }
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyGILState_Ensure() -> c_int {
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyGILState_Release(_state: c_int) {}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyGILState_Check() -> c_int {
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn Py_IsInitialized() -> c_int {
-    1
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn Py_EnterRecursiveCall(_location: *const c_char) -> c_int {
-    0
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn Py_LeaveRecursiveCall() {}
 
 fn optional(
     vm: &VirtualMachine,
     pointer: *mut Object,
     attribute: &str,
 ) -> PyResult<Option<PyObjectRef>> {
-    let value = arg(vm, pointer)?;
-    vm.get_attribute_opt(&value, vm.ctx.intern_str(attribute))
+    vm.get_attribute_opt(&*arg(vm, pointer)?, vm.ctx.intern_str(attribute))
 }
 
 #[unsafe(no_mangle)]
@@ -2691,17 +2538,11 @@ pub unsafe extern "C" fn PyObject_GetOptionalAttr(
     attribute: *mut Object,
     result: *mut *mut Object,
 ) -> c_int {
-    unsafe { *result = null_mut() };
-    guard(-1, |vm| {
-        let attribute = string(vm, attribute)?;
-        Ok(match optional(vm, pointer, &attribute.to_string_lossy())? {
-            Some(value) => {
-                unsafe { *result = new_ref(vm, &value) };
-                1
-            }
-            None => 0,
+    unsafe {
+        write_opt_ref(result, |vm| {
+            optional(vm, pointer, &string(vm, attribute)?.to_string_lossy())
         })
-    })
+    }
 }
 
 #[unsafe(no_mangle)]
@@ -2710,24 +2551,14 @@ pub unsafe extern "C" fn PyObject_GetOptionalAttrString(
     attribute: *const c_char,
     result: *mut *mut Object,
 ) -> c_int {
-    unsafe { *result = null_mut() };
-    guard(-1, |vm| {
-        Ok(match optional(vm, pointer, name(vm, attribute)?)? {
-            Some(value) => {
-                unsafe { *result = new_ref(vm, &value) };
-                1
-            }
-            None => 0,
-        })
-    })
+    unsafe { write_opt_ref(result, |vm| optional(vm, pointer, name(vm, attribute)?)) }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyObject_HasAttrWithError(pointer: *mut Object, attribute: *mut Object) -> c_int {
     guard(-1, |vm| {
-        let attribute = string(vm, attribute)?;
         Ok(c_int::from(
-            optional(vm, pointer, &attribute.to_string_lossy())?.is_some(),
+            optional(vm, pointer, &string(vm, attribute)?.to_string_lossy())?.is_some(),
         ))
     })
 }
@@ -2797,6 +2628,7 @@ binary_numbers! {
     PyNumber_InPlaceRshift => _irshift,
     PyNumber_InPlaceLshift => _ilshift,
     PyUnicode_Format => _mod,
+    PyUnicode_Concat => _add,
 }
 
 #[unsafe(no_mangle)]
@@ -2821,8 +2653,7 @@ pub extern "C" fn PyList_GetItemRef(pointer: *mut Object, at: isize) -> *mut Obj
 #[unsafe(no_mangle)]
 pub extern "C" fn PyArg_ValidateKeywordArguments(keywords: *mut Object) -> c_int {
     guard(0, |vm| {
-        let keywords = dict(vm, keywords)?;
-        if keywords
+        if dict(vm, keywords)?
             .keys_vec()
             .iter()
             .any(|key| !key.fast_isinstance(vm.ctx.types.str_type))
@@ -2846,11 +2677,10 @@ pub extern "C" fn PyUnicode_DecodeASCII(
 ) -> *mut Object {
     object(|vm| {
         let bytes = unsafe { slice::from_raw_parts(data.cast::<u8>(), length.unsigned_abs()) };
-        let errors = text(errors).unwrap_or("strict");
         vm.call_method(
             vm.ctx.new_bytes(bytes.to_vec()).as_object(),
             "decode",
-            ("ascii", errors),
+            ("ascii", text(errors).unwrap_or("strict")),
         )
     })
 }
@@ -2865,20 +2695,22 @@ pub extern "C" fn PyUnicode_FindChar(
 ) -> isize {
     guard(-2, |vm| {
         let text = string(vm, pointer)?;
-        let length = text.char_len() as isize;
-        let start = start.clamp(0, length).unsigned_abs();
-        let end = end.clamp(0, length).unsigned_abs();
+        let len = text.char_len() as isize;
+        let (start, end) = (
+            start.clamp(0, len).unsigned_abs(),
+            end.clamp(0, len).unsigned_abs(),
+        );
         let points: Vec<u32> = text
             .as_wtf8()
             .code_points()
             .skip(start)
             .take(end.saturating_sub(start))
-            .map(|point| point.to_u32())
+            .map(|p| p.to_u32())
             .collect();
         let found = if direction > 0 {
-            points.iter().position(|&point| point == character)
+            points.iter().position(|&p| p == character)
         } else {
-            points.iter().rposition(|&point| point == character)
+            points.iter().rposition(|&p| p == character)
         };
         Ok(found.map_or(-1, |at| (start + at) as isize))
     })
@@ -2888,16 +2720,11 @@ pub extern "C" fn PyUnicode_FindChar(
 pub static _PyByteArray_empty_string: [c_char; 1] = [0];
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyByteArray_Size(pointer: *mut Object) -> isize {
-    size(|vm| arg(vm, pointer)?.length(vm))
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn PyByteArray_AsString(pointer: *mut Object) -> *mut c_char {
     guard(null_mut(), |vm| {
         let value = arg(vm, pointer)?;
         let array = value
-            .downcast_ref::<rustpython_vm::builtins::PyByteArray>()
+            .downcast_ref::<PyByteArray>()
             .ok_or_else(|| vm.new_type_error("expected a bytearray".to_owned()))?;
         let data = array.borrow_buf();
         Ok(if data.is_empty() {
@@ -2909,40 +2736,24 @@ pub extern "C" fn PyByteArray_AsString(pointer: *mut Object) -> *mut c_char {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyMemoryView_FromObject(pointer: *mut Object) -> *mut Object {
-    object(|vm| {
-        vm.ctx
-            .types
-            .memoryview_type
-            .as_object()
-            .call((arg(vm, pointer)?,), vm)
-    })
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn PyMemoryView_GetContiguous(
     pointer: *mut Object,
     _buffer_type: c_int,
     order: c_char,
 ) -> *mut Object {
     object(|vm| {
-        let view = vm
-            .ctx
-            .types
-            .memoryview_type
-            .as_object()
-            .call((arg(vm, pointer)?,), vm)?;
-        let attribute = if order as u8 == b'F' {
+        let mv = vm.ctx.types.memoryview_type.as_object();
+        let view = mv.call((arg(vm, pointer)?,), vm)?;
+        let attr = if order as u8 == b'F' {
             "f_contiguous"
         } else {
             "c_contiguous"
         };
-        if view.get_attr(attribute, vm)?.try_to_bool(vm)? {
+        if view.get_attr(attr, vm)?.try_to_bool(vm)? {
             return Ok(view);
         }
-        let order = char::from(order as u8).to_string();
-        let bytes = vm.call_method(&view, "tobytes", (order,))?;
-        vm.ctx.types.memoryview_type.as_object().call((bytes,), vm)
+        let bytes = vm.call_method(&view, "tobytes", (char::from(order as u8).to_string(),))?;
+        mv.call((bytes,), vm)
     })
 }
 
@@ -2958,9 +2769,9 @@ pub unsafe extern "C" fn PyBuffer_IsContiguous(view: *const Buffer, order: c_cha
     let dimensions = view.ndim.unsigned_abs() as usize;
     let shape = unsafe { slice::from_raw_parts(view.shape, dimensions) };
     let strides = unsafe { slice::from_raw_parts(view.strides, dimensions) };
-    let walk = |order: &mut dyn Iterator<Item = usize>| {
+    let walk = |iter: &mut dyn Iterator<Item = usize>| {
         let mut expected = view.itemsize;
-        for at in order {
+        for at in iter {
             if shape[at] > 1 && strides[at] != expected {
                 return false;
             }
@@ -2968,8 +2779,7 @@ pub unsafe extern "C" fn PyBuffer_IsContiguous(view: *const Buffer, order: c_cha
         }
         true
     };
-    let c = walk(&mut (0..dimensions).rev());
-    let f = walk(&mut (0..dimensions));
+    let (c, f) = (walk(&mut (0..dimensions).rev()), walk(&mut (0..dimensions)));
     c_int::from(match order as u8 {
         b'C' => c,
         b'F' => f,
@@ -2977,18 +2787,34 @@ pub unsafe extern "C" fn PyBuffer_IsContiguous(view: *const Buffer, order: c_cha
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyFloat_Pack8(value: f64, data: *mut c_char, little: c_int) -> c_int {
-    let bytes = if little != 0 {
-        value.to_le_bytes()
-    } else {
-        value.to_be_bytes()
-    };
+fn copy_out<const N: usize>(bytes: [u8; N], data: *mut c_char) -> c_int {
     unsafe {
         data.cast::<u8>()
-            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
+            .copy_from_nonoverlapping(bytes.as_ptr(), N)
     };
     0
+}
+
+fn copy_in<const N: usize>(data: *const c_char) -> [u8; N] {
+    let mut bytes = [0; N];
+    unsafe {
+        bytes
+            .as_mut_ptr()
+            .copy_from_nonoverlapping(data.cast::<u8>(), N)
+    };
+    bytes
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyFloat_Pack8(value: f64, data: *mut c_char, little: c_int) -> c_int {
+    copy_out(
+        if little != 0 {
+            value.to_le_bytes()
+        } else {
+            value.to_be_bytes()
+        },
+        data,
+    )
 }
 
 #[unsafe(no_mangle)]
@@ -2999,26 +2825,19 @@ pub extern "C" fn PyFloat_Pack4(value: f64, data: *mut c_char, little: c_int) ->
             Err(vm.new_overflow_error("float too large to pack with f format".to_owned()))
         });
     }
-    let bytes = if little != 0 {
-        single.to_le_bytes()
-    } else {
-        single.to_be_bytes()
-    };
-    unsafe {
-        data.cast::<u8>()
-            .copy_from_nonoverlapping(bytes.as_ptr(), bytes.len())
-    };
-    0
+    copy_out(
+        if little != 0 {
+            single.to_le_bytes()
+        } else {
+            single.to_be_bytes()
+        },
+        data,
+    )
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyFloat_Unpack8(data: *const c_char, little: c_int) -> f64 {
-    let mut bytes = [0; size_of::<f64>()];
-    unsafe {
-        bytes
-            .as_mut_ptr()
-            .copy_from_nonoverlapping(data.cast::<u8>(), bytes.len())
-    };
+    let bytes = copy_in::<8>(data);
     if little != 0 {
         f64::from_le_bytes(bytes)
     } else {
@@ -3028,12 +2847,7 @@ pub extern "C" fn PyFloat_Unpack8(data: *const c_char, little: c_int) -> f64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyFloat_Unpack4(data: *const c_char, little: c_int) -> f64 {
-    let mut bytes = [0; size_of::<f32>()];
-    unsafe {
-        bytes
-            .as_mut_ptr()
-            .copy_from_nonoverlapping(data.cast::<u8>(), bytes.len())
-    };
+    let bytes = copy_in::<4>(data);
     f64::from(if little != 0 {
         f32::from_le_bytes(bytes)
     } else {
@@ -3047,23 +2861,8 @@ pub unsafe extern "C" fn PyErr_GetExcInfo(
     value: *mut *mut Object,
     traceback: *mut *mut Object,
 ) {
-    let (class, error, trace) = bridge::machine()
-        .and_then(|vm| vm.current_exception().map(|error| (vm, error)))
-        .map_or((null_mut(), null_mut(), null_mut()), |(vm, error)| {
-            let trace = error
-                .__traceback__()
-                .map_or(null_mut(), |trace| new_ref(vm, trace.as_object()));
-            (
-                new_ref(vm, error.class().as_object()),
-                new_ref(vm, error.as_object()),
-                trace,
-            )
-        });
-    unsafe {
-        *ty = class;
-        *value = error;
-        *traceback = trace;
-    }
+    let error = bridge::machine().and_then(VirtualMachine::current_exception);
+    unsafe { write_exc_info(error, ty, value, traceback) };
 }
 
 fn handled(vm: &VirtualMachine, value: *mut Object) -> PyResult<Option<PyBaseExceptionRef>> {
@@ -3082,10 +2881,7 @@ pub unsafe extern "C" fn PyErr_SetExcInfo(
     value: *mut Object,
     traceback: *mut Object,
 ) {
-    guard((), |vm| {
-        vm.set_exception(handled(vm, value)?);
-        Ok(())
-    });
+    PyErr_SetHandledException(value);
     unsafe {
         xdecref(ty);
         xdecref(value);
@@ -3134,16 +2930,6 @@ fn exception_at(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyBaseExc
         })
 }
 
-fn optional_exception(
-    vm: &VirtualMachine,
-    pointer: *mut Object,
-) -> PyResult<Option<PyBaseExceptionRef>> {
-    if pointer.is_null() || pointer == none() {
-        return Ok(None);
-    }
-    exception_at(vm, pointer).map(Some)
-}
-
 fn exception_link(
     pointer: *mut Object,
     link: impl FnOnce(&PyBaseException) -> Option<PyBaseExceptionRef>,
@@ -3154,46 +2940,49 @@ fn exception_link(
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyException_GetCause(pointer: *mut Object) -> *mut Object {
-    exception_link(pointer, PyBaseException::__cause__)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyException_GetContext(pointer: *mut Object) -> *mut Object {
-    exception_link(pointer, PyBaseException::__context__)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyException_SetCause(pointer: *mut Object, cause: *mut Object) {
+unsafe fn set_exception_link(
+    pointer: *mut Object,
+    linked: *mut Object,
+    set: impl FnOnce(&PyBaseException, Option<PyBaseExceptionRef>),
+) {
     guard((), |vm| {
-        exception_at(vm, pointer)?.set_cause(optional_exception(vm, cause)?);
+        let target = if linked.is_null() || linked == none() {
+            None
+        } else {
+            Some(exception_at(vm, linked)?)
+        };
+        set(&*exception_at(vm, pointer)?, target);
         Ok(())
     });
-    unsafe { xdecref(cause) };
+    unsafe { xdecref(linked) };
 }
 
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyException_SetContext(pointer: *mut Object, context: *mut Object) {
-    guard((), |vm| {
-        exception_at(vm, pointer)?.set_context(optional_exception(vm, context)?);
-        Ok(())
-    });
-    unsafe { xdecref(context) };
+macro_rules! exception_links {
+    ($($get:ident => $gmeth:ident, $set:ident => $smeth:ident;)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $get(p: *mut Object) -> *mut Object {
+                exception_link(p, PyBaseException::$gmeth)
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $set(p: *mut Object, v: *mut Object) {
+                unsafe { set_exception_link(p, v, PyBaseException::$smeth) };
+            }
+        )*
+    };
+}
+
+exception_links! {
+    PyException_GetCause => __cause__, PyException_SetCause => set_cause;
+    PyException_GetContext => __context__, PyException_SetContext => set_context;
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyException_SetTraceback(pointer: *mut Object, traceback: *mut Object) -> c_int {
     status(|vm| {
         let error = exception_at(vm, pointer)?;
-        let traceback = if traceback.is_null() || traceback == none() {
-            None
-        } else {
-            Some(arg(vm, traceback)?.downcast::<PyTraceback>().map_err(|_| {
-                vm.new_type_error("__traceback__ must be a traceback or None".to_owned())
-            })?)
-        };
-        error.set_traceback(traceback);
+        error.set_traceback(parse_traceback(vm, traceback)?);
         Ok(())
     })
 }
@@ -3216,9 +3005,9 @@ pub extern "C" fn PyException_SetArgs(pointer: *mut Object, args: *mut Object) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyTraceBack_Here(_frame: *mut Object) -> c_int {
-    guard(-1, |vm| {
-        let (Some(error), Some(frame)) = (bridge::current_error(), vm.current_frame()) else {
-            return Ok(0);
+    status(|vm| {
+        let (Some(error), Some(frame)) = (current_error(), vm.current_frame()) else {
+            return Ok(());
         };
         let next = error.as_object().get_attr("__traceback__", vm)?;
         let lasti = frame.as_object().get_attr("f_lasti", vm)?;
@@ -3237,14 +3026,8 @@ pub extern "C" fn PyTraceBack_Here(_frame: *mut Object) -> c_int {
             .traceback_type
             .as_object()
             .call((next, frame, lasti, lineno), vm)?;
-        error.as_object().set_attr("__traceback__", traceback, vm)?;
-        Ok(0)
+        error.as_object().set_attr("__traceback__", traceback, vm)
     })
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyErr_PrintEx(_set_last: c_int) {
-    PyErr_Print();
 }
 
 #[unsafe(no_mangle)]
@@ -3263,7 +3046,7 @@ pub extern "C" fn PySys_GetObject(attribute: *const c_char) -> *mut Object {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyEval_GetBuiltins() -> *mut Object {
-    bridge::borrowed_object(|vm| Ok(vm.builtins.dict().into()))
+    borrowed_object(|vm| Ok(vm.builtins.dict().into()))
 }
 
 fn modules(vm: &VirtualMachine) -> PyResult {
@@ -3272,7 +3055,7 @@ fn modules(vm: &VirtualMachine) -> PyResult {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyImport_GetModuleDict() -> *mut Object {
-    bridge::borrowed_object(modules)
+    borrowed_object(modules)
 }
 
 #[unsafe(no_mangle)]
@@ -3280,7 +3063,7 @@ pub extern "C" fn PyImport_GetModule(module: *mut Object) -> *mut Object {
     guard(null_mut(), |vm| {
         Ok(modules(vm)?
             .get_item(&*arg(vm, module)?, vm)
-            .map_or(null_mut(), |module| new_ref(vm, &module)))
+            .map_or(null_mut(), |m| new_ref(vm, &m)))
     })
 }
 
@@ -3298,36 +3081,7 @@ pub extern "C" fn PyImport_AddModuleRef(module: *const c_char) -> *mut Object {
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyImport_ImportModuleLevelObject(
-    module: *mut Object,
-    globals: *mut Object,
-    locals: *mut Object,
-    fromlist: *mut Object,
-    level: c_int,
-) -> *mut Object {
-    object(|vm| {
-        let part = |pointer: *mut Object| {
-            if pointer.is_null() {
-                Ok(vm.ctx.none())
-            } else {
-                arg(vm, pointer)
-            }
-        };
-        vm.builtins.get_attr("__import__", vm)?.call(
-            (
-                arg(vm, module)?,
-                part(globals)?,
-                part(locals)?,
-                part(fromlist)?,
-                level,
-            ),
-            vm,
-        )
-    })
-}
-
-static INTERPRETER: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+static INTERPRETER: AtomicU8 = AtomicU8::new(0);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyInterpreterState_Get() -> *mut c_void {
@@ -3335,18 +3089,13 @@ pub extern "C" fn PyInterpreterState_Get() -> *mut c_void {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn PyInterpreterState_GetID(_interpreter: *mut c_void) -> i64 {
-    0
-}
-
-#[unsafe(no_mangle)]
 pub extern "C" fn PyObject_GC_Track(pointer: *mut c_void) {
-    crate::bridge::track_gc(pointer);
+    bridge::track_gc(pointer);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn PyObject_GC_UnTrack(pointer: *mut c_void) {
-    crate::bridge::untrack_gc(pointer);
+    bridge::untrack_gc(pointer);
 }
 
 #[unsafe(no_mangle)]
@@ -3364,12 +3113,9 @@ pub unsafe extern "C" fn _PyObject_GC_NewVar(ty: *mut Type, items: isize) -> *mu
     unsafe { crate::types::_PyObject_NewVar(ty, items) }
 }
 
-fn capsule(
-    vm: &VirtualMachine,
-    pointer: *mut Object,
-) -> PyResult<PyRef<rustpython_vm::builtins::PyCapsule>> {
+fn capsule(vm: &VirtualMachine, pointer: *mut Object) -> PyResult<PyRef<PyCapsule>> {
     arg(vm, pointer)?
-        .downcast::<rustpython_vm::builtins::PyCapsule>()
+        .downcast::<PyCapsule>()
         .map_err(|_| vm.new_value_error("the object is not a capsule".to_owned()))
 }
 
@@ -3393,11 +3139,9 @@ pub extern "C" fn PyCapsule_New(
         }
         let capsule_name =
             (!capsule_name.is_null()).then(|| unsafe { CStr::from_ptr(capsule_name) });
-        Ok(
-            rustpython_vm::builtins::PyCapsule::new(pointer, capsule_name, None)
-                .into_ref(&vm.ctx)
-                .into(),
-        )
+        Ok(PyCapsule::new(pointer, capsule_name, None)
+            .into_ref(&vm.ctx)
+            .into())
     })
 }
 
@@ -3446,6 +3190,11 @@ pub extern "C" fn PyCapsule_SetPointer(pointer: *mut Object, value: *mut c_void)
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn PyCapsule_SetDestructor(pointer: *mut Object, _destructor: *mut c_void) -> c_int {
+    status(|vm| capsule(vm, pointer).map(drop))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn PyCapsule_IsValid(pointer: *mut Object, capsule_name: *const c_char) -> c_int {
     let Some(vm) = bridge::machine() else {
         return 0;
@@ -3456,15 +3205,13 @@ pub extern "C" fn PyCapsule_IsValid(pointer: *mut Object, capsule_name: *const c
     let Ok(value) = arg(vm, pointer) else {
         return 0;
     };
-    value
-        .downcast_ref::<rustpython_vm::builtins::PyCapsule>()
-        .map_or(0, |capsule| {
-            c_int::from(!capsule.pointer().is_null() && same_name(capsule.name(), capsule_name))
-        })
+    value.downcast_ref::<PyCapsule>().map_or(0, |capsule| {
+        c_int::from(!capsule.pointer().is_null() && same_name(capsule.name(), capsule_name))
+    })
 }
 
 thread_local! {
-    static FUNCTIONS: RefCell<crate::address::AddressMap<(usize, usize)>> = const { RefCell::new(crate::address::map()) };
+    static FUNCTIONS: RefCell<AddressMap<(usize, usize)>> = const { RefCell::new(map()) };
 }
 
 #[unsafe(no_mangle)]
@@ -3479,9 +3226,7 @@ pub unsafe extern "C" fn PyCMethod_New(
         if !zelf.is_null() {
             unsafe { incref(zelf) };
         }
-        let address = def as usize;
-        let owner = zelf as usize;
-        let defining = class as usize;
+        let (address, owner, defining) = (def as usize, zelf as usize, class as usize);
         let f = crate::types::function(vm, function_name, move |vm, args| {
             crate::types::invoke(
                 vm,
@@ -3491,11 +3236,10 @@ pub unsafe extern "C" fn PyCMethod_New(
                 args,
             )
         });
-        if !module.is_null() {
-            let module = arg(vm, module)?;
-            if let Ok(module) = module.get_attr("__name__", vm) {
-                let _ = f.set_attr("__module__", module, vm);
-            }
+        if !module.is_null()
+            && let Ok(name) = arg(vm, module)?.get_attr("__name__", vm)
+        {
+            let _ = f.set_attr("__module__", name, vm);
         }
         FUNCTIONS.with_borrow_mut(|functions| {
             functions.insert(f.as_object() as *const PyObject as usize, (address, owner))
@@ -3516,9 +3260,8 @@ pub unsafe extern "C" fn PyCFunction_NewEx(
 fn native(pointer: *mut Object) -> Option<(usize, usize)> {
     let vm = bridge::machine()?;
     let value = arg(vm, pointer).ok()?;
-    FUNCTIONS.with_borrow(|functions| {
-        functions
-            .get(&(value.as_object() as *const PyObject as usize))
+    FUNCTIONS.with_borrow(|f| {
+        f.get(&(value.as_object() as *const PyObject as usize))
             .copied()
     })
 }
@@ -3549,22 +3292,20 @@ pub extern "C" fn PyMethod_New(function: *mut Object, zelf: *mut Object) -> *mut
     })
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMethod_Function(method: *mut Object) -> *mut Object {
-    bridge::borrowed_object(|vm| arg(vm, method)?.get_attr("__func__", vm))
+macro_rules! borrowed_attrs {
+    ($($name:ident => $attr:literal,)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $name(p: *mut Object) -> *mut Object {
+                borrowed_object(|vm| arg(vm, p)?.get_attr($attr, vm))
+            }
+        )*
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMethod_Self(method: *mut Object) -> *mut Object {
-    bridge::borrowed_object(|vm| arg(vm, method)?.get_attr("__self__", vm))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyCapsule_SetDestructor(pointer: *mut Object, _destructor: *mut c_void) -> c_int {
-    status(|vm| {
-        capsule(vm, pointer)?;
-        Ok(())
-    })
+borrowed_attrs! {
+    PyMethod_Function => "__func__",
+    PyMethod_Self => "__self__",
 }
 
 #[unsafe(no_mangle)]

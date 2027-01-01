@@ -14,14 +14,10 @@ pub use estimate::{
 #[non_exhaustive]
 pub enum CostStatus {
     EstimatedFromUsage,
-
     ReportedByProvider,
-
     #[default]
     UsageNotReported,
-
     Unpriced,
-
     #[serde(other)]
     Other,
 }

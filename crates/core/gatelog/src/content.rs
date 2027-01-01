@@ -1,6 +1,11 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::{BuildHasher, Hasher};
 
+use nanocode_digest::blake3;
+
+use crate::formats::BASE_VERSION;
+use crate::wire::{ChunkRef, ChunkRow, Content, Hash};
+
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct HashBuildHasher;
 
@@ -15,15 +20,13 @@ impl Hasher for HashHasher {
 
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
-        if let Some(head) = bytes.first_chunk::<8>() {
-            self.0 = u64::from_ne_bytes(*head);
+        self.0 = if let Some(head) = bytes.first_chunk::<8>() {
+            u64::from_ne_bytes(*head)
         } else {
-            let mut value = 0_u64;
-            for &byte in bytes {
-                value = value.wrapping_shl(8) | u64::from(byte);
-            }
-            self.0 = value;
-        }
+            bytes
+                .iter()
+                .fold(0_u64, |v, &b| v.wrapping_shl(8) | u64::from(b))
+        };
     }
 }
 
@@ -39,11 +42,6 @@ impl BuildHasher for HashBuildHasher {
 pub(crate) type DigestMap<V> = HashMap<Hash, V, HashBuildHasher>;
 pub(crate) type DigestSet = HashSet<Hash, HashBuildHasher>;
 
-use nanocode_digest::blake3;
-
-use crate::formats::BASE_VERSION;
-use crate::wire::{ChunkRef, ChunkRow, Content, Hash};
-
 const KIB: usize = 1 << 10;
 pub const INLINE_MAX: usize = KIB;
 pub const WHOLE_MAX: usize = 16 * KIB;
@@ -51,34 +49,25 @@ const WHOLE_CACHE_MAX: usize = 2048;
 pub const CHUNK_MIN: usize = 4 * KIB;
 pub const CHUNK_AVG: usize = 16 * KIB;
 pub const CHUNK_MAX: usize = 64 * KIB;
-const NORMALIZATION: u32 = 2;
 const AVG_BITS: u32 = CHUNK_AVG.trailing_zeros();
-const MASK_SMALL: u64 = !(u64::MAX >> (AVG_BITS + NORMALIZATION));
-const MASK_LARGE: u64 = !(u64::MAX >> (AVG_BITS - NORMALIZATION));
+const MASK_SMALL: u64 = !(u64::MAX >> (AVG_BITS + 2));
+const MASK_LARGE: u64 = !(u64::MAX >> (AVG_BITS - 2));
 const GEAR_ENTRIES: usize = 1 << u8::BITS;
-const SPLITMIX_GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
-const SPLITMIX_MIX1: u64 = 0xBF58_476D_1CE4_E5B9;
-const SPLITMIX_MIX2: u64 = 0x94D0_49BB_1331_11EB;
-const SPLITMIX_SHIFT1: u32 = 30;
-const SPLITMIX_SHIFT2: u32 = 27;
-const SPLITMIX_SHIFT3: u32 = 31;
 
-const fn gear() -> [u64; GEAR_ENTRIES] {
+static GEAR: [u64; GEAR_ENTRIES] = {
     let mut table = [0; GEAR_ENTRIES];
     let mut state = BASE_VERSION as u64;
     let mut index = 0;
     while index < GEAR_ENTRIES {
-        state = state.wrapping_add(SPLITMIX_GAMMA);
+        state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
         let mut mixed = state;
-        mixed = (mixed ^ (mixed >> SPLITMIX_SHIFT1)).wrapping_mul(SPLITMIX_MIX1);
-        mixed = (mixed ^ (mixed >> SPLITMIX_SHIFT2)).wrapping_mul(SPLITMIX_MIX2);
-        table[index] = mixed ^ (mixed >> SPLITMIX_SHIFT3);
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        table[index] = mixed ^ (mixed >> 31);
         index += 1;
     }
     table
-}
-
-static GEAR: [u64; GEAR_ENTRIES] = gear();
+};
 
 #[must_use]
 pub fn cut(bytes: &[u8]) -> usize {
@@ -88,16 +77,12 @@ pub fn cut(bytes: &[u8]) -> usize {
     let max = bytes.len().min(CHUNK_MAX);
     let normal = bytes.len().min(CHUNK_AVG);
     let mut hash = 0_u64;
-    for (offset, &byte) in bytes[CHUNK_MIN..normal].iter().enumerate() {
-        hash = (hash << 1).wrapping_add(GEAR[usize::from(byte)]);
-        if hash & MASK_SMALL == 0 {
-            return CHUNK_MIN + offset + 1;
-        }
-    }
-    for (offset, &byte) in bytes[normal..max].iter().enumerate() {
-        hash = (hash << 1).wrapping_add(GEAR[usize::from(byte)]);
-        if hash & MASK_LARGE == 0 {
-            return normal + offset + 1;
+    for (start, end, mask) in [(CHUNK_MIN, normal, MASK_SMALL), (normal, max, MASK_LARGE)] {
+        for (offset, &byte) in bytes[start..end].iter().enumerate() {
+            hash = (hash << 1).wrapping_add(GEAR[usize::from(byte)]);
+            if hash & mask == 0 {
+                return start + offset + 1;
+            }
         }
     }
     max
@@ -105,12 +90,11 @@ pub fn cut(bytes: &[u8]) -> usize {
 
 pub fn chunks(mut bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
     std::iter::from_fn(move || {
-        if bytes.is_empty() {
-            return None;
-        }
-        let (chunk, rest) = bytes.split_at(cut(bytes));
-        bytes = rest;
-        Some(chunk)
+        (!bytes.is_empty()).then(|| {
+            let (chunk, rest) = bytes.split_at(cut(bytes));
+            bytes = rest;
+            chunk
+        })
     })
 }
 
@@ -139,25 +123,21 @@ pub struct ContentIndex {
 
 impl ContentIndex {
     pub fn place(&mut self, bytes: &[u8], at: At) -> Placed {
-        if bytes.len() < INLINE_MAX {
-            return Placed {
-                content: Content::Inline(bytes.to_vec()),
-                rows: Vec::new(),
-            };
-        }
         if bytes.len() < WHOLE_MAX {
-            let digest = hash(bytes);
-            if let Some(first) = self.whole.get(&digest) {
-                return Placed {
-                    content: Content::Same {
-                        seq: first.seq,
-                        entry: first.entry,
-                    },
-                    rows: Vec::new(),
-                };
-            }
-            if self.whole.len() < WHOLE_CACHE_MAX {
-                self.whole.insert(digest, at);
+            if bytes.len() >= INLINE_MAX {
+                let digest = hash(bytes);
+                if let Some(first) = self.whole.get(&digest) {
+                    return Placed {
+                        content: Content::Same {
+                            seq: first.seq,
+                            entry: first.entry,
+                        },
+                        rows: Vec::new(),
+                    };
+                }
+                if self.whole.len() < WHOLE_CACHE_MAX {
+                    self.whole.insert(digest, at);
+                }
             }
             return Placed {
                 content: Content::Inline(bytes.to_vec()),
@@ -190,7 +170,7 @@ impl ContentIndex {
 
     pub fn record(&mut self, content: &Content, at: At) {
         match content {
-            Content::Inline(bytes) if bytes.len() >= INLINE_MAX && bytes.len() < WHOLE_MAX => {
+            Content::Inline(bytes) if (INLINE_MAX..WHOLE_MAX).contains(&bytes.len()) => {
                 self.whole.entry(hash(bytes)).or_insert(at);
             }
             Content::Chunks { chunks, .. } => {
@@ -201,18 +181,13 @@ impl ContentIndex {
     }
 
     pub(crate) fn whole_sorted(&self) -> Vec<(Hash, At)> {
-        let mut whole: Vec<(Hash, At)> = self.whole.iter().map(|(hash, at)| (*hash, *at)).collect();
+        let mut whole: Vec<(Hash, At)> = self.whole.iter().map(|(h, at)| (*h, *at)).collect();
         nanocode_sync::sort::sort_unstable_by(&mut whole, |a, b| a.0.cmp(&b.0));
         whole
     }
 
     pub(crate) fn chunks_sorted(&self, keep: impl Fn(&Hash) -> bool) -> Vec<Hash> {
-        let mut chunks: Vec<Hash> = self
-            .chunks
-            .iter()
-            .filter(|hash| keep(hash))
-            .copied()
-            .collect();
+        let mut chunks: Vec<Hash> = self.chunks.iter().filter(|h| keep(h)).copied().collect();
         nanocode_sync::sort::sort_unstable_by(&mut chunks, Ord::cmp);
         chunks
     }

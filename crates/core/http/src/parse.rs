@@ -1,41 +1,14 @@
 use std::{fmt, str};
 
-macro_rules! byte_map {
-    ($pattern:pat) => {{
-        let mut map = [false; 256];
-        let mut at = 0;
-        while at < map.len() {
-            map[at] = matches!(at as u8, $pattern);
-            at += 1;
-        }
-        map
-    }};
+use crate::types::is_token;
+
+const fn is_uri_byte(byte: u8) -> bool {
+    matches!(byte, b'!'..=0x7e | 0x80..=0xff)
 }
 
-static URI_MAP: [bool; 256] = byte_map!(b'!'..=0x7e | 0x80..=0xff);
-
-static TOKEN_MAP: [bool; 256] = byte_map!(
-    b'A'..=b'Z'
-        | b'a'..=b'z'
-        | b'0'..=b'9'
-        | b'!'
-        | b'#'
-        | b'$'
-        | b'%'
-        | b'&'
-        | b'\''
-        | b'*'
-        | b'+'
-        | b'-'
-        | b'.'
-        | b'^'
-        | b'_'
-        | b'`'
-        | b'|'
-        | b'~'
-);
-
-static HEADER_VALUE_MAP: [bool; 256] = byte_map!(b'\t' | b' '..=0x7e | 0x80..=0xff);
+const fn is_header_value_byte(byte: u8) -> bool {
+    matches!(byte, b'\t' | b' '..=0x7e | 0x80..=0xff)
+}
 
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Error {
@@ -48,9 +21,9 @@ pub enum Error {
     Version,
 }
 
-impl Error {
-    const fn description(self) -> &'static str {
-        match self {
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
             Self::HeaderName => "invalid header name",
             Self::HeaderValue => "invalid header value",
             Self::NewLine => "invalid new line",
@@ -58,13 +31,7 @@ impl Error {
             Self::Token => "invalid token",
             Self::TooManyHeaders => "too many headers",
             Self::Version => "invalid HTTP version",
-        }
-    }
-}
-
-impl fmt::Display for Error {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.description())
+        })
     }
 }
 
@@ -95,14 +62,14 @@ pub struct Header<'a> {
 }
 
 impl fmt::Debug for Header<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut header = formatter.debug_struct("Header");
-        header.field("name", &self.name);
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = f.debug_struct("Header");
+        s.field("name", &self.name);
         match str::from_utf8(self.value) {
-            Ok(value) => header.field("value", &value),
-            Err(_) => header.field("value", &self.value),
+            Ok(v) => s.field("value", &v),
+            Err(_) => s.field("value", &self.value),
         };
-        header.finish()
+        s.finish()
     }
 }
 
@@ -136,10 +103,6 @@ impl<'a> Bytes<'a> {
         Some(byte)
     }
 
-    fn slice(&mut self) -> &'a [u8] {
-        self.slice_skip(0)
-    }
-
     fn slice_skip(&mut self, skip: usize) -> &'a [u8] {
         assert!(
             self.at - self.start >= skip,
@@ -150,16 +113,9 @@ impl<'a> Bytes<'a> {
         marked
     }
 
-    const fn position(&self) -> usize {
-        self.at
-    }
-
-    fn skip_while(&mut self, map: &[bool; 256]) {
+    fn skip_while(&mut self, pred: fn(u8) -> bool) {
         let rest = &self.slice[self.at..];
-        self.at += rest
-            .iter()
-            .position(|&byte| !map[usize::from(byte)])
-            .unwrap_or(rest.len());
+        self.at += rest.iter().position(|&b| !pred(b)).unwrap_or(rest.len());
     }
 }
 
@@ -213,12 +169,9 @@ impl<'h, 'b> Request<'h, 'b> {
         self.method = Some(complete!(parse_method(&mut bytes)));
         self.path = Some(complete!(parse_uri(&mut bytes)));
         self.version = Some(complete!(parse_version(&mut bytes)));
-        complete!(newline(&mut bytes));
-        let line = bytes.position();
-        let (count, length) = complete!(parse_headers(&mut bytes, self.headers));
-        let headers = std::mem::take(&mut self.headers);
-        self.headers = &mut headers[..count];
-        Ok(Status::Complete(line + length))
+        complete!(newline(&mut bytes, Error::NewLine));
+        bytes.slice_skip(0);
+        finish_headers(&mut bytes, &mut self.headers)
     }
 }
 
@@ -244,30 +197,34 @@ impl<'h, 'b> Response<'h, 'b> {
         complete!(skip_empty_lines(&mut bytes));
         self.version = Some(complete!(parse_version(&mut bytes)));
         expect!(bytes, b' ', Error::Version);
-        bytes.slice();
+        bytes.slice_skip(0);
         self.code = Some(complete!(parse_code(&mut bytes)));
-        match next!(bytes) {
+        self.reason = Some(match next!(bytes) {
             b' ' => {
-                bytes.slice();
-                self.reason = Some(complete!(parse_reason(&mut bytes)));
+                bytes.slice_skip(0);
+                complete!(parse_reason(&mut bytes))
             }
             b'\r' => {
                 expect!(bytes, b'\n', Error::Status);
-                bytes.slice();
-                self.reason = Some("");
+                bytes.slice_skip(0);
+                ""
             }
             b'\n' => {
-                bytes.slice();
-                self.reason = Some("");
+                bytes.slice_skip(0);
+                ""
             }
             _ => return Err(Error::Status),
-        }
-        let line = bytes.position();
-        let (count, length) = complete!(parse_headers(&mut bytes, self.headers));
-        let headers = std::mem::take(&mut self.headers);
-        self.headers = &mut headers[..count];
-        Ok(Status::Complete(line + length))
+        });
+        finish_headers(&mut bytes, &mut self.headers)
     }
+}
+
+fn finish_headers<'h, 'b>(bytes: &mut Bytes<'b>, slot: &mut &'h mut [Header<'b>]) -> Result<usize> {
+    let line = bytes.at;
+    let (count, length) = complete!(parse_headers(bytes, slot));
+    let headers = std::mem::take(slot);
+    *slot = &mut headers[..count];
+    Ok(Status::Complete(line + length))
 }
 
 fn skip_empty_lines(bytes: &mut Bytes<'_>) -> Result<()> {
@@ -281,7 +238,7 @@ fn skip_empty_lines(bytes: &mut Bytes<'_>) -> Result<()> {
                 bytes.next();
             }
             Some(_) => {
-                bytes.slice();
+                bytes.slice_skip(0);
                 return Ok(Status::Complete(()));
             }
             None => return Ok(Status::Partial),
@@ -289,24 +246,20 @@ fn skip_empty_lines(bytes: &mut Bytes<'_>) -> Result<()> {
     }
 }
 
-fn newline(bytes: &mut Bytes<'_>) -> Result<()> {
-    match next!(bytes) {
+fn newline(bytes: &mut Bytes<'_>, err: Error) -> Result<usize> {
+    let skip = match next!(bytes) {
         b'\r' => {
-            expect!(bytes, b'\n', Error::NewLine);
-            bytes.slice();
+            expect!(bytes, b'\n', err);
+            2
         }
-        b'\n' => {
-            bytes.slice();
-        }
-        _ => return Err(Error::NewLine),
-    }
-    Ok(Status::Complete(()))
+        b'\n' => 1,
+        _ => return Err(err),
+    };
+    Ok(Status::Complete(skip))
 }
 
-const VERSION_PREFIX: &[u8] = b"HTTP/1.";
-
 fn parse_version(bytes: &mut Bytes<'_>) -> Result<u8> {
-    for &expected in VERSION_PREFIX {
+    for &expected in b"HTTP/1." {
         if next!(bytes) != expected {
             return Err(Error::Version);
         }
@@ -318,40 +271,28 @@ fn parse_version(bytes: &mut Bytes<'_>) -> Result<u8> {
     }
 }
 
-fn is_method_token(byte: u8) -> bool {
-    TOKEN_MAP[usize::from(byte)]
-}
-
-fn parse_method<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
-    if !is_method_token(next!(bytes)) {
-        return Err(Error::Token);
-    }
-    loop {
-        let byte = next!(bytes);
-        if byte == b' ' {
-            return Ok(Status::Complete(token_str(bytes.slice_skip(1))));
-        }
-        if !is_method_token(byte) {
-            return Err(Error::Token);
-        }
-    }
-}
-
 fn token_str(token: &[u8]) -> &str {
     str::from_utf8(token).expect("a token is ASCII")
 }
 
-fn parse_uri<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
-    let start = bytes.position();
-    bytes.skip_while(&URI_MAP);
-    let end = bytes.position();
-    if next!(bytes) != b' ' || end == start {
+fn parse_method<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
+    let start = bytes.at;
+    bytes.skip_while(is_token);
+    if bytes.at == start || next!(bytes) != b' ' {
         return Err(Error::Token);
     }
-    match str::from_utf8(bytes.slice_skip(1)) {
-        Ok(uri) => Ok(Status::Complete(uri)),
-        Err(_) => Err(Error::Token),
+    Ok(Status::Complete(token_str(bytes.slice_skip(1))))
+}
+
+fn parse_uri<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
+    let start = bytes.at;
+    bytes.skip_while(is_uri_byte);
+    if bytes.at == start || next!(bytes) != b' ' {
+        return Err(Error::Token);
     }
+    str::from_utf8(bytes.slice_skip(1))
+        .map(Status::Complete)
+        .map_err(|_| Error::Token)
 }
 
 fn parse_code(bytes: &mut Bytes<'_>) -> Result<u16> {
@@ -366,8 +307,7 @@ fn parse_code(bytes: &mut Bytes<'_>) -> Result<u16> {
 fn parse_reason<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
     let mut seen_obs_text = false;
     loop {
-        let byte = next!(bytes);
-        let skip = match byte {
+        let skip = match next!(bytes) {
             b'\r' => {
                 expect!(bytes, b'\n', Error::Status);
                 2
@@ -381,48 +321,39 @@ fn parse_reason<'a>(bytes: &mut Bytes<'a>) -> Result<&'a str> {
             _ => return Err(Error::Status),
         };
         let reason = bytes.slice_skip(skip);
-        if seen_obs_text {
-            return Ok(Status::Complete(""));
-        }
-        return Ok(Status::Complete(token_str(reason)));
+        return Ok(Status::Complete(if seen_obs_text {
+            ""
+        } else {
+            token_str(reason)
+        }));
     }
 }
 
-fn is_header_name_token(byte: u8) -> bool {
-    TOKEN_MAP[usize::from(byte)]
-}
-
-fn is_header_value_token(byte: u8) -> bool {
-    HEADER_VALUE_MAP[usize::from(byte)]
-}
-
 fn parse_headers<'a>(bytes: &mut Bytes<'a>, headers: &mut [Header<'a>]) -> Result<(usize, usize)> {
-    let start = bytes.position();
+    let start = bytes.at;
     let mut count = 0;
     loop {
         let byte = next!(bytes);
         if byte == b'\r' {
             expect!(bytes, b'\n', Error::NewLine);
-            return Ok(Status::Complete((count, bytes.position() - start)));
+            return Ok(Status::Complete((count, bytes.at - start)));
         }
         if byte == b'\n' {
-            return Ok(Status::Complete((count, bytes.position() - start)));
+            return Ok(Status::Complete((count, bytes.at - start)));
         }
-        if !is_header_name_token(byte) {
+        if !is_token(byte) {
             return Err(Error::HeaderName);
         }
-        bytes.skip_while(&TOKEN_MAP);
+        bytes.skip_while(is_token);
         if next!(bytes) != b':' {
             return Err(Error::HeaderName);
         }
         let name = token_str(bytes.slice_skip(1));
         let value = complete!(parse_header_value(bytes));
-        let Some(slot) = headers.get_mut(count) else {
-            return Err(Error::TooManyHeaders);
-        };
+        let slot = headers.get_mut(count).ok_or(Error::TooManyHeaders)?;
         let visible = value
             .iter()
-            .rposition(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+            .rposition(|b| !matches!(b, b' ' | b'\t' | b'\r' | b'\n'))
             .map_or(value, |last| &value[..=last]);
         *slot = Header {
             name,
@@ -434,30 +365,20 @@ fn parse_headers<'a>(bytes: &mut Bytes<'a>, headers: &mut [Header<'a>]) -> Resul
 
 fn parse_header_value<'a>(bytes: &mut Bytes<'a>) -> Result<&'a [u8]> {
     loop {
-        let byte = next!(bytes);
-        if byte == b' ' || byte == b'\t' {
-            bytes.slice();
-            continue;
+        match next!(bytes) {
+            b' ' | b'\t' => {
+                bytes.slice_skip(0);
+            }
+            b if is_header_value_byte(b) => break,
+            b'\r' => {
+                expect!(bytes, b'\n', Error::HeaderValue);
+                return Ok(Status::Complete(&bytes.slice_skip(0)[..0]));
+            }
+            b'\n' => return Ok(Status::Complete(&bytes.slice_skip(0)[..0])),
+            _ => return Err(Error::HeaderValue),
         }
-        if is_header_value_token(byte) {
-            break;
-        }
-        if byte == b'\r' {
-            expect!(bytes, b'\n', Error::HeaderValue);
-        } else if byte != b'\n' {
-            return Err(Error::HeaderValue);
-        }
-        let empty = bytes.slice();
-        return Ok(Status::Complete(&empty[..0]));
     }
-    bytes.skip_while(&HEADER_VALUE_MAP);
-    let skip = match next!(bytes) {
-        b'\r' => {
-            expect!(bytes, b'\n', Error::HeaderValue);
-            2
-        }
-        b'\n' => 1,
-        _ => return Err(Error::HeaderValue),
-    };
+    bytes.skip_while(is_header_value_byte);
+    let skip = complete!(newline(bytes, Error::HeaderValue));
     Ok(Status::Complete(bytes.slice_skip(skip)))
 }

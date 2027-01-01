@@ -4,7 +4,7 @@ use std::{
     collections::HashMap,
     ffi::c_void,
     mem::size_of,
-    ptr::null_mut,
+    ptr::{null, null_mut},
 };
 
 use rustpython_vm::PyObject;
@@ -25,6 +25,19 @@ pub struct Header {
     pub parked: Cell<bool>,
     pub tracked: Cell<bool>,
     pub link: Cell<*const PyObject>,
+}
+
+impl Header {
+    const fn new(size: usize) -> Self {
+        Self {
+            size,
+            kind: Cell::new(Kind::Plain),
+            queued: Cell::new(false),
+            parked: Cell::new(false),
+            tracked: Cell::new(false),
+            link: Cell::new(null()),
+        }
+    }
 }
 
 pub const ALIGN: usize = 16;
@@ -52,14 +65,7 @@ pub fn allocate(size: usize, zeroed: bool) -> *mut c_void {
         return null_mut();
     }
     unsafe {
-        base.cast::<Header>().write(Header {
-            size,
-            kind: Cell::new(Kind::Plain),
-            queued: Cell::new(false),
-            parked: Cell::new(false),
-            tracked: Cell::new(false),
-            link: Cell::new(std::ptr::null()),
-        });
+        base.cast::<Header>().write(Header::new(size));
         base.add(HEADER).cast()
     }
 }
@@ -139,10 +145,10 @@ fn image() -> (usize, usize) {
     static RANGE: OnceLock<(usize, usize)> = OnceLock::new();
     *RANGE.get_or_init(|| {
         let mut info = Info {
-            file: std::ptr::null(),
-            base: std::ptr::null(),
-            symbol: std::ptr::null(),
-            address: std::ptr::null(),
+            file: null(),
+            base: null(),
+            symbol: null(),
+            address: null(),
         };
         if unsafe { dladdr(image as *const c_void, &raw mut info) } == 0 || info.base.is_null() {
             return (0, 0);
@@ -190,16 +196,9 @@ thread_local! {
 pub unsafe fn header<'a, T>(pointer: *mut T) -> &'a Header {
     if is_static(pointer) {
         return STATIC_HEADERS.with_borrow_mut(|headers| {
-            *headers.entry(pointer as usize).or_insert_with(|| {
-                Box::leak(Box::new(Header {
-                    size: 0,
-                    kind: Cell::new(Kind::Plain),
-                    queued: Cell::new(false),
-                    parked: Cell::new(false),
-                    tracked: Cell::new(false),
-                    link: Cell::new(std::ptr::null()),
-                }))
-            })
+            *headers
+                .entry(pointer as usize)
+                .or_insert_with(|| Box::leak(Box::new(Header::new(0))))
         });
     }
     unsafe { &*pointer.cast::<u8>().sub(HEADER).cast::<Header>() }
@@ -214,8 +213,7 @@ pub unsafe fn release(pointer: *mut c_void) {
     if header.tracked.replace(false) {
         crate::bridge::untrack_gc(pointer);
     }
-    let size = header.size;
-    if let Some(layout) = layout(size) {
+    if let Some(layout) = layout(header.size) {
         unsafe { dealloc(base, layout) };
     }
 }
@@ -249,64 +247,34 @@ pub unsafe fn resize(pointer: *mut c_void, size: usize) -> *mut c_void {
     next
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMem_Malloc(size: usize) -> *mut c_void {
-    allocate(size, false)
+macro_rules! export_allocators {
+    ($($malloc:ident, $calloc:ident, $realloc:ident, $free:ident;)*) => {
+        $(
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $malloc(size: usize) -> *mut c_void {
+                allocate(size, false)
+            }
+
+            #[unsafe(no_mangle)]
+            pub extern "C" fn $calloc(count: usize, size: usize) -> *mut c_void {
+                count.checked_mul(size).map_or(null_mut(), |size| allocate(size, true))
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $realloc(pointer: *mut c_void, size: usize) -> *mut c_void {
+                unsafe { resize(pointer, size) }
+            }
+
+            #[unsafe(no_mangle)]
+            pub unsafe extern "C" fn $free(pointer: *mut c_void) {
+                unsafe { release(pointer) }
+            }
+        )*
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMem_Calloc(count: usize, size: usize) -> *mut c_void {
-    count
-        .checked_mul(size)
-        .map_or(null_mut(), |size| allocate(size, true))
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMem_Realloc(pointer: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { resize(pointer, size) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMem_Free(pointer: *mut c_void) {
-    unsafe { release(pointer) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMem_RawMalloc(size: usize) -> *mut c_void {
-    allocate(size, false)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyMem_RawCalloc(count: usize, size: usize) -> *mut c_void {
-    PyMem_Calloc(count, size)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMem_RawRealloc(pointer: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { resize(pointer, size) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyMem_RawFree(pointer: *mut c_void) {
-    unsafe { release(pointer) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyObject_Malloc(size: usize) -> *mut c_void {
-    allocate(size, false)
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn PyObject_Calloc(count: usize, size: usize) -> *mut c_void {
-    PyMem_Calloc(count, size)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_Realloc(pointer: *mut c_void, size: usize) -> *mut c_void {
-    unsafe { resize(pointer, size) }
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn PyObject_Free(pointer: *mut c_void) {
-    unsafe { release(pointer) }
+export_allocators! {
+    PyMem_Malloc, PyMem_Calloc, PyMem_Realloc, PyMem_Free;
+    PyMem_RawMalloc, PyMem_RawCalloc, PyMem_RawRealloc, PyMem_RawFree;
+    PyObject_Malloc, PyObject_Calloc, PyObject_Realloc, PyObject_Free;
 }
