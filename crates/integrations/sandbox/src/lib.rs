@@ -9,11 +9,7 @@ pub mod confine;
 #[path = "confine_other.rs"]
 pub mod confine;
 pub mod egress;
-#[cfg(target_os = "linux")]
-mod landlock;
 pub mod run;
-#[cfg(target_os = "linux")]
-mod seccomp;
 
 pub const SYSTEM: [&str; 7] = [
     "/usr",

@@ -6,7 +6,9 @@ use nanocode_tool_contracts::{CellGate, ToolCallFuture};
 use nanocode_tools::{EffectKey, ToolContext, ToolInput, ToolOutput};
 pub use nanocode_types_core::turn_types::{EffectClass, Effects};
 
-use crate::embedded::HostFuture;
+use crate::embedded::{CodeModeExecution, HostFuture};
+
+const EXEC: &str = "exec";
 
 pub struct EffectCall<'a> {
     pub call_id: &'a str,
@@ -86,7 +88,7 @@ where
         }
         return run(input, context).await;
     }
-    let recorded = gate
+    if let Err(error) = gate
         .before(EffectCall {
             call_id: context.call_id(),
             effect: EffectClass::External,
@@ -95,8 +97,8 @@ where
             tool,
             turn_id: context.turn_id(),
         })
-        .await;
-    if let Err(error) = recorded {
+        .await
+    {
         return Ok(ToolOutput::error(format!(
             "tool `{tool}` was not run because its call could not be recorded durably: {error}"
         )));
@@ -107,11 +109,9 @@ where
     Ok(output)
 }
 
-const EXEC: &str = "exec";
-
 pub(crate) async fn ended<E>(
     deferred: Option<&Deferred>,
-    execution: &Result<crate::embedded::CodeModeExecution, E>,
+    execution: &Result<CodeModeExecution, E>,
 ) {
     if let Some(deferred) = deferred {
         deferred

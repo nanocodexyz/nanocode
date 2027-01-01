@@ -59,14 +59,10 @@ impl Waypoints {
             assert!(last.entries < entries, "waypoints follow the live entries");
             assert!(last.reach <= reach, "waypoints reach further in order");
         }
-        let (seq, reach) = if crate::sim::mutated(crate::sim::Mutation::WaypointSkipped) {
-            (seq + 1, reach + 1)
-        } else {
-            (seq, reach)
-        };
+        let bump = u64::from(crate::sim::mutated(crate::sim::Mutation::WaypointSkipped));
         self.held.push(Waypoint {
-            seq,
-            reach,
+            seq: seq + bump,
+            reach: reach + bump,
             entries,
             ungated: ungated(),
             closed: self.closed,
@@ -78,9 +74,9 @@ impl Waypoints {
             return;
         };
         let turn = hashed(turn);
-        if let Some((last_turn, last)) = self.starts.last() {
-            assert!(*last < seq, "turn facts are made in sequence");
-            if *last_turn == turn {
+        if let Some(&(last_turn, last)) = self.starts.last() {
+            assert!(last < seq, "turn facts are made in sequence");
+            if last_turn == turn {
                 return;
             }
         }
@@ -108,22 +104,19 @@ impl Waypoints {
         entries: usize,
     ) -> Option<&Waypoint> {
         let after = self.before(through, entries);
-        let Some(turn) = turn else {
+        let Some(first) = turn
+            .map(hashed)
+            .and_then(|turn| self.starts.iter().find(|(held, _)| *held == turn))
+            .map(|&(_, first)| first)
+        else {
             return after;
         };
-        let turn = hashed(turn);
-        let Some((_, first)) = self.starts.iter().find(|(held, _)| *held == turn) else {
-            return after;
-        };
-        let first = *first;
-        let at = self
+        let mut at = self
             .held
             .partition_point(|held| held.seq < first && held.entries <= entries);
-        let at = if crate::sim::mutated(crate::sim::Mutation::TurnStartPast) {
-            (at + 1).min(self.held.len())
-        } else {
-            at
-        };
+        if crate::sim::mutated(crate::sim::Mutation::TurnStartPast) {
+            at = (at + 1).min(self.held.len());
+        }
         let start = at.checked_sub(1).and_then(|at| self.held.get(at));
         match (after, start) {
             (Some(after), Some(start)) if after.seq >= start.seq => Some(after),

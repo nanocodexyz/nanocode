@@ -150,14 +150,14 @@ impl Gated {
         if crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::FencedLogReused) {
             return Ok(());
         }
-        let reopened = self
-            .facts
-            .reopen(session_id)
-            .await
-            .map_err(|error| NanocodeError::Backend {
-                backend: "gate log",
-                source: Arc::new(error),
-            })?;
+        let reopened =
+            self.facts
+                .reopen(session_id)
+                .await
+                .map_err(|error| NanocodeError::Backend {
+                    backend: "gate log",
+                    source: Arc::new(error),
+                })?;
         if reopened {
             self.turns.remove_if(session_id, |_| true);
         }
@@ -242,11 +242,6 @@ impl<B, D: RuntimeDefaults> RuntimeBuilder<B, D> {
         self
     }
 
-    /// Has a gate turn log write each started turn's prompt as a gate before
-    /// `Agent::prompt` returns, for a host that reports a turn accepted or
-    /// running before it ends and keeps no durable copy of the prompt itself.
-    /// Off by default: the prompt then reaches storage with the turn's first
-    /// gate, and such a host calls `Agent::acknowledge` instead.
     #[must_use]
     pub const fn acknowledge_started_turns(mut self) -> Self {
         self.data.acknowledge_started = true;
@@ -545,24 +540,25 @@ fn assemble(
     let (subagents, subagent_updates) = {
         let enabled = use_subagents && !data.subagents_disabled;
         if enabled {
-            let (delegates, updates) = crate::delegates::open(crate::delegates::Wiring {
-                continuation: !data.subagent_continuation_disabled,
-                limit: data
-                    .max_subagents
-                    .unwrap_or(nanocode_subagents::DEFAULT_MAX_SUBAGENTS),
-                owners: Arc::downgrade(&ownership),
-                services: Arc::downgrade(&services),
-                coordination: data.subagent_coordination.clone(),
-                gates: data
-                    .gates
-                    .clone()
-                    .filter(|_| data.child_host.is_some())
-                    .filter(|_| {
-                        durability
-                            .as_ref()
-                            .is_some_and(crate::durability::SessionStore::facts_only)
-                    }),
-            });
+            let (delegates, updates) =
+                crate::delegates::Delegates::open(crate::delegates::Wiring {
+                    continuation: !data.subagent_continuation_disabled,
+                    limit: data
+                        .max_subagents
+                        .unwrap_or(nanocode_subagents::DEFAULT_MAX_SUBAGENTS),
+                    owners: Arc::downgrade(&ownership),
+                    services: Arc::downgrade(&services),
+                    coordination: data.subagent_coordination.clone(),
+                    gates: data
+                        .gates
+                        .clone()
+                        .filter(|_| data.child_host.is_some())
+                        .filter(|_| {
+                            durability
+                                .as_ref()
+                                .is_some_and(crate::durability::SessionStore::facts_only)
+                        }),
+                });
             (Some(delegates), Some(updates))
         } else {
             (None, None)
@@ -592,8 +588,9 @@ fn assemble(
                     NanocodeError::InvalidRequest(format!("invalid backend identity: {error}"))
                 })?;
                 if let Some(extract) = backend.gate_extract(names.clone()) {
-                    if !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::ExtractUnbound)
-                    {
+                    if !crate::gate_log::sim::mutated(
+                        crate::gate_log::sim::Mutation::ExtractUnbound,
+                    ) {
                         facts.register_family(family.as_str(), Arc::clone(&extract));
                     }
                     extracts.push((family, extract));
@@ -951,12 +948,10 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
             match durable.record().await {
                 Ok(record) => Ok(record.and_then(|r| r.title)),
                 Err(crate::durability::Error::DriverStopped) => {
-                    let summary = crate::durability::StateStore::read_summary(
-                        &mut store,
-                        &state_id,
-                    )
-                    .await
-                    .map_err(crate::durability::agent_store_error)?;
+                    let summary =
+                        crate::durability::StateStore::read_summary(&mut store, &state_id)
+                            .await
+                            .map_err(crate::durability::agent_store_error)?;
                     Ok(summary.and_then(|s| s.title))
                 }
                 Err(error) => Err(crate::durability::agent_error(error)),
@@ -996,12 +991,10 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
             {
                 Ok(receipt) => Ok(receipt.record.and_then(|record| record.title)),
                 Err(crate::durability::Error::DriverStopped) => {
-                    let Some(mut summary) = crate::durability::StateStore::read_summary(
-                        &mut store,
-                        &state_id,
-                    )
-                    .await
-                    .map_err(crate::durability::agent_store_error)?
+                    let Some(mut summary) =
+                        crate::durability::StateStore::read_summary(&mut store, &state_id)
+                            .await
+                            .map_err(crate::durability::agent_store_error)?
                     else {
                         return Err(crate::durability::agent_error(
                             crate::durability::Error::InvalidState(format!(
@@ -1021,7 +1014,9 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
                             })?;
                         let now = nanocode_platform::unix_millis().max(summary.updated_at_ms);
                         if let Some(record) = value.as_object_mut().filter(|_| {
-                            !crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::TitleValueStale)
+                            !crate::gate_log::sim::mutated(
+                                crate::gate_log::sim::Mutation::TitleValueStale,
+                            )
                         }) {
                             record.insert("title".to_owned(), text.clone().into());
                             record.insert("updated_at_ms".to_owned(), now.into());
@@ -1104,8 +1099,8 @@ impl nanocode_agent_core::backend::SessionDurability for Durability {
             if generated && summary.title.is_some() {
                 return Ok(summary.title);
             }
-            let mut value: serde_json::Value = serde_json::from_str(&summary.value)
-                .map_err(|error| {
+            let mut value: serde_json::Value =
+                serde_json::from_str(&summary.value).map_err(|error| {
                     crate::durability::agent_error(crate::durability::Error::InvalidState(
                         error.to_string(),
                     ))
@@ -1307,10 +1302,7 @@ fn persistent_recipe(
                 spec.durable_state =
                     Some(store.prepare_session(record).await.map_err(catalog_error)?);
             }
-            let durable = spec
-                .durable_state
-                .as_ref()
-                .map(Durability::new);
+            let durable = spec.durable_state.as_ref().map(Durability::new);
             if let (Some(gated), Some(state)) = (&gated, &spec.durable_state) {
                 gated.bind(state.state_id(), &spec.model.family())?;
             }
@@ -1368,7 +1360,7 @@ struct RuntimeState {
     durability: Option<crate::durability::SessionStore>,
     gated: Option<Arc<Gated>>,
     #[cfg(feature = "full")]
-    subagents: Option<Arc<dyn crate::delegates::Delegates>>,
+    subagents: Option<Arc<crate::delegates::Delegates>>,
     #[cfg(feature = "full")]
     subagent_updates: UpdateSlot,
 }
@@ -1438,7 +1430,7 @@ impl AgentRuntime {
     }
 
     #[cfg(feature = "full")]
-    pub(crate) fn delegates(&self) -> Option<&dyn crate::delegates::Delegates> {
+    pub(crate) fn delegates(&self) -> Option<&crate::delegates::Delegates> {
         self.inner.subagents.as_deref()
     }
 
@@ -1456,8 +1448,7 @@ impl AgentRuntime {
     pub async fn resume(&self, checkpoint: SessionCheckpoint) -> AgentResult {
         checkpoint.validate()?;
         let _opening = match &self.inner.durability {
-            Some(_) => match self.claim_session(checkpoint.session_id()).await?
-            {
+            Some(_) => match self.claim_session(checkpoint.session_id()).await? {
                 Opened::Live(agent) => return Ok(attached(agent)),
                 Opened::Vacant(opening) => Some(opening),
             },
@@ -1683,8 +1674,7 @@ impl AgentRuntime {
         resumable: crate::durability::ResumableSession,
     ) -> AgentResult {
         let configured = self.configured_store(store)?;
-        let opening = match self.claim_session(&resumable.record.session_id).await?
-        {
+        let opening = match self.claim_session(&resumable.record.session_id).await? {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
         };
@@ -1737,7 +1727,9 @@ impl AgentRuntime {
         mut stored: crate::durability::StoredSession,
     ) -> AgentResult {
         let configured = self.configured_store(store)?;
-        let opening = match self.claim_session(&stored.summary.record.session_id).await?
+        let opening = match self
+            .claim_session(&stored.summary.record.session_id)
+            .await?
         {
             Opened::Live(agent) => return Ok(attached(agent)),
             Opened::Vacant(opening) => opening,
@@ -2148,7 +2140,7 @@ struct Prepared<'a> {
 
 #[cfg(feature = "full")]
 struct JournalReservation {
-    delegates: Arc<dyn crate::delegates::Delegates>,
+    delegates: Arc<crate::delegates::Delegates>,
     root: String,
     journal: nanocode_agent_core::backend::ChildJournal,
     _seed: crate::durability::JournalSeed,
@@ -2157,7 +2149,7 @@ struct JournalReservation {
 #[cfg(feature = "full")]
 impl JournalReservation {
     fn new(
-        delegates: &Arc<dyn crate::delegates::Delegates>,
+        delegates: &Arc<crate::delegates::Delegates>,
         state: &crate::durability::DurableSession,
     ) -> crate::durability::Result<Option<Self>> {
         use crate::durability::StateStore as _;

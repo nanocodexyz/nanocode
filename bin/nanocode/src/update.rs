@@ -38,22 +38,21 @@ pub fn notify(tx: UnboundedSender<AppEvent>) {
     }
     nanocode_platform::spawn_task(async move {
         let installed = nanocode_platform::spawn_blocking(install_dir);
-        let Ok(Ok(Some(update))) = nanocode_platform::timeout(REQUEST_TIMEOUT, newer()).await
-        else {
+        let Ok(Ok(Some(u))) = nanocode_platform::timeout(REQUEST_TIMEOUT, newer()).await else {
             return;
         };
         let action = match installed.await {
             #[cfg(unix)]
             Ok(Some(_)) => " Run nanocode update.".to_owned(),
             #[cfg(windows)]
-            Ok(Some(_)) => format!(" Run irm {} | iex.", update.installer),
+            Ok(Some(_)) => format!(" Run irm {} | iex.", u.installer),
             _ => String::new(),
         };
         drop(tx.send(AppEvent::Notice(
             NoticeLevel::Warning,
             format!(
                 "nanocode {} is available (this is {VERSION}).{action} Release: {}",
-                update.version, update.page
+                u.version, u.page
             ),
         )));
     });
@@ -62,7 +61,7 @@ pub fn notify(tx: UnboundedSender<AppEvent>) {
 #[cfg(unix)]
 pub async fn update() -> Result<()> {
     let installed = nanocode_platform::spawn_blocking(install_dir);
-    let Some(update) = nanocode_platform::timeout(REQUEST_TIMEOUT, newer()).await?? else {
+    let Some(u) = nanocode_platform::timeout(REQUEST_TIMEOUT, newer()).await?? else {
         println!("no published nanocode release is newer than {VERSION}");
         return Ok(());
     };
@@ -71,7 +70,7 @@ pub async fn update() -> Result<()> {
     )?;
     let script = nanocode_platform::timeout(REQUEST_TIMEOUT, async {
         client()?
-            .get(&update.installer)
+            .get(&u.installer)
             .send()
             .await?
             .error_for_status()?
@@ -79,24 +78,21 @@ pub async fn update() -> Result<()> {
             .await
     })
     .await??;
-    let mut command = std::process::Command::new("sh");
-    command
-        .arg("-c")
+    let mut cmd = std::process::Command::new("sh");
+    cmd.arg("-c")
         .arg(script)
         .env_remove("NANOCODE_RELEASE")
         .env("NANOCODE_BIN", bin)
         .env("NANOCODE_NO_MODIFY_PATH", "1");
-    eprintln!("nanocode: updating {VERSION} to {}", update.version);
-    let status = nanocode_platform::spawn_blocking(move || command.status()).await??;
-    if status.success() {
-        Ok(())
-    } else {
-        Err(format!(
+    eprintln!("nanocode: updating {VERSION} to {}", u.version);
+    let status = nanocode_platform::spawn_blocking(move || cmd.status()).await??;
+    status.success().then_some(()).ok_or_else(|| {
+        format!(
             "the {VERSION} to {} installer exited with {status}",
-            update.version
+            u.version
         )
-        .into())
-    }
+        .into()
+    })
 }
 
 fn install_dir() -> Option<PathBuf> {
@@ -104,7 +100,7 @@ fn install_dir() -> Option<PathBuf> {
     dir.pop();
     [".nanocode.sha256", ".nanocode-agent.sha256"]
         .iter()
-        .any(|stamp| dir.join(stamp).is_file())
+        .any(|s| dir.join(s).is_file())
         .then_some(dir)
 }
 
@@ -140,7 +136,7 @@ async fn newer() -> Result<Option<Update>> {
     let asset = release
         .assets
         .into_iter()
-        .find(|asset| asset.name == INSTALLER)
+        .find(|a| a.name == INSTALLER)
         .ok_or_else(|| format!("nanocode {version} is released without {INSTALLER}"))?;
     Ok(Some(Update {
         version: version.to_owned(),
@@ -150,11 +146,7 @@ async fn newer() -> Result<Option<Update>> {
 }
 
 fn numbers(version: &str) -> Option<[u64; 3]> {
-    let mut parts = version.split('.').map(str::parse);
-    let numbers = [
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-        parts.next()?.ok()?,
-    ];
-    parts.next().is_none().then_some(numbers)
+    let mut p = version.split('.').map(str::parse);
+    let n = [p.next()?.ok()?, p.next()?.ok()?, p.next()?.ok()?];
+    p.next().is_none().then_some(n)
 }

@@ -1,5 +1,6 @@
 use super::{process, selection};
 use nanocode_io::{AsyncRead, AsyncReadExt};
+use nanocode_process_contracts::{ProcessFuture, Redactor};
 use std::{
     ffi::OsString,
     path::Path,
@@ -23,9 +24,7 @@ pub fn run_bash<'call>(
     max_stderr: usize,
     session: Option<&'call crate::SessionEnvironment>,
     output: Option<&'call dyn OutputSink>,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<ForegroundOutput, String>> + Send + 'call>,
-> {
+) -> ProcessFuture<'call, Result<ForegroundOutput, String>> {
     run_bash_with_environment(
         workspace,
         command,
@@ -48,129 +47,151 @@ pub(crate) fn run_bash_with_environment<'call>(
     session: Option<&'call crate::SessionEnvironment>,
     environment: &'call [(OsString, OsString)],
     output: Option<&'call dyn OutputSink>,
-) -> std::pin::Pin<
-    Box<dyn std::future::Future<Output = Result<ForegroundOutput, String>> + Send + 'call>,
-> {
-    Box::pin(async move {
-        let mark = format!(
-            "{}-{}",
-            std::process::id(),
-            COMMANDS.fetch_add(1, Ordering::Relaxed)
-        );
-        let overrides: Vec<_> = environment
-            .iter()
-            .cloned()
-            .chain(
-                session
-                    .map(crate::SessionEnvironment::os_variables)
-                    .unwrap_or_default(),
-            )
-            .chain([(OsString::from(MARK_VARIABLE), OsString::from(&mark))])
-            .collect();
-        let (mut environment, secrets) = process::sanitized_environment(&overrides, &[]);
-        let bash = OsString::from(selection::default_shell_path());
-        if !environment.iter().any(|(name, _)| name == "SHELL") {
-            environment.push((OsString::from("SHELL"), bash.clone()));
-        }
-        environment.push((OsString::from("PSH_NAME"), bash));
-        let shell = selection::chosen().ok_or("this host has not made psh its shell")?;
-        #[cfg(unix)]
-        let warm = match super::embedded::spawn(
-            command,
-            workspace,
-            &environment,
-            false,
-            super::embedded::Streams::Apart,
-        ) {
-            Some(spawned) => Some(spawned),
-            None => super::warm::spawn(command, workspace, &shell, false, &environment).await,
-        };
-        #[cfg(not(unix))]
-        let warm = None;
-        let mut spawned = match warm {
-            Some(spawned) => spawned,
-            None => process::spawn(command, workspace, &shell, false, false, &environment)
-                .map_err(|error| error.to_string())?,
-        };
-        let group = spawned.child.group();
-        struct Cleanup(process::SharedProcessGroup);
-        impl Drop for Cleanup {
-            fn drop(&mut self) {
-                self.0.terminate_and_disarm();
-            }
-        }
-        let cleanup = Cleanup(spawned.process_group);
-        let outcome = nanocode_platform::timeout(timeout, async {
-            match spawned.output {
-                process::ProcessOutput::Pipes { stdout, stderr } => {
-                    let captures = (
-                        Capture::new(stdout, max_stdout),
-                        Capture::new(stderr, max_stderr),
-                    );
-                    collect(&mut spawned.child, captures, output, &secrets).await
-                }
-                #[cfg(unix)]
-                process::ProcessOutput::Streams { stdout, stderr } => {
-                    let captures = (
-                        Capture::new(Some(stdout), max_stdout),
-                        Capture::new(Some(stderr), max_stderr),
-                    );
-                    collect(&mut spawned.child, captures, output, &secrets).await
-                }
-                _ => Err(std::io::Error::other("foreground execution requires pipes")),
-            }
-        })
-        .await;
-        drop(cleanup);
-        match outcome {
-            Ok(Ok(mut output)) => {
-                let found = nanocode_platform::spawn_blocking(move || {
-                    nanocode_executor::process::survivors(group, (MARK_VARIABLE, &mark))
-                })
-                .await;
-                match found
-                    .map_err(|error| error.to_string())
-                    .and_then(|found| found.map_err(|error| error.to_string()))
-                {
-                    Ok(survivors) if survivors.is_empty() => {}
-                    Ok(survivors) => noted(&mut output, &survivors, (shell.path(), max_stderr)),
-                    Err(error) => {
-                        nanocode_trace::debug!(%error, "the processes a command left running were not listed");
-                    }
-                }
-                Ok(output)
-            }
-            Ok(Err(error)) => Err(error.to_string()),
-            Err(_) => {
-                let _ = spawned.child.wait().await;
-                Err("Bash command timed out".into())
-            }
-        }
-    })
+) -> ProcessFuture<'call, Result<ForegroundOutput, String>> {
+    Box::pin(run_bash_inner(
+        workspace,
+        command,
+        timeout,
+        max_stdout,
+        max_stderr,
+        session,
+        environment,
+        output,
+    ))
 }
 
-fn noted(
-    output: &mut ForegroundOutput,
-    survivors: &[(u32, String)],
-    (shell, limit): (&Path, usize),
-) {
+#[allow(clippy::too_many_arguments)]
+async fn run_bash_inner(
+    workspace: &Path,
+    command: &str,
+    timeout: Duration,
+    max_stdout: usize,
+    max_stderr: usize,
+    session: Option<&crate::SessionEnvironment>,
+    environment: &[(OsString, OsString)],
+    output: Option<&dyn OutputSink>,
+) -> Result<ForegroundOutput, String> {
+    let mark = format!(
+        "{}-{}",
+        std::process::id(),
+        COMMANDS.fetch_add(1, Ordering::Relaxed)
+    );
+    let overrides: Vec<_> = environment
+        .iter()
+        .cloned()
+        .chain(
+            session
+                .map(crate::SessionEnvironment::os_variables)
+                .unwrap_or_default(),
+        )
+        .chain([(OsString::from(MARK_VARIABLE), OsString::from(&mark))])
+        .collect();
+    let (mut env, secrets) = process::sanitized_environment(&overrides, &[]);
+    process::with_default_shell(&mut env);
+    let shell = selection::chosen().ok_or("this host has not made psh its shell")?;
+    #[cfg(unix)]
+    let warm = process::spawn_fast(
+        command,
+        workspace,
+        &shell,
+        false,
+        &env,
+        super::embedded::Streams::Apart,
+    )
+    .await;
+    #[cfg(not(unix))]
+    let warm = None;
+    let mut spawned = match warm {
+        Some(s) => s,
+        None => process::spawn(command, workspace, &shell, false, false, &env)
+            .map_err(|e| e.to_string())?,
+    };
+    let group = spawned.child.group();
+    struct Cleanup(process::SharedProcessGroup);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            self.0.terminate_and_disarm();
+        }
+    }
+    let cleanup = Cleanup(spawned.process_group);
+    let outcome = nanocode_platform::timeout(timeout, async {
+        match spawned.output {
+            process::ProcessOutput::Pipes { stdout, stderr } => {
+                collect(
+                    &mut spawned.child,
+                    (
+                        Capture::new(stdout, max_stdout),
+                        Capture::new(stderr, max_stderr),
+                    ),
+                    output,
+                    &secrets,
+                )
+                .await
+            }
+            #[cfg(unix)]
+            process::ProcessOutput::Streams { stdout, stderr } => {
+                collect(
+                    &mut spawned.child,
+                    (
+                        Capture::new(Some(stdout), max_stdout),
+                        Capture::new(Some(stderr), max_stderr),
+                    ),
+                    output,
+                    &secrets,
+                )
+                .await
+            }
+            _ => Err(std::io::Error::other("foreground execution requires pipes")),
+        }
+    })
+    .await;
+    drop(cleanup);
+    match outcome {
+        Ok(Ok(mut out)) => {
+            let found = nanocode_platform::spawn_blocking(move || {
+                nanocode_executor::process::survivors(group, (MARK_VARIABLE, &mark))
+            })
+            .await;
+            match found
+                .map_err(|e| e.to_string())
+                .and_then(|f| f.map_err(|e| e.to_string()))
+            {
+                Ok(survivors) if !survivors.is_empty() => {
+                    noted(&mut out, &survivors, shell.path(), max_stderr)
+                }
+                Ok(_) => {}
+                Err(error) => {
+                    nanocode_trace::debug!(%error, "the processes a command left running were not listed")
+                }
+            }
+            Ok(out)
+        }
+        Ok(Err(error)) => Err(error.to_string()),
+        Err(_) => {
+            let _ = spawned.child.wait().await;
+            Err("Bash command timed out".into())
+        }
+    }
+}
+
+fn noted(output: &mut ForegroundOutput, survivors: &[(u32, String)], shell: &Path, limit: usize) {
     let shell = shell.to_string_lossy();
     let mut note = SURVIVORS_NOTE.to_owned();
     let tail = format!("\nand {} more", survivors.len()).len();
     let mut listed = 0;
-    for (id, command) in survivors {
-        let command = match command.strip_prefix(shell.as_ref()) {
+    for (id, cmd) in survivors {
+        let cmd = match cmd.strip_prefix(shell.as_ref()) {
             Some(rest) if rest.is_empty() || rest.starts_with(' ') => SHELL_JOB,
-            _ => command,
+            _ => cmd,
         };
         let reserved = if listed + 1 == survivors.len() {
             0
         } else {
             tail
         };
-        let Some(line) = [format!("\nPID {id} ({command})"), format!("\nPID {id}")]
+        let Some(line) = [format!("\nPID {id} ({cmd})"), format!("\nPID {id}")]
             .into_iter()
-            .find(|line| note.len() + line.len() + reserved <= limit)
+            .find(|l| note.len() + l.len() + reserved <= limit)
         else {
             break;
         };
@@ -197,13 +218,12 @@ async fn collect<O: Pipe, E: Pipe>(
     child: &mut process::ProcessChild,
     (mut stdout, mut stderr): (Capture<O>, Capture<E>),
     output: Option<&dyn OutputSink>,
-    secrets: &nanocode_process_contracts::Redactor,
+    secrets: &Redactor,
 ) -> std::io::Result<ForegroundOutput> {
     let exit_code = {
-        let read = async {
+        let mut read = std::pin::pin!(async {
             nanocode_sync::try_join!(stdout.read(output, secrets), stderr.read(output, secrets))
-        };
-        let mut read = std::pin::pin!(read);
+        });
         nanocode_sync::select! {
             status = child.wait() => status?,
             ended = &mut read => {
@@ -223,7 +243,6 @@ async fn collect<O: Pipe, E: Pipe>(
 }
 
 trait Pipe: AsyncRead + process::Ready + Unpin + Send + 'static {}
-
 impl<P: AsyncRead + process::Ready + Unpin + Send + 'static> Pipe for P {}
 
 struct Capture<P> {
@@ -231,7 +250,7 @@ struct Capture<P> {
     bytes: Vec<u8>,
     limit: usize,
     truncated: bool,
-    _open: crate::output::Open,
+    _open: process::Open,
 }
 
 impl<P: Pipe> Capture<P> {
@@ -239,7 +258,7 @@ impl<P: Pipe> Capture<P> {
         Self {
             _open: pipe
                 .as_ref()
-                .map_or_else(crate::output::Open::none, process::Ready::open),
+                .map_or_else(process::Open::none, process::Ready::open),
             pipe,
             bytes: Vec::new(),
             limit,
@@ -247,12 +266,7 @@ impl<P: Pipe> Capture<P> {
         }
     }
 
-    fn keep(
-        &mut self,
-        chunk: &[u8],
-        output: Option<&dyn OutputSink>,
-        secrets: &nanocode_process_contracts::Redactor,
-    ) {
+    fn keep(&mut self, chunk: &[u8], output: Option<&dyn OutputSink>, secrets: &Redactor) {
         if let Some(output) = output {
             output.write(&crate::redact(chunk, secrets));
         }
@@ -264,35 +278,29 @@ impl<P: Pipe> Capture<P> {
     async fn read(
         &mut self,
         output: Option<&dyn OutputSink>,
-        secrets: &nanocode_process_contracts::Redactor,
+        secrets: &Redactor,
     ) -> std::io::Result<()> {
-        let mut buffer = vec![0_u8; crate::output::READ_BUFFER_LENGTH];
+        let mut buf = vec![0_u8; process::READ_BUFFER_LENGTH];
         while let Some(pipe) = self.pipe.as_mut() {
-            match pipe.read(&mut buffer).await? {
+            match pipe.read(&mut buf).await? {
                 0 => self.pipe = None,
-                read => self.keep(&buffer[..read], output, secrets),
+                n => self.keep(&buf[..n], output, secrets),
             }
         }
         Ok(())
     }
 
-    fn rest(
-        &mut self,
-        output: Option<&dyn OutputSink>,
-        secrets: &nanocode_process_contracts::Redactor,
-    ) -> std::io::Result<()> {
-        let mut buffer = vec![0_u8; crate::output::READ_BUFFER_LENGTH];
+    fn rest(&mut self, output: Option<&dyn OutputSink>, secrets: &Redactor) -> std::io::Result<()> {
+        let mut buf = vec![0_u8; process::READ_BUFFER_LENGTH];
         while let Some(mut pipe) = self.pipe.take() {
-            match pipe.ready(&mut buffer)? {
+            match pipe.ready(&mut buf)? {
                 None => {
                     let open = pipe.open();
-                    drop(nanocode_platform::spawn_task(crate::output::discard(
-                        pipe, open,
-                    )));
+                    drop(nanocode_platform::spawn_task(process::discard(pipe, open)));
                 }
                 Some(0) => {}
-                Some(read) => {
-                    self.keep(&buffer[..read], output, secrets);
+                Some(n) => {
+                    self.keep(&buf[..n], output, secrets);
                     self.pipe = Some(pipe);
                 }
             }
@@ -300,7 +308,7 @@ impl<P: Pipe> Capture<P> {
         Ok(())
     }
 
-    fn text(&self, secrets: &nanocode_process_contracts::Redactor) -> String {
+    fn text(&self, secrets: &Redactor) -> String {
         String::from_utf8_lossy(&crate::redact(&self.bytes, secrets)).into_owned()
     }
 }

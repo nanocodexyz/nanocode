@@ -1,21 +1,41 @@
-use super::*;
-use crate::embedded::{CodeModeHost, CodeModeHostError};
-use nanocode_code_mode::remote::{CodeModeExecutors, Placement};
-use nanocode_sync::Atom;
+use std::{borrow::Cow, time::Duration};
 
-use crate::effects::{Deferred, ended};
+use nanocode_code_mode::{
+    CodeModeToolset,
+    remote::{CodeModeExecutors, Placement},
+};
+use nanocode_sync::{Atom, future::BoxFuture};
+use nanocode_tool_contracts::ToolSettings;
+
+use super::*;
+use crate::{
+    TextPins, ToolRecovery,
+    code_mode_description::ExecLayout,
+    effects::{Deferred, EffectGate, ended},
+    embedded::{
+        CodeModeHost, CodeModeHostError, EmbeddedToolRuntime, EmbeddedToolRuntimeControl,
+        JobNotices,
+    },
+    workspace_runtime::WorkspaceExecutor,
+    wrap::{
+        IgnoreUpdates, finalize_resumable_specs, hand_input, order_model_specs, stamp_context,
+        stamp_owned_context,
+    },
+};
+
+type ExecFuture<'a, T = CodeModeExecution> = BoxFuture<'a, Result<T, CodeModeHostError>>;
 
 pub struct ToolRuntime {
     inner: Runtime,
-    recovery: Option<Arc<dyn crate::ToolRecovery>>,
-    effect_gate: Option<Arc<dyn crate::effects::EffectGate>>,
-    tool_settings: nanocode_tool_contracts::ToolSettings,
+    recovery: Option<Arc<dyn ToolRecovery>>,
+    effect_gate: Option<Arc<dyn EffectGate>>,
+    tool_settings: ToolSettings,
     web_search: bool,
 }
 
 enum Runtime {
     Native(NativeToolRuntime),
-    Host(crate::embedded::EmbeddedToolRuntime),
+    Host(EmbeddedToolRuntime),
 }
 
 #[derive(Clone)]
@@ -26,7 +46,7 @@ pub struct ToolRuntimeControl {
 #[derive(Clone)]
 enum RuntimeControl {
     Native(NativeToolRuntimeControl),
-    Host(crate::embedded::EmbeddedToolRuntimeControl),
+    Host(EmbeddedToolRuntimeControl),
 }
 
 impl ToolRuntime {
@@ -55,10 +75,14 @@ impl ToolRuntime {
 
     pub fn new(workspace: impl Into<PathBuf>, builtin_tools: Vec<Arc<dyn Tool>>) -> Self {
         Self {
-            inner: Runtime::Native(NativeToolRuntime::new(workspace, builtin_tools)),
+            inner: Runtime::Native(NativeToolRuntime::new_inner(
+                workspace.into(),
+                builtin_tools,
+                None,
+            )),
             recovery: None,
             effect_gate: None,
-            tool_settings: nanocode_tool_contracts::ToolSettings::DEFAULT,
+            tool_settings: ToolSettings::DEFAULT,
             web_search: false,
         }
     }
@@ -74,8 +98,8 @@ impl ToolRuntime {
         builtin_tools: Vec<Arc<dyn Tool>>,
         tools: &Tools,
     ) -> Self {
-        let inner = if tools.embedded_host.is_some() {
-            Runtime::Host(crate::embedded::EmbeddedToolRuntime::new_with_tools(
+        let inner = if tools.config.embedded_host.is_some() {
+            Runtime::Host(EmbeddedToolRuntime::new_with_tools(
                 workspace,
                 builtin_tools,
                 tools,
@@ -96,31 +120,11 @@ impl ToolRuntime {
         }
     }
 
-    fn deferred(&self, context: ToolContext<'_>, source: &str) -> Option<Arc<Deferred>> {
-        Deferred::new(self.effect_gate.as_ref(), context, source)
-    }
-
-    const fn stamp<'call>(&self, context: ToolContext<'call>) -> ToolContext<'call> {
-        if self.tool_settings.is_default() {
-            context
-        } else {
-            context.with_tool_settings(self.tool_settings)
-        }
-    }
-
-    const fn stamp_owned(&self, context: OwnedToolContext) -> OwnedToolContext {
-        if self.tool_settings.is_default() {
-            context
-        } else {
-            context.with_tool_settings(self.tool_settings)
-        }
-    }
-
     #[doc(hidden)]
     #[must_use]
     pub fn holds_nested_metadata(&self) -> bool {
         match &self.inner {
-            Runtime::Native(runtime) => runtime.holds_nested_metadata(),
+            Runtime::Native(runtime) => runtime.registry.holds_nested_metadata(),
             Runtime::Host(_) => false,
         }
     }
@@ -129,7 +133,7 @@ impl ToolRuntime {
     #[must_use]
     pub fn nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
         match &self.inner {
-            Runtime::Native(runtime) => runtime.nested_tool_metadata(),
+            Runtime::Native(runtime) => runtime.registry.shared_nested_tool_metadata(),
             Runtime::Host(_) => Arc::from([]),
         }
     }
@@ -146,14 +150,14 @@ impl ToolRuntime {
 
     pub fn default_shell_name(&self) -> &str {
         match &self.inner {
-            Runtime::Native(runtime) => runtime.default_shell_name(),
+            Runtime::Native(runtime) => &runtime.default_shell_name,
             Runtime::Host(runtime) => runtime.default_shell_name(),
         }
     }
 
     pub fn working_directory(&self) -> &str {
         match &self.inner {
-            Runtime::Native(runtime) => runtime.working_directory(),
+            Runtime::Native(runtime) => &runtime.working_directory,
             Runtime::Host(runtime) => runtime.working_directory(),
         }
     }
@@ -161,7 +165,7 @@ impl ToolRuntime {
     #[must_use]
     pub fn context_shell(&self) -> Arc<str> {
         match &self.inner {
-            Runtime::Native(runtime) => Arc::from(runtime.default_shell_name()),
+            Runtime::Native(runtime) => Arc::clone(&runtime.default_shell_name),
             Runtime::Host(runtime) => runtime.context_shell(),
         }
     }
@@ -169,7 +173,7 @@ impl ToolRuntime {
     #[must_use]
     pub fn context_directory(&self) -> Arc<str> {
         match &self.inner {
-            Runtime::Native(runtime) => Arc::from(runtime.working_directory()),
+            Runtime::Native(runtime) => Arc::clone(&runtime.working_directory),
             Runtime::Host(runtime) => runtime.context_directory(),
         }
     }
@@ -196,14 +200,14 @@ impl ToolRuntime {
 
     pub fn model_specs(&self, session_id: &str) -> Vec<ToolDefinition> {
         match &self.inner {
-            Runtime::Native(runtime) => runtime.model_specs(session_id),
+            Runtime::Native(runtime) => runtime.model_specs(),
             Runtime::Host(runtime) => runtime.model_specs(session_id),
         }
     }
 
     pub fn try_model_specs(&self, session_id: &str) -> Result<Vec<ToolDefinition>, String> {
         match &self.inner {
-            Runtime::Native(runtime) => Ok(runtime.model_specs(session_id)),
+            Runtime::Native(runtime) => Ok(runtime.model_specs()),
             Runtime::Host(runtime) => runtime.try_model_specs(session_id),
         }
     }
@@ -213,7 +217,10 @@ impl ToolRuntime {
         session_id: &str,
     ) -> (Vec<ToolDefinition>, Vec<(String, String)>) {
         match &self.inner {
-            Runtime::Native(runtime) => runtime.model_contract(session_id),
+            Runtime::Native(runtime) => (
+                runtime.model_specs(),
+                runtime.registry.code_mode_tool_names(),
+            ),
             Runtime::Host(runtime) => runtime.model_contract(session_id),
         }
     }
@@ -223,7 +230,7 @@ impl ToolRuntime {
         session_id: &str,
     ) -> Result<(Vec<ToolDefinition>, Vec<(String, String)>), String> {
         match &self.inner {
-            Runtime::Native(runtime) => Ok(runtime.model_contract(session_id)),
+            Runtime::Native(_) => Ok(self.model_contract(session_id)),
             Runtime::Host(runtime) => runtime.try_model_contract(session_id),
         }
     }
@@ -238,39 +245,46 @@ impl ToolRuntime {
 
     pub fn supports_parallel_tool_calls(&self, name: &str) -> bool {
         match &self.inner {
-            Runtime::Native(runtime) => runtime.supports_parallel_tool_calls(name),
+            Runtime::Native(runtime) => runtime.registry.supports_parallel_tool_calls(name),
             Runtime::Host(runtime) => runtime.supports_parallel_tool_calls(name),
         }
     }
 
     pub fn contains(&self, name: &str) -> bool {
         match &self.inner {
-            Runtime::Native(runtime) => runtime.contains(name),
+            Runtime::Native(runtime) => runtime.registry.contains(name),
             Runtime::Host(runtime) => runtime.contains(name),
         }
+    }
+
+    async fn run_code(
+        &self,
+        source: &str,
+        context: OwnedToolContext,
+        observer: Option<&mut dyn CodeModeObserver>,
+    ) -> Result<CodeModeExecution, CodeModeHostError> {
+        let context = stamp_owned_context(self.tool_settings, context);
+        self.barrier().await?;
+        let deferred = Deferred::new(self.effect_gate.as_ref(), context.as_context(), source);
+        let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
+        let execution = match &self.inner {
+            Runtime::Native(runtime) => runtime.execute_routed(source, context, observer).await,
+            Runtime::Host(runtime) => {
+                runtime
+                    .run_code(source, context.as_context(), observer)
+                    .await
+            }
+        };
+        ended(deferred.as_deref(), &execution).await;
+        execution
     }
 
     pub fn execute_code<'call>(
         &'call self,
         source: &'call str,
         context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        let context = self.stamp(context);
-        Box::pin(async move {
-            self.barrier().await?;
-            let deferred = self.deferred(context, source);
-            let hook = deferred.as_ref().map(Deferred::hook);
-            let context = context.with_cell_gate(hook.as_ref());
-            let execution = match &self.inner {
-                Runtime::Native(runtime) => runtime.execute_code(source, context).await,
-                Runtime::Host(runtime) => runtime.execute_code(source, context).await,
-            };
-            ended(deferred.as_deref(), &execution).await;
-            execution
-        })
+    ) -> ExecFuture<'call> {
+        Box::pin(self.run_code(source, OwnedToolContext::from_context(context), None))
     }
 
     pub fn execute_code_with_updates<'call>(
@@ -278,53 +292,20 @@ impl ToolRuntime {
         source: &'call str,
         context: ToolContext<'call>,
         observer: &'call mut dyn CodeModeObserver,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        let context = self.stamp(context);
-        Box::pin(async move {
-            self.barrier().await?;
-            let deferred = self.deferred(context, source);
-            let hook = deferred.as_ref().map(Deferred::hook);
-            let context = context.with_cell_gate(hook.as_ref());
-            let execution = match &self.inner {
-                Runtime::Native(runtime) => {
-                    runtime
-                        .execute_code_with_updates(source, context, observer)
-                        .await
-                }
-                Runtime::Host(runtime) => {
-                    runtime
-                        .execute_code_with_updates(source, context, observer)
-                        .await
-                }
-            };
-            ended(deferred.as_deref(), &execution).await;
-            execution
-        })
+    ) -> ExecFuture<'call> {
+        Box::pin(self.run_code(
+            source,
+            OwnedToolContext::from_context(context),
+            Some(observer),
+        ))
     }
 
     pub fn execute_code_owned<'call>(
         &'call self,
         source: &'call str,
         context: OwnedToolContext,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        let context = self.stamp_owned(context);
-        Box::pin(async move {
-            self.barrier().await?;
-            let deferred = self.deferred(context.as_context(), source);
-            let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
-            let execution = match &self.inner {
-                Runtime::Native(runtime) => runtime.execute_code_owned(source, context).await,
-                Runtime::Host(runtime) => runtime.execute_code_owned(source, context).await,
-            };
-            ended(deferred.as_deref(), &execution).await;
-            execution
-        })
+    ) -> ExecFuture<'call> {
+        Box::pin(self.run_code(source, context, None))
     }
 
     pub fn execute_code_owned_with_updates<'call>(
@@ -332,47 +313,18 @@ impl ToolRuntime {
         source: &'call str,
         context: OwnedToolContext,
         observer: &'call mut dyn CodeModeObserver,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        let context = self.stamp_owned(context);
-        Box::pin(async move {
-            self.barrier().await?;
-            let deferred = self.deferred(context.as_context(), source);
-            let context = context.with_cell_gate(deferred.as_ref().map(Deferred::hook));
-            let execution = match &self.inner {
-                Runtime::Native(runtime) => {
-                    runtime
-                        .execute_code_owned_with_updates(source, context, observer)
-                        .await
-                }
-                Runtime::Host(runtime) => {
-                    runtime
-                        .execute_code_owned_with_updates(source, context, observer)
-                        .await
-                }
-            };
-            ended(deferred.as_deref(), &execution).await;
-            execution
-        })
+    ) -> ExecFuture<'call> {
+        Box::pin(self.run_code(source, context, Some(observer)))
     }
 
     pub fn wait_for_code<'call>(
         &'call self,
         input: &'call str,
         context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        let context = self.stamp(context);
+    ) -> ExecFuture<'call> {
         Box::pin(async move {
-            self.barrier().await?;
-            match &self.inner {
-                Runtime::Native(runtime) => runtime.wait_for_code(input, context).await,
-                Runtime::Host(runtime) => runtime.wait_for_code(input, context).await,
-            }
+            self.wait_for_code_with_updates(input, context, &mut IgnoreUpdates)
+                .await
         })
     }
 
@@ -381,18 +333,13 @@ impl ToolRuntime {
         input: &'call str,
         context: ToolContext<'call>,
         observer: &'call mut dyn CodeModeObserver,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        let context = self.stamp(context);
+    ) -> ExecFuture<'call> {
+        let context = stamp_context(self.tool_settings, context);
         Box::pin(async move {
             self.barrier().await?;
             match &self.inner {
                 Runtime::Native(runtime) => {
-                    runtime
-                        .wait_for_code_with_updates(input, context, observer)
-                        .await
+                    runtime.wait_with_updates(input, context, observer).await
                 }
                 Runtime::Host(runtime) => {
                     runtime
@@ -406,11 +353,8 @@ impl ToolRuntime {
     pub fn recover_code<'call>(
         &'call self,
         context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<Option<CodeModeExecution>, crate::embedded::CodeModeHostError>,
-    > {
-        let context = self.stamp(context);
+    ) -> ExecFuture<'call, Option<CodeModeExecution>> {
+        let context = stamp_context(self.tool_settings, context);
         Box::pin(async move {
             match &self.inner {
                 Runtime::Native(runtime) => runtime.recover_code(context).await,
@@ -423,8 +367,8 @@ impl ToolRuntime {
         &'call self,
         name: &'call str,
         context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<'call, Option<ToolOutput>> {
-        let context = self.stamp(context);
+    ) -> BoxFuture<'call, Option<ToolOutput>> {
+        let context = stamp_context(self.tool_settings, context);
         Box::pin(async move {
             match &self.inner {
                 Runtime::Native(_) => self.recovery.as_ref()?.recover(name, context).await,
@@ -438,11 +382,8 @@ impl ToolRuntime {
         name: &'call str,
         input: ToolInput,
         context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<ToolOutput, crate::embedded::CodeModeHostError>,
-    > {
-        let context = self.stamp(context);
+    ) -> ExecFuture<'call, ToolOutput> {
+        let context = stamp_context(self.tool_settings, context);
         Box::pin(async move {
             match &self.inner {
                 Runtime::Native(runtime) => {
@@ -466,10 +407,12 @@ impl ToolRuntime {
         name: &'call str,
         input: Value,
         context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<'call, ToolOutput> {
-        let context = self.stamp(context);
+    ) -> BoxFuture<'call, ToolOutput> {
+        let context = stamp_context(self.tool_settings, context);
         match &self.inner {
-            Runtime::Native(runtime) => runtime.execute_nested_tool(name, input, context),
+            Runtime::Native(runtime) => {
+                Box::pin(runtime.registry.execute_nested(name, input, context))
+            }
             Runtime::Host(_) => Box::pin(async move {
                 ToolOutput::error(format!(
                     "`{name}` cannot run here for another hand because this runtime delegates Code Mode to its own host"
@@ -481,19 +424,14 @@ impl ToolRuntime {
     #[must_use]
     pub fn session_notices(&self, session_id: &str) -> Vec<String> {
         match &self.inner {
-            Runtime::Native(runtime) => {
-                nanocode_code_mode::CodeModeToolset::session_notices(&*runtime.registry, session_id)
-            }
+            Runtime::Native(runtime) => runtime.registry.session_notices(session_id),
             Runtime::Host(_) => Vec::new(),
         }
     }
 
     pub async fn session_notice(&self, session_id: &str) {
         match &self.inner {
-            Runtime::Native(runtime) => {
-                nanocode_code_mode::CodeModeToolset::session_notice(&*runtime.registry, session_id)
-                    .await;
-            }
+            Runtime::Native(runtime) => runtime.registry.session_notice(session_id).await,
             Runtime::Host(_) => std::future::pending().await,
         }
     }
@@ -501,9 +439,7 @@ impl ToolRuntime {
     #[must_use]
     pub fn session_busy(&self, session_id: &str) -> bool {
         match &self.inner {
-            Runtime::Native(runtime) => {
-                nanocode_code_mode::CodeModeToolset::session_busy(&*runtime.registry, session_id)
-            }
+            Runtime::Native(runtime) => runtime.registry.session_busy(session_id),
             Runtime::Host(_) => false,
         }
     }
@@ -522,15 +458,12 @@ impl ToolRuntime {
     pub async fn hand_notices(
         &self,
         session_id: &str,
-        wait: std::time::Duration,
-    ) -> Result<crate::embedded::JobNotices, crate::embedded::CodeModeHostError> {
+        wait: Duration,
+    ) -> Result<JobNotices, CodeModeHostError> {
         match &self.inner {
             Runtime::Native(runtime) => match &runtime.executors {
-                Some(executors) => {
-                    nanocode_code_mode::embedded::CodeModeHost::notices(executors, session_id, wait)
-                        .await
-                }
-                None => Ok(crate::embedded::JobNotices::default()),
+                Some(executors) => executors.notices(session_id, wait).await,
+                None => Ok(JobNotices::default()),
             },
             Runtime::Host(runtime) => runtime.hand_notices(session_id, wait).await,
         }
@@ -553,7 +486,7 @@ impl ToolRuntimeControl {
         }
     }
 
-    pub fn preempt_turn<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
+    pub fn preempt_turn<'call>(&'call self) -> BoxFuture<'call, ()> {
         Box::pin(async move {
             match &self.inner {
                 RuntimeControl::Native(control) => control.preempt_turn().await,
@@ -572,7 +505,7 @@ impl ToolRuntimeControl {
     pub fn detach_turn_with_updates<'call>(
         &'call self,
         observer: &'call mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
-    ) -> nanocode_sync::future::BoxFuture<'call, ()> {
+    ) -> BoxFuture<'call, ()> {
         Box::pin(async move {
             match &self.inner {
                 RuntimeControl::Native(control) => control.detach_turn_with_updates(observer).await,
@@ -581,10 +514,10 @@ impl ToolRuntimeControl {
         })
     }
 
-    pub fn cancel_turn<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
+    pub fn cancel_turn<'call>(&'call self) -> BoxFuture<'call, ()> {
         Box::pin(async move {
             match &self.inner {
-                RuntimeControl::Native(control) => control.cancel_turn().await,
+                RuntimeControl::Native(control) => control.cancel_scope(true, None).await,
                 RuntimeControl::Host(control) => control.cancel_turn().await,
             }
         })
@@ -593,19 +526,19 @@ impl ToolRuntimeControl {
     pub fn cancel_turn_with_updates<'call>(
         &'call self,
         observer: &'call mut dyn CodeModeObserver,
-    ) -> nanocode_sync::future::BoxFuture<'call, ()> {
+    ) -> BoxFuture<'call, ()> {
         Box::pin(async move {
             match &self.inner {
-                RuntimeControl::Native(control) => control.cancel_turn_with_updates(observer).await,
+                RuntimeControl::Native(control) => control.cancel_scope(true, Some(observer)).await,
                 RuntimeControl::Host(control) => control.cancel_turn_with_updates(observer).await,
             }
         })
     }
 
-    pub fn cancel<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
+    pub fn cancel<'call>(&'call self) -> BoxFuture<'call, ()> {
         Box::pin(async move {
             match &self.inner {
-                RuntimeControl::Native(control) => control.cancel().await,
+                RuntimeControl::Native(control) => control.cancel_scope(false, None).await,
                 RuntimeControl::Host(control) => control.cancel().await,
             }
         })
@@ -614,10 +547,12 @@ impl ToolRuntimeControl {
     pub fn cancel_with_updates<'call>(
         &'call self,
         observer: &'call mut dyn CodeModeObserver,
-    ) -> nanocode_sync::future::BoxFuture<'call, ()> {
+    ) -> BoxFuture<'call, ()> {
         Box::pin(async move {
             match &self.inner {
-                RuntimeControl::Native(control) => control.cancel_with_updates(observer).await,
+                RuntimeControl::Native(control) => {
+                    control.cancel_scope(false, Some(observer)).await
+                }
                 RuntimeControl::Host(control) => control.cancel_with_updates(observer).await,
             }
         })
@@ -625,47 +560,36 @@ impl ToolRuntimeControl {
 }
 
 struct NativeToolRuntime {
-    pub(super) registry: Arc<ToolRegistry>,
+    registry: Arc<ToolRegistry>,
     exposure: Option<ToolExposure>,
     prefer_direct: bool,
     deferred_tools_guidance_enabled: bool,
     code_mode: code_mode::CodeModeRuntime,
-    workspace: Option<Arc<dyn crate::workspace_runtime::WorkspaceExecutor>>,
+    workspace: Option<Arc<dyn WorkspaceExecutor>>,
     current_turn: Arc<AtomicU64>,
     default_shell_name: Arc<str>,
     working_directory: Arc<str>,
     executors: Option<CodeModeExecutors>,
     sessions: Arc<Atom<HashSet<Arc<str>>>>,
-    text_pins: Option<Arc<dyn crate::TextPins>>,
-    layout: crate::code_mode_description::ExecLayout,
-    cell_yield: Option<std::time::Duration>,
-    exec_yield: Option<std::time::Duration>,
+    text_pins: Option<Arc<dyn TextPins>>,
+    layout: ExecLayout,
+    cell_yield: Option<Duration>,
+    exec_yield: Option<Duration>,
     output_budget: Option<usize>,
 }
 
-#[doc(hidden)]
 #[derive(Clone)]
 struct NativeToolRuntimeControl {
     code_mode: code_mode::CodeModeControl,
-    workspace: Option<Arc<dyn crate::workspace_runtime::WorkspaceExecutor>>,
+    workspace: Option<Arc<dyn WorkspaceExecutor>>,
     current_turn: Arc<AtomicU64>,
     executors: Option<CodeModeExecutors>,
     sessions: Arc<Atom<HashSet<Arc<str>>>>,
     metadata: Arc<super::registry::HeldMetadata>,
 }
 
-struct IgnoreUpdates;
-
-impl CodeModeObserver for IgnoreUpdates {
-    fn update(&mut self, _update: crate::embedded::CodeModeUpdate<'_>) {}
-}
-
 impl NativeToolRuntime {
-    pub fn new(workspace: impl Into<PathBuf>, builtin_tools: Vec<Arc<dyn Tool>>) -> Self {
-        Self::new_inner(workspace.into(), builtin_tools, None)
-    }
-
-    pub fn new_with_tools(
+    fn new_with_tools(
         workspace: impl Into<PathBuf>,
         builtin_tools: Vec<Arc<dyn Tool>>,
         tools: &Tools,
@@ -682,11 +606,9 @@ impl NativeToolRuntime {
     fn new_inner(
         workspace: PathBuf,
         builtin_tools: Vec<Arc<dyn Tool>>,
-        executor: Option<Arc<dyn crate::workspace_runtime::WorkspaceExecutor>>,
+        executor: Option<Arc<dyn WorkspaceExecutor>>,
     ) -> Self {
         let current_turn = Arc::new(AtomicU64::new(0));
-        let default_shell_name = Arc::from(nanocode_home::shell::default_shell_name());
-        let working_directory = Arc::from(workspace.to_string_lossy().into_owned());
         let mut handlers = executor
             .as_ref()
             .map_or_else(Vec::new, |workspace| workspace.tools());
@@ -699,12 +621,12 @@ impl NativeToolRuntime {
             code_mode: code_mode::CodeModeRuntime::new_with_turn(Arc::clone(&current_turn)),
             workspace: executor,
             current_turn,
-            default_shell_name,
-            working_directory,
+            default_shell_name: Arc::from(nanocode_home::shell::default_shell_name()),
+            working_directory: Arc::from(workspace.to_string_lossy().into_owned()),
             executors: None,
             sessions: Arc::default(),
             text_pins: None,
-            layout: crate::code_mode_description::ExecLayout::default(),
+            layout: ExecLayout::default(),
             cell_yield: None,
             exec_yield: None,
             output_budget: None,
@@ -713,11 +635,11 @@ impl NativeToolRuntime {
 
     fn with_tools(mut self, tools: &Tools) -> Self {
         tools.start_providers();
-        self.text_pins.clone_from(&tools.text_pins);
+        self.text_pins.clone_from(&tools.config.text_pins);
         self.prefer_direct |= tools.prefers_direct();
-        self.layout.clone_from(&tools.code_tools_layout);
+        self.layout.clone_from(&tools.config.code_tools_layout);
         let registry = Arc::make_mut(&mut self.registry);
-        registry.exclude_code_tools(&tools.excluded_code_tools);
+        registry.exclude_code_tools(&tools.native.excluded_code_tools);
         for policy in tools.code_mode_policies() {
             if !registry
                 .policies
@@ -732,7 +654,7 @@ impl NativeToolRuntime {
             self.exposure = Some(exposure);
             registry.set_all_exposures(exposure);
         }
-        self.deferred_tools_guidance_enabled |= tools.deferred_tools_guidance_enabled;
+        self.deferred_tools_guidance_enabled |= tools.native.deferred_tools_guidance_enabled;
         registry.extend(tools.registered.iter().map(|tool| {
             (
                 Arc::clone(&tool.handler),
@@ -741,31 +663,35 @@ impl NativeToolRuntime {
         }));
         registry.extend(
             tools
+                .native
                 .provider_direct
                 .iter()
                 .cloned()
                 .map(|tool| (tool, tools.exposure())),
         );
-        registry.providers.extend(tools.providers.iter().cloned());
+        registry
+            .providers
+            .extend(tools.native.providers.iter().cloned());
         registry.route_workspaces(
-            &tools.remote_runners,
-            tools.process_route_store.clone(),
-            tools.runner_pool.as_ref(),
+            &tools.native.remote_runners,
+            tools.native.process_route_store.clone(),
+            tools.native.runner_pool.as_ref(),
         );
         if let Some(holds) = tools.holds() {
             registry.hold(&holds);
         }
-        if tools.without_escalation {
+        if tools.native.without_escalation {
             registry.without_escalation();
         }
-        if let Some(working_directory) = &tools.working_directory {
+        if let Some(working_directory) = &tools.native.working_directory {
             self.working_directory = Arc::clone(working_directory);
         }
-        if let Some(default_shell) = &tools.default_shell {
+        if let Some(default_shell) = &tools.native.default_shell {
             self.default_shell_name = Arc::clone(default_shell);
         }
         self.executors =
             tools
+                .native
                 .code_mode_executors
                 .as_ref()
                 .map(|executors| match tools.session() {
@@ -776,7 +702,7 @@ impl NativeToolRuntime {
                     ),
                     None => executors.clone(),
                 });
-        if let Some(journals) = &tools.cell_journals {
+        if let Some(journals) = &tools.native.cell_journals {
             if let Some(session) = tools.session()
                 && session.session_id() == session.root_session_id()
             {
@@ -784,13 +710,13 @@ impl NativeToolRuntime {
             }
             self.code_mode.set_journals(journals.clone());
         }
-        if let Some(limit) = tools.nested_call_limit {
+        if let Some(limit) = tools.native.nested_call_limit {
             self.code_mode.set_nested_call_limit(limit);
         }
-        if let Some(guard) = tools.cell_guard {
+        if let Some(guard) = tools.native.cell_guard {
             self.code_mode.set_cell_guard(guard);
         }
-        if let Some(after) = tools.cell_yield {
+        if let Some(after) = tools.config.cell_yield {
             self.code_mode.set_default_yield(after);
             self.cell_yield = Some(after);
         }
@@ -799,12 +725,13 @@ impl NativeToolRuntime {
             self.exec_yield = Some(after);
         }
         self.output_budget = tools.output_budget();
-        registry.also_direct(&tools.direct_code_tools);
+        registry.also_direct(&tools.config.direct_code_tools);
         registry.hand_calls = tools
+            .native
             .hand_calls
             .clone()
             .or_else(|| self.executors.as_ref().map(CodeModeExecutors::calls));
-        registry.hand_authorizer = tools.hand_authorizer.clone();
+        registry.hand_authorizer = tools.native.hand_authorizer.clone();
         self
     }
 
@@ -848,12 +775,12 @@ impl NativeToolRuntime {
         let Some(host) = host else {
             return Vec::new();
         };
-        let remote = host
+        let remote: HashSet<_> = host
             .tool_definitions(session_id)
             .unwrap_or_default()
             .iter()
             .map(|definition| definition.name().to_owned())
-            .collect::<HashSet<_>>();
+            .collect();
         self.registry.callback_tools(&remote)
     }
 
@@ -863,22 +790,18 @@ impl NativeToolRuntime {
         context: OwnedToolContext,
         observer: Option<&mut dyn CodeModeObserver>,
     ) -> Result<CodeModeExecution, CodeModeHostError> {
-        let source = self
-            .output_budget
-            .map_or(std::borrow::Cow::Borrowed(source), |tokens| {
-                code_mode::source_budgeted(source, tokens)
-            });
+        let source = self.output_budget.map_or(Cow::Borrowed(source), |tokens| {
+            code_mode::source_budgeted(source, tokens)
+        });
         let source = source.as_ref();
         if let (Some(executors), Placement::Hand(hand)) = (
             &self.executors,
             self.ready_placement(&context.session_id).await,
         ) {
             let tools = self.callbacks(hand.host.as_ref(), &context.session_id);
-            let source = self
-                .exec_yield
-                .map_or(std::borrow::Cow::Borrowed(source), |after| {
-                    code_mode::source_yielding(source, after)
-                });
+            let source = self.exec_yield.map_or(Cow::Borrowed(source), |after| {
+                code_mode::source_yielding(source, after)
+            });
             return Ok(executors
                 .execute_on(hand, tools, &source, context.as_context(), observer)
                 .await);
@@ -903,19 +826,7 @@ impl NativeToolRuntime {
         Ok(execution)
     }
 
-    #[must_use]
-    pub fn default_shell_name(&self) -> &str {
-        &self.default_shell_name
-    }
-
-    #[must_use]
-    pub fn working_directory(&self) -> &str {
-        &self.working_directory
-    }
-
-    #[doc(hidden)]
-    #[must_use]
-    pub fn control(&self) -> NativeToolRuntimeControl {
+    fn control(&self) -> NativeToolRuntimeControl {
         NativeToolRuntimeControl {
             code_mode: self.code_mode.control(),
             workspace: self.workspace.clone(),
@@ -926,20 +837,7 @@ impl NativeToolRuntime {
         }
     }
 
-    #[doc(hidden)]
-    #[must_use]
-    pub fn holds_nested_metadata(&self) -> bool {
-        self.registry.holds_nested_metadata()
-    }
-
-    #[doc(hidden)]
-    #[must_use]
-    pub fn nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
-        self.registry.shared_nested_tool_metadata()
-    }
-
-    #[must_use]
-    pub fn is_code_only(&self) -> bool {
+    fn is_code_only(&self) -> bool {
         !self.prefer_direct && self.exposure.unwrap_or_default() == ToolExposure::CodeModeOnly
     }
 
@@ -972,40 +870,25 @@ impl NativeToolRuntime {
                 &self.layout,
             )
         };
-        let mut native = vec![
-            {
-                let exec = match self.exec_yield {
-                    Some(after) => code_mode::exec_spec_yielding(exec, after),
-                    None => exec,
-                };
-                match self.output_budget {
-                    Some(tokens) => code_mode::exec_spec_budgeted(exec, tokens),
-                    None => exec,
-                }
-            },
-            code_mode::wait_spec_with(
-                self.cell_yield
-                    .unwrap_or(crate::code_mode_spec::DEFAULT_YIELD),
-                self.output_budget,
-            ),
-        ];
-        if let Some(pins) = &self.text_pins
-            && !crate::sim::mutated(crate::sim::Mutation::CodeModePinsSkipped)
-        {
-            let contract = (
-                nested,
-                &provider_summaries,
-                self.deferred_tools_guidance_enabled,
-                exposure == ToolExposure::CodeModeOnly,
-            );
-            crate::pins::pin_code_mode(pins.as_ref(), &mut native, &contract, self.prefer_direct);
-        }
-        native
+        let contract = (
+            nested,
+            &provider_summaries,
+            self.deferred_tools_guidance_enabled,
+            exposure == ToolExposure::CodeModeOnly,
+        );
+        finalize_resumable_specs(
+            exec,
+            self.exec_yield,
+            self.cell_yield,
+            self.output_budget,
+            self.text_pins.as_ref(),
+            &contract,
+            self.prefer_direct,
+        )
     }
 
-    #[must_use]
-    pub fn model_specs(&self, _session_id: &str) -> Vec<ToolDefinition> {
-        let mut native = self.code_mode_specs();
+    fn model_specs(&self) -> Vec<ToolDefinition> {
+        let native = self.code_mode_specs();
         if self.is_code_only() && self.registry.direct_definitions().next().is_none() {
             return native;
         }
@@ -1033,190 +916,84 @@ impl NativeToolRuntime {
                     .cloned(),
             );
         }
-        if self.prefer_direct {
-            direct.append(&mut native);
-            return direct;
-        }
-        native.append(&mut direct);
-        native
+        order_model_specs(direct, native, self.prefer_direct)
     }
 
-    pub(crate) fn model_contract(
+    async fn wait_with_updates(
         &self,
-        session_id: &str,
-    ) -> (Vec<ToolDefinition>, Vec<(String, String)>) {
-        (
-            self.model_specs(session_id),
-            self.registry.code_mode_tool_names(),
-        )
-    }
-
-    #[must_use]
-    pub fn supports_parallel_tool_calls(&self, name: &str) -> bool {
-        self.registry.supports_parallel_tool_calls(name)
-    }
-
-    #[must_use]
-    pub fn contains(&self, name: &str) -> bool {
-        self.registry.contains(name)
-    }
-
-    pub fn execute_code<'call>(
-        &'call self,
-        source: &'call str,
-        context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        Box::pin(self.execute_routed(source, OwnedToolContext::from_context(context), None))
-    }
-
-    #[doc(hidden)]
-    pub fn execute_code_with_updates<'call>(
-        &'call self,
-        source: &'call str,
-        context: ToolContext<'call>,
-        observer: &'call mut dyn CodeModeObserver,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        Box::pin(self.execute_routed(
-            source,
-            OwnedToolContext::from_context(context),
-            Some(observer),
-        ))
-    }
-
-    #[doc(hidden)]
-    pub fn execute_code_owned<'call>(
-        &'call self,
-        source: &'call str,
-        context: OwnedToolContext,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        Box::pin(self.execute_routed(source, context, None))
-    }
-
-    #[doc(hidden)]
-    pub fn execute_code_owned_with_updates<'call>(
-        &'call self,
-        source: &'call str,
-        context: OwnedToolContext,
-        observer: &'call mut dyn CodeModeObserver,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        Box::pin(self.execute_routed(source, context, Some(observer)))
-    }
-
-    pub fn wait_for_code<'call>(
-        &'call self,
-        input: &'call str,
-        context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        Box::pin(async move {
-            self.wait_for_code_with_updates(input, context, &mut IgnoreUpdates)
-                .await
-        })
-    }
-
-    #[doc(hidden)]
-    pub fn wait_for_code_with_updates<'call>(
-        &'call self,
-        input: &'call str,
-        context: ToolContext<'call>,
-        observer: &'call mut dyn CodeModeObserver,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<CodeModeExecution, crate::embedded::CodeModeHostError>,
-    > {
-        Box::pin(async move {
-            let input = self
-                .output_budget
-                .map_or(std::borrow::Cow::Borrowed(input), |tokens| {
-                    code_mode::wait_budgeted(input, tokens)
-                });
-            let input = input.as_ref();
-            self.code_mode
-                .adopt(
-                    self.registry.clone(),
-                    &OwnedToolContext::from_context(context),
-                )
-                .await;
-            let Some(executors) = &self.executors else {
-                return Ok(self
-                    .code_mode
-                    .wait_with_updates(input, context, observer)
-                    .await);
-            };
-            let input = self
-                .cell_yield
-                .map_or(std::borrow::Cow::Borrowed(input), |after| {
-                    code_mode::wait_yielding(input, after)
-                });
-            let input = input.as_ref();
-            let session_id = context.session_id();
-            self.track(session_id);
-            let places = executors.wait_route(session_id);
-            let remaining = places.len();
-            let mut failure = None;
-            let mut missing = None;
-            for (index, place) in places.into_iter().enumerate() {
-                let execution = match &place {
-                    None => {
-                        self.code_mode
-                            .wait_with_updates(input, context, &mut *observer)
-                            .await
-                    }
-                    Some(name) => {
-                        let waited = match executors.connected(name) {
-                            Ok(host) => {
-                                host.wait_with_updates(
-                                    input,
-                                    context,
-                                    &mut *observer as &mut dyn CodeModeObserver,
-                                )
-                                .await
-                            }
-                            Err(error) => Err(error),
-                        };
-                        match waited {
-                            Ok(execution) => execution,
-                            Err(error) => {
-                                failure = Some(error);
-                                continue;
-                            }
+        input: &str,
+        context: ToolContext<'_>,
+        observer: &mut dyn CodeModeObserver,
+    ) -> Result<CodeModeExecution, CodeModeHostError> {
+        let input = self.output_budget.map_or(Cow::Borrowed(input), |tokens| {
+            code_mode::wait_budgeted(input, tokens)
+        });
+        let input = input.as_ref();
+        self.code_mode
+            .adopt(
+                self.registry.clone(),
+                &OwnedToolContext::from_context(context),
+            )
+            .await;
+        let Some(executors) = &self.executors else {
+            return Ok(self
+                .code_mode
+                .wait_with_updates(input, context, observer)
+                .await);
+        };
+        let input = self.cell_yield.map_or(Cow::Borrowed(input), |after| {
+            code_mode::wait_yielding(input, after)
+        });
+        let input = input.as_ref();
+        let session_id = context.session_id();
+        self.track(session_id);
+        let places = executors.wait_route(session_id);
+        let remaining = places.len();
+        let mut failure = None;
+        let mut missing = None;
+        for (index, place) in places.into_iter().enumerate() {
+            let execution = match &place {
+                None => {
+                    self.code_mode
+                        .wait_with_updates(input, context, &mut *observer)
+                        .await
+                }
+                Some(name) => {
+                    let waited = match executors.connected(name) {
+                        Ok(host) => host.wait_with_updates(input, context, &mut *observer).await,
+                        Err(error) => Err(error),
+                    };
+                    match waited {
+                        Ok(execution) => execution,
+                        Err(error) => {
+                            failure = Some(error);
+                            continue;
                         }
                     }
-                };
-                if CodeModeExecutors::missing_cell(&execution) && index + 1 < remaining {
-                    missing = Some(execution);
-                    continue;
                 }
-                executors.record(session_id, place.as_ref(), &execution);
-                return Ok(execution);
+            };
+            if CodeModeExecutors::missing_cell(&execution) && index + 1 < remaining {
+                missing = Some(execution);
+                continue;
             }
-            Ok(match (missing, failure) {
-                (Some(execution), _) => execution,
-                (None, Some(error)) => CodeModeExecutors::failed(&error),
-                (None, None) => CodeModeExecutors::failed(&CodeModeHostError::new(
-                    "no Code Mode placement is available for this session",
-                )),
-            })
+            executors.record(session_id, place.as_ref(), &execution);
+            return Ok(execution);
+        }
+        Ok(match (missing, failure) {
+            (Some(execution), _) => execution,
+            (None, Some(error)) => CodeModeExecutors::failed(&error),
+            (None, None) => CodeModeExecutors::failed(&CodeModeHostError::new(
+                "no Code Mode placement is available for this session",
+            )),
         })
     }
 
-    async fn recover_local(&self, context: ToolContext<'_>) -> Option<CodeModeExecution> {
+    async fn recover_code(
+        &self,
+        context: ToolContext<'_>,
+    ) -> Result<Option<CodeModeExecution>, CodeModeHostError> {
         let session_id = context.session_id();
-        let recovered = self
+        let local = self
             .code_mode
             .recover_with_updates(
                 self.registry.clone(),
@@ -1224,84 +1001,57 @@ impl NativeToolRuntime {
                 &mut IgnoreUpdates,
             )
             .await;
-        if let Some(execution) = &recovered {
+        if let Some(execution) = &local {
             self.record(session_id, None, execution);
         }
-        recovered
-    }
-
-    pub fn recover_code<'call>(
-        &'call self,
-        context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<Option<CodeModeExecution>, crate::embedded::CodeModeHostError>,
-    > {
-        Box::pin(async move {
-            let local = self.recover_local(context).await;
-            let Some(executors) = &self.executors else {
-                return Ok(local);
-            };
-            self.track(context.session_id());
-            if let Some(execution) = local {
-                return Ok(Some(execution));
-            }
-            match executors.recover(context).await {
-                Ok(Some(execution)) => Ok(Some(execution)),
-                Err(error) if error.is_unsent() => {
-                    let local_unsent = self
-                        .code_mode
-                        .never_recorded(context.session_id(), context.call_id());
-                    if local_unsent { Err(error) } else { Ok(None) }
+        let Some(executors) = &self.executors else {
+            return Ok(local);
+        };
+        self.track(session_id);
+        if local.is_some() {
+            return Ok(local);
+        }
+        match executors.recover(context).await {
+            Ok(Some(execution)) => Ok(Some(execution)),
+            Err(error) if error.is_unsent() => {
+                if self.code_mode.never_recorded(session_id, context.call_id()) {
+                    Err(error)
+                } else {
+                    Ok(None)
                 }
-                other => other,
             }
-        })
+            other => other,
+        }
     }
 
-    pub fn execute_tool<'call>(
-        &'call self,
-        name: &'call str,
+    async fn execute_tool(
+        &self,
+        name: &str,
         input: ToolInput,
-        context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<
-        'call,
-        Result<ToolOutput, crate::embedded::CodeModeHostError>,
-    > {
-        Box::pin(async move {
-            if self.registry.workspace_tool(name)
-                && let Placement::Hand(hand) = self.placement(context.session_id())
+        context: ToolContext<'_>,
+    ) -> Result<ToolOutput, CodeModeHostError> {
+        if self.registry.workspace_tool(name)
+            && let Placement::Hand(hand) = self.placement(context.session_id())
+        {
+            if let Some(executors) = &self.executors
+                && (self.exposure.unwrap_or_default() == ToolExposure::DirectOnly
+                    || (self.prefer_direct
+                        && self
+                            .registry
+                            .direct_definitions()
+                            .any(|tool| tool.name() == name)))
             {
-                if let Some(executors) = &self.executors
-                    && (self.exposure.unwrap_or_default() == ToolExposure::DirectOnly
-                        || (self.prefer_direct
-                            && self
-                                .registry
-                                .direct_definitions()
-                                .any(|tool| tool.name() == name)))
-                {
-                    return Ok(match crate::embedded::runtime::hand_input(name, input) {
-                        Ok(input) => executors.call_on(&hand.name, name, input, context).await,
-                        Err(output) => output,
-                    });
-                }
-                return Ok(ToolOutput::error(format!(
-                    "Code Mode for this session runs on hand {}; call `tools.{name}` inside exec to run it there. No direct handler was invoked.",
-                    hand.name
-                )));
+                return Ok(match hand_input(name, input) {
+                    Ok(input) => executors.call_on(&hand.name, name, input, context).await,
+                    Err(output) => output,
+                });
             }
-            Ok(self.registry.execute_direct(name, input, context).await)
-        })
-    }
-
-    #[doc(hidden)]
-    pub fn execute_nested_tool<'call>(
-        &'call self,
-        name: &'call str,
-        input: Value,
-        context: ToolContext<'call>,
-    ) -> nanocode_sync::future::BoxFuture<'call, ToolOutput> {
-        Box::pin(self.registry.execute_nested(name, input, context))
+            return Ok(ToolOutput::error(format!(
+                "Code Mode for this session runs on hand {}; call `tools.{name}` inside exec to run it there. No direct handler was invoked.",
+                hand.name
+            )));
+        }
+        Ok(self.registry.execute_direct(name, input, context).await)
     }
 }
 
@@ -1371,15 +1121,7 @@ impl NativeToolRuntimeControl {
             .collect()
     }
 
-    fn settle_cells(&self) {
-        if let Some(executors) = &self.executors {
-            for session in self.sessions() {
-                executors.settle_cells(&session);
-            }
-        }
-    }
-
-    pub fn quiet(&self) -> bool {
+    fn quiet(&self) -> bool {
         self.code_mode.quiet()
             && self
                 .remote()
@@ -1392,26 +1134,23 @@ impl NativeToolRuntimeControl {
                 .all(|tool| tool.running_tasks().is_empty())
     }
 
-    pub fn settle_preempt(&self) {
+    fn settle_preempt(&self) {
         self.code_mode.settle_preempt();
         for (session, host) in self.remote() {
             host.settle_preempt(&session);
         }
     }
 
-    pub fn preempt_turn<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
-        Box::pin(async move {
-            self.code_mode.preempt_turn();
-            for (session, host) in self.remote() {
-                if let Err(error) = host.preempt_turn(&session).await {
-                    nanocode_trace::warn!(target: "nanocode_code_mode", %error, "remote Code Mode preemption failed");
-                }
+    async fn preempt_turn(&self) {
+        self.code_mode.preempt_turn();
+        for (session, host) in self.remote() {
+            if let Err(error) = host.preempt_turn(&session).await {
+                nanocode_trace::warn!(target: "nanocode_code_mode", %error, "remote Code Mode preemption failed");
             }
-        })
+        }
     }
 
-    #[doc(hidden)]
-    pub fn begin_turn(&self) {
+    fn begin_turn(&self) {
         let _ = self
             .current_turn
             .try_update(Ordering::AcqRel, Ordering::Acquire, |turn| {
@@ -1426,90 +1165,61 @@ impl NativeToolRuntimeControl {
         }
     }
 
-    pub fn detach_turn_with_updates<'call>(
-        &'call self,
-        observer: &'call mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
-    ) -> nanocode_sync::future::BoxFuture<'call, ()> {
-        Box::pin(async move {
-            let turn_id = self.current_turn.load(Ordering::Acquire);
-            self.code_mode.detach_turn(turn_id, &mut *observer).await;
-            for (session, host) in self.remote() {
-                host.detach_turn(&session, &mut *observer);
-            }
-        })
+    async fn detach_turn_with_updates(
+        &self,
+        observer: &mut (dyn FnMut(&str) -> Box<dyn CodeModeObserver> + Send),
+    ) {
+        let turn_id = self.current_turn.load(Ordering::Acquire);
+        self.code_mode.detach_turn(turn_id, &mut *observer).await;
+        for (session, host) in self.remote() {
+            host.detach_turn(&session, &mut *observer);
+        }
     }
 
-    #[doc(hidden)]
-    pub fn cancel_turn<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
-        Box::pin(async move {
+    async fn cancel_scope(&self, turn_only: bool, mut observer: Option<&mut dyn CodeModeObserver>) {
+        if turn_only {
             let turn_id = self.current_turn.load(Ordering::Acquire);
-            self.code_mode.terminate_turn(turn_id, None).await;
-            for (session, host) in self.remote() {
-                if let Err(error) = host.cancel_turn(&session).await {
-                    nanocode_trace::warn!(target: "nanocode_code_mode", %error, "remote Code Mode turn cancellation failed");
-                }
-            }
-            self.settle_cells();
-        })
-    }
-
-    pub fn cancel_turn_with_updates<'call>(
-        &'call self,
-        observer: &'call mut dyn CodeModeObserver,
-    ) -> nanocode_sync::future::BoxFuture<'call, ()> {
-        Box::pin(async move {
-            let turn_id = self.current_turn.load(Ordering::Acquire);
-
             self.code_mode
-                .terminate_turn(turn_id, Some(&mut *observer))
+                .terminate_turn(
+                    turn_id,
+                    match observer {
+                        Some(ref mut o) => Some(&mut **o),
+                        None => None,
+                    },
+                )
                 .await;
-            for (session, host) in self.remote() {
-                if let Err(error) = host
-                    .cancel_turn_with_updates(&session, &mut *observer as &mut dyn CodeModeObserver)
-                    .await
-                {
-                    nanocode_trace::warn!(target: "nanocode_code_mode", %error, "remote Code Mode turn cancellation failed");
-                }
-            }
-            self.settle_cells();
-        })
-    }
-
-    #[doc(hidden)]
-    pub fn cancel<'call>(&'call self) -> nanocode_sync::future::BoxFuture<'call, ()> {
-        Box::pin(async move {
-            self.code_mode.terminate_all(None).await;
+        } else {
+            self.code_mode
+                .terminate_all(match observer {
+                    Some(ref mut o) => Some(&mut **o),
+                    None => None,
+                })
+                .await;
             if let Some(workspace) = &self.workspace {
                 workspace.cancel().await;
             }
-            for (session, host) in self.remote() {
-                if let Err(error) = host.cancel(&session).await {
-                    nanocode_trace::warn!(target: "nanocode_code_mode", %error, "remote Code Mode cancellation failed");
-                }
+        }
+        let message = if turn_only {
+            "remote Code Mode turn cancellation failed"
+        } else {
+            "remote Code Mode cancellation failed"
+        };
+        for (session, host) in self.remote() {
+            let result = match (turn_only, &mut observer) {
+                (true, None) => host.cancel_turn(&session).await,
+                (true, Some(obs)) => host.cancel_turn_with_updates(&session, &mut **obs).await,
+                (false, None) => host.cancel(&session).await,
+                (false, Some(obs)) => host.cancel_with_updates(&session, &mut **obs).await,
+            };
+            if let Err(error) = result {
+                nanocode_trace::warn!(target: "nanocode_code_mode", %error, "{message}");
             }
-            self.settle_cells();
-        })
-    }
-
-    pub fn cancel_with_updates<'call>(
-        &'call self,
-        observer: &'call mut dyn CodeModeObserver,
-    ) -> nanocode_sync::future::BoxFuture<'call, ()> {
-        Box::pin(async move {
-            self.code_mode.terminate_all(Some(&mut *observer)).await;
-            if let Some(workspace) = &self.workspace {
-                workspace.cancel().await;
+        }
+        if let Some(executors) = &self.executors {
+            for session in self.sessions() {
+                executors.settle_cells(&session);
             }
-            for (session, host) in self.remote() {
-                if let Err(error) = host
-                    .cancel_with_updates(&session, &mut *observer as &mut dyn CodeModeObserver)
-                    .await
-                {
-                    nanocode_trace::warn!(target: "nanocode_code_mode", %error, "remote Code Mode cancellation failed");
-                }
-            }
-            self.settle_cells();
-        })
+        }
     }
 }
 
@@ -1524,62 +1234,86 @@ pub(super) fn record_tool_content(span: &nanocode_trace::Span, kind: &'static st
     });
 }
 
-pub(super) fn panicked_tool_output(
-    span: &nanocode_trace::Span,
-    payload: Box<dyn Any + Send>,
-) -> ToolOutput {
-    let message = crate::panic_message(payload);
-    record_tool_content(span, "tool.panic", &message);
-    nanocode_code_mode::embedded::tool_panicked()
-}
-
-pub(super) fn tool_execution_span(
-    name: &str,
-    context: ToolContext<'_>,
-    arguments_bytes: usize,
-    arguments_kind: &'static str,
-    arguments_count: usize,
-    argument_keys: &str,
-) -> nanocode_trace::Span {
-    info_span!(
-        target: "nanocode_code_mode",
-        "tool.execute",
-        otel.kind = "internal",
-        otel.status_code = nanocode_trace::field::Empty,
-        tool.name = name,
-        session.id = context.session_id(),
-        tool.call_id = context.call_id(),
-        tool.arguments.bytes = arguments_bytes,
-        tool.arguments.kind = arguments_kind,
-        tool.arguments.count = arguments_count,
-        tool.arguments.keys = argument_keys,
-        tool.admission = nanocode_trace::field::Empty,
-        tool.admission.wait_ns = nanocode_trace::field::Empty,
-        tool.hand = nanocode_trace::field::Empty,
-        process.exit.code = nanocode_trace::field::Empty,
-        process.running = nanocode_trace::field::Empty,
-        process.wall_time_ms = nanocode_trace::field::Empty,
-        shell.session.id = nanocode_trace::field::Empty,
-        tool.output.bytes = nanocode_trace::field::Empty,
-        tool.output.original_tokens = nanocode_trace::field::Empty,
-        status = nanocode_trace::field::Empty,
-        duration_ns = nanocode_trace::field::Empty,
-    )
-}
-
 pub(super) struct OpenToolSpan {
-    span: nanocode_trace::Span,
+    pub(super) span: nanocode_trace::Span,
     opened_at: std::time::Instant,
+    trace_content: bool,
     finished: bool,
 }
 
 impl OpenToolSpan {
-    pub(super) fn new(span: &nanocode_trace::Span) -> Self {
+    pub(super) fn open(
+        name: &str,
+        context: ToolContext<'_>,
+        arguments_bytes: usize,
+        arguments_kind: &'static str,
+        arguments_count: usize,
+        argument_keys: &str,
+        arguments_content: Option<&str>,
+        trace_content: bool,
+    ) -> Self {
+        let span = info_span!(
+            target: "nanocode_code_mode",
+            "tool.execute",
+            otel.kind = "internal",
+            otel.status_code = nanocode_trace::field::Empty,
+            tool.name = name,
+            session.id = context.session_id(),
+            tool.call_id = context.call_id(),
+            tool.arguments.bytes = arguments_bytes,
+            tool.arguments.kind = arguments_kind,
+            tool.arguments.count = arguments_count,
+            tool.arguments.keys = argument_keys,
+            tool.admission = nanocode_trace::field::Empty,
+            tool.admission.wait_ns = nanocode_trace::field::Empty,
+            tool.hand = nanocode_trace::field::Empty,
+            process.exit.code = nanocode_trace::field::Empty,
+            process.running = nanocode_trace::field::Empty,
+            process.wall_time_ms = nanocode_trace::field::Empty,
+            shell.session.id = nanocode_trace::field::Empty,
+            tool.output.bytes = nanocode_trace::field::Empty,
+            tool.output.original_tokens = nanocode_trace::field::Empty,
+            status = nanocode_trace::field::Empty,
+            duration_ns = nanocode_trace::field::Empty,
+        );
+        if let Some(content) = arguments_content {
+            record_tool_content(&span, "tool.arguments", content);
+        }
         Self {
-            span: span.clone(),
+            span,
             opened_at: nanocode_platform::now(),
+            trace_content,
             finished: false,
         }
+    }
+
+    pub(super) async fn run_guarded(
+        self,
+        dispatch: impl std::future::Future<Output = ToolOutput>,
+        transform: impl FnOnce(ToolOutput) -> ToolOutput,
+    ) -> ToolOutput {
+        let started_at = nanocode_platform::now();
+        let execution = match AssertUnwindSafe(dispatch.instrument(self.span.clone()))
+            .catch_unwind()
+            .await
+        {
+            Ok(execution) => execution,
+            Err(payload) => {
+                record_tool_content(&self.span, "tool.panic", &crate::panic_message(payload));
+                nanocode_code_mode::embedded::tool_panicked()
+            }
+        };
+        let execution = transform(execution);
+        self.finish_traced(started_at, &execution);
+        execution
+    }
+
+    pub(super) fn finish_traced(self, started_at: std::time::Instant, execution: &ToolOutput) {
+        let output_content = self
+            .trace_content
+            .then(|| serde_json::to_string(&execution.output).ok())
+            .flatten();
+        self.finish(started_at, execution, output_content.as_deref());
     }
 
     pub(super) fn finish(
@@ -1588,13 +1322,50 @@ impl OpenToolSpan {
         execution: &ToolOutput,
         output_content: Option<&str>,
     ) {
-        finish_tool_execution_span(&self.span, started_at, execution, output_content);
+        if let Some(output_content) = output_content {
+            record_tool_content(&self.span, "tool.output", output_content);
+            self.span.record("tool.output.bytes", output_content.len());
+        }
+        self.span.record(
+            "status",
+            if execution.success {
+                "completed"
+            } else {
+                "failed"
+            },
+        );
+        self.span.record(
+            "otel.status_code",
+            if execution.success { "OK" } else { "ERROR" },
+        );
+        self.span.record(
+            "duration_ns",
+            u64::try_from(nanocode_platform::elapsed(started_at).as_nanos()).unwrap_or(u64::MAX),
+        );
+        if let Some(process) = execution.process_trace() {
+            if let Some(exit_code) = process.exit_code {
+                self.span.record("process.exit.code", exit_code);
+            }
+            self.span
+                .record("process.running", process.session_id.is_some());
+            self.span
+                .record("process.wall_time_ms", process.wall_time_seconds * 1_000.0);
+            if let Some(session_id) = process.session_id {
+                self.span.record("shell.session.id", session_id);
+            }
+            self.span.record("tool.output.bytes", process.output_bytes);
+            if let Some(original_token_count) = process.original_token_count {
+                self.span
+                    .record("tool.output.original_tokens", original_token_count);
+            }
+        }
         self.finished = true;
     }
 
-    pub(super) fn refuse(self, execution: &ToolOutput) {
+    pub(super) fn refuse(self, execution: ToolOutput) -> ToolOutput {
         let opened_at = self.opened_at;
-        self.finish(opened_at, execution, None);
+        self.finish(opened_at, &execution, None);
+        execution
     }
 }
 
@@ -1610,47 +1381,5 @@ impl Drop for OpenToolSpan {
             u64::try_from(nanocode_platform::elapsed(self.opened_at).as_nanos())
                 .unwrap_or(u64::MAX),
         );
-    }
-}
-
-pub(super) fn finish_tool_execution_span(
-    span: &nanocode_trace::Span,
-    started_at: std::time::Instant,
-    execution: &ToolOutput,
-    output_content: Option<&str>,
-) {
-    if let Some(output_content) = output_content {
-        record_tool_content(span, "tool.output", output_content);
-        span.record("tool.output.bytes", output_content.len());
-    }
-    span.record(
-        "status",
-        if execution.success {
-            "completed"
-        } else {
-            "failed"
-        },
-    );
-    span.record(
-        "otel.status_code",
-        if execution.success { "OK" } else { "ERROR" },
-    );
-    span.record(
-        "duration_ns",
-        u64::try_from(nanocode_platform::elapsed(started_at).as_nanos()).unwrap_or(u64::MAX),
-    );
-    if let Some(process) = execution.process_trace() {
-        if let Some(exit_code) = process.exit_code {
-            span.record("process.exit.code", exit_code);
-        }
-        span.record("process.running", process.session_id.is_some());
-        span.record("process.wall_time_ms", process.wall_time_seconds * 1_000.0);
-        if let Some(session_id) = process.session_id {
-            span.record("shell.session.id", session_id);
-        }
-        span.record("tool.output.bytes", process.output_bytes);
-        if let Some(original_token_count) = process.original_token_count {
-            span.record("tool.output.original_tokens", original_token_count);
-        }
     }
 }

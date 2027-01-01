@@ -2,6 +2,7 @@ use std::{future::Future, marker::PhantomData, sync::Arc};
 
 pub use nanocode_platform::MaybeSend;
 use nanocode_tools::{JsonSchema, ToolInputError, ToolOutputContent, schema_for};
+use nanocode_types_core::responses::JsonSchema as WireSchema;
 use serde::de::{DeserializeOwned, Error as _};
 use serde_json::{Map, Value, json};
 
@@ -99,12 +100,12 @@ enum Handler {
 pub struct FunctionTool {
     name: String,
     description: String,
-    parameters: nanocode_types_core::responses::JsonSchema,
+    parameters: WireSchema,
     handler: Handler,
     parallel: bool,
     content_results: bool,
     json_strings: bool,
-    output_schema: Option<nanocode_types_core::responses::JsonSchema>,
+    output_schema: Option<WireSchema>,
 }
 
 impl FunctionTool {
@@ -112,7 +113,7 @@ impl FunctionTool {
     pub fn new(
         name: impl Into<String>,
         description: impl Into<String>,
-        parameters: impl Into<nanocode_types_core::responses::JsonSchema>,
+        parameters: impl Into<WireSchema>,
         handler: Arc<dyn FunctionHandler>,
     ) -> Self {
         Self::with_handler(name, description, parameters, Handler::Json(handler))
@@ -121,7 +122,7 @@ impl FunctionTool {
     fn with_handler(
         name: impl Into<String>,
         description: impl Into<String>,
-        parameters: impl Into<nanocode_types_core::responses::JsonSchema>,
+        parameters: impl Into<WireSchema>,
         handler: Handler,
     ) -> Self {
         Self {
@@ -153,15 +154,19 @@ impl FunctionTool {
     pub fn typed_with_parameters<Args, Error>(
         name: impl Into<String>,
         description: impl Into<String>,
-        parameters: impl Into<nanocode_types_core::responses::JsonSchema>,
+        parameters: impl Into<WireSchema>,
         handler: impl TypedHandler<Args, Error>,
     ) -> Self
     where
         Args: DeserializeOwned + 'static,
         Error: From<serde_json::Error> + 'static,
     {
-        let handler = Handler::Typed(Arc::new(Typed(handler, PhantomData)));
-        Self::with_handler(name, description, parameters, handler)
+        Self::with_handler(
+            name,
+            description,
+            parameters,
+            Handler::Typed(Arc::new(Typed(handler, PhantomData))),
+        )
     }
 
     #[must_use]
@@ -183,10 +188,7 @@ impl FunctionTool {
     }
 
     #[must_use]
-    pub fn output_schema(
-        mut self,
-        schema: impl Into<nanocode_types_core::responses::JsonSchema>,
-    ) -> Self {
+    pub fn output_schema(mut self, schema: impl Into<WireSchema>) -> Self {
         self.output_schema = Some(schema.into());
         self
     }
@@ -238,17 +240,14 @@ impl FunctionTool {
 }
 
 fn call_tool_result(content: &[ToolOutputContent], structured: Option<Value>) -> Value {
-    let blocks = content
+    let blocks: Vec<_> = content
         .iter()
         .filter_map(|item| match item {
             ToolOutputContent::InputText { text } => Some(json!({"type": "text", "text": text})),
             ToolOutputContent::InputImage { image_url, detail } => {
                 let mut block = media_block("image", image_url);
                 if let Value::Object(map) = &mut block {
-                    map.insert(
-                        "_meta".to_owned(),
-                        json!({"codex/imageDetail": detail}),
-                    );
+                    map.insert("_meta".to_owned(), json!({"codex/imageDetail": detail}));
                 }
                 Some(block)
             }
@@ -256,12 +255,13 @@ fn call_tool_result(content: &[ToolOutputContent], structured: Option<Value>) ->
             ToolOutputContent::InputImageFile { file_id, detail } => {
                 Some(json!({"type": "input_image", "file_id": file_id, "detail": detail}))
             }
-            ToolOutputContent::InputFile { .. } => Some(
-                json!({"type": "text", "text": "[document omitted: function tool results carry text, images and audio]"}),
-            ),
+            ToolOutputContent::InputFile { .. } => Some(json!({
+                "type": "text",
+                "text": "[document omitted: function tool results carry text, images and audio]"
+            })),
             ToolOutputContent::EncryptedContent { .. } => None,
         })
-        .collect::<Vec<_>>();
+        .collect();
     let mut result = Map::new();
     result.insert("content".to_owned(), Value::Array(blocks));
     if let Some(structured) = structured {
@@ -271,11 +271,11 @@ fn call_tool_result(content: &[ToolOutputContent], structured: Option<Value>) ->
 }
 
 fn media_block(kind: &str, url: &str) -> Value {
-    let encoded = url
+    match url
         .strip_prefix("data:")
         .and_then(|rest| rest.split_once(','))
-        .and_then(|(header, data)| Some((header.strip_suffix(";base64")?, data)));
-    match encoded {
+        .and_then(|(header, data)| Some((header.strip_suffix(";base64")?, data)))
+    {
         Some((mime_type, data)) => json!({"type": kind, "data": data, "mimeType": mime_type}),
         None => json!({"type": "text", "text": url}),
     }
@@ -311,23 +311,21 @@ impl Tool for FunctionTool {
         self.parallel
     }
 
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
+    fn execute<'a, 'b, 'r>(
+        &'a self,
         input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> HostFuture<'async_trait, ToolResult>
+        context: ToolContext<'b>,
+    ) -> HostFuture<'r, ToolResult>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
+        'a: 'r,
+        'b: 'r,
+        Self: 'r,
     {
         Box::pin(async move {
             let result = match &self.handler {
                 Handler::Typed(handler) => handler.call(&input, context).await,
                 Handler::Json(handler) => {
                     let decoded = input.decode_json();
-                    // The handler works from the decoded value alone: drop the encoded bytes
-                    // first, so a large input isn't held twice for as long as the tool runs.
                     drop(input);
                     match decoded {
                         Ok(input) => handler.call(&self.name, input, context).await,

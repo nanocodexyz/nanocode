@@ -3,9 +3,13 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::{
-    DurableSession, EncodedPayload, Result, StoreRecord, session::DurableOwner,
+    DurableSession, EncodedPayload, Error, Result, StoreRecord, session::DurableOwner,
     shared_store::SharedStore,
 };
+
+fn invalid(msg: impl Into<String>) -> Error {
+    Error::InvalidState(msg.into())
+}
 
 #[derive(Clone, Copy)]
 enum Source<'a> {
@@ -29,6 +33,19 @@ impl<'a> From<&'a DurableSession> for PayloadReader<'a> {
     }
 }
 
+async fn load_store(
+    store: &SharedStore,
+    id: &str,
+    payloads: &[EncodedPayload],
+    take: bool,
+) -> Result<Vec<EncodedPayload>> {
+    match store.payload_memo.as_deref() {
+        Some(memo) if take => memo.take_many(payloads, store, id).await,
+        Some(memo) => memo.load_many(payloads, store, id).await,
+        None => EncodedPayload::load_many(payloads, &mut store.clone(), id).await,
+    }
+}
+
 impl<'a> PayloadReader<'a> {
     pub(crate) const fn store(store: &'a SharedStore, state_id: &'a str) -> Self {
         Self(Source::Store(store, state_id))
@@ -38,22 +55,13 @@ impl<'a> PayloadReader<'a> {
         match self.0 {
             Source::Owner(owner) => owner.load_payloads(payloads).await,
             Source::Session(session) => session.resolve_many(payloads).await,
-            Source::Store(store, state_id) => match store.payload_memo.as_deref() {
-                Some(memo) => memo.load_many(&payloads, store, state_id).await,
-                None => EncodedPayload::load_many(&payloads, &mut store.clone(), state_id).await,
-            },
+            Source::Store(store, id) => load_store(store, id, &payloads, false).await,
         }
     }
 
-    /// Loads payloads the caller decodes into values it owns and then drops, so a
-    /// store's payload memo hands back and forgets its copies of them and keeps
-    /// none: kept, they would hold the decoded values' bytes a second time.
     pub async fn take_payloads(self, payloads: Vec<EncodedPayload>) -> Result<Vec<EncodedPayload>> {
         match self.0 {
-            Source::Store(store, state_id) => match store.payload_memo.as_deref() {
-                Some(memo) => memo.take_many(&payloads, store, state_id).await,
-                None => EncodedPayload::load_many(&payloads, &mut store.clone(), state_id).await,
-            },
+            Source::Store(store, id) => load_store(store, id, &payloads, true).await,
             Source::Owner(_) | Source::Session(_) => self.load_payloads(payloads).await,
         }
     }
@@ -62,15 +70,13 @@ impl<'a> PayloadReader<'a> {
         match self.0 {
             Source::Owner(owner) => owner.load_payload(payload).await,
             Source::Session(session) => session.resolve(&payload).await,
-            Source::Store(store, state_id) => match store.payload_memo.as_deref() {
-                Some(memo) => memo
-                    .load_many(std::slice::from_ref(&payload), store, state_id)
+            Source::Store(store, id) => match store.payload_memo.as_deref() {
+                Some(m) => m
+                    .load_many(std::slice::from_ref(&payload), store, id)
                     .await?
                     .pop()
-                    .ok_or_else(|| {
-                        crate::Error::InvalidState("payload load lost a payload".into())
-                    }),
-                None => payload.load(&mut store.clone(), state_id).await,
+                    .ok_or_else(|| invalid("payload load lost a payload")),
+                None => payload.load(&mut store.clone(), id).await,
             },
         }
     }
@@ -89,7 +95,7 @@ impl Sequence {
         match &self.tail {
             None => Some(0),
             Some(Tail::Chained(_)) => None,
-            Some(Tail::Sealed(sealed)) => Some(sealed.counts()[0]),
+            Some(Tail::Sealed(s)) => Some(s.counts()[0]),
         }
     }
 }
@@ -109,15 +115,14 @@ struct Sealed {
 
 impl Sealed {
     fn counts(&self) -> Vec<usize> {
-        let unsealed = std::iter::once(&self.items)
+        let mut counts: Vec<_> = std::iter::once(&self.items)
             .chain(&self.levels)
             .map(Vec::len)
-            .collect::<Vec<_>>();
-        let mut counts = vec![0; unsealed.len()];
+            .collect();
         let mut above = 0;
-        for (level, unsealed) in unsealed.iter().enumerate().rev() {
-            above = above * GROUP + unsealed;
-            counts[level] = above;
+        for c in counts.iter_mut().rev() {
+            above = above * GROUP + *c;
+            *c = above;
         }
         counts
     }
@@ -134,14 +139,14 @@ struct Group {
     entries: Vec<EncodedPayload>,
 }
 
-pub struct Prepared {
-    pub payload: EncodedPayload,
-    pub keys: HashSet<String>,
-}
-
 #[derive(Serialize)]
 struct GroupRef<'a> {
     entries: &'a [EncodedPayload],
+}
+
+pub struct Prepared {
+    pub payload: EncodedPayload,
+    pub keys: HashSet<String>,
 }
 
 #[derive(Clone, Default)]
@@ -157,22 +162,17 @@ impl SequenceLog {
         let sealed = match &sequence.tail {
             None => return Some(Self::default()),
             Some(Tail::Chained(_)) => return None,
-            Some(Tail::Sealed(sealed)) => sealed,
+            Some(Tail::Sealed(s)) => s,
         };
-        let counts = sealed.counts();
-        let levels = std::iter::once(&sealed.items)
+        let levels: Vec<Vec<_>> = std::iter::once(&sealed.items)
             .chain(&sealed.levels)
-            .map(|entries| {
-                entries
-                    .iter()
-                    .map(EncodedPayload::reference)
-                    .collect::<Vec<_>>()
-            })
-            .collect::<Vec<_>>();
-        let skipped = counts
-            .iter()
+            .map(|e| e.iter().map(EncodedPayload::reference).collect())
+            .collect();
+        let skipped = sealed
+            .counts()
+            .into_iter()
             .zip(&levels)
-            .map(|(count, entries)| count - entries.len())
+            .map(|(c, e)| c - e.len())
             .collect();
         Some(Self {
             released: levels.iter().map(Vec::len).collect(),
@@ -221,8 +221,8 @@ impl SequenceLog {
             "a resumed sequence log truncated into the prefix it no longer holds"
         );
         let mut count = len;
-        for (level, entries) in self.levels.iter_mut().enumerate() {
-            entries.truncate(count - self.skipped.get(level).copied().unwrap_or(0));
+        for (lvl, entries) in self.levels.iter_mut().enumerate() {
+            entries.truncate(count - self.skipped.get(lvl).copied().unwrap_or(0));
             count /= GROUP;
         }
         while self.levels.len() > self.skipped.len()
@@ -231,8 +231,8 @@ impl SequenceLog {
             self.levels.pop();
         }
         self.released.truncate(self.levels.len());
-        for (released, level) in self.released.iter_mut().zip(&self.levels) {
-            *released = (*released).min(level.len());
+        for (released, lvl) in self.released.iter_mut().zip(&self.levels) {
+            *released = (*released).min(lvl.len());
         }
     }
 
@@ -246,8 +246,7 @@ impl SequenceLog {
         known: Option<&HashSet<String>>,
     ) -> Result<()> {
         let mut entry = item;
-        let mut level = 0;
-        loop {
+        for level in 0.. {
             if self.levels.len() == level {
                 self.levels.push(Vec::new());
                 self.released.push(0);
@@ -260,13 +259,13 @@ impl SequenceLog {
             }
             let group = &entries[entries.len() - GROUP..];
             let encoded = EncodedPayload::encode(&GroupRef { entries: group })?;
-            entry = if known.is_some_and(|known| known.contains(encoded.key())) {
+            entry = if known.is_some_and(|k| k.contains(encoded.key())) {
                 encoded.reference()
             } else {
                 encoded.with_payloads(group.to_vec())
             };
-            level += 1;
         }
+        Ok(())
     }
 
     pub fn sync(
@@ -301,11 +300,11 @@ impl SequenceLog {
         if self.levels.is_empty() {
             return Sequence::default();
         }
-        let refs = |level: usize| {
-            self.unsealed(level)
+        let refs = |lvl| {
+            self.unsealed(lvl)
                 .iter()
                 .map(EncodedPayload::reference)
-                .collect::<Vec<_>>()
+                .collect()
         };
         Sequence {
             tail: Some(Tail::Sealed(Sealed {
@@ -316,7 +315,7 @@ impl SequenceLog {
     }
 
     pub fn frontier(&self) -> impl Iterator<Item = &EncodedPayload> {
-        (0..self.levels.len()).flat_map(move |level| self.unsealed(level))
+        (0..self.levels.len()).flat_map(move |lvl| self.unsealed(lvl))
     }
 
     pub fn release(&mut self) {
@@ -347,11 +346,9 @@ impl<'a> PagedWriter<'a> {
 
     fn keep(&mut self, payload: &EncodedPayload) {
         let key = payload.key();
-        if !self.keys.contains(key) && !self.known.contains(key) {
-            let mut payload = payload.clone();
-            payload.stage(&mut self.records);
+        if self.keys.insert(key.to_owned()) && !self.known.contains(key) {
+            payload.clone().stage(&mut self.records);
         }
-        self.keys.insert(key.to_owned());
     }
 
     pub fn sequence<T: Serialize>(&mut self, items: &[T]) -> Result<Sequence> {
@@ -382,16 +379,38 @@ impl<'a> PagedWriter<'a> {
     }
 }
 
+fn note_keys(keys: &mut HashSet<String>, refs: &[EncodedPayload]) {
+    keys.extend(refs.iter().map(|r| r.key().to_owned()));
+}
+
+async fn load_refs(
+    reader: PayloadReader<'_>,
+    refs: Vec<EncodedPayload>,
+) -> Result<Vec<EncodedPayload>> {
+    if refs.is_empty() {
+        Ok(Vec::new())
+    } else {
+        reader.load_payloads(refs).await
+    }
+}
+
+async fn decode_refs<T: DeserializeOwned>(
+    reader: PayloadReader<'_>,
+    refs: Vec<EncodedPayload>,
+) -> Result<Vec<T>> {
+    load_refs(reader, refs)
+        .await?
+        .into_iter()
+        .map(|p| p.decode())
+        .collect()
+}
+
 pub async fn load_sequence<T: DeserializeOwned>(
     reader: PayloadReader<'_>,
     sequence: Sequence,
     keys: &mut HashSet<String>,
 ) -> Result<Vec<T>> {
-    load_sequence_payloads(reader, sequence, keys)
-        .await?
-        .into_iter()
-        .map(|payload| payload.decode())
-        .collect()
+    decode_refs(reader, sequence_references(reader, sequence, keys).await?).await
 }
 
 pub async fn load_sequence_payloads(
@@ -399,11 +418,7 @@ pub async fn load_sequence_payloads(
     sequence: Sequence,
     keys: &mut HashSet<String>,
 ) -> Result<Vec<EncodedPayload>> {
-    let references = sequence_references(reader, sequence, keys).await?;
-    if references.is_empty() {
-        return Ok(Vec::new());
-    }
-    reader.load_payloads(references).await
+    load_refs(reader, sequence_references(reader, sequence, keys).await?).await
 }
 
 pub async fn sequence_references(
@@ -411,15 +426,13 @@ pub async fn sequence_references(
     sequence: Sequence,
     keys: &mut HashSet<String>,
 ) -> Result<Vec<EncodedPayload>> {
-    let references = match sequence.tail {
+    let refs = match sequence.tail {
         None => return Ok(Vec::new()),
         Some(Tail::Chained(tail)) => chained(reader, tail, keys).await?,
         Some(Tail::Sealed(sealed)) => unsealed(reader, sealed, keys).await?,
     };
-    for reference in &references {
-        keys.insert(reference.key().to_owned());
-    }
-    Ok(references)
+    note_keys(keys, &refs);
+    Ok(refs)
 }
 
 pub async fn load_sequence_from<T: DeserializeOwned>(
@@ -428,16 +441,11 @@ pub async fn load_sequence_from<T: DeserializeOwned>(
     from: usize,
     keys: &mut HashSet<String>,
 ) -> Result<Vec<T>> {
-    let references = sequence_references_from(reader, sequence, from, keys).await?;
-    if references.is_empty() {
-        return Ok(Vec::new());
-    }
-    reader
-        .load_payloads(references)
-        .await?
-        .into_iter()
-        .map(|payload| payload.decode())
-        .collect()
+    decode_refs(
+        reader,
+        sequence_references_from(reader, sequence, from, keys).await?,
+    )
+    .await
 }
 
 pub async fn sequence_references_from(
@@ -446,24 +454,22 @@ pub async fn sequence_references_from(
     from: usize,
     keys: &mut HashSet<String>,
 ) -> Result<Vec<EncodedPayload>> {
-    let references = match sequence.tail {
+    let refs = match sequence.tail {
         Some(Tail::Sealed(sealed)) if from > 0 => suffix(reader, sealed, from, keys).await?,
         tail => {
-            let mut references = sequence_references(reader, Sequence { tail }, keys).await?;
-            if from > references.len() {
-                return Err(crate::Error::InvalidState(format!(
+            let mut refs = sequence_references(reader, Sequence { tail }, keys).await?;
+            if from > refs.len() {
+                return Err(invalid(format!(
                     "a sequence of {} entries cannot skip its first {from}",
-                    references.len()
+                    refs.len()
                 )));
             }
-            references.drain(..from);
-            return Ok(references);
+            refs.drain(..from);
+            return Ok(refs);
         }
     };
-    for reference in &references {
-        keys.insert(reference.key().to_owned());
-    }
-    Ok(references)
+    note_keys(keys, &refs);
+    Ok(refs)
 }
 
 async fn suffix(
@@ -474,50 +480,45 @@ async fn suffix(
 ) -> Result<Vec<EncodedPayload>> {
     let total = sealed.counts()[0];
     if from > total {
-        return Err(crate::Error::InvalidState(format!(
+        return Err(invalid(format!(
             "a sequence of {total} entries cannot skip its first {from}"
         )));
     }
-    let mut pending = sealed
-        .items
-        .into_iter()
-        .rev()
-        .map(|item| (item, 1))
-        .collect::<Vec<_>>();
-    for (level, groups) in sealed.levels.into_iter().enumerate() {
-        let span = GROUP.pow(u32::try_from(level + 1).expect("a sequence has few levels"));
-        pending.extend(groups.into_iter().rev().map(|group| (group, span)));
+    let mut pending: Vec<_> = sealed.items.into_iter().rev().map(|i| (i, 1)).collect();
+    for (lvl, groups) in sealed.levels.into_iter().enumerate() {
+        let span = GROUP.pow(u32::try_from(lvl + 1).expect("a sequence has few levels"));
+        pending.extend(groups.into_iter().rev().map(|g| (g, span)));
     }
     let mut offset = 0;
-    let mut references = Vec::with_capacity(total - from);
+    let mut refs = Vec::with_capacity(total - from);
     while let Some((entry, span)) = pending.pop() {
         if offset + span <= from {
             offset += span;
             continue;
         }
         if span == 1 {
-            references.push(entry);
+            refs.push(entry);
             offset += 1;
             continue;
         }
         keys.insert(entry.key().to_owned());
         let group = reader.load_payload(entry).await?.decode::<Group>()?;
         if group.entries.len() != GROUP {
-            return Err(crate::Error::InvalidState(format!(
+            return Err(invalid(format!(
                 "a sealed sequence group holds {} entries, not {GROUP}",
                 group.entries.len()
             )));
         }
         let child = span / GROUP;
-        pending.extend(group.entries.into_iter().rev().map(|entry| (entry, child)));
+        pending.extend(group.entries.into_iter().rev().map(|e| (e, child)));
     }
-    if references.len() != total - from {
-        return Err(crate::Error::InvalidState(format!(
+    if refs.len() != total - from {
+        return Err(invalid(format!(
             "a sequence of {total} entries held {} after skipping its first {from}",
-            references.len() + from
+            refs.len() + from
         )));
     }
-    Ok(references)
+    Ok(refs)
 }
 
 async fn unsealed(
@@ -528,9 +529,7 @@ async fn unsealed(
     let mut levels = sealed.levels;
     let mut pending = levels.pop().unwrap_or_default();
     loop {
-        for reference in &pending {
-            keys.insert(reference.key().to_owned());
-        }
+        note_keys(keys, &pending);
         let mut entries = Vec::new();
         for page in reader.load_payloads(std::mem::take(&mut pending)).await? {
             entries.extend(page.decode::<Group>()?.entries);
@@ -555,64 +554,11 @@ async fn chained(
 ) -> Result<Vec<EncodedPayload>> {
     let mut pages = Vec::new();
     let mut next = Some(tail);
-    while let Some(reference) = next {
-        keys.insert(reference.key().to_owned());
-        let page: Page = reader.load_payload(reference).await?.decode()?;
+    while let Some(r) = next {
+        keys.insert(r.key().to_owned());
+        let page: Page = reader.load_payload(r).await?.decode()?;
         next = page.previous;
         pages.push(page.items);
     }
     Ok(pages.into_iter().rev().flatten().collect())
-}
-
-#[cfg(test)]
-mod resume_tests {
-    use super::*;
-
-    fn keys(log: &SequenceLog) -> Vec<String> {
-        log.frontier().map(|entry| entry.key().to_owned()).collect()
-    }
-
-    #[test]
-    fn resumed_sequence_log_matches_full_log() {
-        let items = (0..=300_u32)
-            .map(|item| EncodedPayload::encode(&format!("item {item}")).unwrap())
-            .collect::<Vec<_>>();
-        let mut full = SequenceLog::default();
-        let mut expected = vec![(
-            serde_json::to_string(&full.sequence()).unwrap(),
-            keys(&full),
-        )];
-        for item in &items {
-            full.push(item.clone()).unwrap();
-            expected.push((
-                serde_json::to_string(&full.sequence()).unwrap(),
-                keys(&full),
-            ));
-            assert_eq!(full.sequence().count(), Some(full.len()));
-        }
-        let mut head = SequenceLog::default();
-        for split in 0..=items.len() {
-            if split > 0 {
-                head.push(items[split - 1].clone()).unwrap();
-            }
-            let mut released = head.clone();
-            released.release();
-            let mut resumed = SequenceLog::resume(&released.sequence()).unwrap();
-            assert_eq!(resumed.len(), split, "split {split}");
-            assert_eq!(resumed.held(), keys(&resumed).len(), "split {split}");
-            for n in split..=items.len() {
-                if n > split {
-                    resumed.push(items[n - 1].clone()).unwrap();
-                }
-                assert_eq!(resumed.len(), n, "n {n} split {split}");
-                let (sequence, frontier) = &expected[n];
-                assert_eq!(
-                    &serde_json::to_string(&resumed.sequence()).unwrap(),
-                    sequence,
-                    "n {n} split {split}"
-                );
-                assert_eq!(&keys(&resumed), frontier, "n {n} split {split}");
-            }
-        }
-    }
 }

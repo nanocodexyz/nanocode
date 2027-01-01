@@ -66,7 +66,7 @@ pub(crate) async fn run(args: &[&str]) -> Result<String, Error> {
             args: args
                 .iter()
                 .copied()
-                .take_while(|arg| !arg.starts_with('-'))
+                .take_while(|a| !a.starts_with('-'))
                 .collect::<Vec<_>>()
                 .join(" "),
             status: output.status,
@@ -81,38 +81,46 @@ pub(crate) async fn json<T: DeserializeOwned>(args: &[&str]) -> Result<T, Error>
 
 #[derive(Deserialize)]
 pub(crate) struct Block {
-    block_id: String,
+    pub(crate) block_id: String,
     creator_name: String,
-    label: String,
-    window_id: Option<String>,
+    pub(crate) label: String,
+    pub(crate) window_id: Option<String>,
 }
 
 impl Block {
-    pub(crate) fn id(&self) -> &str {
-        &self.block_id
-    }
-
     pub(crate) fn is_terminal(&self) -> bool {
         self.creator_name == TERMINAL
-    }
-
-    pub(crate) fn label(&self) -> &str {
-        &self.label
-    }
-
-    pub(crate) fn window_id(&self) -> Option<&str> {
-        self.window_id.as_deref()
     }
 }
 
 #[derive(Deserialize)]
-struct Blocks {
-    blocks: Vec<Block>,
+pub(crate) struct Window {
+    pub(crate) window_id: String,
+    pub(crate) label: String,
 }
 
 pub(crate) async fn blocks(current: &str) -> Result<Vec<Block>, Error> {
-    let result: Blocks = json(&["block", "ls", "--session", current, "--json"]).await?;
-    Ok(result.blocks)
+    #[derive(Deserialize)]
+    struct List {
+        blocks: Vec<Block>,
+    }
+    Ok(
+        json::<List>(&["block", "ls", "--session", current, "--json"])
+            .await?
+            .blocks,
+    )
+}
+
+pub(crate) async fn windows(session: &str) -> Result<Vec<Window>, Error> {
+    #[derive(Deserialize)]
+    struct List {
+        windows: Vec<Window>,
+    }
+    Ok(
+        json::<List>(&["window", "ls", "--session", session, "--json"])
+            .await?
+            .windows,
+    )
 }
 
 #[derive(Default)]
@@ -129,36 +137,9 @@ impl LiveSessions {
     pub(crate) fn windows<'a>(&'a self, session_id: &'a str) -> impl Iterator<Item = &'a str> {
         self.0
             .iter()
-            .filter(move |live| live.has_session(session_id))
+            .filter(move |live| live.session_ids.iter().any(|id| id == session_id))
             .map(|live| live.window.as_str())
     }
-}
-
-impl LiveBlock {
-    fn has_session(&self, session_id: &str) -> bool {
-        self.session_ids.iter().any(|id| id == session_id)
-    }
-}
-
-#[derive(Deserialize)]
-struct RexSessions {
-    sessions: Vec<RexSession>,
-}
-
-#[derive(Deserialize)]
-struct RexSession {
-    session_id: String,
-}
-
-#[derive(Deserialize)]
-struct RexWindows {
-    windows: Vec<RexWindow>,
-}
-
-#[derive(Deserialize)]
-struct RexWindow {
-    window_id: String,
-    label: String,
 }
 
 #[derive(Deserialize)]
@@ -172,50 +153,26 @@ struct Owner {
     name: String,
 }
 
-#[derive(Deserialize)]
-struct ProgramStatus {
-    app: Option<String>,
-    owner: Option<Owner>,
-}
-
-#[derive(Deserialize)]
-struct TerminalProcess {
-    child: Option<Owner>,
-    foreground: Option<Owner>,
-    ancestors: Option<Vec<Owner>>,
-}
-
-impl TerminalProcess {
-    fn has_owner(&self, owner: &Owner) -> bool {
-        self.child
-            .iter()
-            .chain(&self.foreground)
-            .chain(self.ancestors.iter().flatten())
-            .any(|process| process == owner)
-    }
-}
-
-#[derive(Deserialize)]
-struct ResumeRecord {
-    owner: Owner,
-    command: Vec<String>,
-}
-
 pub(crate) async fn live_sessions() -> Result<LiveSessions, Error> {
     if current_block().is_none() {
         return Ok(LiveSessions::default());
     }
-    let sessions: RexSessions = match json(&["session", "ls", "--json"]).await {
+    #[derive(Deserialize)]
+    struct Sessions {
+        sessions: Vec<Session>,
+    }
+    #[derive(Deserialize)]
+    struct Session {
+        session_id: String,
+    }
+    let sessions: Sessions = match json(&["session", "ls", "--json"]).await {
         Ok(sessions) => sessions,
         Err(error) if error.is_missing_cli() => return Ok(LiveSessions::default()),
         Err(error) => return Err(error),
     };
     Ok(LiveSessions(
         nanocode_sync::try_join_in_order(
-            sessions
-                .sessions
-                .iter()
-                .map(|session| live_blocks(&session.session_id)),
+            sessions.sessions.iter().map(|s| live_blocks(&s.session_id)),
         )
         .await?
         .into_iter()
@@ -226,30 +183,28 @@ pub(crate) async fn live_sessions() -> Result<LiveSessions, Error> {
 
 async fn live_blocks(rex_session: &str) -> Result<Vec<LiveBlock>, Error> {
     let blocks = blocks(rex_session).await?;
-    let found =
-        nanocode_sync::try_join_in_order(blocks.iter().filter(|block| block.is_terminal()).map(
-            |block| async move {
-                live_session_ids(rex_session, block.id())
-                    .await
-                    .map(|ids| (block, ids))
-            },
-        ))
-        .await?;
+    let found = nanocode_sync::try_join_in_order(blocks.iter().filter(|b| b.is_terminal()).map(
+        |block| async move {
+            live_session_ids(rex_session, &block.block_id)
+                .await
+                .map(|ids| (block, ids))
+        },
+    ))
+    .await?;
     if found.iter().all(|(_, ids)| ids.is_empty()) {
         return Ok(Vec::new());
     }
-    let windows: RexWindows = json(&["window", "ls", "--session", rex_session, "--json"]).await?;
+    let windows = windows(rex_session).await?;
     found
         .into_iter()
         .filter(|(_, ids)| !ids.is_empty())
         .map(|(block, session_ids)| {
             let window = windows
-                .windows
                 .iter()
-                .find(|window| Some(window.window_id.as_str()) == block.window_id())
-                .ok_or_else(|| Error::MissingWindow(block.id().to_owned()))?;
+                .find(|w| Some(w.window_id.as_str()) == block.window_id.as_deref())
+                .ok_or_else(|| Error::MissingWindow(block.block_id.clone()))?;
             Ok(LiveBlock {
-                block: block.id().to_owned(),
+                block: block.block_id.clone(),
                 window: window.label.clone(),
                 rex_session: rex_session.to_owned(),
                 session_ids,
@@ -276,18 +231,41 @@ async fn block_call<T: DeserializeOwned>(
 }
 
 async fn live_session_ids(rex_session: &str, block: &str) -> Result<Vec<String>, Error> {
+    #[derive(Deserialize)]
+    struct ProgramStatus {
+        app: Option<String>,
+        owner: Option<Owner>,
+    }
+    #[derive(Deserialize)]
+    struct TerminalProcess {
+        child: Option<Owner>,
+        foreground: Option<Owner>,
+        ancestors: Option<Vec<Owner>>,
+    }
+    #[derive(Deserialize)]
+    struct ResumeRecord {
+        owner: Owner,
+        command: Vec<String>,
+    }
     let status: Records<ProgramStatus> = block_call(rex_session, block, "program_status").await?;
     let mut owners: Vec<_> = status
         .records
         .into_iter()
-        .filter(|record| record.app.as_deref() == Some("nanocode"))
-        .filter_map(|record| record.owner)
+        .filter(|r| r.app.as_deref() == Some("nanocode"))
+        .filter_map(|r| r.owner)
         .collect();
     if owners.is_empty() {
         return Ok(Vec::new());
     }
     let process: TerminalProcess = block_call(rex_session, block, "process").await?;
-    owners.retain(|owner| process.has_owner(owner));
+    owners.retain(|owner| {
+        process
+            .child
+            .iter()
+            .chain(&process.foreground)
+            .chain(process.ancestors.iter().flatten())
+            .any(|p| p == owner)
+    });
     if owners.is_empty() {
         return Ok(Vec::new());
     }
@@ -296,8 +274,8 @@ async fn live_session_ids(rex_session: &str, block: &str) -> Result<Vec<String>,
     Ok(resume
         .records
         .into_iter()
-        .filter(|record| owners.contains(&record.owner))
-        .filter_map(|record| match record.command.as_slice() {
+        .filter(|r| owners.contains(&r.owner))
+        .filter_map(|r| match r.command.as_slice() {
             [_, flag, id, ..] if flag == "--resume" => Some(id.clone()),
             _ => None,
         })
@@ -312,7 +290,7 @@ pub(crate) async fn focus_live_session(
     let Some(target) = live
         .0
         .into_iter()
-        .find(|live| live.block != current && live.has_session(session_id))
+        .find(|live| live.block != current && live.session_ids.iter().any(|id| id == session_id))
     else {
         return Ok(None);
     };

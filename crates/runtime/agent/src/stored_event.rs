@@ -150,35 +150,30 @@ fn deduplicated(payload: &RawValue) -> Option<Box<RawValue>> {
         "structured_result"
     } else if encodes(text, &structured) {
         fields.insert("structured_result".into(), structured);
-        let Some(mut wrapper) = wrapper.take() else {
-            return finish(fields, "result");
-        };
-        wrapper.remove("text");
-        fields.insert("result".into(), to_raw_value(&wrapper).ok()?);
-        "result.text"
+        if let Some(mut wrapper) = wrapper.take() {
+            wrapper.remove("text");
+            fields.insert("result".into(), to_raw_value(&wrapper).ok()?);
+            "result.text"
+        } else {
+            "result"
+        }
     } else {
         return None;
     };
-    finish(fields, derived)
-}
-
-fn finish(mut fields: Object, derived: &str) -> Option<Box<RawValue>> {
     fields.insert(DERIVED.into(), to_raw_value(derived).ok()?);
     to_raw_value(&fields).ok()
 }
 
 fn same(left: &RawValue, right: &RawValue) -> bool {
-    if left.get() == right.get() {
-        return true;
-    }
-    left.get().len() == right.get().len()
-        && matches!(
-            (
-                serde_json::from_str::<Value>(left.get()),
-                serde_json::from_str::<Value>(right.get()),
-            ),
-            (Ok(left), Ok(right)) if left == right
-        )
+    left.get() == right.get()
+        || (left.get().len() == right.get().len()
+            && matches!(
+                (
+                    serde_json::from_str::<Value>(left.get()),
+                    serde_json::from_str::<Value>(right.get()),
+                ),
+                (Ok(left), Ok(right)) if left == right
+            ))
 }
 
 fn encodes(text: &RawValue, structured: &RawValue) -> bool {
@@ -205,23 +200,19 @@ fn expand_body(body: &RawValue, session_id: &str) -> Expanded {
         .get("source")
         .map(|source| serde_json::from_str::<Cow<'_, str>>(source.get()))
         .transpose()?;
-    let agent = match source.as_deref() {
-        Some("agent") => true,
-        Some("subagent") => false,
-        _ => return Ok(None),
-    };
-    if agent {
-        return replace(fields, "event", |event| {
+    match source.as_deref() {
+        Some("agent") => replace(fields, "event", |event| {
             expand_event(event, Some(session_id))
-        });
+        }),
+        Some("subagent") => replace(fields, "update", |update| {
+            let fields: Object = serde_json::from_str(update.get())?;
+            if !fields.contains_key("event") {
+                return Ok(None);
+            }
+            replace(fields, "event", |event| expand_event(event, None))
+        }),
+        _ => Ok(None),
     }
-    replace(fields, "update", |update| {
-        let fields: Object = serde_json::from_str(update.get())?;
-        if !fields.contains_key("event") {
-            return Ok(None);
-        }
-        replace(fields, "event", |event| expand_event(event, None))
-    })
 }
 
 fn replace(mut fields: Object, key: &str, expand: impl FnOnce(&RawValue) -> Expanded) -> Expanded {
@@ -248,8 +239,7 @@ fn expand_event(event: &RawValue, session_id: Option<&str>) -> Expanded {
         fields.insert("request_id".into(), to_raw_value(session_id)?);
         changed = true;
     }
-    let kind: Cow<'_, str> = serde_json::from_str(field(&fields, "type")?.get())?;
-    if kind == "tool.result"
+    if serde_json::from_str::<Cow<'_, str>>(field(&fields, "type")?.get())? == "tool.result"
         && let Some(payload) = expand_tool_result(field(&fields, "payload")?)?
     {
         fields.insert("payload".into(), payload);

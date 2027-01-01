@@ -1,19 +1,15 @@
 use nanocode_sync::{AcquireError, Semaphore, SemaphorePermit};
-use std::collections::BTreeSet;
-use std::fmt;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::{
+    collections::BTreeSet,
+    fmt,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{Duration, Instant},
+};
 
-const MEMORY_MIB: u64 = 1024;
-const MEMORY_EVERY: Duration = Duration::from_millis(100);
-const SHELL_EVERY: Duration = Duration::from_millis(25);
-const TYPICAL_CALL: u64 = 128 << 20;
 pub const CALL_BASE: u64 = 40 << 20;
 pub const CALL_PER_BYTE: u64 = 18;
-const HIGH_WATER: u64 = 90;
-const SAMPLE_MS: u64 = 25;
-const UNLIMITED: u64 = 1 << 50;
+const MEMORY_MIB: u64 = 1024;
 
 pub struct Sizes {
     pub limit: Option<u64>,
@@ -30,19 +26,17 @@ impl Sizes {
     #[must_use]
     pub fn derive(limit: Option<u64>) -> Self {
         let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZero::get);
-        let call = limit.map_or(MEMORY_MIB << 20, |limit| (MEMORY_MIB << 20).min(limit / 4));
-        let together = limit.map(|limit| limit / 3);
-        let permits = together.map_or(cpus, |together| {
+        let call = limit.map_or(MEMORY_MIB << 20, |l| (MEMORY_MIB << 20).min(l / 4));
+        let together = limit.map(|l| l / 3);
+        let permits = together.map_or(cpus, |t| {
             cpus.min(
-                usize::try_from(together / TYPICAL_CALL)
+                usize::try_from(t / (128 << 20))
                     .unwrap_or(usize::MAX)
                     .max(1),
             )
         });
-        let usage = limit
-            .and_then(|_| usage_file())
-            .zip(limit.map(|limit| limit / 100 * HIGH_WATER));
-        let used = usage.as_ref().map_or(0, |(file, _)| used(file));
+        let usage = limit.and_then(|l| usage_file().map(|f| (f, l / 100 * 90)));
+        let used = usage.as_ref().map_or(0, |(f, _)| used(f));
         Self {
             limit,
             call,
@@ -57,16 +51,14 @@ impl Sizes {
 
     #[must_use]
     pub fn describe(&self) -> String {
-        let mib = |bytes: Option<u64>| {
-            bytes.map_or_else(|| "none".to_owned(), |b| format!("{} MiB", b >> 20))
-        };
+        let mib = |b: Option<u64>| b.map_or_else(|| "none".into(), |b| format!("{} MiB", b >> 20));
         format!(
             "container memory limit {}; a call holds at most {}; calls that reach no host hold at most {} together, run {} at once, and give way past {} in use",
             mib(self.limit),
             mib(Some(self.call)),
             mib(self.together),
             self.permits,
-            mib(self.usage.as_ref().map(|(_, high)| *high))
+            mib(self.usage.as_ref().map(|(_, h)| *h))
         )
     }
 
@@ -77,7 +69,7 @@ impl Sizes {
         };
         let now = u64::try_from(self.began.elapsed().as_millis()).unwrap_or(u64::MAX);
         let seen = self.sampled.load(Ordering::Relaxed);
-        if now.saturating_sub(seen) >= SAMPLE_MS
+        if now.saturating_sub(seen) >= 25
             && self
                 .sampled
                 .compare_exchange(seen, now, Ordering::Relaxed, Ordering::Relaxed)
@@ -130,9 +122,7 @@ impl fmt::Display for Busy {
                 "The shell is busy: every CPU of this backend ran other calls for {}s. Nothing ran; try again shortly.",
                 wait.as_secs()
             ),
-            Self::Short => f.write_str(
-                "The shell is busy: this backend is short of memory. Nothing ran; try again shortly.",
-            ),
+            Self::Short => f.write_str("The shell is busy: this backend is short of memory. Nothing ran; try again shortly."),
         }
     }
 }
@@ -173,15 +163,25 @@ struct Slot {
     held: AtomicU64,
 }
 
+fn scaled(bytes: usize) -> u64 {
+    u64::try_from(bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_mul(CALL_PER_BYTE)
+}
+
+fn mib(bytes: u64) -> u32 {
+    u32::try_from(bytes.div_ceil(1 << 20)).unwrap_or(u32::MAX)
+}
+
 impl Budget {
     #[must_use]
     pub fn new(sizes: Sizes, cpu_wait: Duration) -> Self {
         Self {
             computing: Semaphore::new(sizes.permits),
             cpu_wait,
-            room: sizes.together.map(|together| {
-                Semaphore::new(usize::try_from(together >> 20).unwrap_or(usize::MAX))
-            }),
+            room: sizes
+                .together
+                .map(|t| Semaphore::new(usize::try_from(t >> 20).unwrap_or(usize::MAX))),
             slots: (0..sizes.permits.max(1)).map(|_| Slot::default()).collect(),
             sizes,
             total: AtomicU64::new(0),
@@ -195,10 +195,7 @@ impl Budget {
     }
 
     pub async fn admit(&self, bytes: usize) -> Result<Admitted<'_>, Busy> {
-        let expected = u64::try_from(bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(CALL_PER_BYTE)
-            .saturating_add(CALL_BASE);
+        let expected = scaled(bytes).saturating_add(CALL_BASE);
         if expected > self.sizes.call || self.sizes.together.is_some_and(|t| expected > t) {
             return Err(Busy::TooLarge {
                 expected,
@@ -206,38 +203,30 @@ impl Budget {
             });
         }
         let began = Instant::now();
-        let reserved = match &self.room {
-            None => None,
-            Some(room) => {
-                let mib = u32::try_from(expected.div_ceil(1 << 20)).unwrap_or(u32::MAX);
-                match room
-                    .acquire_many_within(mib, nanocode_platform::sleep(self.cpu_wait))
-                    .await
-                {
-                    Ok(reserved) => Some(reserved),
-                    Err(AcquireError::Closed) => return Err(Busy::Short),
-                    Err(AcquireError::Busy) => {
-                        return Err(Busy::Memory {
-                            wait: self.cpu_wait,
-                        });
-                    }
-                }
+        let on_err = |busy| {
+            move |e| match e {
+                AcquireError::Closed => Busy::Short,
+                AcquireError::Busy => busy,
             }
         };
+        let reserved = match &self.room {
+            None => None,
+            Some(room) => Some(
+                room.acquire_many_within(mib(expected), nanocode_platform::sleep(self.cpu_wait))
+                    .await
+                    .map_err(on_err(Busy::Memory {
+                        wait: self.cpu_wait,
+                    }))?,
+            ),
+        };
         let left = self.cpu_wait.saturating_sub(began.elapsed());
-        let permit = match self
+        let permit = self
             .computing
             .acquire_within(nanocode_platform::sleep(left))
             .await
-        {
-            Ok(permit) => permit,
-            Err(AcquireError::Closed) => return Err(Busy::Short),
-            Err(AcquireError::Busy) => {
-                return Err(Busy::Cpu {
-                    wait: self.cpu_wait,
-                });
-            }
-        };
+            .map_err(on_err(Busy::Cpu {
+                wait: self.cpu_wait,
+            }))?;
         if self.sizes.high() {
             return Err(Busy::Short);
         }
@@ -255,14 +244,8 @@ impl Budget {
         base: u64,
         bytes: usize,
     ) -> Result<(), Busy> {
-        let more = u64::try_from(bytes)
-            .unwrap_or(u64::MAX)
-            .saturating_mul(CALL_PER_BYTE);
-        let holding: u64 = held
-            .iter()
-            .map(|permit| permit.num_permits() as u64)
-            .sum::<u64>()
-            << 20;
+        let more = scaled(bytes);
+        let holding: u64 = held.iter().map(|p| p.num_permits() as u64).sum::<u64>() << 20;
         let expected = base.saturating_add(holding).saturating_add(more);
         if expected > self.sizes.call {
             return Err(Busy::TooLarge {
@@ -273,11 +256,9 @@ impl Budget {
         let Some(room) = &self.room else {
             return Ok(());
         };
-        let mib = u32::try_from(more.div_ceil(1 << 20)).unwrap_or(u32::MAX);
-        let permit = room.try_acquire_many(mib).map_err(|_| Busy::Memory {
+        held.push(room.try_acquire_many(mib(more)).map_err(|_| Busy::Memory {
             wait: Duration::ZERO,
-        })?;
-        held.push(permit);
+        })?);
         Ok(())
     }
 
@@ -296,24 +277,75 @@ impl Budget {
     }
 
     pub async fn watch(&self, pid: Option<u32>, admitted: Option<&Admitted<'_>>) -> Stopped {
-        let together = admitted.and_then(|admitted| {
-            let budget = self.sizes.together?;
+        let together = admitted.and_then(|a| {
+            let most = self.sizes.together?;
             let call = self.calls.fetch_add(1, Ordering::Relaxed);
-            Together::new(self, call, budget, admitted.expected)
+            let slot = self.slots.iter().position(|s| {
+                s.call
+                    .compare_exchange(0, call + 1, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+            })?;
+            self.slots[slot]
+                .reserved
+                .store(a.expected, Ordering::Relaxed);
+            self.slots[slot].held.store(0, Ordering::Relaxed);
+            self.total.fetch_add(a.expected, Ordering::Relaxed);
+            Some(Together {
+                budget: self,
+                call,
+                slot,
+                most,
+                expected: a.expected,
+            })
         });
-        watch(pid, self.sizes.call, together).await
+        let Some(pid) = pid else {
+            return std::future::pending().await;
+        };
+        let (mut adjusted, own) = (BTreeSet::new(), std::env::current_exe().ok());
+        let every = Duration::from_millis(if together.is_some() { 25 } else { 100 });
+        loop {
+            let tree = processes(pid);
+            let resident = holding(&tree, own.as_deref(), &mut adjusted);
+            let stop = if resident > self.sizes.call {
+                Some((Stop::Call, self.sizes.call))
+            } else {
+                together
+                    .as_ref()
+                    .filter(|t| t.over(resident))
+                    .map(|t| (Stop::Together, t.most))
+            };
+            if let Some((stop, most)) = stop {
+                for &p in &tree {
+                    if let Ok(p) = i32::try_from(p)
+                        && p != 0
+                    {
+                        nanocode_platform::unix::signal_process(p, nanocode_sys::libc::SIGKILL)
+                            .ok();
+                    }
+                }
+                return Stopped {
+                    stop,
+                    resident,
+                    processes: tree.len(),
+                    most,
+                };
+            }
+            nanocode_platform::sleep(every).await;
+        }
     }
 
     fn picked(&self, weigh: impl Fn(u64, u64) -> Option<u64>) -> Option<u64> {
         self.slots
             .iter()
-            .filter_map(|slot| {
-                let call = slot.call.load(Ordering::Acquire).checked_sub(1)?;
-                let weight = weigh(
-                    slot.reserved.load(Ordering::Relaxed),
-                    slot.held.load(Ordering::Relaxed),
-                )?;
-                Some((weight, call))
+            .filter_map(|s| {
+                let call = s.call.load(Ordering::Acquire).checked_sub(1)?;
+                Some((
+                    weigh(
+                        s.reserved.load(Ordering::Relaxed),
+                        s.held.load(Ordering::Relaxed),
+                    )?,
+                    call,
+                ))
             })
             .max()
             .map(|(_, call)| call)
@@ -328,30 +360,9 @@ struct Together<'a> {
     expected: u64,
 }
 
-impl<'a> Together<'a> {
-    fn new(budget: &'a Budget, call: u64, most: u64, expected: u64) -> Option<Self> {
-        let slot = budget.slots.iter().position(|slot| {
-            slot.call
-                .compare_exchange(0, call + 1, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-        })?;
-        budget.slots[slot]
-            .reserved
-            .store(expected, Ordering::Relaxed);
-        budget.slots[slot].held.store(0, Ordering::Relaxed);
-        budget.total.fetch_add(expected, Ordering::Relaxed);
-        Some(Self {
-            budget,
-            call,
-            slot,
-            most,
-            expected,
-        })
-    }
-
+impl Together<'_> {
     fn over(&self, resident: u64) -> bool {
-        let slot = &self.budget.slots[self.slot];
-        let before = slot
+        let before = self.budget.slots[self.slot]
             .held
             .swap(resident, Ordering::Relaxed)
             .max(self.expected);
@@ -367,16 +378,9 @@ impl<'a> Together<'a> {
                 .fetch_sub(before - after, Ordering::Relaxed)
                 - (before - after)
         };
-        let past = || {
-            self.budget
-                .picked(|reserved, held| (held > reserved).then(|| held - reserved))
-        };
-        (total > self.most && past() == Some(self.call))
+        (total > self.most && self.budget.picked(|r, h| (h > r).then(|| h - r)) == Some(self.call))
             || (self.budget.sizes.high()
-                && self
-                    .budget
-                    .picked(|reserved, held| Some(reserved.max(held)))
-                    == Some(self.call))
+                && self.budget.picked(|r, h| Some(r.max(h))) == Some(self.call))
     }
 }
 
@@ -389,160 +393,115 @@ impl Drop for Together<'_> {
     }
 }
 
-#[must_use]
-pub fn container_limit() -> Option<u64> {
-    let total = read(Path::new("/proc/meminfo")).and_then(|info| {
-        info.lines()
-            .find_map(|line| line.strip_prefix("MemTotal:"))
-            .and_then(|kib| kib.trim().trim_end_matches("kB").trim().parse::<u64>().ok())
-            .map(|kib| kib * 1024)
-    });
-    let mut limits = Vec::new();
-    for (controllers, path) in cgroups() {
-        if controllers.is_empty() {
-            limits.extend(up("/sys/fs/cgroup", &path, "memory.max"));
-        } else if controllers.split(',').any(|c| c == "memory") {
-            limits.extend(up("/sys/fs/cgroup/memory", &path, "memory.limit_in_bytes"));
-        }
-    }
-    if limits.is_empty() {
-        limits.extend(read(Path::new("/sys/fs/cgroup/memory.max")));
-        limits.extend(read(Path::new(
-            "/sys/fs/cgroup/memory/memory.limit_in_bytes",
-        )));
-    }
-    limits
-        .iter()
-        .filter_map(|text| {
-            let text = text.trim();
-            (text != "max")
-                .then(|| text.parse::<u64>().ok())
-                .flatten()
-                .filter(|limit| *limit < UNLIMITED)
-        })
-        .min()
-        .filter(|limit| total.is_none_or(|total| *limit < total))
-}
-
-fn read(path: &Path) -> Option<String> {
-    std::fs::read_to_string(path).ok()
-}
-
-fn cgroups() -> Vec<(String, String)> {
-    read(Path::new("/proc/self/cgroup"))
+fn cgroups() -> Vec<(&'static str, String, bool)> {
+    std::fs::read_to_string("/proc/self/cgroup")
         .unwrap_or_default()
         .lines()
         .filter_map(|line| {
             let mut parts = line.splitn(3, ':');
-            let (_, controllers, path) = (parts.next()?, parts.next()?, parts.next()?);
-            Some((controllers.to_owned(), path.to_owned()))
+            let (_, ctrl, path) = (parts.next()?, parts.next()?, parts.next()?);
+            if ctrl.is_empty() {
+                Some(("/sys/fs/cgroup", path.to_owned(), true))
+            } else if ctrl.split(',').any(|c| c == "memory") {
+                Some(("/sys/fs/cgroup/memory", path.to_owned(), false))
+            } else {
+                None
+            }
         })
         .collect()
 }
 
-fn up(root: &str, cgroup: &str, file: &str) -> Vec<String> {
-    let mut dir = PathBuf::from(root).join(cgroup.trim_start_matches('/'));
-    let mut found = Vec::new();
-    loop {
-        if let Some(text) = read(&dir.join(file)) {
-            found.push(text);
-        }
-        if dir == Path::new(root) || !dir.pop() {
-            break;
+#[must_use]
+pub fn container_limit() -> Option<u64> {
+    let total = std::fs::read_to_string("/proc/meminfo")
+        .ok()
+        .and_then(|info| {
+            let kib = info.lines().find_map(|l| l.strip_prefix("MemTotal:"))?;
+            kib.trim()
+                .trim_end_matches("kB")
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .map(|k| k * 1024)
+        });
+    let mut limits = Vec::new();
+    for (root, path, v2) in cgroups() {
+        let file = if v2 {
+            "memory.max"
+        } else {
+            "memory.limit_in_bytes"
+        };
+        let mut dir = PathBuf::from(root).join(path.trim_start_matches('/'));
+        loop {
+            limits.extend(std::fs::read_to_string(dir.join(file)).ok());
+            if dir == Path::new(root) || !dir.pop() {
+                break;
+            }
         }
     }
-    found
+    if limits.is_empty() {
+        limits.extend(std::fs::read_to_string("/sys/fs/cgroup/memory.max").ok());
+        limits.extend(std::fs::read_to_string("/sys/fs/cgroup/memory/memory.limit_in_bytes").ok());
+    }
+    limits
+        .iter()
+        .filter_map(|t| t.trim().parse::<u64>().ok().filter(|&l| l < (1 << 50)))
+        .min()
+        .filter(|l| total.is_none_or(|t| *l < t))
 }
 
 fn used(file: &Path) -> u64 {
-    read(file)
-        .and_then(|used| used.trim().parse::<u64>().ok())
+    std::fs::read_to_string(file)
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
         .unwrap_or(0)
 }
 
 fn usage_file() -> Option<PathBuf> {
-    cgroups().into_iter().find_map(|(controllers, path)| {
-        let path = path.trim_start_matches('/');
-        let file = if controllers.is_empty() {
-            Path::new("/sys/fs/cgroup")
-                .join(path)
-                .join("memory.current")
-        } else if controllers.split(',').any(|c| c == "memory") {
-            Path::new("/sys/fs/cgroup/memory")
-                .join(path)
-                .join("memory.usage_in_bytes")
+    cgroups().into_iter().find_map(|(root, path, v2)| {
+        let name = if v2 {
+            "memory.current"
         } else {
-            return None;
+            "memory.usage_in_bytes"
         };
+        let file = Path::new(root)
+            .join(path.trim_start_matches('/'))
+            .join(name);
         file.exists().then_some(file)
     })
 }
 
-async fn watch(pid: Option<u32>, limit: u64, together: Option<Together<'_>>) -> Stopped {
-    let Some(pid) = pid else {
-        return std::future::pending().await;
-    };
-    let mut adjusted = BTreeSet::new();
-    let own = std::env::current_exe().ok();
-    let every = if together.is_some() {
-        SHELL_EVERY
-    } else {
-        MEMORY_EVERY
-    };
-    loop {
-        let tree = processes(pid);
-        let resident = holding(&tree, own.as_deref(), &mut adjusted);
-        let stop = if resident > limit {
-            Some((Stop::Call, limit))
-        } else {
-            together
-                .as_ref()
-                .filter(|together| together.over(resident))
-                .map(|together| (Stop::Together, together.most))
-        };
-        if let Some((stop, most)) = stop {
-            kill(&tree);
-            return Stopped {
-                stop,
-                resident,
-                processes: tree.len(),
-                most,
-            };
-        }
-        nanocode_platform::sleep(every).await;
-    }
-}
-
 fn holding(tree: &[u32], own: Option<&Path>, adjusted: &mut BTreeSet<u32>) -> u64 {
-    for process in tree {
-        if adjusted.insert(*process) {
-            std::fs::write(format!("/proc/{process}/oom_score_adj"), "1000").ok();
+    for &p in tree {
+        if adjusted.insert(p) {
+            std::fs::write(format!("/proc/{p}/oom_score_adj"), "1000").ok();
         }
     }
     tree.iter()
-        .filter(|process| {
-            !own.is_some_and(|own| {
-                std::fs::read_link(format!("/proc/{process}/exe")).is_ok_and(|exe| exe == own)
-            })
+        .filter(|&&p| {
+            !own.is_some_and(|o| std::fs::read_link(format!("/proc/{p}/exe")).is_ok_and(|e| e == o))
         })
-        .map(|process| resident(*process))
+        .map(|&p| {
+            let status = std::fs::read_to_string(format!("/proc/{p}/status")).ok();
+            status
+                .and_then(|s| {
+                    s.lines()
+                        .find(|l| l.starts_with("VmRSS:"))?
+                        .split_whitespace()
+                        .nth(1)?
+                        .parse::<u64>()
+                        .ok()
+                })
+                .map_or(0, |kib| kib << 10)
+        })
         .sum()
 }
 
-fn kill(tree: &[u32]) {
-    for process in tree {
-        if let Some(process) = i32::try_from(*process).ok().filter(|process| *process != 0) {
-            nanocode_platform::unix::signal_process(process, nanocode_sys::libc::SIGKILL).ok();
-        }
-    }
-}
-
 fn processes(pid: u32) -> Vec<u32> {
-    let mut found = vec![pid];
-    let mut next = 0;
-    while let Some(&process) = found.get(next) {
+    let (mut found, mut next) = (vec![pid], 0);
+    while let Some(&p) = found.get(next) {
         next += 1;
-        let Ok(threads) = std::fs::read_dir(format!("/proc/{process}/task")) else {
+        let Ok(threads) = std::fs::read_dir(format!("/proc/{p}/task")) else {
             continue;
         };
         for thread in threads.flatten() {
@@ -551,18 +510,9 @@ fn processes(pid: u32) -> Vec<u32> {
             found.extend(
                 children
                     .split_whitespace()
-                    .filter_map(|child| child.parse::<u32>().ok()),
+                    .filter_map(|c| c.parse::<u32>().ok()),
             );
         }
     }
     found
-}
-
-fn resident(pid: u32) -> u64 {
-    read(Path::new(&format!("/proc/{pid}/status")))
-        .and_then(|status| {
-            let line = status.lines().find(|line| line.starts_with("VmRSS:"))?;
-            line.split_whitespace().nth(1)?.parse::<u64>().ok()
-        })
-        .map_or(0, |kib| kib << 10)
 }

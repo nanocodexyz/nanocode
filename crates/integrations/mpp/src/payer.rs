@@ -1,26 +1,32 @@
-use std::collections::HashMap;
-use std::sync::Arc;
+use std::{collections::HashMap, hash::Hash, sync::Arc};
 
 use nanocode_sync::Atom;
 use nanocode_tempo::Address;
 
-use super::charge::{self, AutoswapConfig};
-use super::error::Fault;
-use super::events::Events;
-use super::keys::KeySigner;
-use super::keys::{Accounts, AuthorizationReservation};
-use super::protocol::{
-    self, Challenge, Credential, INTENT_CHARGE, INTENT_SESSION, METHOD_NAME, Receipt,
+use super::{
+    charge::{self, AutoswapConfig},
+    error::Fault,
+    events::Events,
+    flow::{self, Selection},
+    keys::{Accounts, AuthorizationReservation, KeySigner},
+    protocol::{
+        self, ACCEPT_PAYMENT_HEADER, Challenge, Credential, INTENT_CHARGE, INTENT_SESSION,
+        METHOD_NAME, Receipt,
+    },
+    provider::{Boxed, ManagementTransport, PaymentContext, PaymentEventFuture, PaymentProvider},
+    rpc::Rpc,
+    session::{SessionProvider, channel::resolve_chain_id},
+    store::ChannelStore,
 };
-use super::provider::{ManagementTransport, PaymentContext, PaymentEventFuture, PaymentProvider};
-use super::rpc::Rpc;
-use super::session::SessionProvider;
-use super::session::channel::resolve_chain_id;
-use super::store::ChannelStore;
-
-mod paying;
 
 type SessionKey = (u64, Option<String>);
+
+#[derive(Clone, Copy)]
+enum Lifecycle {
+    Commit,
+    Rollback,
+    Invalidate,
+}
 
 #[derive(Clone)]
 struct AccountsSession {
@@ -55,22 +61,32 @@ pub struct Payer {
 fn http_origin(url: &str) -> Option<String> {
     nanocode_http::Url::parse(url)
         .ok()
-        .filter(|url| matches!(url.scheme(), "http" | "https"))
-        .map(|url| url.origin().ascii_serialization())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization())
+}
+
+fn cached<K: Eq + Hash + Clone, V: Clone, E>(
+    atom: &Atom<HashMap<K, V>>,
+    key: K,
+    build: impl FnOnce() -> Result<V, E>,
+) -> Result<V, E> {
+    if let Some(v) = atom.read(|m| m.get(&key).cloned()) {
+        return Ok(v);
+    }
+    let v = build()?;
+    Ok(atom.update(|m| m.entry(key.clone()).or_insert_with(|| v.clone()).clone()))
 }
 
 impl Payer {
     pub fn from_default_store() -> Result<Self, Fault> {
-        let accounts = Accounts::from_default_store().map_err(|error| {
-            Fault::Config(format!("failed to read the Tempo ID sign-in: {error}"))
-        })?;
+        let accounts = Accounts::from_default_store()
+            .map_err(|e| Fault::Config(format!("failed to read the Tempo ID sign-in: {e}")))?;
         Ok(Self::new(accounts, None))
     }
 
     pub fn from_wallet(wallet: &super::wallet::Wallet) -> Result<Self, Fault> {
-        let key = wallet.signer()?;
         Ok(Self::new(
-            Accounts::from_access_key(key),
+            Accounts::from_access_key(wallet.signer()?),
             Some(wallet.voucher()),
         ))
     }
@@ -143,126 +159,23 @@ impl Payer {
         self
     }
 
-    fn session_provider(&self, store: ChannelStore) -> Result<SessionProvider, Fault> {
-        let chain_id = self.expected_chain_id.ok_or_else(|| {
-            Fault::config("the Tempo ID session provider requires an expected chain ID")
-        })?;
-        let key = self
-            .accounts
-            .clone()
-            .with_chain_id(chain_id)
-            .active_access_key()
-            .map_err(|error| {
-                Fault::Config(format!("failed to select a Tempo ID session key: {error}"))
-            })?;
-        let mode = key.mode();
-        let rpc_url = charge::settlement_rpc_url(chain_id)?;
-        let mut provider = SessionProvider::new(key, rpc_url.as_str())?
-            .with_signing_mode(mode)
-            .with_voucher_key(self.voucher.clone())
-            .with_channel_store(store);
-        if let Some(config) = &self.autoswap {
-            provider = provider.with_autoswap(config.clone());
-        }
-        Ok(provider)
-    }
-
     pub fn session_for(&self, url: &str) -> Result<SessionProvider, Fault> {
-        self.configured_session_provider(Some(url))
+        self.session_provider(Some(url))
     }
 
-    fn check_expected_chain(&self, challenge: &Challenge) -> Result<(), Fault> {
-        if let Some(expected) = self.expected_chain_id {
-            let got = resolve_chain_id(challenge);
-            if got != expected {
-                return Err(Fault::ChainIdMismatch { expected, got });
-            }
-        }
-        Ok(())
-    }
-
-    fn session_provider_for(
-        &self,
-        challenge: &Challenge,
-        url: Option<&str>,
-    ) -> Result<SessionProvider, Fault> {
-        self.check_expected_chain(challenge)?;
-        self.configured_session_provider(url)
-    }
-
-    fn session_provider_holding(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<SessionProvider, Fault> {
-        if let (Some(session), Some(chain_id)) = (self.session.as_ref(), self.expected_chain_id) {
-            let holder = session.providers.read(|providers| {
-                providers
-                    .iter()
-                    .filter(|((chain, _), _)| *chain == chain_id)
-                    .filter_map(|((_, origin), provider)| {
-                        provider
-                            .payment_hold(challenge, credential)
-                            .map(|hold| (hold, origin.clone(), provider.clone()))
-                    })
-                    .min_by(|(a, a_origin, _), (b, b_origin, _)| {
-                        a.cmp(b).then_with(|| a_origin.cmp(b_origin))
-                    })
-                    .map(|(_, _, provider)| provider)
-            });
-            if let Some(provider) = holder {
-                return Ok(provider);
-            }
-        }
-        self.configured_session_provider(None)
-    }
-
-    fn configured_session_provider(&self, url: Option<&str>) -> Result<SessionProvider, Fault> {
-        let session = self
-            .session
-            .as_ref()
-            .ok_or_else(|| Fault::Unsupported("tempo.session is not configured".to_owned()))?;
-        let origin = url.and_then(http_origin);
-        if let Some(provider) = self.expected_chain_id.and_then(|chain_id| {
-            session
-                .providers
-                .read(|providers| providers.get(&(chain_id, origin.clone())).cloned())
-        }) {
-            return Ok(provider);
-        }
-        let settings = &self.settings;
-        let mut provider = self.session_provider(session.store.clone())?;
-        if let Some(amount) = settings.default_deposit {
-            provider = provider.with_default_deposit(amount);
-        }
-        if let Some(amount) = settings.max_deposit {
-            provider = provider.with_max_deposit(amount);
-        }
-        if let Some(amount) = settings.top_up_amount {
-            provider = provider.with_top_up_amount(amount);
-        }
-        if let Some(token) = settings.fee_token {
-            provider = provider.with_fee_token(token);
-        }
-        if let Some(requests) = settings.prepaid_requests {
-            provider = provider.with_prepaid_requests(requests);
-        }
-        if let Some(events) = &settings.events {
-            provider = provider.with_events(events.clone());
-        }
-        if let Some(origin) = &origin {
-            provider.bind_origin(origin)?;
-        }
-        if let Some(chain_id) = self.expected_chain_id {
-            let key = (chain_id, origin);
-            return Ok(session.providers.update(|providers| {
-                providers
-                    .entry(key.clone())
-                    .or_insert_with(|| provider.clone())
-                    .clone()
-            }));
-        }
-        Ok(provider)
+    pub fn select_for_currency<'a>(
+        challenges: &[&'a Challenge],
+        preferred: Option<Address>,
+    ) -> Option<&'a Challenge> {
+        let first = challenges.first().copied()?;
+        let Some(cur) = preferred else {
+            return Some(first);
+        };
+        challenges
+            .iter()
+            .copied()
+            .find(|c| c.method == METHOD_NAME && charge::funded_by(c, cur))
+            .or(Some(first))
     }
 
     pub async fn preconnect(
@@ -271,7 +184,87 @@ impl Payer {
         url: &str,
         body: String,
     ) -> Result<(), Fault> {
-        paying::preconnect(self, client, url, body).await
+        self.preconnect_boxed(client, url, body).await
+    }
+
+    fn check_chain(&self, c: &Challenge) -> Result<(), Fault> {
+        if let Some(expected) = self.expected_chain_id {
+            let got = resolve_chain_id(c);
+            if got != expected {
+                return Err(Fault::ChainIdMismatch { expected, got });
+            }
+        }
+        Ok(())
+    }
+
+    fn session_holding(&self, c: &Challenge, cr: &Credential) -> Result<SessionProvider, Fault> {
+        if let (Some(sess), Some(cid)) = (self.session.as_ref(), self.expected_chain_id)
+            && let Some(p) = sess.providers.read(|ps| {
+                ps.iter()
+                    .filter(|((ch, _), _)| *ch == cid)
+                    .filter_map(|((_, o), p)| {
+                        p.payment_hold(c, cr).map(|h| (h, o.clone(), p.clone()))
+                    })
+                    .min_by(|(a, ao, _), (b, bo, _)| a.cmp(b).then_with(|| ao.cmp(bo)))
+                    .map(|(_, _, p)| p)
+            })
+        {
+            return Ok(p);
+        }
+        self.session_provider(None)
+    }
+
+    fn session_provider(&self, url: Option<&str>) -> Result<SessionProvider, Fault> {
+        let sess = self
+            .session
+            .as_ref()
+            .ok_or_else(|| Fault::Unsupported("tempo.session is not configured".to_owned()))?;
+        let origin = url.and_then(http_origin);
+        let cid = self.expected_chain_id.ok_or_else(|| {
+            Fault::config("the Tempo ID session provider requires an expected chain ID")
+        })?;
+        cached(&sess.providers, (cid, origin.clone()), || {
+            let key = self
+                .accounts
+                .clone()
+                .with_chain_id(cid)
+                .active_access_key()
+                .map_err(|e| {
+                    Fault::Config(format!("failed to select a Tempo ID session key: {e}"))
+                })?;
+            let mode = key.mode();
+            let rpc = charge::settlement_rpc_url(cid)?;
+            let mut p = SessionProvider::new(key, rpc.as_str())?
+                .with_signing_mode(mode)
+                .with_voucher_key(self.voucher.clone())
+                .with_channel_store(sess.store.clone());
+            let s = &self.settings;
+            if let Some(c) = &self.autoswap {
+                p = p.with_autoswap(c.clone());
+            }
+            if let Some(v) = s.default_deposit {
+                p = p.with_default_deposit(v);
+            }
+            if let Some(v) = s.max_deposit {
+                p = p.with_max_deposit(v);
+            }
+            if let Some(v) = s.top_up_amount {
+                p = p.with_top_up_amount(v);
+            }
+            if let Some(v) = s.fee_token {
+                p = p.with_fee_token(v);
+            }
+            if let Some(v) = s.prepaid_requests {
+                p = p.with_prepaid_requests(v);
+            }
+            if let Some(v) = &s.events {
+                p = p.with_events(v.clone());
+            }
+            if let Some(o) = &origin {
+                p.bind_origin(o)?;
+            }
+            Ok(p)
+        })
     }
 
     async fn probe(
@@ -281,142 +274,179 @@ impl Payer {
         body: String,
         hint: Option<(&str, &SessionProvider)>,
     ) -> Result<Vec<Challenge>, Fault> {
-        let post = |client: &nanocode_http::Client| {
-            client
-                .post(url)
+        let post = |c: &nanocode_http::Client| {
+            c.post(url)
                 .header(nanocode_http::header::CONTENT_TYPE, "application/json")
                 .body(body)
         };
-        let response = match hint {
-            Some((channel_id, session)) => {
-                session
-                    .send_hint(
-                        |client| {
-                            post(client)
-                                .header("payment-session", channel_id)
-                                .header(protocol::ACCEPT_PAYMENT_HEADER, "tempo/session")
-                        },
-                        "preconnect probe failed",
-                    )
-                    .await?
+        let resp = match hint {
+            Some((id, sess)) => {
+                sess.send_hint(
+                    |c| {
+                        post(c)
+                            .header("payment-session", id)
+                            .header(ACCEPT_PAYMENT_HEADER, "tempo/session")
+                    },
+                    "preconnect probe failed",
+                )
+                .await?
             }
             None => post(client)
                 .send()
                 .await
                 .map(nanocode_http::decode_flate_response)
-                .map_err(|error| Fault::Http(format!("preconnect probe failed: {error}")))?,
+                .map_err(|e| Fault::Http(format!("preconnect probe failed: {e}")))?,
         };
-        Ok(protocol::response_challenges(response.headers())
+        Ok(protocol::response_challenges(resp.headers())
             .into_iter()
-            .filter(|challenge| self.supports(&challenge.method, &challenge.intent))
+            .filter(|c| self.supports(&c.method, &c.intent))
             .collect())
     }
 
-    fn settlement_rpc(&self, chain_id: u64) -> Result<Rpc, Fault> {
-        let url = charge::settlement_rpc_url(chain_id)?;
-        let key = url.to_string();
-        if let Some(rpc) = self.rpcs.read(|rpcs| rpcs.get(&key).cloned()) {
-            return Ok(rpc);
-        }
-        let rpc = Rpc::new(None, url);
-        Ok(self.rpcs.update(|rpcs| {
-            rpcs.entry(key.clone())
-                .or_insert_with(|| rpc.clone())
-                .clone()
-        }))
-    }
-
-    fn forget_funding(&self, challenge: &Challenge) {
-        self.funding.update(|funding| {
-            funding.remove(&challenge.id);
-        });
-    }
-
-    fn remember_authorization(
-        &self,
-        challenge_id: &str,
-        reservation: AuthorizationReservation,
-    ) -> Result<(), Fault> {
-        let accepted =
-            self.pending_authorizations
-                .update(|pending| match pending.get(challenge_id) {
-                    None => {
-                        pending.insert(challenge_id.to_owned(), reservation);
-                        true
-                    }
-                    Some(existing) => *existing == reservation,
-                });
-        match accepted {
-            true => Ok(()),
-            false => Err(Fault::Config(format!(
-                "challenge {challenge_id} already has a different Tempo authorization in flight"
-            ))),
-        }
-    }
-
-    fn take_authorization(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<Option<AuthorizationReservation>, Fault> {
-        if credential.challenge.id != challenge.id {
-            return Err(Fault::config(
-                "payment lifecycle credential does not match its challenge",
-            ));
-        }
-        Ok(self
-            .pending_authorizations
-            .update(|pending| pending.remove(&challenge.id)))
-    }
-
-    async fn pay_charge(&self, challenge: &Challenge) -> Result<Credential, Fault> {
-        let request = charge::prepare_charge_request(challenge, self.expected_chain_id, None)?;
-        let rpc = self.settlement_rpc(request.chain_id())?;
-        let funding = self.funding.clone();
-        let id = challenge.id.clone();
+    async fn pay_charge(&self, ch: &Challenge) -> Result<Credential, Fault> {
+        let req = charge::prepare_charge_request(ch, self.expected_chain_id, None)?;
+        let rpc_url = charge::settlement_rpc_url(req.chain_id())?;
+        let rpc = cached(&self.rpcs, rpc_url.to_string(), || {
+            Ok::<_, Fault>(Rpc::new(None, rpc_url))
+        })?;
+        let (funding, id) = (self.funding.clone(), ch.id.clone());
         let charged = charge::pay(
             &self.accounts,
             &rpc,
-            challenge,
+            ch,
             self.expected_chain_id,
             None,
             self.autoswap.as_ref(),
-            move |currency| {
-                funding.update(|funding| {
-                    funding.insert(id.clone(), currency);
-                });
+            move |cur| {
+                funding.update(|f| f.insert(id.clone(), cur));
             },
         )
         .await?;
-        if let Some(reservation) = charged.reservation
-            && let Err(error) = self.remember_authorization(&challenge.id, reservation)
-        {
-            self.accounts.release_authorization(reservation);
-            return Err(error);
+        if let Some(res) = charged.reservation {
+            let ok = self.pending_authorizations.update(|p| match p.get(&ch.id) {
+                None => {
+                    p.insert(ch.id.clone(), res);
+                    true
+                }
+                Some(ex) => *ex == res,
+            });
+            if !ok {
+                self.accounts.release_authorization(res);
+                return Err(Fault::Config(format!(
+                    "challenge {} already has a different Tempo authorization in flight",
+                    ch.id
+                )));
+            }
         }
         Ok(charged.credential)
     }
-}
 
-impl Payer {
-    pub fn select_for_currency<'a>(
-        challenges: &[&'a Challenge],
-        preferred: Option<Address>,
-    ) -> Option<&'a Challenge> {
-        let first = challenges.first().copied()?;
-        let Some(currency) = preferred else {
-            return Some(first);
-        };
-        challenges
-            .iter()
-            .copied()
-            .find(|challenge| funded(challenge, currency))
-            .or(Some(first))
+    #[inline(never)]
+    fn pay<'a>(
+        &'a self,
+        ch: &'a Challenge,
+        ctx: PaymentContext,
+        mgmt: Option<&'a dyn ManagementTransport>,
+    ) -> Boxed<'a, Result<Credential, Fault>> {
+        Box::pin(async move {
+            if ch.intent == INTENT_SESSION {
+                self.check_chain(ch)?;
+                let p = self.session_provider(Some(ctx.url.as_str()))?;
+                return match mgmt {
+                    Some(m) => p.pay_with_management(ch, ctx, m).await,
+                    None => p.pay_with_context(ch, ctx).await,
+                };
+            }
+            self.pay_charge(ch).await
+        })
     }
-}
 
-fn funded(challenge: &Challenge, currency: Address) -> bool {
-    challenge.method == METHOD_NAME && charge::funded_by(challenge, currency)
+    #[inline(never)]
+    fn finish<'a>(
+        &'a self,
+        ch: &'a Challenge,
+        cr: &'a Credential,
+        op: Lifecycle,
+    ) -> Boxed<'a, Result<(), Fault>> {
+        Box::pin(async move {
+            if ch.intent == INTENT_SESSION {
+                let p = self.session_holding(ch, cr)?;
+                return match op {
+                    Lifecycle::Commit => p.commit_payment(ch, cr).await,
+                    Lifecycle::Rollback => p.rollback_payment(ch, cr).await,
+                    Lifecycle::Invalidate => p.invalidate_payment(ch, cr).await,
+                };
+            }
+            self.funding.update(|f| f.remove(&ch.id));
+            if cr.challenge.id != ch.id {
+                return Err(Fault::config(
+                    "payment lifecycle credential does not match its challenge",
+                ));
+            }
+            if let Some(res) = self.pending_authorizations.update(|p| p.remove(&ch.id))
+                && !matches!(op, Lifecycle::Commit)
+            {
+                self.accounts.release_authorization(res);
+            }
+            Ok(())
+        })
+    }
+
+    #[inline(never)]
+    fn prepaid_boxed<'a>(
+        &'a self,
+        ctx: PaymentContext,
+    ) -> Boxed<'a, Option<(Challenge, Credential)>> {
+        Box::pin(async move {
+            self.session.as_ref()?;
+            let p = self.session_provider(Some(ctx.url.as_str())).ok()?;
+            let (ch, cr) = p.prepaid_credential(ctx).await?;
+            if self.check_chain(&ch).is_err() {
+                p.abandon_payment(&ch, &cr);
+                return None;
+            }
+            Some((ch, cr))
+        })
+    }
+
+    #[inline(never)]
+    fn preconnect_boxed<'a>(
+        &'a self,
+        client: &'a nanocode_http::Client,
+        url: &'a str,
+        body: String,
+    ) -> Boxed<'a, Result<(), Fault>> {
+        Box::pin(async move {
+            let chs = self.probe(client, url, body.clone(), None).await?;
+            let rank = self.accept_payment_header();
+            let Selection::Chosen(ch) = flow::select(
+                &chs,
+                rank.as_deref(),
+                |c| self.supports(&c.method, &c.intent),
+                |cs| self.select_challenge(cs),
+            ) else {
+                return Ok(());
+            };
+            if ch.intent != INTENT_SESSION {
+                return Ok(());
+            }
+            self.check_chain(&ch)?;
+            let sess = self.session_provider(Some(url))?;
+            sess.bind_origin(url)?;
+            if !sess.restore(&ch).await? {
+                return Ok(());
+            }
+            let Some(id) = sess.restored_channel_id(&ch) else {
+                return Ok(());
+            };
+            for c in &self.probe(client, url, body, Some((&id, &sess))).await? {
+                if self.check_chain(c).is_ok() && sess.prime_prepaid(url, c) {
+                    break;
+                }
+            }
+            Ok(())
+        })
+    }
 }
 
 impl PaymentProvider for Payer {
@@ -425,82 +455,63 @@ impl PaymentProvider for Payer {
             && (intent == INTENT_CHARGE || (intent == INTENT_SESSION && self.session.is_some()))
     }
 
-    fn select_challenge<'a>(&self, challenges: &[&'a Challenge]) -> Option<&'a Challenge> {
-        Self::select_for_currency(challenges, self.preferred_currency)
+    fn select_challenge<'a>(&self, cs: &[&'a Challenge]) -> Option<&'a Challenge> {
+        Self::select_for_currency(cs, self.preferred_currency)
     }
 
     async fn pay_with_context(
         &self,
-        challenge: &Challenge,
-        context: PaymentContext,
+        c: &Challenge,
+        ctx: PaymentContext,
     ) -> Result<Credential, Fault> {
-        paying::pay_with_context(self, challenge, context).await
+        self.pay(c, ctx, None).await
     }
 
     async fn pay_with_management(
         &self,
-        challenge: &Challenge,
-        context: PaymentContext,
-        management: &dyn ManagementTransport,
+        c: &Challenge,
+        ctx: PaymentContext,
+        m: &dyn ManagementTransport,
     ) -> Result<Credential, Fault> {
-        paying::pay_with_management(self, challenge, context, management).await
+        self.pay(c, ctx, Some(m)).await
     }
 
-    async fn commit_payment(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        paying::commit_payment(self, challenge, credential).await
+    async fn commit_payment(&self, c: &Challenge, cr: &Credential) -> Result<(), Fault> {
+        self.finish(c, cr, Lifecycle::Commit).await
     }
 
-    async fn rollback_payment(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        paying::rollback_payment(self, challenge, credential).await
+    async fn rollback_payment(&self, c: &Challenge, cr: &Credential) -> Result<(), Fault> {
+        self.finish(c, cr, Lifecycle::Rollback).await
     }
 
-    async fn invalidate_payment(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        paying::invalidate_payment(self, challenge, credential).await
+    async fn invalidate_payment(&self, c: &Challenge, cr: &Credential) -> Result<(), Fault> {
+        self.finish(c, cr, Lifecycle::Invalidate).await
     }
 
-    fn abandon_payment(&self, challenge: &Challenge, credential: &Credential) {
-        self.forget_funding(challenge);
-        if challenge.intent == INTENT_SESSION
-            && let Ok(provider) = self.session_provider_holding(challenge, credential)
+    fn abandon_payment(&self, c: &Challenge, cr: &Credential) {
+        self.funding.update(|f| f.remove(&c.id));
+        if c.intent == INTENT_SESSION
+            && let Ok(p) = self.session_holding(c, cr)
         {
-            provider.abandon_payment(challenge, credential);
+            p.abandon_payment(c, cr);
         }
     }
 
-    async fn prepaid_credential(&self, context: PaymentContext) -> Option<(Challenge, Credential)> {
-        paying::prepaid_credential(self, context).await
+    async fn prepaid_credential(&self, ctx: PaymentContext) -> Option<(Challenge, Credential)> {
+        self.prepaid_boxed(ctx).await
     }
 
-    fn record_receipt(
-        &self,
-        context: &PaymentContext,
-        challenge: &Challenge,
-        receipt: &Receipt,
-    ) -> Option<u128> {
-        if challenge.intent != INTENT_SESSION {
-            return None;
-        }
-        self.configured_session_provider(Some(context.url.as_str()))
+    fn record_receipt(&self, ctx: &PaymentContext, c: &Challenge, r: &Receipt) -> Option<u128> {
+        (c.intent == INTENT_SESSION).then_some(())?;
+        self.session_provider(Some(ctx.url.as_str()))
             .ok()?
-            .record_receipt(context, challenge, receipt)
+            .record_receipt(ctx, c, r)
     }
 
-    fn funding_currency(&self, challenge: &Challenge) -> Option<String> {
+    fn funding_currency(&self, c: &Challenge) -> Option<String> {
         self.funding
-            .update(|funding| funding.remove(&challenge.id))
-            .map(|token| token.to_string())
+            .update(|f| f.remove(&c.id))
+            .map(|t| t.to_string())
     }
 
     fn stream_event(
@@ -511,15 +522,16 @@ impl PaymentProvider for Payer {
         data: &str,
     ) -> Option<PaymentEventFuture> {
         self.session.as_ref()?;
-        self.configured_session_provider(Some(url))
+        self.session_provider(Some(url))
             .ok()?
             .stream_event(client, url, name, data)
     }
 
     fn accept_payment_header(&self) -> Option<String> {
-        Some(match self.session {
-            Some(_) => "tempo/session, tempo/charge;q=0.5".to_owned(),
-            None => "tempo/charge".to_owned(),
+        Some(if self.session.is_some() {
+            "tempo/session, tempo/charge;q=0.5".to_owned()
+        } else {
+            "tempo/charge".to_owned()
         })
     }
 }

@@ -10,19 +10,13 @@ use std::{
 };
 
 pub const ARGUMENT: &str = "tool-sandbox";
-
 pub const CHANNEL: &str = "tool-channel";
-
 pub const CHANNEL_DESCRIPTOR: RawFd = 3;
 
 pub struct Channel {
     pub host: UnixStream,
     pub program: OwnedFd,
     pub input: PipeWriter,
-}
-
-pub fn channel() -> io::Result<Channel> {
-    Err(unsupported())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -37,6 +31,10 @@ fn unsupported() -> io::Error {
         io::ErrorKind::Unsupported,
         "Landlock confinement needs Linux",
     )
+}
+
+pub fn channel() -> io::Result<Channel> {
+    Err(unsupported())
 }
 
 pub fn check() -> io::Result<()> {

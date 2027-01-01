@@ -1,13 +1,3 @@
-use super::pricing::{Meter, Screened};
-use super::*;
-use crate::{
-    ToolOutput,
-    contract::RunningTask,
-    embedded::{HandCalls, OwnedToolContext},
-    runtime::ToolRuntime,
-};
-use nanocode_sync::{Sink, SinkExt, Stream, StreamExt};
-use serde_json::Value;
 use std::{
     path::{Path, PathBuf},
     sync::{
@@ -18,10 +8,34 @@ use std::{
 };
 
 use nanocode_executor::{TcpListener, TcpStream};
+use nanocode_http::types::{HeaderMap, HeaderName, HeaderValue, StatusCode, header};
 use nanocode_io::{AsyncRead, AsyncWrite};
-use nanocode_sync::{Atom, Signal, Slot};
-use nanocode_sync::{mpsc, watch};
-use nanocode_websocket::{IntoClientRequest, Message, WebSocketStream};
+use nanocode_sync::{
+    Atom, Signal, Sink, SinkExt, Slot, Stream, StreamExt, future::BoxFuture, mpsc, watch,
+};
+use nanocode_websocket::{
+    CloseCode, CloseFrame, IntoClientRequest, MaybeTlsStream, Message, WebSocketConfig,
+    WebSocketStream, server,
+};
+use serde_json::Value;
+
+use super::{
+    RemoteFrame as Frame,
+    pricing::{Meter, Screened},
+    *,
+};
+use crate::{
+    ToolOutput,
+    contract::{RunningTask, ToolOutputBody, ToolOutputContent},
+    embedded::{HandCalls, JobNotices, OwnedToolContext},
+    runtime::ToolRuntime,
+};
+
+const READ_BUFFER_BYTES: usize = 128 * 1024;
+const LEAVE_CLOSE: Duration = Duration::from_secs(2);
+const REFUSED_CREDENTIAL: &str = "invalid runner credential";
+const UNRESPONSIVE: &str =
+    "remote peer did not answer a WebSocket heartbeat ping within half of request_timeout";
 
 #[derive(Clone, Copy)]
 pub struct SocketPolicy {
@@ -33,7 +47,7 @@ impl SocketPolicy {
     #[must_use]
     pub fn runner() -> Self {
         Self {
-            max_frame_bytes: nanocode_websocket::WebSocketConfig::default().message_bytes_max,
+            max_frame_bytes: WebSocketConfig::default().message_bytes_max,
             request_timeout: crate::attachment::HEARTBEAT_INTERVAL * 2,
         }
     }
@@ -49,21 +63,16 @@ impl SocketShutdown {
     pub(crate) fn close(&self) {
         self.token.fire();
     }
-
     pub(crate) fn reject(&self, reason: &'static str) {
         self.reason.set(Some(reason));
         self.token.fire();
     }
-
     pub(crate) fn revoke(&self) {
         self.reject(nanocode_tool_host::attachment::ATTACHMENT_REVOKED_REASON);
     }
 }
 
-use super::RemoteFrame as Frame;
-
 struct FireOnDrop(Arc<Signal>);
-
 impl Drop for FireOnDrop {
     fn drop(&mut self) {
         self.0.fire();
@@ -73,15 +82,7 @@ impl Drop for FireOnDrop {
 pub struct SocketTransport {
     client: RemoteClient,
     closed: Arc<watch::Sender<Option<String>>>,
-    definitions: Vec<ToolDefinition>,
-    name: Option<String>,
-    workspace: Option<String>,
-    runtime_id: Option<String>,
-    environment: Option<HandEnvironment>,
-    capabilities: Vec<HandCapability>,
-    tools_only: bool,
-    version: Option<String>,
-    host: Option<HandHostInfo>,
+    catalog: RemoteCatalog,
     shutdown: SocketShutdown,
     _shutdown: FireOnDrop,
 }
@@ -96,15 +97,11 @@ pub fn local_environment() -> HandEnvironment {
     HandEnvironment {
         platform: Some(platform.to_owned()),
         os_version: nanocode_home::shell::os_version()
-            .filter(|version| !version.is_empty())
+            .filter(|v| !v.is_empty())
             .map(str::to_owned),
         shell: std::env::var_os("SHELL")
             .map(PathBuf::from)
-            .and_then(|shell| {
-                shell
-                    .file_name()
-                    .map(|name| name.to_string_lossy().into_owned())
-            })
+            .and_then(|s| s.file_name().map(|n| n.to_string_lossy().into_owned()))
             .or_else(|| Some(nanocode_home::shell::default_shell_name().to_owned())),
         git_repository: None,
         git_status: None,
@@ -116,12 +113,12 @@ pub fn local_host_info() -> HandHostInfo {
     HandHostInfo {
         os_name: Some(std::env::consts::OS.to_owned()),
         kernel: nanocode_home::shell::os_version()
-            .filter(|version| !version.is_empty())
+            .filter(|v| !v.is_empty())
             .map(str::to_owned),
         architecture: Some(std::env::consts::ARCH.to_owned()),
         cpu_cores: std::thread::available_parallelism()
             .ok()
-            .and_then(|cores| u32::try_from(cores.get()).ok()),
+            .and_then(|c| u32::try_from(c.get()).ok()),
         ..HandHostInfo::default()
     }
 }
@@ -169,7 +166,7 @@ impl Liveness {
         })
     }
     fn close_code(&self) -> Option<u16> {
-        Some(self.close_code.load(Ordering::Relaxed)).filter(|code| *code != 0)
+        Some(self.close_code.load(Ordering::Relaxed)).filter(|c| *c != 0)
     }
     fn elapsed_us(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
@@ -183,47 +180,30 @@ impl Liveness {
             self.probe_us.store(started_us, Ordering::Relaxed);
         }
     }
-    fn unanswered_probe_age(&self) -> Option<Duration> {
-        let probe = self.probe_us.load(Ordering::Relaxed);
-        (probe > self.last_inbound_us.load(Ordering::Relaxed))
-            .then(|| Duration::from_micros(self.elapsed_us().saturating_sub(probe)))
-    }
     async fn watch(&self, window: Duration) {
         loop {
-            match self.unanswered_probe_age() {
-                Some(age) if age >= window => return,
-                Some(age) => nanocode_platform::sleep(window - age).await,
-                None => nanocode_platform::sleep(window).await,
+            let probe = self.probe_us.load(Ordering::Relaxed);
+            if probe > self.last_inbound_us.load(Ordering::Relaxed) {
+                let age = Duration::from_micros(self.elapsed_us().saturating_sub(probe));
+                if age >= window {
+                    return;
+                }
+                nanocode_platform::sleep(window - age).await;
+            } else {
+                nanocode_platform::sleep(window).await;
             }
         }
     }
 }
 
-const UNRESPONSIVE: &str =
-    "remote peer did not answer a WebSocket heartbeat ping within half of request_timeout";
-
-async fn read_live_batch<S: Stream<Item = Result<Message, nanocode_websocket::Error>> + Unpin>(
-    socket: &mut S,
-    liveness: &Liveness,
-    decoder: Option<&mut WireDecoder>,
-    watchdog: std::pin::Pin<&mut impl std::future::Future<Output = ()>>,
-) -> Result<Option<Vec<String>>, CodeModeHostError> {
-    nanocode_sync::select! {
-        texts = read_frames(socket, liveness, decoder) => texts,
-        () = watchdog => Err(error(UNRESPONSIVE)),
-    }
-}
-
-const READ_BUFFER_BYTES: usize = 128 * 1024;
-
-fn config(policy: SocketPolicy) -> nanocode_websocket::WebSocketConfig {
-    nanocode_websocket::WebSocketConfig::default()
+fn ws_config(policy: SocketPolicy) -> WebSocketConfig {
+    WebSocketConfig::default()
         .read_buffer_bytes(READ_BUFFER_BYTES)
         .message_bytes_max(policy.max_frame_bytes)
         .frame_bytes_max(policy.max_frame_bytes)
 }
 
-pub(super) type DialedSocket = WebSocketStream<nanocode_websocket::MaybeTlsStream<TcpStream>>;
+pub(super) type DialedSocket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 
 pub(super) enum Dial {
     Rejected(CodeModeHostError, Option<u16>),
@@ -234,37 +214,35 @@ async fn connect(
     target: crate::attachment::AttachmentTarget,
     policy: SocketPolicy,
 ) -> Result<(DialedSocket, bool), CodeModeHostError> {
-    dial_staged(&target, &nanocode_http::types::HeaderMap::new(), policy)
+    dial_staged(&target, &HeaderMap::new(), policy)
         .await
-        .map(|(socket, _, _, zstd)| (socket, zstd))
-        .map_err(|failure| match failure {
-            Dial::Rejected(error, _) | Dial::Failed(error) => error,
+        .map(|(s, _, _, zstd)| (s, zstd))
+        .map_err(|f| match f {
+            Dial::Rejected(e, _) | Dial::Failed(e) => e,
         })
 }
 
-pub(super) fn request_headers(
-    pairs: &[(String, String)],
-) -> Result<nanocode_http::types::HeaderMap, CodeModeHostError> {
-    let mut headers = nanocode_http::types::HeaderMap::new();
+pub(super) fn request_headers(pairs: &[(String, String)]) -> Result<HeaderMap, CodeModeHostError> {
+    let mut headers = HeaderMap::new();
     for (name, value) in pairs {
-        let header = nanocode_http::types::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|issue| error(format!("invalid hand header name {name:?}: {issue}")))?;
-        let reserved = [
-            nanocode_http::types::header::AUTHORIZATION,
-            nanocode_http::types::header::CONNECTION,
-            nanocode_http::types::header::HOST,
-            nanocode_http::types::header::UPGRADE,
+        let h = HeaderName::from_bytes(name.as_bytes())
+            .map_err(|e| error(format!("invalid hand header name {name:?}: {e}")))?;
+        if [
+            header::AUTHORIZATION,
+            header::CONNECTION,
+            header::HOST,
+            header::UPGRADE,
         ]
-        .contains(&header)
-            || header.as_str().starts_with("sec-websocket-");
-        if reserved {
+        .contains(&h)
+            || h.as_str().starts_with("sec-websocket-")
+        {
             return Err(error(format!(
                 "hand header {name:?} is set by the WebSocket upgrade or the runner credential"
             )));
         }
-        let value = nanocode_http::types::HeaderValue::from_str(value)
-            .map_err(|issue| error(format!("invalid value for hand header {name:?}: {issue}")))?;
-        headers.append(header, value);
+        let v = HeaderValue::from_str(value)
+            .map_err(|e| error(format!("invalid value for hand header {name:?}: {e}")))?;
+        headers.append(h, v);
     }
     Ok(headers)
 }
@@ -277,7 +255,6 @@ pub struct DialStages {
     pub tls: Duration,
     pub upgrade: Duration,
 }
-
 impl DialStages {
     #[must_use]
     pub fn total(&self) -> Duration {
@@ -287,53 +264,45 @@ impl DialStages {
 
 pub(super) async fn dial_staged(
     target: &crate::attachment::AttachmentTarget,
-    headers: &nanocode_http::types::HeaderMap,
+    headers: &HeaderMap,
     policy: SocketPolicy,
 ) -> Result<(DialedSocket, DialStages, Option<String>, bool), Dial> {
-    validate_policy(policy).map_err(|issue| Dial::Rejected(issue, None))?;
+    validate_policy(policy).map_err(|e| Dial::Rejected(e, None))?;
     nanocode_tls::install_default_rustls_crypto_provider();
-    let mut request = target
+    let mut req = target
         .endpoint()
         .as_str()
         .into_client_request()
-        .map_err(|issue| Dial::Rejected(error(issue), None))?;
-    let mut bearer =
-        nanocode_http::types::HeaderValue::from_str(&format!("Bearer {}", target.bearer()))
-            .map_err(|issue| Dial::Rejected(error(issue), None))?;
+        .map_err(|e| Dial::Rejected(error(e), None))?;
+    let mut bearer = HeaderValue::from_str(&format!("Bearer {}", target.bearer()))
+        .map_err(|e| Dial::Rejected(error(e), None))?;
     bearer.set_sensitive(true);
-    for (name, value) in headers {
-        request.headers_mut().append(name, value.clone());
+    for (name, val) in headers {
+        req.headers_mut().append(name, val.clone());
     }
-    request
-        .headers_mut()
-        .insert(nanocode_http::types::header::AUTHORIZATION, bearer);
-    request.headers_mut().insert(
-        WIRE_HEADER,
-        nanocode_http::types::HeaderValue::from_static(WIRE_ZSTD_STREAM),
-    );
+    req.headers_mut().insert(header::AUTHORIZATION, bearer);
+    req.headers_mut()
+        .insert(WIRE_HEADER, HeaderValue::from_static(WIRE_ZSTD_STREAM));
     let mut stages = DialStages::default();
-    let mut stage = nanocode_platform::now();
-    let mut lap = |at: &mut Duration| {
+    let mut mark = nanocode_platform::now();
+    let mut lap = |slot: &mut Duration| {
         let now = nanocode_platform::now();
-        *at = now - stage;
-        stage = now;
+        *slot = now - mark;
+        mark = now;
     };
-    let offered = request
-        .headers()
-        .get(crate::remote::CATALOG_HEADER)
-        .cloned();
-    let secure = request.uri().scheme_str() == Some("wss");
+    let offered = req.headers().get(CATALOG_HEADER).cloned();
+    let secure = req.uri().scheme_str() == Some("wss");
     let tls = if secure {
         Some(
             nanocode_tls::native_client_config()
                 .await
-                .map_err(|issue| Dial::Failed(error(issue)))?,
+                .map_err(|e| Dial::Failed(error(e)))?,
         )
     } else {
         None
     };
     lap(&mut stages.trust);
-    let uri = request.uri().clone();
+    let uri = req.uri().clone();
     let host = uri
         .host()
         .ok_or_else(|| Dial::Rejected(error("the brain URL has no host"), None))?
@@ -341,53 +310,57 @@ pub(super) async fn dial_staged(
         .trim_end_matches(']')
         .to_owned();
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
-    let socket = nanocode_platform::timeout(policy.request_timeout, async {
-        let addresses = nanocode_executor::lookup_host((host.as_str(), port))
+    let (socket, held, zstd) = nanocode_platform::timeout(policy.request_timeout, async {
+        let addrs: Vec<_> = nanocode_executor::lookup_host((host.as_str(), port))
             .await
-            .map_err(|issue| Dial::Failed(error(format!("resolving {host}: {issue}"))))?
-            .collect::<Vec<_>>();
+            .map_err(|e| Dial::Failed(error(format!("resolving {host}: {e}"))))?
+            .collect();
         lap(&mut stages.dns);
-        let tcp = TcpStream::connect(addresses.as_slice())
+        let tcp = TcpStream::connect(addrs.as_slice())
             .await
-            .map_err(|issue| {
-                Dial::Failed(error(format!("connecting to {host}:{port}: {issue}")))
-            })?;
-        tcp.set_nodelay(true)
-            .map_err(|issue| Dial::Failed(error(issue)))?;
+            .map_err(|e| Dial::Failed(error(format!("connecting to {host}:{port}: {e}"))))?;
+        tcp.set_nodelay(true).map_err(|e| Dial::Failed(error(e)))?;
         lap(&mut stages.tcp);
         let stream = match tls {
             Some(tls) => {
                 let name = nanocode_tls::rustls::pki_types::ServerName::try_from(host.clone())
-                    .map_err(|issue| Dial::Rejected(error(issue), None))?;
-                let stream = nanocode_tls::connect(tls, name, tcp)
-                    .await
-                    .map_err(|issue| Dial::Failed(error(format!("TLS with {host}: {issue}"))))?;
-                nanocode_websocket::MaybeTlsStream::Rustls(stream)
+                    .map_err(|e| Dial::Rejected(error(e), None))?;
+                MaybeTlsStream::Rustls(
+                    nanocode_tls::connect(tls, name, tcp)
+                        .await
+                        .map_err(|e| Dial::Failed(error(format!("TLS with {host}: {e}"))))?,
+                )
             }
-            None => nanocode_websocket::MaybeTlsStream::Plain(tcp),
+            None => MaybeTlsStream::Plain(tcp),
         };
         lap(&mut stages.tls);
-        let (socket, response) =
-            nanocode_websocket::client_async_with_config(request, stream, Some(config(policy)))
+        let (socket, res) =
+            nanocode_websocket::client_async_with_config(req, stream, Some(ws_config(policy)))
                 .await
-                .map_err(rejection)?;
-        let zstd = negotiate_wire(
-            response
-                .headers()
-                .get(WIRE_HEADER)
-                .and_then(|value| value.to_str().ok()),
-        ) == Some(WIRE_ZSTD_STREAM);
+                .map_err(|e| match e {
+                    nanocode_websocket::Error::Http(r)
+                        if matches!(r.status().as_u16(), 401 | 403 | 410 | 426) =>
+                    {
+                        Dial::Rejected(
+                            error(format!(
+                                "brain rejected the runner credential with HTTP {}",
+                                r.status()
+                            )),
+                            Some(r.status().as_u16()),
+                        )
+                    }
+                    e => Dial::Failed(error(e)),
+                })?;
+        let zstd = negotiate_wire(res.headers().get(WIRE_HEADER).and_then(|v| v.to_str().ok()))
+            == Some(WIRE_ZSTD_STREAM);
         let held = offered
-            .filter(|offered| {
-                response.headers().get(crate::remote::CATALOG_HEADER) == Some(offered)
-            })
-            .and_then(|held| held.to_str().ok().map(str::to_owned));
+            .filter(|o| res.headers().get(CATALOG_HEADER) == Some(o))
+            .and_then(|h| h.to_str().ok().map(str::to_owned));
         lap(&mut stages.upgrade);
         Ok((socket, held, zstd))
     })
     .await
-    .map_err(|issue| Dial::Failed(error(issue)))??;
-    let (socket, held, zstd) = socket;
+    .map_err(|e| Dial::Failed(error(e)))??;
     nanocode_trace::debug!(
         trust_ms = stages.trust.as_millis(),
         dns_ms = stages.dns.as_millis(),
@@ -398,23 +371,6 @@ pub(super) async fn dial_staged(
         "dialed the brain"
     );
     Ok((socket, stages, held, zstd))
-}
-
-fn rejection(issue: nanocode_websocket::Error) -> Dial {
-    match issue {
-        nanocode_websocket::Error::Http(response)
-            if matches!(response.status().as_u16(), 401 | 403 | 410 | 426) =>
-        {
-            Dial::Rejected(
-                error(format!(
-                    "brain rejected the runner credential with HTTP {}",
-                    response.status()
-                )),
-                Some(response.status().as_u16()),
-            )
-        }
-        issue => Dial::Failed(error(issue)),
-    }
 }
 
 async fn accept(
@@ -428,8 +384,7 @@ async fn accept(
             "plaintext runner listeners require loopback; use a TLS proxy for remote access",
         ));
     }
-    let (stream, _) = listener.accept().await.map_err(error)?;
-    handshake(stream, bearer, policy).await
+    handshake(listener.accept().await.map_err(error)?.0, bearer, policy).await
 }
 
 async fn handshake(
@@ -444,107 +399,76 @@ async fn handshake(
         ));
     }
     stream.set_nodelay(true).map_err(error)?;
-    let refused = AtomicBool::new(false);
-    let zstd = AtomicBool::new(false);
-    let authenticate = |request: &nanocode_websocket::server::Request,
-                        mut response: nanocode_websocket::server::Response| {
-        let header = request
-            .headers()
-            .get(nanocode_http::types::header::AUTHORIZATION)
-            .and_then(|h| h.to_str().ok())
-            .and_then(|h| h.strip_prefix("Bearer "));
-        let protocol = request
-            .headers()
-            .get(nanocode_http::types::header::SEC_WEBSOCKET_PROTOCOL)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| {
-                let mut values = value.split(',').map(str::trim);
-                (values.next() == Some("bearer"))
-                    .then(|| values.next())
-                    .flatten()
-            });
-        if protocol.is_some() {
-            response.headers_mut().insert(
-                nanocode_http::types::header::SEC_WEBSOCKET_PROTOCOL,
-                nanocode_http::types::HeaderValue::from_static("bearer"),
+    let (refused, zstd) = (AtomicBool::new(false), AtomicBool::new(false));
+    let auth = |req: &server::Request, mut res: server::Response| {
+        let (hdr, proto) = crate::attachment::extract_bearer_auth(req.headers());
+        if proto.is_some() {
+            res.headers_mut().insert(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("bearer"),
             );
         }
-        if header.or(protocol) == Some(bearer) {
-            if negotiate_wire(
-                request
-                    .headers()
-                    .get(WIRE_HEADER)
-                    .and_then(|value| value.to_str().ok()),
-            ) == Some(WIRE_ZSTD_STREAM)
+        if hdr.or(proto) == Some(bearer) {
+            if negotiate_wire(req.headers().get(WIRE_HEADER).and_then(|v| v.to_str().ok()))
+                == Some(WIRE_ZSTD_STREAM)
             {
-                response.headers_mut().insert(
-                    WIRE_HEADER,
-                    nanocode_http::types::HeaderValue::from_static(WIRE_ZSTD_STREAM),
-                );
+                res.headers_mut()
+                    .insert(WIRE_HEADER, HeaderValue::from_static(WIRE_ZSTD_STREAM));
                 zstd.store(true, Ordering::Relaxed);
             }
-            Ok(response)
-        } else if header.is_none() && protocol.is_some() {
+            Ok(res)
+        } else if hdr.is_none() && proto.is_some() {
             refused.store(true, Ordering::Relaxed);
-            Ok(response)
+            Ok(res)
         } else {
-            let mut rejection =
-                nanocode_websocket::server::ErrorResponse::new(Some(REFUSED_CREDENTIAL.into()));
-            *rejection.status_mut() = nanocode_http::types::StatusCode::UNAUTHORIZED;
-            Err(rejection)
+            let mut rej = server::ErrorResponse::new(Some(REFUSED_CREDENTIAL.into()));
+            *rej.status_mut() = StatusCode::UNAUTHORIZED;
+            Err(rej)
         }
     };
     let mut socket = nanocode_platform::timeout(
         policy.request_timeout,
-        nanocode_websocket::accept_hdr_async_with_config(
-            stream,
-            authenticate,
-            Some(config(policy)),
-        ),
+        nanocode_websocket::accept_hdr_async_with_config(stream, auth, Some(ws_config(policy))),
     )
     .await
-    .map_err(|issue| error(format!("runner WebSocket upgrade: {issue}")))?
-    .map_err(|issue| match &issue {
-        nanocode_websocket::Error::Http(response)
-            if response.status() == nanocode_http::types::StatusCode::UNAUTHORIZED =>
-        {
-            error(format!("runner authentication failed: {issue}"))
+    .map_err(|e| error(format!("runner WebSocket upgrade: {e}")))?
+    .map_err(|e| match &e {
+        nanocode_websocket::Error::Http(r) if r.status() == StatusCode::UNAUTHORIZED => {
+            error(format!("runner authentication failed: {e}"))
         }
-        _ => error(format!("runner WebSocket upgrade: {issue}")),
+        _ => error(format!("runner WebSocket upgrade: {e}")),
     })?;
     if refused.load(Ordering::Relaxed) {
-        let close = nanocode_websocket::CloseFrame {
-            code: nanocode_websocket::CloseCode::Policy,
+        let close = CloseFrame {
+            code: CloseCode::Policy,
             reason: REFUSED_CREDENTIAL.into(),
         };
         let _ = nanocode_platform::timeout(policy.request_timeout, socket.close(Some(close))).await;
         return Err(error(format!(
             "runner authentication failed: {REFUSED_CREDENTIAL} (WebSocket close code {})",
-            nanocode_websocket::CloseCode::Policy
+            CloseCode::Policy
         )));
     }
     Ok((socket, zstd.load(Ordering::Relaxed)))
 }
-
-const REFUSED_CREDENTIAL: &str = "invalid runner credential";
 
 async fn read_frames<S: Stream<Item = Result<Message, nanocode_websocket::Error>> + Unpin>(
     socket: &mut S,
     liveness: &Liveness,
     mut decoder: Option<&mut WireDecoder>,
 ) -> Result<Option<Vec<String>>, CodeModeHostError> {
-    while let Some(message) = socket.next().await {
-        let message = message.map_err(error)?;
+    while let Some(msg) = socket.next().await {
+        let msg = msg.map_err(error)?;
         liveness.touch();
-        match message {
+        match msg {
             Message::Binary(bytes) => {
-                let Some(decoder) = decoder.as_deref_mut() else {
+                let Some(dec) = decoder.as_deref_mut() else {
                     return Err(error(
                         "remote code mode received unexpected WebSocket frame type",
                     ));
                 };
                 liveness.heard.fire();
-                let frames = decoder.decode(&bytes)?;
+                let frames = dec.decode(&bytes)?;
                 if !frames.is_empty() {
                     return Ok(Some(frames));
                 }
@@ -559,13 +483,13 @@ async fn read_frames<S: Stream<Item = Result<Message, nanocode_websocket::Error>
                 return Ok(Some(vec![text.into()]));
             }
             Message::Close(frame) => {
-                if let Some(frame) = &frame {
+                if let Some(f) = &frame {
                     liveness
                         .close_code
-                        .store(u16::from(frame.code), Ordering::Relaxed);
+                        .store(u16::from(f.code), Ordering::Relaxed);
                 }
-                return match frame.filter(|frame| !frame.reason.is_empty()) {
-                    Some(frame) => Err(error(frame.reason.as_str())),
+                return match frame.filter(|f| !f.reason.is_empty()) {
+                    Some(f) => Err(error(f.reason.as_str())),
                     None => Ok(None),
                 };
             }
@@ -581,48 +505,25 @@ async fn read_frames<S: Stream<Item = Result<Message, nanocode_websocket::Error>
     Ok(None)
 }
 
-async fn write<S: Sink<Message, Error = nanocode_websocket::Error> + Unpin>(
+async fn write_batch<
+    S: Sink<Message, Error = nanocode_websocket::Error> + Unpin,
+    T: nanocode_code_mode::remote::wire::WireText,
+>(
     socket: &mut S,
-    text: String,
+    frames: &[T],
     encoder: Option<&mut WireEncoder>,
     policy: SocketPolicy,
 ) -> Result<(), CodeModeHostError> {
     let chunk_limit = policy.max_frame_bytes.min(WIRE_CHUNK_BYTES_MAX);
     nanocode_platform::timeout(policy.request_timeout, async {
         match encoder {
-            Some(encoder) => {
-                for bytes in encoder.encode_one_chunks(&text, chunk_limit) {
-                    socket.feed(Message::Binary(bytes)).await?;
-                }
-                socket.flush().await
-            }
-            None => socket.send(Message::text(text)).await,
-        }
-    })
-    .await
-    .map_err(|_| error("remote write deadline elapsed"))?
-    .map_err(error)
-}
-
-async fn write_all<
-    S: Sink<Message, Error = nanocode_websocket::Error> + Unpin,
-    T: nanocode_code_mode::remote::wire::WireText,
->(
-    socket: &mut S,
-    frames: &mut Vec<T>,
-    encoder: Option<&mut WireEncoder>,
-    policy: SocketPolicy,
-) -> Result<(), CodeModeHostError> {
-    let chunk_limit = policy.max_frame_bytes.min(WIRE_CHUNK_BYTES_MAX);
-    let result = nanocode_platform::timeout(policy.request_timeout, async {
-        match encoder {
-            Some(encoder) => {
-                for bytes in encoder.encode_batch_chunks(frames, chunk_limit) {
+            Some(enc) => {
+                for bytes in enc.encode_batch_chunks(frames, chunk_limit) {
                     socket.feed(Message::Binary(bytes)).await?;
                 }
             }
             None => {
-                for frame in frames.iter() {
+                for frame in frames {
                     socket
                         .feed(Message::text(frame.as_wire_str().to_owned()))
                         .await?;
@@ -633,9 +534,7 @@ async fn write_all<
     })
     .await
     .map_err(|_| error("remote write deadline elapsed"))?
-    .map_err(error);
-    frames.clear();
-    result
+    .map_err(error)
 }
 
 struct Writer(nanocode_executor::JoinHandle<Result<(), CodeModeHostError>>);
@@ -644,7 +543,8 @@ impl Drop for Writer {
         self.0.abort();
     }
 }
-fn writer<
+
+fn spawn_writer<
     S: Sink<Message, Error = nanocode_websocket::Error> + Unpin + Send + 'static,
     T: nanocode_code_mode::remote::wire::WireText + Send + Sync + 'static,
 >(
@@ -674,17 +574,13 @@ fn writer<
                 frame = rx.recv() => match frame {
                     Some(frame) => {
                         frames.push(frame);
-                        while let Ok(frame) = rx.try_recv() {
-                            frames.push(frame);
-                        }
-                        write_all(&mut sink, &mut frames, encoder.as_mut(), policy).await?;
+                        while let Ok(f) = rx.try_recv() { frames.push(f); }
+                        let res = write_batch(&mut sink, &frames, encoder.as_mut(), policy).await;
+                        frames.clear();
+                        res?;
                     }
                     None => {
-                        let reason = *reason.get();
-                        let close = reason.map(|reason| nanocode_websocket::CloseFrame {
-                            code: nanocode_websocket::CloseCode::Policy,
-                            reason: reason.into(),
-                        });
+                        let close = (*reason.get()).map(|r| CloseFrame { code: CloseCode::Policy, reason: r.into() });
                         nanocode_platform::timeout(policy.request_timeout, sink.send(Message::Close(close)))
                             .await
                             .map_err(|_| error("remote write deadline elapsed"))?
@@ -739,40 +635,41 @@ impl SocketTransport {
         Self::start(socket, Some(catalog), decoder, policy, operation_timeout).await
     }
     pub fn definitions(&self) -> Vec<ToolDefinition> {
-        self.definitions.clone()
+        self.catalog.definitions.clone()
     }
     pub(crate) fn name(&self) -> Option<&str> {
-        self.name.as_deref()
+        self.catalog.name.as_deref()
     }
     pub fn workspace(&self) -> Option<&str> {
-        self.workspace.as_deref()
+        self.catalog.workspace.as_deref()
     }
     pub(crate) fn closed(&self) -> watch::Receiver<Option<String>> {
         self.closed.subscribe()
     }
     pub(crate) fn runtime_id(&self) -> Option<&str> {
-        self.runtime_id.as_deref()
+        self.catalog.runtime_id.as_deref()
     }
     pub(crate) fn shutdown_handle(&self) -> SocketShutdown {
         self.shutdown.clone()
     }
+
     pub fn into_host(self) -> RemoteCodeModeHost {
         let catalog = RemoteCatalog {
             definitions: self.definitions(),
-            name: self.name.clone(),
-            workspace: self.workspace.clone(),
-            runtime_id: self.runtime_id.clone(),
+            name: self.catalog.name.clone(),
+            workspace: self.catalog.workspace.clone(),
+            runtime_id: self.catalog.runtime_id.clone(),
             max_frame_bytes: None,
             resumable: false,
             tool_selection: false,
             cancels_calls: false,
             caches_local_tools: false,
             job_notices: false,
-            environment: self.environment.clone(),
-            capabilities: self.capabilities.clone(),
-            tools_only: self.tools_only,
-            version: self.version.clone(),
-            host: self.host.clone(),
+            environment: self.catalog.environment.clone(),
+            capabilities: self.catalog.capabilities.clone(),
+            tools_only: self.catalog.tools_only,
+            version: self.catalog.version.clone(),
+            host: self.catalog.host.clone(),
         };
         RemoteCodeModeHost::new(self, catalog.definitions.clone()).described(&catalog)
     }
@@ -786,23 +683,7 @@ impl SocketTransport {
     ) -> Result<Self, CodeModeHostError> {
         let liveness = Liveness::new();
         let mut buffered = Vec::new();
-        let RemoteCatalog {
-            definitions,
-            name,
-            workspace,
-            runtime_id,
-            max_frame_bytes,
-            resumable: _,
-            tool_selection,
-            cancels_calls: _,
-            caches_local_tools,
-            job_notices: _,
-            environment,
-            capabilities,
-            tools_only,
-            version,
-            host,
-        } = match catalog {
+        let catalog = match catalog {
             Some(text) => RemoteCatalog::decode(&text, policy.max_frame_bytes)?,
             None => {
                 let mut frames = nanocode_platform::timeout(
@@ -818,11 +699,11 @@ impl SocketTransport {
             }
         };
         crate::host::validate_public_tool_catalog_names(
-            definitions.iter().map(ToolDefinition::name),
+            catalog.definitions.iter().map(ToolDefinition::name),
         )
-        .map_err(|issue| {
+        .map_err(|e| {
             error(format!(
-                "runner published an invalid code mode catalog: {issue}"
+                "runner published an invalid code mode catalog: {e}"
             ))
         })?;
         let (sink, mut socket) = socket.split();
@@ -831,73 +712,41 @@ impl SocketTransport {
             reason: Arc::default(),
         };
         let encoder = decoder.is_some().then(WireEncoder::new);
-        let (wire, mut writer) = writer(
+        let (wire, mut writer) = spawn_writer(
             sink,
             policy,
             Arc::clone(&liveness),
             Arc::clone(&shutdown.reason),
             encoder,
         );
-        let (rx_tx, rx_rx) = mpsc::unbounded_channel::<Result<String, CodeModeHostError>>();
+        let (rx_tx, rx_rx) = mpsc::unbounded_channel();
         for text in buffered {
             let _ = rx_tx.send(Ok(text));
         }
-        let stopped_reader = Arc::clone(&shutdown.token);
-        let liveness_reader = Arc::clone(&liveness);
+        let stopped = Arc::clone(&shutdown.token);
+        let liveness_r = Arc::clone(&liveness);
         let window = policy.request_timeout / 2;
-        let (close_tx, close_rx) = nanocode_sync::oneshot::channel::<()>();
+        let (close_tx, mut close_rx) = nanocode_sync::oneshot::channel::<()>();
         let reader_task = nanocode_platform::spawn_task(async move {
-            let watchdog = liveness_reader.watch(window);
-            let mut watchdog = std::pin::pin!(watchdog);
-            let mut close_rx = close_rx;
+            let watchdog = std::pin::pin!(liveness_r.watch(window));
+            let mut watchdog = watchdog;
             loop {
-                let received = nanocode_sync::select! {
-                    () = stopped_reader.wait() => Received::Stopped,
-                    _ = &mut close_rx => {
-                        let _ = (&mut writer.0).await;
-                        return;
-                    }
-                    result = &mut writer.0 => Received::Written(result),
-                    frames = read_frames(&mut socket, &liveness_reader, decoder.as_mut()) => Received::Frames(frames),
-                    () = watchdog.as_mut() => Received::Unresponsive,
-                };
-                match received {
-                    Received::Stopped => {
-                        let _ = rx_tx.send(Err(error(LOCAL_CLOSED)));
-                        return;
-                    }
-                    Received::Written(result) => {
-                        let issue = match result {
-                            Ok(Ok(())) => error(LOCAL_CLOSED),
-                            Ok(Err(issue)) => issue,
-                            Err(issue) => error(issue),
-                        };
-                        let _ = rx_tx.send(Err(issue));
-                        return;
-                    }
-                    Received::Frames(Ok(Some(frames))) => {
-                        for frame in frames {
-                            if rx_tx.send(Ok(frame)).is_err() {
-                                return;
-                            }
+                let stop_err = nanocode_sync::select! {
+                    () = stopped.wait() => error(LOCAL_CLOSED),
+                    _ = &mut close_rx => { let _ = (&mut writer.0).await; return; }
+                    res = &mut writer.0 => match res { Ok(Ok(())) => error(LOCAL_CLOSED), Ok(Err(e)) => e, Err(e) => error(e) },
+                    frames = read_frames(&mut socket, &liveness_r, decoder.as_mut()) => match frames {
+                        Ok(Some(frames)) => {
+                            for f in frames { if rx_tx.send(Ok(f)).is_err() { return; } }
+                            continue;
                         }
-                    }
-                    Received::Frames(Ok(None)) => {
-                        let _ = rx_tx.send(Err(error(PEER_CLOSED)));
-                        return;
-                    }
-                    Received::Frames(Err(issue)) => {
-                        let _ =
-                            rx_tx.send(Err(error(format!("runner connection failed: {issue}"))));
-                        return;
-                    }
-                    Received::Unresponsive => {
-                        let _ = rx_tx.send(Err(error(format!(
-                            "runner connection failed: {UNRESPONSIVE}"
-                        ))));
-                        return;
-                    }
-                }
+                        Ok(None) => error(PEER_CLOSED),
+                        Err(e) => error(format!("runner connection failed: {e}")),
+                    },
+                    () = watchdog.as_mut() => error(format!("runner connection failed: {UNRESPONSIVE}")),
+                };
+                let _ = rx_tx.send(Err(stop_err));
+                return;
             }
         });
         let (client, driver) = RemoteClient::new(
@@ -907,32 +756,23 @@ impl SocketTransport {
                 close_tx: Slot::new(Some(close_tx)),
                 reader_task: Slot::new(Some(reader_task)),
                 wire: Atom::new(Some(wire)),
-                tool_selection,
-                caches_local_tools,
-                max_frame_bytes: max_frame_bytes.map_or(policy.max_frame_bytes, |peer| {
-                    peer.min(policy.max_frame_bytes)
-                }),
+                tool_selection: catalog.tool_selection,
+                caches_local_tools: catalog.caches_local_tools,
+                max_frame_bytes: catalog
+                    .max_frame_bytes
+                    .map_or(policy.max_frame_bytes, |p| p.min(policy.max_frame_bytes)),
             },
             operation_timeout,
         );
         let closed = Arc::new(watch::channel(None).0);
         let published = Arc::clone(&closed);
         nanocode_platform::spawn_task(async move {
-            let message = driver.await;
-            published.send_replace(Some(message));
+            published.send_replace(Some(driver.await));
         });
         Ok(Self {
             client,
             closed,
-            definitions,
-            name,
-            workspace,
-            runtime_id,
-            environment,
-            capabilities,
-            tools_only,
-            version,
-            host,
+            catalog,
             _shutdown: FireOnDrop(Arc::clone(&shutdown.token)),
             shutdown,
         })
@@ -943,7 +783,6 @@ struct SocketRxGuard<'a> {
     slot: &'a Slot<mpsc::UnboundedReceiver<Result<String, CodeModeHostError>>>,
     rx: Option<mpsc::UnboundedReceiver<Result<String, CodeModeHostError>>>,
 }
-
 impl Drop for SocketRxGuard<'_> {
     fn drop(&mut self) {
         if let Some(rx) = self.rx.take() {
@@ -962,44 +801,35 @@ struct SocketLink {
     tool_selection: bool,
     caches_local_tools: bool,
 }
-
 impl Drop for SocketLink {
     fn drop(&mut self) {
-        if let Some(task) = self.reader_task.take() {
-            task.abort();
+        if let Some(t) = self.reader_task.take() {
+            t.abort();
         }
     }
 }
 
-enum Received {
-    Stopped,
-    Written(Result<Result<(), CodeModeHostError>, nanocode_executor::JoinError>),
-    Frames(Result<Option<Vec<String>>, CodeModeHostError>),
-    Unresponsive,
-}
-
 impl SocketLink {
     async fn receive_texts(&self) -> Result<Vec<String>, CodeModeHostError> {
-        if let Some(issue) = self.pending_error.take() {
-            return Err(issue);
+        if let Some(e) = self.pending_error.take() {
+            return Err(e);
         }
-        let rx = self.rx.take().ok_or_else(|| error(LOCAL_CLOSED))?;
         let mut guard = SocketRxGuard {
             slot: &self.rx,
-            rx: Some(rx),
+            rx: Some(self.rx.take().ok_or_else(|| error(LOCAL_CLOSED))?),
         };
         let rx = guard.rx.as_mut().expect("receiver is held");
         let first = match rx.recv().await {
             Some(Ok(text)) => text,
-            Some(Err(issue)) => return Err(issue),
+            Some(Err(e)) => return Err(e),
             None => return Err(error(PEER_CLOSED)),
         };
         let mut frames = vec![first];
         while let Ok(item) = rx.try_recv() {
             match item {
                 Ok(text) => frames.push(text),
-                Err(issue) => {
-                    self.pending_error.put(issue);
+                Err(e) => {
+                    self.pending_error.put(e);
                     break;
                 }
             }
@@ -1020,12 +850,8 @@ impl RemoteLink for SocketLink {
         frames: Vec<Frame>,
         delivery: RemoteDelivery,
     ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
-        self.send_encoded(
-            frames.into_iter().map(|frame| (frame, None)).collect(),
-            delivery,
-        )
+        self.send_encoded(frames.into_iter().map(|f| (f, None)).collect(), delivery)
     }
-
     fn send_encoded(
         &self,
         frames: Vec<(Frame, Option<String>)>,
@@ -1033,16 +859,16 @@ impl RemoteLink for SocketLink {
     ) -> HostFuture<'_, Result<(), CodeModeHostError>> {
         let sent = frames
             .into_iter()
-            .map(|(frame, text)| text.map_or_else(|| frame.encode(self.max_frame_bytes), Ok))
+            .map(|(f, text)| text.map_or_else(|| f.encode(self.max_frame_bytes), Ok))
             .collect::<Result<Vec<_>, _>>()
-            .map_err(|issue| CodeModeHostError::unsent(issue.message()))
+            .map_err(|e| CodeModeHostError::unsent(e.message()))
             .and_then(|texts| match &*self.wire.get() {
-                Some(wire) => texts.into_iter().enumerate().try_for_each(|(index, text)| {
-                    wire.send(text).map_err(|issue| {
-                        if index == 0 {
-                            CodeModeHostError::unsent(issue.to_string())
+                Some(wire) => texts.into_iter().enumerate().try_for_each(|(i, text)| {
+                    wire.send(text).map_err(|e| {
+                        if i == 0 {
+                            CodeModeHostError::unsent(e.to_string())
                         } else {
-                            error(issue)
+                            error(e)
                         }
                     })
                 }),
@@ -1050,26 +876,21 @@ impl RemoteLink for SocketLink {
             });
         Box::pin(std::future::ready(sent))
     }
-
     fn max_frame_bytes(&self) -> Option<usize> {
         Some(self.max_frame_bytes)
     }
-
     fn receive(&self) -> HostFuture<'_, Result<Vec<Frame>, CodeModeHostError>> {
         Box::pin(async move {
-            let texts = self.receive_texts().await?;
-            let mut frames = Vec::with_capacity(texts.len());
-            for text in texts {
-                frames.push(Frame::decode(&text, self.max_frame_bytes)?);
-            }
-            Ok(frames)
+            self.receive_texts()
+                .await?
+                .into_iter()
+                .map(|t| Frame::decode(&t, self.max_frame_bytes))
+                .collect()
         })
     }
-
     fn receive_raw(&self) -> Option<HostFuture<'_, Result<Vec<String>, CodeModeHostError>>> {
         Some(Box::pin(self.receive_texts()))
     }
-
     fn close<'a>(&'a self, _reason: &'a str) -> HostFuture<'a, ()> {
         Box::pin(async move {
             self.wire.set(None);
@@ -1089,27 +910,27 @@ impl RemoteTransport for SocketTransport {
     }
     fn request<'a>(
         &'a self,
-        operation: RemoteOperation,
+        op: RemoteOperation,
         tools: Vec<Arc<dyn Tool>>,
-        observer: Option<&'a mut dyn CodeModeObserver>,
+        obs: Option<&'a mut dyn CodeModeObserver>,
     ) -> HostFuture<'a, Result<Option<CodeModeExecution>, CodeModeHostError>> {
-        self.client.request(operation, tools, observer)
+        self.client.request(op, tools, obs)
     }
-    fn call(&self, operation: RemoteOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
-        self.client.call(operation)
+    fn call(&self, op: RemoteOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+        self.client.call(op)
     }
     fn call_output(
         &self,
-        operation: RemoteOperation,
+        op: RemoteOperation,
         barrier: Option<Arc<dyn RemoteBarrier>>,
     ) -> HostFuture<'_, Result<ToolOutput, CodeModeHostError>> {
-        self.client.call_output(operation, barrier)
+        self.client.call_output(op, barrier)
     }
     fn route_hands(&self, hands: Arc<dyn HandCalls>) {
         self.client.route_hands(hands);
     }
-    fn notify(&self, operation: RemoteOperation) -> Result<(), CodeModeHostError> {
-        self.client.notify(operation)
+    fn notify(&self, op: RemoteOperation) -> Result<(), CodeModeHostError> {
+        self.client.notify(op)
     }
     fn detach_turn(
         &self,
@@ -1128,33 +949,24 @@ struct NativeHost {
 impl HandHost for NativeHost {
     fn definitions(&self) -> HostFuture<'_, Vec<ToolDefinition>> {
         Box::pin(async move {
-            let runtime =
-                ToolRuntime::new_with_tools(self.workspace.clone(), Vec::new(), &self.tools);
-            let definitions = runtime.registered_code_mode_definitions();
-            runtime.control().cancel().await;
-            definitions
+            let rt = ToolRuntime::new_with_tools(self.workspace.clone(), Vec::new(), &self.tools);
+            let defs = rt.registered_code_mode_definitions();
+            rt.control().cancel().await;
+            defs
         })
     }
-
     fn workspace(&self) -> Option<String> {
         Some(self.workspace.display().to_string())
     }
-
     fn environment(&self) -> Option<HandEnvironment> {
         Some(HandEnvironment {
-            git_repository: Some(
-                self.workspace
-                    .ancestors()
-                    .any(|directory| directory.join(".git").exists()),
-            ),
+            git_repository: Some(self.workspace.ancestors().any(|d| d.join(".git").exists())),
             ..local_environment()
         })
     }
-
     fn selects_tools(&self) -> bool {
         !self.tools.has_dynamic_providers()
     }
-
     fn open(
         &self,
         session_id: &str,
@@ -1180,30 +992,27 @@ impl HandHost for NativeHost {
             session_id: Arc::from(session_id),
         }))
     }
-
     fn end_turn<'a>(
         &'a self,
         session_id: &'a str,
         turn_id: &'a str,
-        hook_event_name: &'a str,
+        hook: &'a str,
     ) -> HostFuture<'a, ()> {
-        let tools: Vec<Arc<dyn crate::Tool>> = self.tools.registered_tools().cloned().collect();
+        let tools: Vec<_> = self.tools.registered_tools().cloned().collect();
         Box::pin(async move {
             for tool in tools {
-                if let Err(issue) = tool.end_turn(session_id, turn_id, hook_event_name).await {
+                if let Err(issue) = tool.end_turn(session_id, turn_id, hook).await {
                     nanocode_trace::warn!(%issue, tool = tool.definition().name(), "hand tool turn cleanup failed; not retried");
                 }
             }
         })
     }
-
     fn spawn(&self, task: HostFuture<'static, ()>) {
         nanocode_platform::spawn_task(task);
     }
-
-    fn peer(&self, operation: PeerOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
-        let workspace = self.workspace.clone();
-        Box::pin(async move { super::peer::execute_peer(&workspace, operation).await })
+    fn peer(&self, op: PeerOperation) -> HostFuture<'_, Result<Value, CodeModeHostError>> {
+        let ws = self.workspace.clone();
+        Box::pin(async move { super::peer::execute_peer(&ws, op).await })
     }
 }
 
@@ -1211,21 +1020,17 @@ fn with_notices(mut output: ToolOutput, notices: Vec<String>) -> ToolOutput {
     if notices.is_empty() {
         return output;
     }
-    let mut content = match std::mem::replace(
-        &mut output.output,
-        crate::contract::ToolOutputBody::Content(Vec::new()),
-    ) {
-        crate::contract::ToolOutputBody::Text(text) => {
-            vec![crate::contract::ToolOutputContent::InputText { text }]
-        }
-        crate::contract::ToolOutputBody::Content(content) => content,
-    };
+    let mut content =
+        match std::mem::replace(&mut output.output, ToolOutputBody::Content(Vec::new())) {
+            ToolOutputBody::Text(text) => vec![ToolOutputContent::InputText { text }],
+            ToolOutputBody::Content(c) => c,
+        };
     content.extend(
         notices
             .into_iter()
-            .map(|text| crate::contract::ToolOutputContent::InputText { text }),
+            .map(|text| ToolOutputContent::InputText { text }),
     );
-    output.output = crate::contract::ToolOutputBody::Content(content);
+    output.output = ToolOutputBody::Content(content);
     output
 }
 
@@ -1238,87 +1043,63 @@ impl HandSession for NativeSession {
     fn execute<'a>(
         &'a self,
         source: &'a str,
-        context: OwnedToolContext,
-        observer: &'a mut dyn CodeModeObserver,
+        ctx: OwnedToolContext,
+        obs: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(
             self.runtime
-                .execute_code_owned_with_updates(source, context, observer),
+                .execute_code_owned_with_updates(source, ctx, obs),
         )
     }
-
     fn wait<'a>(
         &'a self,
         input: &'a str,
-        context: OwnedToolContext,
-        observer: &'a mut dyn CodeModeObserver,
+        ctx: OwnedToolContext,
+        obs: &'a mut dyn CodeModeObserver,
     ) -> HostFuture<'a, Result<CodeModeExecution, CodeModeHostError>> {
         Box::pin(async move {
             self.runtime
-                .wait_for_code_with_updates(input, context.as_context(), observer)
+                .wait_for_code_with_updates(input, ctx.as_context(), obs)
                 .await
         })
     }
-
     fn call<'a>(
         &'a self,
         name: &'a str,
         input: Value,
-        context: OwnedToolContext,
+        ctx: OwnedToolContext,
     ) -> HostFuture<'a, ToolOutput> {
         Box::pin(async move {
-            let context = context.as_context();
-            let output = self.runtime.execute_nested_tool(name, input, context).await;
-            if context.call_id().contains("/code-") {
-                return output;
+            let ctx = ctx.as_context();
+            let out = self.runtime.execute_nested_tool(name, input, ctx).await;
+            if ctx.call_id().contains("/code-") {
+                return out;
             }
-            with_notices(output, self.runtime.session_notices(context.session_id()))
+            with_notices(out, self.runtime.session_notices(ctx.session_id()))
         })
     }
-
-    fn cancel<'a>(&'a self, observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
-        Box::pin(async move { self.runtime.control().cancel_with_updates(observer).await })
+    fn cancel<'a>(&'a self, obs: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
+        Box::pin(async move { self.runtime.control().cancel_with_updates(obs).await })
     }
-
-    fn cancel_turn<'a>(&'a self, observer: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
-        Box::pin(async move {
-            self.runtime
-                .control()
-                .cancel_turn_with_updates(observer)
-                .await
-        })
+    fn cancel_turn<'a>(&'a self, obs: &'a mut dyn CodeModeObserver) -> HostFuture<'a, ()> {
+        Box::pin(async move { self.runtime.control().cancel_turn_with_updates(obs).await })
     }
-
-    fn detach_turn<'a>(&'a self, observers: DetachedObservers<'a>) -> HostFuture<'a, ()> {
-        Box::pin(async move {
-            self.runtime
-                .control()
-                .detach_turn_with_updates(observers)
-                .await
-        })
+    fn detach_turn<'a>(&'a self, obs: DetachedObservers<'a>) -> HostFuture<'a, ()> {
+        Box::pin(async move { self.runtime.control().detach_turn_with_updates(obs).await })
     }
-
     fn begin_turn(&self) {
         self.runtime.control().begin_turn();
     }
-
     fn preempt(&self) -> HostFuture<'_, ()> {
         Box::pin(async move { self.runtime.control().preempt_turn().await })
     }
-
     fn settle_preempt(&self) {
         self.runtime.control().settle_preempt();
     }
-
     fn running_tasks(&self) -> Vec<RunningTask> {
         self.runtime.running_tasks()
     }
-
-    fn notices<'a>(
-        &'a self,
-        session_id: &'a str,
-        wait: Duration,
-    ) -> HostFuture<'a, crate::embedded::JobNotices> {
+    fn notices<'a>(&'a self, session_id: &'a str, wait: Duration) -> HostFuture<'a, JobNotices> {
         Box::pin(async move {
             let notices = self.runtime.session_notices(session_id);
             if notices.is_empty() && self.runtime.session_busy(session_id) {
@@ -1326,18 +1107,17 @@ impl HandSession for NativeSession {
                     () = self.runtime.session_notice(session_id) => {}
                     () = nanocode_platform::sleep(wait) => {}
                 }
-                return crate::embedded::JobNotices {
+                return JobNotices {
                     notices: self.runtime.session_notices(session_id),
                     busy: self.runtime.session_busy(session_id),
                 };
             }
-            crate::embedded::JobNotices {
+            JobNotices {
                 busy: self.runtime.session_busy(session_id),
                 notices,
             }
         })
     }
-
     fn close(&self) -> HostFuture<'_, ()> {
         Box::pin(async move {
             self.runtime.control().cancel().await;
@@ -1347,31 +1127,23 @@ impl HandSession for NativeSession {
 }
 
 struct BrainProvider(HandBrain);
-
 impl crate::runtime::DynamicToolProvider for BrainProvider {
-    fn start(&self) {}
-    fn direct_tools(&self) -> Vec<Arc<dyn Tool>> {
-        Vec::new()
-    }
     fn available_definitions(&self) -> Vec<ToolDefinition> {
         self.0.definitions()
     }
-    fn execute<'life0, 'life1, 'life2, 'async_trait>(
-        &'life0 self,
-        name: &'life1 str,
+    fn execute<'a, 'b, 'c, 'r>(
+        &'a self,
+        name: &'b str,
         input: Value,
-        context: ToolContext<'life2>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Option<ToolOutput>> + Send + 'async_trait>>
+        ctx: ToolContext<'c>,
+    ) -> BoxFuture<'r, Option<ToolOutput>>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        Self: 'async_trait,
+        'a: 'r,
+        'b: 'r,
+        'c: 'r,
+        Self: 'r,
     {
-        Box::pin(async move {
-            let output: Option<ToolOutput> = { self.0.execute(name, input, context).await };
-            output
-        })
+        Box::pin(async move { self.0.execute(name, input, ctx).await })
     }
 }
 
@@ -1405,6 +1177,7 @@ const fn policy_options(policy: SocketPolicy) -> ExecutorOptions {
         host_info: None,
     }
 }
+
 pub async fn serve_connect(
     target: crate::attachment::AttachmentTarget,
     workspace: &Path,
@@ -1476,10 +1249,8 @@ pub async fn serve_stream(
     )
     .await
 }
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the listener's per-connection state"
-)]
+
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve_tracked_stream(
     stream: TcpStream,
     bearer: &str,
@@ -1498,7 +1269,7 @@ pub(super) async fn serve_tracked_stream(
     .await
 }
 
-#[expect(clippy::too_many_arguments, reason = "one connection's state")]
+#[allow(clippy::too_many_arguments)]
 async fn serve_once<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: WebSocketStream<S>,
     workspace: &Path,
@@ -1539,9 +1310,7 @@ pub(super) enum Role {
     Standby,
 }
 
-const LEAVE_CLOSE: Duration = Duration::from_secs(2);
-
-#[expect(clippy::too_many_arguments, reason = "one connection's state")]
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     socket: WebSocketStream<S>,
     core: &HandCore,
@@ -1565,7 +1334,7 @@ pub(super) async fn serve<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     }
 }
 
-#[expect(clippy::too_many_arguments, reason = "one connection's state")]
+#[allow(clippy::too_many_arguments)]
 async fn serve_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     mut socket: WebSocketStream<S>,
     core: &HandCore,
@@ -1578,30 +1347,26 @@ async fn serve_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
     heard: impl FnOnce() + Send,
     moved: impl FnOnce() + Send,
 ) -> Result<(), CodeModeHostError> {
-    let mut heard = Some(heard);
-    let mut moved = Some(moved);
-    let mut moving = false;
+    let (mut heard, mut moved, mut moving) = (Some(heard), Some(moved), false);
     let mut encoder = zstd.then(WireEncoder::new);
     let mut decoder = zstd.then(|| WireDecoder::new(policy.max_frame_bytes));
     let catalog = core.held_catalog(policy.max_frame_bytes, held).await?;
-    let catalog = match &meter {
-        Some(meter) => meter.catalog(catalog),
-        None => catalog,
-    };
-    write(&mut socket, catalog, encoder.as_mut(), policy).await?;
+    let catalog = meter
+        .as_ref()
+        .map_or(catalog.clone(), |m| m.catalog(catalog));
+    write_batch(&mut socket, &[catalog], encoder.as_mut(), policy).await?;
     let (sink, mut socket) = socket.split();
-    let watchdog = liveness.watch(policy.request_timeout / 2);
-    let mut watchdog = std::pin::pin!(watchdog);
+    let mut watchdog = std::pin::pin!(liveness.watch(policy.request_timeout / 2));
     let (wire, mut writer) =
-        writer::<_, Arc<String>>(sink, policy, Arc::clone(liveness), Arc::default(), encoder);
+        spawn_writer::<_, Arc<String>>(sink, policy, Arc::clone(liveness), Arc::default(), encoder);
     let answers = wire.clone();
-    let mut connection = match &meter {
+    let mut conn = match &meter {
         Some(meter) => {
             let (metered, mut frames) = mpsc::unbounded_channel::<String>();
             let meter = Arc::clone(meter);
             nanocode_platform::spawn_task(async move {
-                while let Some(frame) = frames.recv().await {
-                    if wire.send(Arc::new(meter.stamp(frame))).is_err() {
+                while let Some(f) = frames.recv().await {
+                    if wire.send(Arc::new(meter.stamp(f))).is_err() {
                         return;
                     }
                 }
@@ -1617,48 +1382,43 @@ async fn serve_link<S: AsyncRead + AsyncWrite + Unpin + Send + 'static>(
         },
     };
     let mut open = true;
-    let result = async {
+    let res = async {
         loop {
             nanocode_sync::select! {
-                result = &mut writer.0 => return result.map_err(error)?.map(|()| false),
+                res = &mut writer.0 => return res.map_err(error)?.map(|()| false),
                 () = liveness.heard.wait(), if heard.is_some() => {
-                    if role == Role::Standby {
-                        core.promote(connection.id);
-                    }
-                    if let Some(heard) = heard.take() {
-                        heard();
-                    }
-                },
-                hint = &mut connection.moved, if moved.is_some() => {
-                    if let (Ok(()), Some(moved)) = (hint, moved.take()) {
-                        moving = true;
-                        moved();
-                    }
-                },
-                failed = &mut connection.failed, if open => match failed {
+                    if role == Role::Standby { core.promote(conn.id); }
+                    if let Some(h) = heard.take() { h(); }
+                }
+                hint = &mut conn.moved, if moved.is_some() => {
+                    if let (Ok(()), Some(m)) = (hint, moved.take()) { moving = true; m(); }
+                }
+                failed = &mut conn.failed, if open => match failed {
                     Ok(issue) => return Err(issue),
                     Err(_) if moving => return Ok(true),
                     Err(_) => open = false,
                 },
-                texts = read_live_batch(&mut socket, liveness, decoder.as_mut(), watchdog.as_mut()) => {
+                texts = async {
+                    nanocode_sync::select! {
+                        t = read_frames(&mut socket, liveness, decoder.as_mut()) => t,
+                        () = watchdog.as_mut() => Err(error(UNRESPONSIVE)),
+                    }
+                } => {
                     let Some(texts) = texts? else { return Ok(false); };
                     for text in texts {
-                        if let Some(meter) = &meter
-                            && let Screened::Answer(answer) = meter.screen(&text)
-                        {
-                            let _ = answers.send(Arc::new(answer));
+                        if let Some(m) = &meter && let Screened::Answer(ans) = m.screen(&text) {
+                            let _ = answers.send(Arc::new(ans));
                             continue;
                         }
-                        core.receive(connection.id, serde_json::from_str(&text).map_err(error)?);
+                        core.receive(conn.id, serde_json::from_str(&text).map_err(error)?);
                     }
-                },
+                }
             }
         }
     }
     .await;
-    core.closed(connection.id).await;
-    let left = result?;
-    if left {
+    core.closed(conn.id).await;
+    if res? {
         drop(answers);
         let _ = nanocode_platform::timeout(LEAVE_CLOSE, &mut writer.0).await;
     }

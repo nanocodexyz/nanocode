@@ -1,55 +1,93 @@
 use crate::egress::{
-    address::{Cidr, Literal, TAILNET_SUFFIX, host_matches, is_public, literal, reachable},
-    addresses::Addresses,
-    audit::{Audit, Kind, Reporting},
-    authority::Authority,
-    lookup::{Caching, Client, Lookups, Purpose, Verdict},
+    address::{
+        Addresses, Cidr, Literal, TAILNET_SUFFIX, host_matches, is_public, literal, reachable,
+    },
     redact::{self, Injecting},
     tls::Tls,
-    wire::{Credential, Secret},
+    wire::{Called, Calls, Credential, Grant, Report, Secret},
 };
 use nanocode_bytes::Bytes;
-use nanocode_executor::{TcpStream, lookup_host};
-use nanocode_http::types::{
-    Method, StatusCode, Uri,
-    header::{self, HeaderMap, HeaderValue},
-    uri::Authority as UriAuthority,
-};
+use nanocode_executor::{JoinHandle, TcpListener, TcpStream, UnixListener, lookup_host};
 use nanocode_http::{
-    server::{self, Incoming, OnUpgrade, Outgoing, Reply, Upgraded},
+    server::{self, OnUpgrade, Outgoing, Reply, Upgraded},
+    types::{
+        Method, StatusCode, Uri,
+        header::{self, HeaderMap, HeaderValue},
+        uri::Authority as UriAuthority,
+    },
     wire::WireError,
 };
 use nanocode_io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use nanocode_platform::timeout;
-use nanocode_sync::mpsc;
-use nanocode_sync::{Atom, Duplex, pipe};
+use nanocode_platform::{MissedTickBehavior, interval_at, sleep, spawn_task, timeout};
+use nanocode_sync::{Atom, Duplex, Signal, mpsc, pipe};
 use nanocode_sys::base64::STANDARD;
 use nanocode_trace::{debug, error, info, warn};
 use rustls::pki_types::ServerName;
 use std::{
     any::Any,
-    collections::HashMap,
-    io,
-    io::ErrorKind,
-    net::{IpAddr, SocketAddr},
+    collections::{HashMap, VecDeque},
+    error::Error,
+    future::Future,
+    io::{self, ErrorKind},
+    mem,
+    net::{IpAddr, Ipv4Addr, SocketAddr},
+    path::{Path, PathBuf},
     pin::Pin,
-    sync::Arc,
-    time::Duration,
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 const HOP: &str = "connection keep-alive proxy-authenticate proxy-authorization proxy-connection te trailer transfer-encoding";
+const LOCAL: IpAddr = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
+pub type Failure = Box<dyn Error + Send + Sync>;
 pub type Slot = Arc<dyn Any + Send + Sync>;
-
 pub type Upstream = Box<dyn Duplex>;
-
 pub type Resolving = Pin<Box<dyn Future<Output = io::Result<Vec<SocketAddr>>> + Send>>;
-
 pub type Dialing = Pin<Box<dyn Future<Output = io::Result<Upstream>> + Send>>;
+
+pub trait Authority: Send + Sync + 'static {
+    fn grant(
+        &self,
+        credential: &Credential,
+    ) -> impl Future<Output = Result<Option<Grant>, Failure>> + Send;
+    fn report(&self, report: &Report) -> impl Future<Output = Result<(), Failure>> + Send;
+    fn cached(&self) -> bool {
+        true
+    }
+}
+
+pub struct Fixed(pub Grant);
+
+impl Authority for Fixed {
+    async fn grant(&self, _: &Credential) -> Result<Option<Grant>, Failure> {
+        Ok(Some(self.0.clone()))
+    }
+    async fn report(&self, _: &Report) -> Result<(), Failure> {
+        Ok(())
+    }
+    fn cached(&self) -> bool {
+        false
+    }
+}
+
+#[must_use]
+pub fn chain(error: &(dyn Error + 'static)) -> String {
+    let mut text = error.to_string();
+    let mut cause = error.source();
+    while let Some(next) = cause {
+        text.push_str(": ");
+        text.push_str(&next.to_string());
+        cause = next.source();
+    }
+    text
+}
 
 pub trait Dial: Send + Sync + 'static {
     fn resolve(&self, host: &str, port: u16) -> Resolving;
-
     fn connect(&self, address: SocketAddr) -> Dialing;
 }
 
@@ -70,7 +108,27 @@ impl Dial for Network {
     }
 }
 
-type Refusal = Box<Reply>;
+#[derive(Clone, Copy, Default)]
+pub struct Caching {
+    pub granted: Duration,
+    pub refused: Duration,
+    pub recheck: Duration,
+    pub gather: Duration,
+    pub most: usize,
+    pub flight: Duration,
+}
+
+#[derive(Clone, Copy)]
+pub struct Reporting {
+    pub every: Duration,
+    pub batch: usize,
+    pub hosts: usize,
+    pub refused_hosts: usize,
+    pub other: &'static str,
+    pub queue: usize,
+    pub pending: usize,
+    pub kept: Duration,
+}
 
 pub enum Identity {
     Fixed(Credential),
@@ -122,14 +180,310 @@ pub struct Rules {
     pub limits: Limits,
 }
 
+type Key = Arc<Credential>;
+type Refusal = Box<Reply>;
+
+struct Client {
+    credential: Key,
+    grant: Grant,
+}
+
+impl Client {
+    fn pattern(&self, host: &str) -> Option<String> {
+        self.grant
+            .secrets
+            .iter()
+            .find_map(|s| s.binds(host))
+            .map(str::to_owned)
+    }
+}
+
+#[derive(Clone)]
+enum Verdict {
+    Granted(Arc<Client>),
+    Refused,
+    Unreachable,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Purpose {
+    Route,
+    Recheck,
+    Inject,
+}
+
+#[derive(Clone)]
+struct Answer {
+    generation: u64,
+    at: Instant,
+    verdict: Verdict,
+}
+
+struct Flight {
+    at: Instant,
+    asking: AtomicBool,
+    started: AtomicBool,
+    answer: OnceLock<Answer>,
+    answered: Signal,
+}
+
+struct Lookups<A> {
+    authority: Arc<A>,
+    client: &'static str,
+    caching: Caching,
+    generation: AtomicU64,
+    known: Atom<nanocode_sync::Map<Key, Answer>>,
+    flights: Atom<nanocode_sync::Map<Key, Arc<Flight>>>,
+}
+
+impl<A: Authority> Lookups<A> {
+    async fn ask(&self, key: &Key) -> Answer {
+        let (generation, at) = (
+            self.generation.fetch_add(1, Ordering::Relaxed),
+            Instant::now(),
+        );
+        let verdict = match self.authority.grant(key).await {
+            Ok(Some(grant)) => match grant.invalid_path() {
+                Some(path) => {
+                    let (client, name) = (self.client, &key.name);
+                    error!(%name, "{client} {name}'s grant scopes a secret to {path:?}, which is not a path");
+                    Verdict::Unreachable
+                }
+                None => Verdict::Granted(Arc::new(Client {
+                    credential: Arc::clone(key),
+                    grant,
+                })),
+            },
+            Ok(None) => Verdict::Refused,
+            Err(error) => {
+                let (client, name) = (self.client, &key.name);
+                error!(%name, "resolving {client} {name} failed: {}", chain(&*error));
+                Verdict::Unreachable
+            }
+        };
+        Answer {
+            generation,
+            at,
+            verdict,
+        }
+    }
+
+    async fn resolve(self: &Arc<Self>, key: &Key, purpose: Purpose) -> Verdict {
+        if !self.authority.cached() {
+            return self.ask(key).await.verdict;
+        }
+        let keep = match purpose {
+            Purpose::Inject => None,
+            Purpose::Recheck => Some(self.caching.recheck),
+            Purpose::Route => Some(self.caching.granted),
+        };
+        if let Some(keep) = keep
+            && let Some(v) = self.known.read(|known| {
+                let h = known.get(key)?;
+                let k = if matches!(h.verdict, Verdict::Granted(_)) {
+                    keep
+                } else {
+                    keep.min(self.caching.refused)
+                };
+                (h.at.elapsed() < k).then(|| h.verdict.clone())
+            })
+        {
+            return v;
+        }
+        let answer = if purpose == Purpose::Inject {
+            self.shared(key).await
+        } else {
+            self.ask(key).await
+        };
+        if !matches!(answer.verdict, Verdict::Unreachable) {
+            self.known.update(|known| {
+                if known.len() > self.caching.most {
+                    known.retain(|_, h| h.at.elapsed() < self.caching.granted);
+                }
+                if known.len() > self.caching.most {
+                    known.clear();
+                }
+                if known
+                    .get(key)
+                    .is_none_or(|h| h.generation < answer.generation)
+                {
+                    known.insert(Arc::clone(key), answer.clone());
+                }
+            });
+        }
+        answer.verdict
+    }
+
+    async fn shared(self: &Arc<Self>, key: &Key) -> Answer {
+        let flight = self.flights.update(|flights| {
+            if let Some(f) = flights
+                .get(key)
+                .filter(|f| !f.asking.load(Ordering::Acquire))
+            {
+                return Arc::clone(f);
+            }
+            flights.retain(|_, f| f.at.elapsed() < self.caching.flight);
+            let f = Arc::new(Flight {
+                at: Instant::now(),
+                asking: AtomicBool::new(false),
+                started: AtomicBool::new(false),
+                answer: OnceLock::new(),
+                answered: Signal::new(),
+            });
+            flights.insert(Arc::clone(key), Arc::clone(&f));
+            f
+        });
+        if !flight.started.swap(true, Ordering::AcqRel) {
+            let (this, state, asking) = (Arc::clone(self), Arc::clone(&flight), Arc::clone(key));
+            spawn_task(async move {
+                sleep(this.caching.gather).await;
+                state.asking.store(true, Ordering::Release);
+                drop(state.answer.set(this.ask(&asking).await));
+                state.answered.fire();
+                this.flights.update(|flights| {
+                    if flights.get(&asking).is_some_and(|f| Arc::ptr_eq(f, &state)) {
+                        flights.remove(&asking);
+                    }
+                });
+            });
+        }
+        flight.answered.wait().await;
+        flight.answer.get().cloned().unwrap_or(Answer {
+            generation: 0,
+            at: Instant::now(),
+            verdict: Verdict::Unreachable,
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Kind {
+    Intercepted,
+    Tunneled,
+    Refused,
+}
+
+type AuditEntry = (String, u16, Kind);
+type AuditCount = (Key, AuditEntry, Option<String>);
+
+struct Audit {
+    counts: mpsc::Sender<AuditCount>,
+    lost: Arc<AtomicU64>,
+}
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |s| i64::try_from(s.as_secs()).unwrap_or(i64::MAX))
+}
+
+impl Audit {
+    fn start<A: Authority>(authority: Arc<A>, reporting: Reporting) -> Self {
+        let (counts, mut rx) = mpsc::channel::<AuditCount>(reporting.queue);
+        let lost = Arc::new(AtomicU64::new(0));
+        let lost_bg = Arc::clone(&lost);
+        spawn_task(async move {
+            let mut held: HashMap<Key, HashMap<AuditEntry, (i64, i64)>> = HashMap::new();
+            let mut pending: VecDeque<(i64, Report)> = VecDeque::new();
+            let mut tick = interval_at(nanocode_platform::now() + reporting.every, reporting.every);
+            tick.set_missed_tick_behavior(MissedTickBehavior::Delay);
+            loop {
+                nanocode_sync::select! {
+                    _ = tick.tick() => {
+                        let dropped = lost_bg.swap(0, Ordering::Relaxed);
+                        if dropped > 0 {
+                            error!("egress audit queue full: {dropped} counts lost since the last report");
+                        }
+                        flush_audit(&*authority, &reporting, &mut held, &mut pending).await;
+                    }
+                    count = rx.recv() => match count {
+                        Some((cred, mut entry, pattern)) => {
+                            let hand = held.entry(cred).or_default();
+                            if !hand.contains_key(&entry) {
+                                let cap = if entry.2 == Kind::Refused { reporting.refused_hosts } else { reporting.hosts };
+                                let same = hand.keys().filter(|s| s.2 == entry.2 && s.0 != reporting.other && s.1 != 0).count();
+                                if same >= cap {
+                                    entry.0 = pattern.unwrap_or_else(|| reporting.other.into());
+                                    entry.1 = 0;
+                                }
+                            }
+                            let tally = hand.entry(entry).or_default();
+                            tally.0 += 1;
+                            tally.1 = now_secs();
+                        }
+                        None => return,
+                    },
+                }
+            }
+        });
+        Self { counts, lost }
+    }
+}
+
+async fn flush_audit<A: Authority>(
+    authority: &A,
+    reporting: &Reporting,
+    held: &mut HashMap<Key, HashMap<AuditEntry, (i64, i64)>>,
+    pending: &mut VecDeque<(i64, Report)>,
+) {
+    let now = now_secs();
+    let entries: Vec<_> = mem::take(held)
+        .into_iter()
+        .flat_map(|(k, called)| called.into_iter().map(move |(e, t)| (Arc::clone(&k), e, t)))
+        .collect();
+    for batch in entries.chunks(reporting.batch) {
+        let mut callers: Vec<Calls> = Vec::new();
+        for (key, (host, port, kind), (requests, at)) in batch {
+            let called = Called {
+                host: host.clone(),
+                intercepted: *kind == Kind::Intercepted,
+                port: i32::from(*port),
+                refused: *kind == Kind::Refused,
+                requests: *requests,
+                at: Some(*at),
+            };
+            match callers.iter_mut().find(|c| c.caller == **key) {
+                Some(c) => c.called.push(called),
+                None => callers.push(Calls {
+                    called: vec![called],
+                    caller: Credential::clone(key),
+                }),
+            }
+        }
+        let id = nanocode_platform::uuid_v4().simple().to_string();
+        pending.push_back((now, Report { id, callers }));
+    }
+    let kept = i64::try_from(reporting.kept.as_secs()).unwrap_or(i64::MAX);
+    let mut dropped = 0;
+    while pending.front().is_some_and(|(made, _)| {
+        pending.len() > reporting.pending || *made < now.saturating_sub(kept)
+    }) {
+        pending.pop_front();
+        dropped += 1;
+    }
+    if dropped > 0 {
+        error!("egress reports dropped unsent: {dropped}, the backend didn't take them in time");
+    }
+    while let Some((_, report)) = pending.front() {
+        if let Err(error) = authority.report(report).await {
+            warn!(
+                "egress report not sent, kept for the next: {}",
+                chain(&*error)
+            );
+            return;
+        }
+        pending.pop_front();
+    }
+}
+
 #[derive(Default)]
-pub(crate) struct Log {
-    pub(crate) denied: Atom<Vec<String>>,
-    pub(crate) unreachable: Atom<Vec<String>>,
+struct Log {
+    denied: Atom<Vec<String>>,
+    unreachable: Atom<Vec<String>>,
 }
 
 pub struct Proxy<A: Authority> {
-    lookups: Lookups<A>,
+    lookups: Arc<Lookups<A>>,
     audit: Option<Audit>,
     log: Option<Arc<Log>>,
     tls: Arc<Tls>,
@@ -151,10 +505,15 @@ impl Drop for Admitted {
 impl<A: Authority> Proxy<A> {
     pub fn new(authority: Arc<A>, tls: Arc<Tls>, rules: Rules) -> Self {
         Self {
-            lookups: Lookups::new(Arc::clone(&authority), rules.texts.client, rules.caching),
-            audit: rules
-                .reporting
-                .map(|reporting| Audit::start(authority, reporting)),
+            lookups: Arc::new(Lookups {
+                authority: Arc::clone(&authority),
+                client: rules.texts.client,
+                caching: rules.caching,
+                generation: AtomicU64::new(1),
+                known: Atom::default(),
+                flights: Atom::default(),
+            }),
+            audit: rules.reporting.map(|r| Audit::start(authority, r)),
             log: None,
             tls,
             rules,
@@ -165,11 +524,6 @@ impl<A: Authority> Proxy<A> {
     #[must_use]
     pub fn dialing(mut self, dial: Arc<dyn Dial>) -> Self {
         self.dial = dial;
-        self
-    }
-
-    pub(crate) fn logged(mut self, log: Arc<Log>) -> Self {
-        self.log = Some(log);
         self
     }
 
@@ -215,11 +569,13 @@ impl<A: Authority> Proxy<A> {
         T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
         let proxy = Arc::clone(&self);
-        let served = self
-            .served(stream, move |request| {
-                Arc::clone(&proxy).handle(request, Arc::clone(&slot), source)
-            })
-            .await;
+        let opts = server::Options {
+            header_read_timeout: Some(self.rules.limits.idle_headers),
+        };
+        let served = server::serve(Box::new(stream), opts, move |req| {
+            Arc::clone(&proxy).handle(req, Arc::clone(&slot), source)
+        })
+        .await;
         if let Err(error) = served
             && !matches!(error, WireError::Closed { .. } | WireError::Truncated)
         {
@@ -233,30 +589,39 @@ impl<A: Authority> Proxy<A> {
         source: IpAddr,
         purpose: Purpose,
     ) -> Result<Arc<Client>, Refusal> {
-        let credential = match &self.rules.identity {
-            Identity::Fixed(credential) => Some(credential.clone()),
-            Identity::Addresses(addresses) => addresses.name(source).map(|name| Credential {
+        let cred = match &self.rules.identity {
+            Identity::Fixed(c) => Some(c.clone()),
+            Identity::Addresses(a) => a.name(source).map(|name| Credential {
                 name,
                 token: String::new(),
             }),
             Identity::Basic => credential(headers),
         };
-        let credential = credential.ok_or_else(|| self.needs_credential())?;
-        match self.lookups.resolve(&Arc::new(credential), purpose).await {
+        let cred = cred.ok_or_else(|| self.needs_credential())?;
+        match self.lookups.resolve(&Arc::new(cred), purpose).await {
             Verdict::Granted(client) => Ok(client),
             Verdict::Refused => Err(self.needs_credential()),
-            Verdict::Unreachable => Err(self.unreachable()),
+            Verdict::Unreachable => Err(refuse(
+                StatusCode::BAD_GATEWAY,
+                self.rules.texts.unreachable,
+            )),
         }
     }
 
     fn count(&self, client: &Client, host: &str, port: u16, kind: Kind) {
-        let Some(audit) = &self.audit else { return };
-        let pattern = if kind == Kind::Intercepted {
-            client.pattern(host)
-        } else {
-            None
-        };
-        audit.count(&client.credential, host, port, kind, pattern);
+        if let Some(audit) = &self.audit {
+            let pattern = (kind == Kind::Intercepted)
+                .then(|| client.pattern(host))
+                .flatten();
+            let entry = (host.chars().take(253).collect(), port, kind);
+            if audit
+                .counts
+                .try_send((Arc::clone(&client.credential), entry, pattern))
+                .is_err()
+            {
+                audit.lost.fetch_add(1, Ordering::Relaxed);
+            }
+        }
     }
 
     fn noted(&self, host: &str, denied: bool) {
@@ -274,7 +639,7 @@ impl<A: Authority> Proxy<A> {
         let Reach::Listed { hosts, .. } = &self.rules.reach else {
             return Ok(());
         };
-        if hosts.iter().any(|pattern| host_matches(pattern, host)) {
+        if hosts.iter().any(|p| host_matches(p, host)) {
             return Ok(());
         }
         self.noted(host, true);
@@ -286,22 +651,19 @@ impl<A: Authority> Proxy<A> {
 
     fn secrets<'a>(&self, client: &'a Client, host: &str, path: &str) -> Vec<&'a Secret> {
         match self.rules.injecting {
-            Injecting::Swap { .. } => client.bound(host, path),
-            Injecting::Set => client.set(host, path),
+            Injecting::Swap { .. } => client.grant.bound(host, path),
+            Injecting::Set => client.grant.set(host, path),
         }
     }
 
     fn intercepts(&self, client: &Client, host: &str, port: u16) -> bool {
         let bound = match self.rules.injecting {
             Injecting::Swap { .. } => client.pattern(host).is_some(),
-            Injecting::Set => client.sets_any(host),
+            Injecting::Set => client.grant.secrets.iter().any(|s| s.sets(host)),
         };
-        let passthrough = self
-            .rules
-            .passthrough
-            .iter()
-            .any(|pattern| host_matches(pattern, host));
-        self.rules.intercept_port.is_none_or(|only| only == port) && bound && !passthrough
+        self.rules.intercept_port.is_none_or(|only| only == port)
+            && bound
+            && !self.rules.passthrough.iter().any(|p| host_matches(p, host))
     }
 
     async fn handle(
@@ -324,18 +686,15 @@ impl<A: Authority> Proxy<A> {
                 .await;
         }
         match client {
-            Err(response) => *response,
-            Ok(client) if connect => self.connect(client, request, slot).await,
-            Ok(client) => self
-                .plain(&client, request, slot)
-                .await
-                .unwrap_or_else(|response| *response),
+            Err(r) => *r,
+            Ok(c) if connect => self.connect(c, request, slot).await,
+            Ok(c) => self.plain(&c, request, slot).await.unwrap_or_else(|r| *r),
         }
     }
 
     async fn dial(&self, host: &str, port: u16) -> Result<Upstream, Refusal> {
         let connect = self.rules.limits.connect;
-        let failed = |host: &str| {
+        let failed = || {
             self.noted(host, false);
             refuse(
                 StatusCode::BAD_GATEWAY,
@@ -355,7 +714,7 @@ impl<A: Authority> Proxy<A> {
                 {
                     return match timeout(connect, socks(*server, &name, port)).await {
                         Ok(Ok(stream)) => Ok(Box::new(stream)),
-                        _ => Err(failed(host)),
+                        _ => Err(failed()),
                     };
                 }
                 (Some(private_hosts), &[][..])
@@ -374,7 +733,7 @@ impl<A: Authority> Proxy<A> {
             Literal::Name => {
                 let name = host
                     .strip_prefix('[')
-                    .and_then(|host| host.strip_suffix(']'))
+                    .and_then(|h| h.strip_suffix(']'))
                     .unwrap_or(host);
                 timeout(connect, self.dial.resolve(name, port))
                     .await
@@ -384,31 +743,29 @@ impl<A: Authority> Proxy<A> {
             }
         };
         let addresses: Vec<SocketAddr> = match private_hosts {
-            None if addresses.is_empty()
-                || !addresses
-                    .iter()
-                    .all(|address| reachable(address.ip(), deny)) =>
-            {
+            None if addresses.is_empty() || !addresses.iter().all(|a| reachable(a.ip(), deny)) => {
                 Vec::new()
             }
             None => addresses,
-            Some(private) if private.iter().any(|pattern| host_matches(pattern, host)) => addresses,
+            Some(private) if private.iter().any(|p| host_matches(p, host)) => addresses,
             Some(_) => addresses
                 .into_iter()
-                .filter(|address| is_public(address.ip()))
+                .filter(|a| is_public(a.ip()))
                 .collect(),
         };
         if addresses.is_empty() {
             self.noted(host, false);
-            let message = (self.rules.texts.private)(host);
-            return Err(refuse(StatusCode::FORBIDDEN, &message));
+            return Err(refuse(
+                StatusCode::FORBIDDEN,
+                &(self.rules.texts.private)(host),
+            ));
         }
         for address in addresses {
             if let Ok(Ok(stream)) = timeout(connect, self.dial.connect(address)).await {
                 return Ok(stream);
             }
         }
-        Err(failed(host))
+        Err(failed())
     }
 
     async fn connect(
@@ -424,8 +781,8 @@ impl<A: Authority> Proxy<A> {
             return text(StatusCode::BAD_REQUEST, "CONNECT needs host:port.");
         };
         let (host, port) = (host_of(&authority), authority.port_u16().unwrap_or(443));
-        if let Err(response) = self.allowed(&host) {
-            return *response;
+        if let Err(r) = self.allowed(&host) {
+            return *r;
         }
         if self.intercepts(&client, &host, port) {
             self.count(&client, &host, port, Kind::Intercepted);
@@ -439,9 +796,9 @@ impl<A: Authority> Proxy<A> {
         }
         let upstream = match self.dial(&host, port).await {
             Ok(upstream) => upstream,
-            Err(response) => {
+            Err(r) => {
                 self.count(&client, &host, port, Kind::Refused);
-                return *response;
+                return *r;
             }
         };
         self.count(&client, &host, port, Kind::Tunneled);
@@ -465,16 +822,21 @@ impl<A: Authority> Proxy<A> {
         slot: Slot,
     ) {
         let config = match self.tls.server(&host) {
-            Ok(config) => config,
-            Err(error) => {
-                return error!("egress certificate for {host} failed: {error:#}");
-            }
+            Ok(c) => c,
+            Err(e) => return error!("egress certificate for {host} failed: {e:#}"),
         };
-        let accept = nanocode_tls::accept(config, upgraded);
-        let error = match timeout(self.rules.limits.connect, accept).await {
+        let error = match timeout(
+            self.rules.limits.connect,
+            nanocode_tls::accept(config, upgraded),
+        )
+        .await
+        {
             Ok(Ok(tls)) => {
                 let proxy = Arc::clone(&self);
-                let served = self.served(tls, move |request| {
+                let opts = server::Options {
+                    header_read_timeout: Some(self.rules.limits.idle_headers),
+                };
+                let served = server::serve(Box::new(tls), opts, move |req| {
                     let (proxy, client, host, slot) = (
                         Arc::clone(&proxy),
                         Arc::clone(&client),
@@ -482,13 +844,15 @@ impl<A: Authority> Proxy<A> {
                         Arc::clone(&slot),
                     );
                     async move {
-                        let response = proxy.forward(&client, &host, port, request, slot).await;
-                        response.unwrap_or_else(|response| *response)
+                        proxy
+                            .forward(&client, &host, port, req, slot)
+                            .await
+                            .unwrap_or_else(|r| *r)
                     }
                 });
                 return drop(served.await);
             }
-            Ok(Err(error)) => error.to_string(),
+            Ok(Err(e)) => e.to_string(),
             Err(_) => "no handshake in time".to_owned(),
         };
         let name = &client.credential.name;
@@ -508,40 +872,49 @@ impl<A: Authority> Proxy<A> {
             .resolve(&client.credential, Purpose::Inject)
             .await
         {
-            Verdict::Granted(client) => client,
+            Verdict::Granted(c) => c,
             Verdict::Refused => {
-                let message = self.rules.texts.stale;
-                return Err(refuse(StatusCode::PROXY_AUTHENTICATION_REQUIRED, message));
+                return Err(refuse(
+                    StatusCode::PROXY_AUTHENTICATION_REQUIRED,
+                    self.rules.texts.stale,
+                ));
             }
-            Verdict::Unreachable => return Err(self.unreachable()),
+            Verdict::Unreachable => {
+                return Err(refuse(
+                    StatusCode::BAD_GATEWAY,
+                    self.rules.texts.unreachable,
+                ));
+            }
         };
-        let (upgrade, mut request) = outgoing(request)?;
-        request.headers.insert(
+        let (upgrade, mut req, length) = outgoing(request)?;
+        req.headers.insert(
             header::ACCEPT_ENCODING,
             HeaderValue::from_static("identity"),
         );
         let injecting = self.rules.injecting;
-        let bound = self.secrets(&client, host, &request.target);
-        let pairs = redact::substitute(&mut request.headers, &bound, injecting);
+        let bound = self.secrets(&client, host, &req.target);
+        let pairs = redact::substitute(&mut req.headers, &bound, injecting);
         if let Ok(value) = HeaderValue::try_from(host) {
-            request.headers.insert(header::HOST, value);
+            req.headers.insert(header::HOST, value);
         }
         let stream = self.dial(host, port).await?;
         let name = ServerName::try_from(host.to_owned())
             .map_err(|_| refuse(StatusCode::BAD_REQUEST, "Invalid host."))?;
-        let connect = nanocode_tls::connect(self.tls.upstream(), name, stream);
-        let tls = timeout(self.rules.limits.connect, connect)
-            .await
-            .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
-            .map_err(|error| {
-                self.noted(host, false);
-                refuse(
-                    StatusCode::BAD_GATEWAY,
-                    &format!("TLS to {host} failed: {error}"),
-                )
-            })?;
+        let tls = timeout(
+            self.rules.limits.connect,
+            nanocode_tls::connect(self.tls.upstream(), name, stream),
+        )
+        .await
+        .unwrap_or_else(|_| Err(ErrorKind::TimedOut.into()))
+        .map_err(|e| {
+            self.noted(host, false);
+            refuse(
+                StatusCode::BAD_GATEWAY,
+                &format!("TLS to {host} failed: {e}"),
+            )
+        })?;
         let sealed = injecting == Injecting::Set && !bound.is_empty();
-        let response = self.send(tls, request).await?;
+        let response = self.send(tls, req, length).await?;
         Ok(self.relay(response, upgrade, Some(pairs), slot, sealed))
     }
 
@@ -556,96 +929,82 @@ impl<A: Authority> Proxy<A> {
             .parse::<Uri>()
             .map_err(|_| refuse(StatusCode::BAD_REQUEST, "Invalid request target."))?;
         let (Some("http"), Some(authority)) = (uri.scheme_str(), uri.authority()) else {
-            let message = "Send HTTPS through CONNECT and plain HTTP as an absolute URL.";
-            return Err(refuse(StatusCode::BAD_REQUEST, message));
+            return Err(refuse(
+                StatusCode::BAD_REQUEST,
+                "Send HTTPS through CONNECT and plain HTTP as an absolute URL.",
+            ));
         };
         let (host, port) = (host_of(authority), authority.port_u16().unwrap_or(80));
         self.allowed(&host)?;
         let dialed = self.dial(&host, port).await;
-        let kind = if dialed.is_ok() {
-            Kind::Tunneled
-        } else {
-            Kind::Refused
-        };
-        self.count(client, &host, port, kind);
+        self.count(
+            client,
+            &host,
+            port,
+            if dialed.is_ok() {
+                Kind::Tunneled
+            } else {
+                Kind::Refused
+            },
+        );
         let stream = dialed?;
-        let (upgrade, request) = outgoing(request)?;
-        let response = self.send(stream, request).await?;
+        let (upgrade, req, length) = outgoing(request)?;
+        let response = self.send(stream, req, length).await?;
         Ok(self.relay(response, upgrade, None, slot, false))
     }
 
     fn needs_credential(&self) -> Refusal {
-        let texts = &self.rules.texts;
-        let mut response = text(
+        let mut r = text(
             StatusCode::PROXY_AUTHENTICATION_REQUIRED,
-            texts.needs_credential,
+            self.rules.texts.needs_credential,
         );
-        if let Ok(realm) = HeaderValue::from_str(texts.realm) {
-            response.headers.insert(header::PROXY_AUTHENTICATE, realm);
+        if let Ok(realm) = HeaderValue::from_str(self.rules.texts.realm) {
+            r.headers.insert(header::PROXY_AUTHENTICATE, realm);
         }
-        Box::new(response)
-    }
-
-    fn unreachable(&self) -> Refusal {
-        refuse(StatusCode::BAD_GATEWAY, self.rules.texts.unreachable)
-    }
-
-    fn served<T, H, F>(
-        &self,
-        io: T,
-        handler: H,
-    ) -> impl Future<Output = Result<(), WireError>> + use<T, H, F, A>
-    where
-        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
-        H: FnMut(server::Request) -> F,
-        F: Future<Output = Reply>,
-    {
-        let options = server::Options {
-            header_read_timeout: Some(self.rules.limits.idle_headers),
-        };
-        server::serve(Box::new(io), options, handler)
+        Box::new(r)
     }
 
     async fn send<T: Duplex + 'static>(
         &self,
         io: T,
-        request: Forwarded,
+        req: server::Request,
+        length: Option<u64>,
     ) -> Result<server::Exchanged, Refusal> {
-        let failed =
-            |error: WireError| refuse(StatusCode::BAD_GATEWAY, &format!("upstream: {error}"));
-        let exchange = server::send(
-            Box::new(io),
-            &request.method,
-            &request.target,
-            request.headers,
-            request.body,
-            request.length,
-        );
-        let answer = timeout(self.rules.limits.idle_tunnel, exchange)
-            .await
-            .map_err(|_| {
-                refuse(
-                    StatusCode::GATEWAY_TIMEOUT,
-                    "The host sent no answer in time.",
-                )
-            })?;
-        answer.map_err(failed)
+        timeout(
+            self.rules.limits.idle_tunnel,
+            server::send(
+                Box::new(io),
+                &req.method,
+                &req.target,
+                req.headers,
+                req.body,
+                length,
+            ),
+        )
+        .await
+        .map_err(|_| {
+            refuse(
+                StatusCode::GATEWAY_TIMEOUT,
+                "The host sent no answer in time.",
+            )
+        })?
+        .map_err(|e| refuse(StatusCode::BAD_GATEWAY, &format!("upstream: {e}")))
     }
 
     fn relay(
         &self,
-        response: server::Exchanged,
+        server::Exchanged { head, body }: server::Exchanged,
         client: Option<OnUpgrade>,
         pairs: Option<redact::Redactions>,
         slot: Slot,
         sealed: bool,
     ) -> Reply {
-        let server::Exchanged { head, body } = response;
         let (status, mut reason, mut headers) = (head.status, head.reason, head.headers);
-        let pairs = pairs.filter(|pairs| !pairs.is_empty());
-        let coding = headers.get(header::CONTENT_ENCODING);
+        let pairs = pairs.filter(|p| !p.is_empty());
         let compressed = pairs.is_some()
-            && coding.is_some_and(|coding| !coding.as_bytes().eq_ignore_ascii_case(b"identity"));
+            && headers
+                .get(header::CONTENT_ENCODING)
+                .is_some_and(|c| !c.as_bytes().eq_ignore_ascii_case(b"identity"));
         let upgraded = status == StatusCode::SWITCHING_PROTOCOLS;
         if compressed || (sealed && upgraded) {
             return text(StatusCode::BAD_GATEWAY, self.rules.texts.compressed);
@@ -658,10 +1017,10 @@ impl<A: Authority> Proxy<A> {
         let body = if upgraded {
             let upstream = body.into_upgraded();
             nanocode_platform::spawn(async move {
-                if let (Some(client), Some(upstream)) = (client, upstream)
-                    && let Ok(client) = client.await
+                if let (Some(c), Some(u)) = (client, upstream)
+                    && let Ok(c) = c.await
                 {
-                    pipe(client, upstream, idle).await;
+                    pipe(c, u, idle).await;
                 }
                 drop(slot);
             });
@@ -681,10 +1040,10 @@ impl<A: Authority> Proxy<A> {
 }
 
 fn text(status: StatusCode, message: &str) -> Reply {
-    let mut response = Reply::new(status, Outgoing::Full(Bytes::from(format!("{message}\n"))));
-    let plain = HeaderValue::from_static("text/plain");
-    response.headers.insert(header::CONTENT_TYPE, plain);
-    response
+    let mut r = Reply::new(status, Outgoing::Full(Bytes::from(format!("{message}\n"))));
+    r.headers
+        .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    r
 }
 
 fn refuse(status: StatusCode, message: &str) -> Refusal {
@@ -697,8 +1056,8 @@ fn strip_hop(headers: &mut HeaderMap, upgrade: bool) {
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .map(|name| name.trim().to_ascii_lowercase())
-        .filter(|name| !(upgrade && name == "upgrade"))
+        .map(|n| n.trim().to_ascii_lowercase())
+        .filter(|n| !(upgrade && n == "upgrade"))
         .collect();
     for name in HOP.split(' ').map(str::to_owned).chain(listed) {
         if !(upgrade && name == "connection") {
@@ -707,27 +1066,14 @@ fn strip_hop(headers: &mut HeaderMap, upgrade: bool) {
     }
 }
 
-struct Forwarded {
-    method: Method,
-    target: String,
-    headers: HeaderMap,
-    body: Incoming,
-    length: Option<u64>,
-}
-
-fn outgoing(request: server::Request) -> Result<(Option<OnUpgrade>, Forwarded), Refusal> {
-    let server::Request {
-        method,
-        target,
-        mut headers,
-        body,
-        upgrade: client,
-        ..
-    } = request;
-    let length = server::length(&headers);
-    let upgrade = headers.contains_key(header::UPGRADE);
-    strip_hop(&mut headers, upgrade);
-    let target = target
+fn outgoing(
+    mut req: server::Request,
+) -> Result<(Option<OnUpgrade>, server::Request, Option<u64>), Refusal> {
+    let length = server::length(&req.headers);
+    let keep_upgrade = req.headers.contains_key(header::UPGRADE);
+    strip_hop(&mut req.headers, keep_upgrade);
+    req.target = req
+        .target
         .parse::<Uri>()
         .map_err(|error| {
             debug!(%error, "invalid request target");
@@ -736,16 +1082,8 @@ fn outgoing(request: server::Request) -> Result<(Option<OnUpgrade>, Forwarded), 
         .path_and_query()
         .map_or("/", |p| p.as_str())
         .to_owned();
-    Ok((
-        client,
-        Forwarded {
-            method,
-            target,
-            headers,
-            body,
-            length,
-        },
-    ))
+    let upgrade = req.upgrade.take();
+    Ok((upgrade, req, length))
 }
 
 fn credential(headers: &HeaderMap) -> Option<Credential> {
@@ -762,16 +1100,16 @@ fn credential(headers: &HeaderMap) -> Option<Credential> {
 }
 
 fn host_of(authority: &UriAuthority) -> String {
-    let host = authority
+    authority
         .host()
         .trim_start_matches('[')
-        .trim_end_matches(']');
-    host.to_ascii_lowercase()
+        .trim_end_matches(']')
+        .to_ascii_lowercase()
 }
 
 async fn socks(server: SocketAddr, host: &str, port: u16) -> io::Result<TcpStream> {
     let refused = |what: &str| io::Error::other(format!("SOCKS5 {what}"));
-    let length = u8::try_from(host.len()).map_err(|_| refused("host too long"))?;
+    let len = u8::try_from(host.len()).map_err(|_| refused("host too long"))?;
     let mut stream = TcpStream::connect(server).await?;
     stream.write_all(&[5, 1, 0]).await?;
     let mut choice = [0u8; 2];
@@ -779,22 +1117,153 @@ async fn socks(server: SocketAddr, host: &str, port: u16) -> io::Result<TcpStrea
     if choice != [5, 0] {
         return Err(refused("server wants authentication"));
     }
-    let mut request = vec![5, 1, 0, 3, length];
-    request.extend_from_slice(host.as_bytes());
-    request.extend_from_slice(&port.to_be_bytes());
-    stream.write_all(&request).await?;
+    let mut req = vec![5, 1, 0, 3, len];
+    req.extend_from_slice(host.as_bytes());
+    req.extend_from_slice(&port.to_be_bytes());
+    stream.write_all(&req).await?;
     let mut reply = [0u8; 4];
     stream.read_exact(&mut reply).await?;
     if reply[..2] != [5, 0] {
         return Err(refused("connect failed"));
     }
-    let address = match reply[3] {
+    let addr = match reply[3] {
         1 => 4,
         4 => 16,
         3 => usize::from(stream.read_u8().await?),
         _ => return Err(refused("reply malformed")),
     };
-    let mut bound = vec![0u8; address + 2];
-    stream.read_exact(&mut bound).await?;
+    stream.read_exact(&mut vec![0u8; addr + 2]).await?;
     Ok(stream)
+}
+
+pub struct Allowlist {
+    pub hosts: Vec<String>,
+    pub private_hosts: Vec<String>,
+    pub secrets: Vec<Secret>,
+    pub tls: Arc<Tls>,
+    pub tailnet: Option<SocketAddr>,
+    pub refusal: fn(&str) -> String,
+    pub limits: Limits,
+}
+
+pub struct Egress {
+    port: u16,
+    socket: Option<PathBuf>,
+    log: Arc<Log>,
+    task: JoinHandle<()>,
+}
+
+impl Drop for Egress {
+    fn drop(&mut self) {
+        self.task.abort();
+        if let Some(socket) = &self.socket {
+            std::fs::remove_file(socket).ok();
+        }
+    }
+}
+
+fn private_msg(host: &str) -> String {
+    format!(
+        "{host} resolves only to private, loopback, link-local or other special-purpose addresses, which this proxy does not reach."
+    )
+}
+
+impl Egress {
+    fn start<T, F, Fut>(
+        port: u16,
+        socket: Option<PathBuf>,
+        mut allowlist: Allowlist,
+        next: F,
+    ) -> io::Result<Self>
+    where
+        T: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+        F: FnMut() -> Fut + Send + 'static,
+        Fut: Future<Output = Option<(T, IpAddr)>> + Send + 'static,
+    {
+        allowlist
+            .secrets
+            .retain(|s| s.hosts.iter().any(|h| s.sets(h)));
+        let grant = Grant {
+            secrets: allowlist.secrets,
+        };
+        if let Some(path) = grant.invalid_path() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("a secret is scoped to {path:?}, which is not a path"),
+            ));
+        }
+        let log: Arc<Log> = Arc::default();
+        let rules = Rules {
+            caching: Caching::default(),
+            reporting: None,
+            identity: Identity::Fixed(Credential {
+                name: "sandbox".into(),
+                token: String::new(),
+            }),
+            reach: Reach::Listed {
+                hosts: allowlist.hosts,
+                private_hosts: allowlist.private_hosts,
+                tailnet: allowlist.tailnet,
+            },
+            passthrough: Vec::new(),
+            injecting: Injecting::Set,
+            intercept_port: None,
+            texts: Texts {
+                client: "sandbox",
+                needs_credential: "",
+                realm: "",
+                unreachable: "",
+                stale: "",
+                private: private_msg,
+                refused: allowlist.refusal,
+                compressed: "The egress proxy refused a compressed or upgraded response to a request it added a secret to.",
+            },
+            limits: allowlist.limits,
+        };
+        let mut proxy = Proxy::new(Arc::new(Fixed(grant)), allowlist.tls, rules);
+        proxy.log = Some(Arc::clone(&log));
+        Ok(Self {
+            port,
+            socket,
+            log,
+            task: spawn_task(Arc::new(proxy).accept(next)),
+        })
+    }
+
+    pub async fn tcp(allowlist: Allowlist) -> io::Result<Self> {
+        let listener = Arc::new(TcpListener::bind(("127.0.0.1", 0)).await?);
+        let port = listener.local_addr()?.port();
+        Self::start(port, None, allowlist, move || {
+            let l = Arc::clone(&listener);
+            async move {
+                let (s, _) = l.accept().await.ok()?;
+                drop(s.set_nodelay(true));
+                Some((s, LOCAL))
+            }
+        })
+    }
+
+    pub fn unix(path: &Path, allowlist: Allowlist) -> io::Result<Self> {
+        std::fs::remove_file(path).ok();
+        let listener = Arc::new(UnixListener::bind(path)?);
+        Self::start(0, Some(path.to_owned()), allowlist, move || {
+            let l = Arc::clone(&listener);
+            async move { Some((l.accept().await.ok()?.0, LOCAL)) }
+        })
+    }
+
+    #[must_use]
+    pub const fn port(&self) -> u16 {
+        self.port
+    }
+
+    #[must_use]
+    pub fn denied(&self) -> Vec<String> {
+        self.log.denied.get().as_ref().clone()
+    }
+
+    #[must_use]
+    pub fn unreachable(&self) -> Vec<String> {
+        self.log.unreachable.get().as_ref().clone()
+    }
 }

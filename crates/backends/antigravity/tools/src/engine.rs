@@ -1,8 +1,9 @@
 use crate::files;
 use crate::format::{
-    Preview, TRUNCATE_LIMIT, duration_label, go_json, system_message, timestamp, with_header,
+    Cron, Preview, TRUNCATE_LIMIT, duration_label, go_json, system_message, timestamp, truncate,
+    validate, with_header,
 };
-use crate::schedule::Cron;
+use crate::sim::{Mutation, mutated};
 use nanocode_process_contracts::{
     ExecCommand, ExecCommandResult, FileHost, OutputUnit, SessionEnvironment, ShellExecutor,
     WriteStdin,
@@ -10,6 +11,7 @@ use nanocode_process_contracts::{
 use nanocode_sync::{Atom, Notify};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -48,31 +50,14 @@ pub enum RunOutput {
     },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct Message {
-    at: SystemTime,
-    sender: String,
     high: bool,
-    content: String,
+    rendered: String,
     seen: bool,
 }
 
-impl Message {
-    fn render(&self) -> String {
-        let priority = match self.high {
-            true => "MESSAGE_PRIORITY_HIGH",
-            false => "MESSAGE_PRIORITY_LOW",
-        };
-        format!(
-            "[Message] timestamp={} sender={} priority={priority} content={}",
-            timestamp(self.at),
-            self.sender,
-            self.content
-        )
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Running,
     Done,
@@ -89,7 +74,6 @@ enum Kind {
 #[derive(Clone)]
 struct Task {
     id: String,
-    tool: &'static str,
     summary: String,
     description: String,
     started: SystemTime,
@@ -99,19 +83,7 @@ struct Task {
     kind: Kind,
     state: State,
     output: Preview,
-    input: Vec<String>,
-}
-
-#[derive(Clone)]
-enum Commands {
-    Open(Vec<i64>),
-    Closed,
-}
-
-impl Default for Commands {
-    fn default() -> Self {
-        Self::Open(Vec::new())
-    }
+    input: String,
 }
 
 #[derive(Clone, Default)]
@@ -125,36 +97,12 @@ impl Board {
     fn task(&mut self, id: &str) -> Option<&mut Task> {
         self.tasks
             .iter_mut()
-            .find(|task| task.id == id)
+            .find(|t| t.id == id)
             .map(Arc::make_mut)
     }
 
-    fn post(&mut self, message: Message) {
-        for task in &mut self.tasks {
-            let Kind::Timer {
-                condition: Some(condition),
-            } = &task.kind
-            else {
-                continue;
-            };
-            let cancels = task.state == State::Running
-                && task.id != message.sender
-                && (condition == "any" || *condition == message.sender);
-            if cancels {
-                Arc::make_mut(task).state = State::Canceled;
-            }
-        }
-        self.messages.push(message);
-    }
-
     fn urgent(&self) -> bool {
-        self.messages.iter().any(|message| message.high)
-    }
-
-    fn blocking(&self) -> bool {
-        self.tasks
-            .iter()
-            .any(|task| task.state == State::Running && !task.daemon)
+        self.messages.iter().any(|m| m.high)
     }
 }
 
@@ -163,7 +111,7 @@ struct Session {
     brain: PathBuf,
     owner: String,
     board: Atom<Board>,
-    commands: Atom<Commands>,
+    commands: Atom<Option<Vec<i64>>>,
     notify: Notify,
 }
 
@@ -188,10 +136,11 @@ fn now() -> SystemTime {
 }
 
 fn next_step() -> u128 {
-    if crate::sim::mutated(crate::sim::Mutation::StepsRepeat) {
-        return 1;
+    if mutated(Mutation::StepsRepeat) {
+        1
+    } else {
+        u128::from_be_bytes(*nanocode_platform::uuid_v4().as_bytes())
     }
-    u128::from_be_bytes(*nanocode_platform::uuid_v4().as_bytes())
 }
 
 fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
@@ -199,11 +148,8 @@ fn text<'a>(args: &'a Value, key: &str) -> Option<&'a str> {
 }
 
 fn integer(args: &Value, key: &str) -> Option<i64> {
-    args.get(key).and_then(|value| {
-        value
-            .as_i64()
-            .or_else(|| value.as_f64().map(|number| number as i64))
-    })
+    args.get(key)
+        .and_then(|v| v.as_i64().or_else(|| v.as_f64().map(|n| n as i64)))
 }
 
 fn flag(args: &Value, key: &str) -> bool {
@@ -211,166 +157,144 @@ fn flag(args: &Value, key: &str) -> bool {
 }
 
 fn command_body(code: i32, output: &str) -> String {
-    match output.is_empty() {
-        true => format!("Command exited with code {code}.\n\nNo output from the command."),
-        false => format!("Command exited with code {code}.\n\nCommand output:\n{output}"),
+    if output.is_empty() {
+        format!("Command exited with code {code}.\n\nNo output from the command.")
+    } else {
+        format!("Command exited with code {code}.\n\nCommand output:\n{output}")
     }
 }
 
-fn ended(result: &ExecCommandResult) -> bool {
-    if crate::sim::mutated(crate::sim::Mutation::FailedPollReleases) {
-        return result.exit_code.is_some() || result.session_id.is_none();
+fn ended(r: &ExecCommandResult) -> bool {
+    if mutated(Mutation::FailedPollReleases) {
+        r.exit_code.is_some() || r.session_id.is_none()
+    } else {
+        r.error.is_none() && r.exit_code.is_some()
     }
-    result.error.is_none() && result.exit_code.is_some()
 }
 
 impl Session {
     fn new(conversation: &str, app_data: &Path) -> Self {
+        let owner = if mutated(Mutation::OwnerIsConversation) {
+            conversation.to_owned()
+        } else {
+            nanocode_platform::uuid_v4().to_string()
+        };
         Self {
             conversation: conversation.to_owned(),
             brain: app_data.join("brain").join(conversation),
-            owner: if crate::sim::mutated(crate::sim::Mutation::OwnerIsConversation) {
-                conversation.to_owned()
-            } else {
-                nanocode_platform::uuid_v4().to_string()
-            },
+            owner,
             board: Atom::default(),
-            commands: Atom::default(),
+            commands: Atom::new(Some(Vec::new())),
             notify: Notify::new(),
         }
     }
 
-    fn step_file(&self, step: u128) -> PathBuf {
-        self.brain
-            .join(".system_generated")
-            .join("steps")
-            .join(step.to_string())
-            .join("output.txt")
-    }
-
     fn task_log(&self, step: u128) -> PathBuf {
         self.brain
-            .join(".system_generated")
-            .join("tasks")
-            .join(format!("task-{step}.log"))
-    }
-
-    fn tasks(&self) -> Vec<Arc<Task>> {
-        self.board.read(|board| board.tasks.clone())
-    }
-
-    fn closed(&self) -> bool {
-        self.commands
-            .read(|commands| matches!(commands, Commands::Closed))
-    }
-
-    fn own(&self, session: i64) -> bool {
-        self.commands.update(|commands| match commands {
-            Commands::Open(sessions) => {
-                sessions.push(session);
-                true
-            }
-            Commands::Closed => crate::sim::mutated(crate::sim::Mutation::CloseForgetsLateCommand),
-        })
-    }
-
-    fn release(&self, session: i64) {
-        self.commands.update(|commands| {
-            if let Commands::Open(sessions) = commands {
-                sessions.retain(|owned| *owned != session);
-            }
-        });
+            .join(format!(".system_generated/tasks/task-{step}.log"))
     }
 
     fn add_task(&self, task: Task) -> Result<(), String> {
         let task = Arc::new(task);
-        let added = self.board.update(|board| {
-            if board.closed {
+        let added = self.board.update(|b| {
+            if b.closed {
                 return false;
             }
-            board.tasks.push(Arc::clone(&task));
+            b.tasks.push(Arc::clone(&task));
             true
         });
-        match added {
-            true => Ok(()),
-            false => Err("the agent closed while the task started".to_owned()),
+        if added {
+            Ok(())
+        } else {
+            Err("the agent closed while the task started".to_owned())
         }
     }
 
-    fn with_task<T>(&self, id: &str, mut update: impl FnMut(&mut Task) -> T) -> Option<T> {
-        self.board
-            .try_update(|board| board.task(id).map(&mut update))
+    fn with_task<T>(&self, id: &str, mut f: impl FnMut(&mut Task) -> T) -> Option<T> {
+        self.board.try_update(|b| b.task(id).map(&mut f))
     }
 
-    fn settle(&self, id: &str, state: State, message: impl Fn(&Task) -> Message) -> bool {
-        let posted = self.board.update(|board| {
-            let task = board.task(id).filter(|task| task.state == State::Running)?;
-            let message = message(task);
+    fn settle(&self, id: &str, state: State, high: bool, content: impl Fn(&Task) -> String) {
+        let posted = self.board.update(|b| {
+            let task = b.task(id).filter(|t| t.state == State::Running)?;
+            let body = content(task);
             if state != State::Running {
                 task.state = state;
                 if state == State::Canceled && matches!(task.kind, Kind::Process) {
-                    task.input.push("".to_owned());
+                    task.input.push('\x03');
                 }
             }
-            let high = message.high;
-            board.post(message);
+            let priority = if high {
+                "MESSAGE_PRIORITY_HIGH"
+            } else {
+                "MESSAGE_PRIORITY_LOW"
+            };
+            let rendered = format!(
+                "[Message] timestamp={} sender={id} priority={priority} content={body}",
+                timestamp(now())
+            );
+            for other in &mut b.tasks {
+                if let Kind::Timer {
+                    condition: Some(cond),
+                } = &other.kind
+                    && other.state == State::Running
+                    && other.id != id
+                    && (cond == "any" || cond == id)
+                {
+                    Arc::make_mut(other).state = State::Canceled;
+                }
+            }
+            b.messages.push(Message {
+                high,
+                rendered,
+                seen: false,
+            });
             Some(high)
         });
         if posted == Some(true) {
             self.notify.notify_waiters();
         }
-        posted.is_some()
-    }
-
-    fn take_messages(&self) -> Vec<Message> {
-        self.board.update(|board| {
-            let (ready, mut waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut board.messages)
-                .into_iter()
-                .partition(|message| message.high || message.seen);
-            for message in &mut waiting {
-                message.seen = true;
-            }
-            board.messages = waiting;
-            ready
-        })
-    }
-
-    fn busy(&self) -> bool {
-        self.board.read(|board| board.urgent() || board.blocking())
     }
 
     fn fire(&self, id: &str, content: &str, last: bool) {
-        let state = match last {
-            true => State::Done,
-            false => State::Running,
-        };
-        self.settle(id, state, |_| Message {
-            at: now(),
-            sender: id.to_owned(),
-            high: true,
-            content: content.to_owned(),
-            seen: false,
-        });
+        let state = if last { State::Done } else { State::Running };
+        self.settle(id, state, true, |_| content.to_owned());
+    }
+
+    async fn write_stdin(
+        &self,
+        shell: &dyn ShellExecutor,
+        shell_session: i32,
+        input: String,
+        wait_ms: u64,
+    ) -> ExecCommandResult {
+        shell
+            .write_stdin(
+                WriteStdin::new(shell_session, input, Some(wait_ms), Some(UNLIMITED))
+                    .with_output_unit(OutputUnit::Chars)
+                    .from_caller(self.owner.clone()),
+            )
+            .await
     }
 
     async fn tick(&self, id: &str, cron: Cron, prompt: String, limit: Option<u64>) {
-        let mut iteration = 0;
+        let mut iter = 0;
         loop {
             let Some(wait) = cron.next_after(now()) else {
                 self.fire(id, "Cron schedule has no further runs.", true);
                 return;
             };
             nanocode_platform::sleep(wait).await;
-            if self.with_task(id, |task| task.state) != Some(State::Running) {
+            if self.with_task(id, |t| t.state) != Some(State::Running) {
                 return;
             }
-            iteration += 1;
-            self.fire(id, &format!("{prompt} (iteration {iteration})"), false);
-            if limit.is_some_and(|limit| iteration >= limit) {
+            iter += 1;
+            self.fire(id, &format!("{prompt} (iteration {iter})"), false);
+            if limit.is_some_and(|l| iter >= l) {
                 self.fire(
                     id,
                     &format!(
-                        "Cron schedule completed after reaching its maximum of {iteration} iterations."
+                        "Cron schedule completed after reaching its maximum of {iter} iterations."
                     ),
                     true,
                 );
@@ -401,23 +325,16 @@ impl Engine {
     }
 
     fn session(&self, conversation: &str) -> Arc<Session> {
-        if let Some(session) = self.existing(conversation) {
-            return session;
+        if let Some(s) = self.inner.sessions.read(|m| m.get(conversation).cloned()) {
+            return s;
         }
         let fresh = Arc::new(Session::new(conversation, &self.inner.app_data));
-        self.inner.sessions.update(|sessions| {
+        self.inner.sessions.update(|m| {
             Arc::clone(
-                sessions
-                    .entry(conversation.to_owned())
+                m.entry(conversation.to_owned())
                     .or_insert_with(|| Arc::clone(&fresh)),
             )
         })
-    }
-
-    fn existing(&self, conversation: &str) -> Option<Arc<Session>> {
-        self.inner
-            .sessions
-            .read(|sessions| sessions.get(conversation).cloned())
     }
 
     pub async fn call(&self, conversation: &str, name: &str, args: &Value) -> Outcome {
@@ -433,10 +350,10 @@ impl Engine {
     ) -> Result<String, String> {
         self.run_output(environment, name, args)
             .await
-            .map(|output| match output {
-                RunOutput::Text(text)
-                | RunOutput::Image { text, .. }
-                | RunOutput::Pdf { text, .. } => text,
+            .map(|o| match o {
+                RunOutput::Text(t)
+                | RunOutput::Image { text: t, .. }
+                | RunOutput::Pdf { text: t, .. } => t,
             })
     }
 
@@ -447,126 +364,121 @@ impl Engine {
         args: &Value,
     ) -> Result<RunOutput, String> {
         let session = self.session(environment.session_id());
-        let step = next_step();
-        let created = now();
+        let (step, created) = (next_step(), now());
         match self
             .outcome(&session, Some(environment), name, args, step)
             .await
         {
             Outcome::Output(body) => {
                 let full = with_header(created, now(), &body);
-                Ok(RunOutput::Text(
-                    self.finish_output(&session, name, step, full).await,
-                ))
+                if name == "read_file" || full.len() <= TRUNCATE_LIMIT {
+                    return Ok(RunOutput::Text(full));
+                }
+                let file = session
+                    .brain
+                    .join(format!(".system_generated/steps/{step}/output.txt"));
+                let text = match self.inner.files.write(&file, &full).await {
+                    Ok(()) => truncate(&full, Some(&file.to_string_lossy())),
+                    Err(_) => truncate(&full, None),
+                };
+                Ok(RunOutput::Text(text))
             }
-            Outcome::Image { mime, bytes } => {
-                let body = format!("Showing binary file of type {mime}");
-                let text = with_header(created, now(), &body);
-                Ok(RunOutput::Image { text, mime, bytes })
-            }
-            Outcome::Pdf(bytes) => {
-                let body = "Showing binary file of type application/pdf";
-                let text = with_header(created, now(), body);
-                Ok(RunOutput::Pdf { text, bytes })
-            }
+            Outcome::Image { mime, bytes } => Ok(RunOutput::Image {
+                text: with_header(
+                    created,
+                    now(),
+                    &format!("Showing binary file of type {mime}"),
+                ),
+                mime,
+                bytes,
+            }),
+            Outcome::Pdf(bytes) => Ok(RunOutput::Pdf {
+                text: with_header(
+                    created,
+                    now(),
+                    "Showing binary file of type application/pdf",
+                ),
+                bytes,
+            }),
             Outcome::Background(text) => Ok(RunOutput::Text(text)),
-            Outcome::Error(error) => Err(error),
-        }
-    }
-
-    async fn finish_output(
-        &self,
-        session: &Session,
-        tool: &str,
-        step: u128,
-        full: String,
-    ) -> String {
-        if tool == "read_file" || full.len() <= TRUNCATE_LIMIT {
-            return full;
-        }
-        let file = session.step_file(step);
-        match self.inner.files.write(&file, &full).await {
-            Ok(()) => crate::format::truncate(&full, Some(&file.to_string_lossy())),
-            Err(_) => crate::format::truncate(&full, None),
+            Outcome::Error(e) => Err(e),
         }
     }
 
     async fn outcome(
         &self,
         session: &Arc<Session>,
-        environment: Option<&SessionEnvironment>,
+        env: Option<&SessionEnvironment>,
         name: &str,
         args: &Value,
         step: u128,
     ) -> Outcome {
-        if let Some(declaration) = crate::declaration(name)
-            && let Err(error) = crate::validate::validate(declaration, args)
+        if let Some(decl) = crate::declaration(name)
+            && let Err(e) = validate(decl, args)
         {
-            return Outcome::Error(format!("Encountered error in tool validation: {error}"));
+            return Outcome::Error(format!("Encountered error in tool validation: {e}"));
         }
+        let s = |k| text(args, k).unwrap_or_default();
+        let f = self.inner.files.as_ref();
         let result = match name {
             "read_file" => files::read_file(
-                self.inner.files.as_ref(),
+                f,
                 &self.inner.workspace,
-                text(args, "Path").unwrap_or_default(),
+                s("Path"),
                 integer(args, "StartLine"),
                 integer(args, "EndLine"),
                 integer(args, "ByteOffset"),
             )
             .await
-            .map(|content| match content {
-                files::FileContent::Text(text) => Outcome::Output(text),
+            .map(|c| match c {
+                files::FileContent::Text(t) => Outcome::Output(t),
                 files::FileContent::Image { mime, bytes } => Outcome::Image { mime, bytes },
                 files::FileContent::Pdf(bytes) => Outcome::Pdf(bytes),
             }),
             "write_file" => files::write_file(
-                self.inner.files.as_ref(),
-                text(args, "Path").unwrap_or_default(),
-                text(args, "Content").unwrap_or_default(),
+                f,
+                s("Path"),
+                s("Content"),
                 flag(args, "Overwrite"),
                 flag(args, "Append"),
             )
             .await
             .map(Outcome::Output),
-            "edit_file" => files::edit_file(
-                self.inner.files.as_ref(),
-                text(args, "Path").unwrap_or_default(),
-                text(args, "Target").unwrap_or_default(),
-                text(args, "Replacement").unwrap_or_default(),
-            )
-            .await
-            .map(Outcome::Output),
-            "run_command" => self.run_command(session, environment, args, step).await,
+            "edit_file" => files::edit_file(f, s("Path"), s("Target"), s("Replacement"))
+                .await
+                .map(Outcome::Output),
+            "run_command" => self.run_command(session, env, args, step).await,
             "manage_task" => Self::manage_task(session, args),
             "schedule" => self.schedule(session, args, step).await,
-            "search_web" => self.search_web(args).await,
-            "ask_question" => Ok(Outcome::Output(ask_question(args))),
+            "search_web" => match &self.inner.web {
+                Some(web) => web
+                    .search(s("query"), text(args, "domain").filter(|d| !d.is_empty()))
+                    .await
+                    .map(Outcome::Output),
+                None => Err("no summary returned from GenerateContent".to_owned()),
+            },
+            "ask_question" => {
+                let count = args
+                    .get("questions")
+                    .and_then(Value::as_array)
+                    .map_or(1, |q| q.len().max(1));
+                Ok(Outcome::Output(
+                    (1..=count)
+                        .map(|i| format!("A{i}: "))
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ))
+            }
             _ => Err(format!("unknown tool {name:?}")),
         };
-        result.unwrap_or_else(|error| {
-            Outcome::Error(format!("Encountered error in tool execution: {error}"))
-        })
-    }
-
-    async fn search_web(&self, args: &Value) -> Result<Outcome, String> {
-        let web = self
-            .inner
-            .web
-            .as_ref()
-            .ok_or("no summary returned from GenerateContent")?;
-        let query = text(args, "query").unwrap_or_default();
-        web.search(
-            query,
-            text(args, "domain").filter(|domain| !domain.is_empty()),
-        )
-        .await
-        .map(Outcome::Output)
+        result
+            .unwrap_or_else(|e| Outcome::Error(format!("Encountered error in tool execution: {e}")))
     }
 
     async fn run_command(
         &self,
         session: &Arc<Session>,
-        environment: Option<&SessionEnvironment>,
+        env: Option<&SessionEnvironment>,
         args: &Value,
         step: u128,
     ) -> Result<Outcome, String> {
@@ -578,13 +490,12 @@ impl Engine {
                 .clamp(500, 10_000),
         )
         .unwrap_or(500);
-        let daemon = flag(args, "IsDaemon");
-        let workspace = self.inner.workspace.clone();
+        let ws = &self.inner.workspace;
         let started = nanocode_platform::now();
-        let task = format!("{}/task-{step}", session.conversation);
-        let request = ExecCommand::new(
+        let id = format!("{}/task-{step}", session.conversation);
+        let mut req = ExecCommand::new(
             command.clone(),
-            Some(workspace.to_string_lossy().into_owned()),
+            Some(ws.to_string_lossy().into_owned()),
             None,
             Some(false),
             true,
@@ -593,68 +504,68 @@ impl Engine {
         )
         .with_output_unit(OutputUnit::Chars)
         .from_caller(session.owner.clone())
-        .with_task(task.clone());
-        let request = match environment {
-            Some(environment) if !crate::sim::mutated(crate::sim::Mutation::EnvironmentDropped) => {
-                request.with_session(environment.clone())
-            }
-            _ => request,
-        };
-        let mut result = self.inner.shell.execute(request, &workspace).await;
-        let owned = result.session_id.filter(|_| result.exit_code.is_none());
-        if let Some(shell_session) = owned
-            && !session.own(shell_session)
+        .with_task(id.clone());
+        if let Some(env) = env
+            && !mutated(Mutation::EnvironmentDropped)
         {
-            self.inner
-                .shell
-                .terminate(shell_session, Some(session.owner.clone()))
-                .await;
-            return Err("the agent closed while the command started".to_owned());
+            req = req.with_session(env.clone());
+        }
+        let mut result = self.inner.shell.execute(req, ws).await;
+        let owned = result.session_id.filter(|_| result.exit_code.is_none());
+        if let Some(sid) = owned {
+            let ok = session.commands.update(|c| match c {
+                Some(list) => {
+                    list.push(sid);
+                    true
+                }
+                None => mutated(Mutation::CloseForgetsLateCommand),
+            });
+            if !ok {
+                self.inner
+                    .shell
+                    .terminate(sid, Some(session.owner.clone()))
+                    .await;
+                return Err("the agent closed while the command started".to_owned());
+            }
         }
         let mut output = result.output.clone();
-        loop {
+        while let (None, Some(sid)) = (result.exit_code, result.session_id) {
             let elapsed =
                 u64::try_from(nanocode_platform::elapsed(started).as_millis()).unwrap_or(u64::MAX);
-            let (None, Some(shell_session)) = (result.exit_code, result.session_id) else {
-                break;
-            };
             if elapsed >= wait {
                 break;
             }
-            result = self
-                .inner
-                .shell
+            result = session
                 .write_stdin(
-                    WriteStdin::new(
-                        i32::try_from(shell_session).unwrap_or_default(),
-                        String::new(),
-                        Some(wait - elapsed),
-                        Some(UNLIMITED),
-                    )
-                    .with_output_unit(OutputUnit::Chars)
-                    .from_caller(session.owner.clone()),
+                    self.inner.shell.as_ref(),
+                    i32::try_from(sid).unwrap_or_default(),
+                    String::new(),
+                    wait - elapsed,
                 )
                 .await;
             output.push_str(&result.output);
         }
-        if let Some(shell_session) = owned
+        if let Some(sid) = owned
             && ended(&result)
         {
-            session.release(shell_session);
+            session.commands.update(|c| {
+                if let Some(list) = c {
+                    list.retain(|x| *x != sid);
+                }
+            });
         }
         match (result.exit_code, result.session_id) {
             (Some(code), _) => {
-                if let Some(error) = result.error.filter(|_| output.is_empty()) {
-                    return Err(error);
+                if let Some(err) = result.error.filter(|_| output.is_empty()) {
+                    return Err(err);
                 }
                 Ok(Outcome::Output(command_body(code, &output)))
             }
             (None, None) => Err(result
                 .error
                 .unwrap_or_else(|| "command failed to start".to_owned())),
-            (None, Some(shell_session)) => {
-                let shell_session = i32::try_from(shell_session).unwrap_or_default();
-                let id = task;
+            (None, Some(sid)) => {
+                let sid = i32::try_from(sid).unwrap_or_default();
                 let log = session.task_log(step);
                 let _ = self.inner.files.write(&log, &output).await;
                 let mut preview = Preview::default();
@@ -663,96 +574,85 @@ impl Engine {
                 let at = now();
                 session.add_task(Task {
                     id: id.clone(),
-                    tool: "run_command",
                     summary,
                     description: command,
                     started: at,
                     progress: at,
                     log: log.clone(),
-                    daemon,
+                    daemon: flag(args, "IsDaemon"),
                     kind: Kind::Process,
                     state: State::Running,
                     output: preview,
-                    input: Vec::new(),
+                    input: String::new(),
                 })?;
-                let engine = self.clone();
-                let follower = Arc::clone(session);
-                let task = id.clone();
-                nanocode_platform::spawn(async move {
-                    engine.follow(&follower, task, shell_session).await;
-                });
+                let (engine, follower, task) = (self.clone(), Arc::clone(session), id.clone());
+                nanocode_platform::spawn(async move { engine.follow(&follower, task, sid).await });
                 let mut text = format!(
                     "Tool is running as a background task with task id: {id}\nTask logs are available at: file://{}",
                     log.display()
                 );
                 if !output.is_empty() {
-                    text.push_str(&format!("\nLog output:\n{shown}"));
+                    let _ = write!(text, "\nLog output:\n{shown}");
                 }
                 Ok(Outcome::Background(text))
             }
         }
     }
 
-    async fn follow(&self, session: &Session, id: String, shell_session: i32) {
+    async fn follow(&self, session: &Session, id: String, sid: i32) {
         loop {
-            if session.closed() && !crate::sim::mutated(crate::sim::Mutation::CloseKeepsPolling) {
+            if session.commands.read(Option::is_none) && !mutated(Mutation::CloseKeepsPolling) {
                 return;
             }
             let pending = session
-                .with_task(&id, |task| std::mem::take(&mut task.input).concat())
+                .with_task(&id, |t| std::mem::take(&mut t.input))
                 .unwrap_or_default();
-            let result = self
-                .inner
-                .shell
-                .write_stdin(
-                    WriteStdin::new(shell_session, pending, Some(250), Some(UNLIMITED))
-                        .with_output_unit(OutputUnit::Chars)
-                        .from_caller(session.owner.clone()),
-                )
+            let result = session
+                .write_stdin(self.inner.shell.as_ref(), sid, pending, 250)
                 .await;
             let chunk = &result.output;
-            let log = session.with_task(&id, |task| {
+            let log = session.with_task(&id, |t| {
                 if !chunk.is_empty() {
-                    task.output.push(chunk);
-                    task.progress = now();
+                    t.output.push(chunk);
+                    t.progress = now();
                 }
-                task.log.clone()
+                t.log.clone()
             });
             if let Some(log) = &log
                 && !chunk.is_empty()
             {
-                match crate::sim::mutated(crate::sim::Mutation::LogRewritten) {
-                    true => {
-                        let mut whole = match self.inner.files.read(log).await {
-                            Ok(Some(whole)) => whole,
-                            Ok(None) | Err(_) => String::new(),
-                        };
-                        whole.push_str(chunk);
-                        let _ = self.inner.files.write(log, &whole).await;
-                    }
-                    false => {
-                        let _ = self.inner.files.append(log, chunk).await;
-                    }
+                if mutated(Mutation::LogRewritten) {
+                    let mut whole = self
+                        .inner
+                        .files
+                        .read(log)
+                        .await
+                        .ok()
+                        .flatten()
+                        .unwrap_or_default();
+                    whole.push_str(chunk);
+                    let _ = self.inner.files.write(log, &whole).await;
+                } else {
+                    let _ = self.inner.files.append(log, chunk).await;
                 }
             }
-            let finished = result.exit_code.is_some() || result.session_id.is_none();
-            if !finished {
+            if result.exit_code.is_none() && result.session_id.is_some() {
                 continue;
             }
             if ended(&result) {
-                session.release(i64::from(shell_session));
+                session.commands.update(|c| {
+                    if let Some(list) = c {
+                        list.retain(|x| *x != i64::from(sid));
+                    }
+                });
             }
             let code = result.exit_code.unwrap_or(-1);
-            session.settle(&id, State::Done, |task| Message {
-                at: now(),
-                sender: id.clone(),
-                high: true,
-                content: format!(
+            session.settle(&id, State::Done, true, |task| {
+                format!(
                     "Task id \"{id}\" finished with result:\n{}\nLog: file://{}",
                     command_body(code, &task.output.render(None)),
                     task.log.display()
-                ),
-                seen: false,
+                )
             });
             return;
         }
@@ -766,14 +666,13 @@ impl Engine {
     ) -> Result<Outcome, String> {
         let prompt = text(args, "Prompt").unwrap_or_default().to_owned();
         let duration = integer(args, "DurationSeconds");
-        let cron = text(args, "CronExpression").filter(|cron| !cron.trim().is_empty());
+        let cron = text(args, "CronExpression").filter(|c| !c.trim().is_empty());
         let id = format!("{}/task-{step}", session.conversation);
         let log = session.task_log(step);
         let _ = self.inner.files.write(&log, "").await;
         let at = now();
-        let task = |summary: String, description: String, daemon: bool, kind: Kind| Task {
+        let make = |summary, description, daemon, kind| Task {
             id: id.clone(),
-            tool: "schedule",
             summary,
             description,
             started: at,
@@ -783,42 +682,39 @@ impl Engine {
             kind,
             state: State::Running,
             output: Preview::default(),
-            input: Vec::new(),
+            input: String::new(),
         };
         match (duration, cron) {
-            (Some(seconds), None) => {
-                let seconds = u64::try_from(seconds.max(0)).unwrap_or_default();
-                let label = duration_label(seconds);
+            (Some(secs), None) => {
+                let secs = u64::try_from(secs.max(0)).unwrap_or_default();
+                let label = duration_label(secs);
                 let condition = text(args, "TimerCondition")
-                    .filter(|condition| !condition.is_empty() && *condition != "never")
+                    .filter(|c| !c.is_empty() && *c != "never")
                     .map(str::to_owned);
-                session.add_task(task(
+                session.add_task(make(
                     format!("{label} timer"),
                     format!("Timer: {label}, Prompt: {prompt}"),
                     false,
                     Kind::Timer { condition },
                 ))?;
-                let timer = Arc::clone(session);
-                let sender = id.clone();
+                let (timer, sender) = (Arc::clone(session), id.clone());
                 nanocode_platform::spawn(async move {
-                    nanocode_platform::sleep(Duration::from_secs(seconds)).await;
+                    nanocode_platform::sleep(Duration::from_secs(secs)).await;
                     timer.fire(&sender, &prompt, true);
                 });
             }
-            (None, Some(expression)) => {
-                let cron = Cron::parse(expression)?;
-                let limit =
-                    integer(args, "MaxIterations").and_then(|limit| u64::try_from(limit).ok());
-                session.add_task(task(
-                    format!("cron ({})", cron.label()),
-                    format!("Cron: {expression}, Prompt: {prompt}"),
+            (None, Some(expr)) => {
+                let parsed = Cron::parse(expr)?;
+                let limit = integer(args, "MaxIterations").and_then(|l| u64::try_from(l).ok());
+                session.add_task(make(
+                    format!("cron ({})", parsed.label()),
+                    format!("Cron: {expr}, Prompt: {prompt}"),
                     flag(args, "IsDaemon"),
                     Kind::Cron,
                 ))?;
-                let ticker = Arc::clone(session);
-                let sender = id.clone();
+                let (ticker, sender) = (Arc::clone(session), id.clone());
                 nanocode_platform::spawn(async move {
-                    ticker.tick(&sender, cron, prompt, limit).await;
+                    ticker.tick(&sender, parsed, prompt, limit).await
                 });
             }
             _ => {
@@ -844,17 +740,15 @@ impl Engine {
         let id = text(args, "TaskId")
             .ok_or_else(|| format!("TaskId is required for action {action:?}"))?;
         let prefix = format!("{}/task-", session.conversation);
-        let valid = id
+        if !id
             .strip_prefix(&prefix)
-            .is_some_and(|step| !step.is_empty() && step.bytes().all(|byte| byte.is_ascii_digit()));
-        if !valid {
+            .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+        {
             return Err(format!("invalid task ID format: {id:?}"));
         }
         let task = session
-            .tasks()
-            .iter()
-            .find(|task| task.id == id)
-            .cloned()
+            .board
+            .read(|b| b.tasks.iter().find(|t| t.id == id).cloned())
             .ok_or_else(|| format!("task not found: {id:?}"))?;
         match action {
             "status" => {
@@ -872,10 +766,11 @@ impl Engine {
                         .duration_since(task.progress)
                         .unwrap_or_default()
                         .as_secs();
-                    out.push_str(&format!(
+                    let _ = write!(
+                        out,
                         "Log output:\n{}\n\nLast progress: {quiet}s ago\n",
                         task.output.render(None)
-                    ));
+                    );
                 }
                 Ok(Outcome::Output(out))
             }
@@ -885,19 +780,15 @@ impl Engine {
                 if task.state != State::Running || !matches!(task.kind, Kind::Process) {
                     return Err(format!("task {id:?} is not running"));
                 }
-                session.with_task(id, |task| task.input.push(input.to_owned()));
+                session.with_task(id, |t| t.input.push_str(input));
                 Ok(Outcome::Output(format!("Input sent to task \"{id}\".")))
             }
             _ => {
-                session.settle(id, State::Canceled, |task| Message {
-                    at: now(),
-                    sender: id.to_owned(),
-                    high: false,
-                    content: format!(
+                session.settle(id, State::Canceled, false, |task| {
+                    format!(
                         "Task id \"{id}\" was canceled with result:\nTool execution was canceled\nLog: file://{}",
                         task.log.display()
-                    ),
-                    seen: false,
+                    )
                 });
                 Ok(Outcome::Output(format!("Task \"{id}\" cancelled.")))
             }
@@ -905,20 +796,37 @@ impl Engine {
     }
 
     pub fn take_notices(&self, conversation: &str) -> Vec<String> {
-        self.existing(conversation)
-            .map(|session| {
-                session
-                    .take_messages()
-                    .iter()
-                    .map(|message| system_message(&message.render()))
-                    .collect()
+        let Some(s) = self.inner.sessions.read(|m| m.get(conversation).cloned()) else {
+            return Vec::new();
+        };
+        s.board
+            .update(|b| {
+                let (ready, mut waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut b.messages)
+                    .into_iter()
+                    .partition(|m| m.high || m.seen);
+                for m in &mut waiting {
+                    m.seen = true;
+                }
+                b.messages = waiting;
+                ready
             })
-            .unwrap_or_default()
+            .into_iter()
+            .map(|m| system_message(&m.rendered))
+            .collect()
     }
 
     pub fn busy(&self, conversation: &str) -> bool {
-        self.existing(conversation)
-            .is_some_and(|session| session.busy())
+        self.inner
+            .sessions
+            .read(|m| m.get(conversation).cloned())
+            .is_some_and(|s| {
+                s.board.read(|b| {
+                    b.urgent()
+                        || b.tasks
+                            .iter()
+                            .any(|t| t.state == State::Running && !t.daemon)
+                })
+            })
     }
 
     pub async fn noticed(&self, conversation: &str) {
@@ -933,100 +841,67 @@ impl Engine {
     }
 
     pub async fn close(&self, conversation: &str) {
-        let removed = self
-            .inner
-            .sessions
-            .update(|sessions| sessions.remove(conversation));
-        let Some(session) = removed else {
+        let Some(session) = self.inner.sessions.update(|m| m.remove(conversation)) else {
             return;
         };
-        session.board.update(|board| {
-            board.closed = true;
-            for task in &mut board.tasks {
-                if task.state == State::Running {
-                    Arc::make_mut(task).state = State::Canceled;
+        session.board.update(|b| {
+            b.closed = true;
+            for t in &mut b.tasks {
+                if t.state == State::Running {
+                    Arc::make_mut(t).state = State::Canceled;
                 }
             }
         });
-        if crate::sim::mutated(crate::sim::Mutation::CloseEndsWholeShell) {
+        if mutated(Mutation::CloseEndsWholeShell) {
             self.inner.shell.terminate_all().await;
             return;
         }
-        let owned = session.commands.update(|commands| {
-            match std::mem::replace(commands, Commands::Closed) {
-                Commands::Open(sessions) => sessions,
-                Commands::Closed => Vec::new(),
-            }
-        });
-        for shell_session in owned {
+        for sid in session.commands.update(Option::take).unwrap_or_default() {
             self.inner
                 .shell
-                .terminate(shell_session, Some(session.owner.clone()))
+                .terminate(sid, Some(session.owner.clone()))
                 .await;
         }
     }
 }
 
 fn list(session: &Session) -> String {
-    let tasks = session.tasks();
-    let running = tasks
-        .iter()
-        .filter(|task| task.state == State::Running)
-        .map(|task| {
-            let mut entry = serde_json::Map::new();
-            entry.insert("taskId".into(), json!(task.id));
-            entry.insert("toolName".into(), json!(task.tool));
-            entry.insert("toolSummary".into(), json!(task.summary));
-            entry.insert("description".into(), json!(task.description));
-            entry.insert("startTime".into(), json!(timestamp(task.started)));
-            entry.insert(
-                "logUri".into(),
-                json!(format!("file://{}", task.log.display())),
-            );
-            if task.daemon {
-                entry.insert("isDaemon".into(), json!(true));
+    let running: Vec<_> = session
+        .board
+        .read(|b| b.tasks.clone())
+        .into_iter()
+        .filter(|t| t.state == State::Running)
+        .map(|t| {
+            let tool = if matches!(t.kind, Kind::Process) {
+                "run_command"
+            } else {
+                "schedule"
+            };
+            let mut fields = vec![
+                ("taskId", json!(t.id)),
+                ("toolName", json!(tool)),
+                ("toolSummary", json!(t.summary)),
+                ("description", json!(t.description)),
+                ("startTime", json!(timestamp(t.started))),
+                ("logUri", json!(format!("file://{}", t.log.display()))),
+            ];
+            if t.daemon {
+                fields.push(("isDaemon", json!(true)));
             }
-            ordered(&entry)
+            let body: Vec<_> = fields
+                .into_iter()
+                .map(|(k, v)| format!("{}:{}", go_json(&json!(k)), go_json(&v)))
+                .collect();
+            format!("{{{}}}", body.join(","))
         })
-        .collect::<Vec<_>>();
-    match running.is_empty() {
-        true => "No background tasks are currently running.".to_owned(),
-        false => format!(
+        .collect();
+    if running.is_empty() {
+        "No background tasks are currently running.".to_owned()
+    } else {
+        format!(
             "You have {} background task(s) currently running:\n[{}]",
             running.len(),
             running.join(",")
-        ),
+        )
     }
-}
-
-fn ordered(entry: &serde_json::Map<String, Value>) -> String {
-    let order = [
-        "taskId",
-        "toolName",
-        "toolSummary",
-        "description",
-        "startTime",
-        "logUri",
-        "isDaemon",
-    ];
-    let fields = order
-        .iter()
-        .filter_map(|key| {
-            entry
-                .get(*key)
-                .map(|value| format!("{}:{}", go_json(&json!(key)), go_json(value)))
-        })
-        .collect::<Vec<_>>();
-    format!("{{{}}}", fields.join(","))
-}
-
-fn ask_question(args: &Value) -> String {
-    let count = args
-        .get("questions")
-        .and_then(Value::as_array)
-        .map_or(1, |questions| questions.len().max(1));
-    (1..=count)
-        .map(|index| format!("A{index}: "))
-        .collect::<Vec<_>>()
-        .join("\n")
 }

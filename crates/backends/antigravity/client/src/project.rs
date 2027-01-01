@@ -1,29 +1,18 @@
 use crate::http::{Auth, Client, ClientError, Endpoint, Failure, RetryPolicy, Route};
+use crate::oauth::{jstr, ju64, locate_path, present};
 use nanocode_google_auth::GoogleAuth;
 use nanocode_http::Method;
 use nanocode_http::layer::Sender;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub const VERTEX_SERVICE: &str = "aiplatform.googleapis.com";
-pub const RESOURCE_MANAGER_BASE_URL: &str = "https://cloudresourcemanager.googleapis.com";
-pub const SERVICE_USAGE_BASE_URL: &str = "https://serviceusage.googleapis.com";
-pub const RESOURCE_MANAGER_OVERRIDE_ENV: &str =
-    "CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDRESOURCEMANAGER";
-pub const SERVICE_USAGE_OVERRIDE_ENV: &str = "CLOUDSDK_API_ENDPOINT_OVERRIDES_SERVICEUSAGE";
-pub const VERTEX_BASE_URL_ENV: &str = "GOOGLE_VERTEX_BASE_URL";
 pub const STATE_FILE: &str = "antigravity.json";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
-const PROBE_ATTEMPTS: usize = 3;
-const PROBE_GAP: Duration = Duration::from_secs(2);
-const MAX_PROBED_PROJECTS: usize = 64;
-const PROJECT_PAGE_SIZE: u32 = 500;
-const MAX_PROJECT_PAGES: usize = 20;
-const ENABLE_POLL: Duration = Duration::from_secs(3);
 const ENABLE_DEADLINE: Duration = Duration::from_secs(300);
 const PROBE_BODY: &str = r#"{"contents":[{"role":"user","parts":[{"text":"ping"}]}]}"#;
 
@@ -48,20 +37,19 @@ impl Probe {
     pub const fn is_ready(&self) -> bool {
         matches!(self, Self::Ready)
     }
-
     pub const fn rules_out(&self) -> bool {
         matches!(self, Self::Disabled | Self::NoBilling | Self::Denied)
     }
 
     pub fn describe(&self) -> String {
         match self {
-            Self::Ready => "Vertex AI answers".to_owned(),
+            Self::Ready => "Vertex AI answers".into(),
             Self::Disabled => format!("{VERTEX_SERVICE} is not enabled"),
-            Self::NoBilling => "no billing account".to_owned(),
-            Self::Denied => "no permission to call Vertex AI".to_owned(),
-            Self::ModelMissing => "the model is not served in this location".to_owned(),
-            Self::Reauth => "the Google sign-in needs to be renewed".to_owned(),
-            Self::Failed(detail) => format!("probe failed: {detail}"),
+            Self::NoBilling => "no billing account".into(),
+            Self::Denied => "no permission to call Vertex AI".into(),
+            Self::ModelMissing => "the model is not served in this location".into(),
+            Self::Reauth => "the Google sign-in needs to be renewed".into(),
+            Self::Failed(d) => format!("probe failed: {d}"),
         }
     }
 
@@ -72,14 +60,7 @@ impl Probe {
             Failure::PermissionDenied => Self::Denied,
             Failure::ModelNotFound => Self::ModelMissing,
             Failure::Reauth => Self::Reauth,
-            Failure::FreeTier | Failure::RateLimited | Failure::Other => Self::Failed(
-                error
-                    .to_string()
-                    .lines()
-                    .next()
-                    .unwrap_or_default()
-                    .to_owned(),
-            ),
+            _ => Self::Failed(error.to_string().lines().next().unwrap_or_default().into()),
         }
     }
 }
@@ -100,9 +81,7 @@ pub struct Projects {
 }
 
 fn base(lookup: &dyn Fn(&str) -> Option<String>, name: &str, default: &str) -> String {
-    lookup(name)
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
+    present(lookup(name))
         .unwrap_or_else(|| default.to_owned())
         .trim_end_matches('/')
         .trim_end_matches("/v1")
@@ -115,16 +94,12 @@ impl Projects {
         sender: Arc<dyn Sender>,
         lookup: &dyn Fn(&str) -> Option<String>,
     ) -> Self {
+        let rm = "CLOUDSDK_API_ENDPOINT_OVERRIDES_CLOUDRESOURCEMANAGER";
+        let su = "CLOUDSDK_API_ENDPOINT_OVERRIDES_SERVICEUSAGE";
         Self {
-            vertex_base: lookup(VERTEX_BASE_URL_ENV)
-                .map(|value| value.trim().to_owned())
-                .filter(|value| !value.is_empty()),
-            resource_manager: base(
-                lookup,
-                RESOURCE_MANAGER_OVERRIDE_ENV,
-                RESOURCE_MANAGER_BASE_URL,
-            ),
-            service_usage: base(lookup, SERVICE_USAGE_OVERRIDE_ENV, SERVICE_USAGE_BASE_URL),
+            vertex_base: present(lookup("GOOGLE_VERTEX_BASE_URL")),
+            resource_manager: base(lookup, rm, "https://cloudresourcemanager.googleapis.com"),
+            service_usage: base(lookup, su, "https://serviceusage.googleapis.com"),
             auth,
             sender,
         }
@@ -139,49 +114,40 @@ impl Projects {
     }
 
     fn api(&self, base: &str, auth: GoogleAuth) -> Client {
-        let mut endpoint = self.endpoint("", crate::http::VERTEX_GLOBAL_LOCATION);
-        base.clone_into(&mut endpoint.base_url);
-        endpoint.auth = Auth::Google(auth);
-        endpoint.route = Route::VertexExpress;
-        Client::new(endpoint, Arc::clone(&self.sender)).with_retry(RetryPolicy::NONE)
+        let mut ep = self.endpoint("", crate::http::VERTEX_GLOBAL_LOCATION);
+        base.clone_into(&mut ep.base_url);
+        ep.auth = Auth::Google(auth);
+        ep.route = Route::VertexExpress;
+        Client::new(ep, Arc::clone(&self.sender)).with_retry(RetryPolicy::NONE)
     }
 
     pub async fn list(&self) -> Result<Vec<Project>, ClientError> {
         let client = self.api(&self.resource_manager, self.auth.clone());
-        let mut projects = Vec::new();
-        let mut token = String::new();
-        for _ in 0..MAX_PROJECT_PAGES {
-            let mut path =
-                format!("/v1/projects?filter=lifecycleState%3AACTIVE&pageSize={PROJECT_PAGE_SIZE}");
+        let (mut projects, mut token) = (Vec::new(), String::new());
+        for _ in 0..20 {
+            let mut path = "/v1/projects?filter=lifecycleState%3AACTIVE&pageSize=500".to_owned();
             if !token.is_empty() {
                 path.push_str("&pageToken=");
                 path.push_str(&token);
             }
             let page = client.json(Method::GET, &path, "").await?;
-            projects.extend(
-                page.get("projects")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .filter(|project| {
-                        project
-                            .get("lifecycleState")
-                            .and_then(Value::as_str)
-                            .is_none_or(|state| state == "ACTIVE")
-                    })
-                    .filter_map(|project| {
-                        let id = project.get("projectId").and_then(Value::as_str)?;
-                        Some(Project {
-                            id: id.to_owned(),
-                            name: project
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or(id)
-                                .to_owned(),
-                        })
-                    }),
-            );
-            match page.get("nextPageToken").and_then(Value::as_str) {
+            for p in page
+                .get("projects")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+            {
+                if jstr(p, "lifecycleState").is_none_or(|s| s == "ACTIVE")
+                    && let Some(id) = jstr(p, "projectId")
+                {
+                    let name = jstr(p, "name").unwrap_or(id).to_owned();
+                    projects.push(Project {
+                        id: id.to_owned(),
+                        name,
+                    });
+                }
+            }
+            match jstr(&page, "nextPageToken") {
                 Some(next) if !next.is_empty() => next.clone_into(&mut token),
                 _ => break,
             }
@@ -195,31 +161,25 @@ impl Projects {
         location: &str,
         model: &str,
     ) -> Result<(), ClientError> {
-        let client = Client::new(self.endpoint(project, location), Arc::clone(&self.sender))
-            .with_retry(RetryPolicy::NONE);
+        let ep = self.endpoint(project, location);
+        let client = Client::new(ep, Arc::clone(&self.sender)).with_retry(RetryPolicy::NONE);
         let path = client.endpoint().model_path(model, "countTokens");
-        match nanocode_platform::timeout(
-            PROBE_TIMEOUT,
-            client.json(Method::POST, &path, PROBE_BODY),
-        )
-        .await
-        {
-            Ok(result) => result.map(drop),
-            Err(_) => Err(ClientError::Transport(format!(
-                "no answer within {PROBE_TIMEOUT:?}"
-            ))),
-        }
+        let call = client.json(Method::POST, &path, PROBE_BODY);
+        nanocode_platform::timeout(PROBE_TIMEOUT, call)
+            .await
+            .map_err(|_| ClientError::Transport(format!("no answer within {PROBE_TIMEOUT:?}")))?
+            .map(drop)
     }
 
     pub async fn probe(&self, project: &str, location: &str, model: &str) -> Probe {
-        let mut last = Probe::Failed("not probed".to_owned());
-        for attempt in 0..PROBE_ATTEMPTS {
+        let mut last = Probe::Failed("not probed".into());
+        for attempt in 0..3 {
             if attempt > 0 {
-                nanocode_platform::sleep(PROBE_GAP).await;
+                nanocode_platform::sleep(Duration::from_secs(2)).await;
             }
             last = match self.call(project, location, model).await {
                 Ok(()) => return Probe::Ready,
-                Err(error) => Probe::from_error(&error),
+                Err(e) => Probe::from_error(&e),
             };
             if last != Probe::Disabled {
                 return last;
@@ -228,72 +188,61 @@ impl Projects {
         last
     }
 
-    pub async fn probe_all(&self, projects: &[Project], location: &str, model: &str) -> Vec<Probe> {
-        nanocode_sync::join_in_order(
-            projects
-                .iter()
-                .map(|project| self.probe(&project.id, location, model)),
-        )
-        .await
+    pub async fn probe_all(&self, projects: &[Project], loc: &str, model: &str) -> Vec<Probe> {
+        nanocode_sync::join_in_order(projects.iter().map(|p| self.probe(&p.id, loc, model))).await
     }
 
     pub async fn discover(
         &self,
-        location: &str,
+        loc: &str,
         model: &str,
         skip: Option<&str>,
     ) -> Result<Discovery, ClientError> {
         let mut projects = self.list().await?;
-        projects.retain(|project| Some(project.id.as_str()) != skip);
-        projects.truncate(MAX_PROBED_PROJECTS);
-        let probes = self.probe_all(&projects, location, model).await;
-        let probed = projects.into_iter().zip(probes).collect::<Vec<_>>();
+        projects.retain(|p| Some(p.id.as_str()) != skip);
+        projects.truncate(64);
+        let probes = self.probe_all(&projects, loc, model).await;
+        let probed: Vec<_> = projects.into_iter().zip(probes).collect();
         let chosen = probed
             .iter()
-            .find(|(_, probe)| probe.is_ready())
-            .map(|(project, _)| project.clone());
+            .find(|(_, p)| p.is_ready())
+            .map(|(p, _)| p.clone());
         Ok(Discovery { chosen, probed })
     }
 
     pub async fn enable(&self, project: &str) -> Result<(), ClientError> {
-        let client = self.api(
-            &self.service_usage,
-            self.auth.clone().with_user_project(project.to_owned()),
-        );
-        let mut operation = client
-            .json(
-                Method::POST,
-                &format!("/v1/projects/{project}/services/{VERTEX_SERVICE}:enable"),
-                "{}",
-            )
-            .await?;
+        let auth = self.auth.clone().with_user_project(project.to_owned());
+        let client = self.api(&self.service_usage, auth);
+        let url = format!("/v1/projects/{project}/services/{VERTEX_SERVICE}:enable");
+        let mut op = client.json(Method::POST, &url, "{}").await?;
         let started = nanocode_platform::now();
         loop {
-            if operation.get("done").and_then(Value::as_bool) == Some(true) {
-                return match operation.get("error") {
-                    Some(error) => Err(ClientError::Status {
-                        status: error
-                            .get("code")
-                            .and_then(Value::as_u64)
-                            .and_then(|code| u16::try_from(code).ok())
-                            .unwrap_or_default(),
-                        body: serde_json::json!({ "error": error }).to_string(),
-                        hint: None,
-                    }),
-                    None => Ok(()),
+            if op.get("done").and_then(Value::as_bool) == Some(true) {
+                let Some(err) = op.get("error") else {
+                    return Ok(());
                 };
+                let status = ju64(err, "code")
+                    .and_then(|c| u16::try_from(c).ok())
+                    .unwrap_or(0);
+                let body = serde_json::json!({ "error": err }).to_string();
+                return Err(ClientError::Status {
+                    status,
+                    body,
+                    hint: None,
+                });
             }
-            let Some(name) = operation.get("name").and_then(Value::as_str) else {
+            let Some(name) = jstr(&op, "name") else {
                 return Ok(());
             };
             if started.elapsed() > ENABLE_DEADLINE {
-                return Err(ClientError::Transport(format!(
+                let msg = format!(
                     "enabling {VERTEX_SERVICE} in {project} did not finish within {ENABLE_DEADLINE:?} (operation {name})"
-                )));
+                );
+                return Err(ClientError::Transport(msg));
             }
             let path = format!("/v1/{name}");
-            nanocode_platform::sleep(ENABLE_POLL).await;
-            operation = client.json(Method::GET, &path, "").await?;
+            nanocode_platform::sleep(Duration::from_secs(3)).await;
+            op = client.json(Method::GET, &path, "").await?;
         }
     }
 }
@@ -322,15 +271,12 @@ impl Store {
     }
 
     pub fn locate(configured: Option<PathBuf>, lookup: &dyn Fn(&str) -> Option<String>) -> Self {
-        let path = configured.or_else(|| {
-            nanocode_home::AgentHome::from_vars(|name| lookup(name).map(Into::into))
-                .ok()
-                .map(|home| home.nanocode_home().join(STATE_FILE))
-        });
-        Self { path }
+        Self {
+            path: locate_path(configured, lookup, STATE_FILE).ok(),
+        }
     }
 
-    pub fn path(&self) -> Option<&std::path::Path> {
+    pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
     }
 
@@ -341,7 +287,7 @@ impl Store {
         read_bytes(path)
             .await
             .ok()
-            .and_then(|raw| serde_json::from_slice(&raw).ok())
+            .and_then(|r| serde_json::from_slice(&r).ok())
             .unwrap_or_default()
     }
 
@@ -350,17 +296,17 @@ impl Store {
             .await
             .vertex
             .remove(identity)
-            .filter(|saved| !saved.project.is_empty())
+            .filter(|s| !s.project.is_empty())
     }
 
     pub async fn save(&self, identity: &str, saved: Saved) -> Result<String, String> {
         let path = self
             .path
             .clone()
-            .ok_or_else(|| "nanocode has no home directory to save it in".to_owned())?;
+            .ok_or("nanocode has no home directory to save it in")?;
         let mut state = self.read().await;
         state.vertex.insert(identity.to_owned(), saved);
-        let raw = serde_json::to_vec_pretty(&state).map_err(|error| error.to_string())?;
+        let raw = serde_json::to_vec_pretty(&state).map_err(|e| e.to_string())?;
         write_bytes(path.clone(), raw).await?;
         Ok(path.display().to_string())
     }
@@ -370,31 +316,31 @@ impl Store {
 async fn read_bytes(path: PathBuf) -> Result<Vec<u8>, String> {
     nanocode_platform::spawn_blocking(move || std::fs::read(path))
         .await
-        .map_err(|error| error.to_string())?
-        .map_err(|error| error.to_string())
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
 }
 
 #[cfg(target_family = "wasm")]
-async fn read_bytes(_path: PathBuf) -> Result<Vec<u8>, String> {
-    Err("files are not readable in WASM".to_owned())
+async fn read_bytes(_: PathBuf) -> Result<Vec<u8>, String> {
+    Err("files are not readable in WASM".into())
 }
 
 #[cfg(not(target_family = "wasm"))]
 async fn write_bytes(path: PathBuf, raw: Vec<u8>) -> Result<(), String> {
     nanocode_platform::spawn_blocking(move || {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+        if let Some(p) = path.parent() {
+            std::fs::create_dir_all(p)?;
         }
         let staged = path.with_extension("json.tmp");
         std::fs::write(&staged, raw)?;
         std::fs::rename(&staged, &path)
     })
     .await
-    .map_err(|error| error.to_string())?
-    .map_err(|error| error.to_string())
+    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())
 }
 
 #[cfg(target_family = "wasm")]
-async fn write_bytes(_path: PathBuf, _raw: Vec<u8>) -> Result<(), String> {
-    Err("files are not writable in WASM".to_owned())
+async fn write_bytes(_: PathBuf, _: Vec<u8>) -> Result<(), String> {
+    Err("files are not writable in WASM".into())
 }

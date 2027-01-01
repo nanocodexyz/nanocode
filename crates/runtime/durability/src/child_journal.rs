@@ -1,6 +1,7 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     future::Future,
+    io,
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -10,15 +11,32 @@ use std::{
 use nanocode_agent_core::backend::{
     BackendFuture, ChildJournal, ChildJournalStore, DeferredJournal, JournalCommit, JournalFill,
 };
-use nanocode_sync::SwapOption;
-
-use nanocode_sync::{mpsc, oneshot};
+use nanocode_sync::{Atom, Map, Slot, SwapOption, mpsc, oneshot};
 
 use crate::{
     EncodedPayload, OperationStatus, OwnedState, OwnerId, OwnerToken, StateStore, StoreError,
+    StoreRecord,
     session::PendingTurn,
     shared_store::{LatestWrite, SharedStore, latest_write},
 };
+
+type IoFut<T> = BackendFuture<io::Result<T>>;
+type Records = Vec<(Arc<str>, Arc<str>)>;
+type Pending = Arc<Atom<Map<String, Arc<str>>>>;
+type DeferredKeys = Arc<Slot<Vec<String>>>;
+type Committed = Arc<Slot<oneshot::Sender<io::Result<()>>>>;
+
+fn err(e: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::other(e)
+}
+
+fn store_stopped() -> StoreError {
+    StoreError::Backend("the durability store stopped".to_owned())
+}
+
+fn writer_stopped() -> io::Error {
+    io::Error::other("subagent journal writer stopped")
+}
 
 pub(crate) struct Seed {
     pub(crate) store: SharedStore,
@@ -47,18 +65,16 @@ impl JournalSeed {
     }
 
     pub(crate) fn adopt(&self, root_state_id: &str, store: &SharedStore) -> bool {
-        let Some(seed) = &self.0 else {
+        let Some(guard) = self.0.as_ref().map(|s| s.load()) else {
             return false;
         };
-        let seed = seed.load();
-        let Some(seed) = seed
+        guard
             .as_ref()
-            .filter(|seed| seed.root_state_id == root_state_id && seed.store.same_store(store))
-        else {
-            return false;
-        };
-        seed.awaited.store(true, Ordering::Release);
-        true
+            .filter(|s| s.root_state_id == root_state_id && s.store.same_store(store))
+            .is_some_and(|s| {
+                s.awaited.store(true, Ordering::Release);
+                true
+            })
     }
 }
 
@@ -71,49 +87,17 @@ impl JournalClaim {
     }
 }
 
-struct Fenced {
-    owner: Option<(OwnerToken, u64)>,
-
-    seed: Option<(oneshot::Receiver<OwnedState>, Arc<AtomicBool>)>,
-
-    next: u64,
-
-    /// The store's head revision is unknown: a write failed in a way that does
-    /// not say whether it landed (only `NotCommitted` says it did not), so the
-    /// next write peeks the head instead of trusting the cached revision. The
-    /// owner token stays: taking a fresh owner here would fence whoever took the
-    /// journal over, while a write under the old token after a real takeover
-    /// still fails as fenced.
-    stale: bool,
-
-    inflight: std::collections::VecDeque<InFlight>,
-
-    /// Writes whose outcome the store did not report, oldest first. A later
-    /// write of the chain that commits proves they landed; once nothing is in
-    /// flight, the head the store holds settles them.
-    unresolved: Vec<Unresolved>,
-
-    failure: Option<std::io::Error>,
-
-    retry: Vec<String>,
-
-    pending: Pending,
+enum Kind {
+    Latest(Arc<LatestWrite>),
+    Deferred(DeferredKeys, Committed),
 }
-
-type Pending = Arc<nanocode_sync::Atom<nanocode_sync::Map<String, Arc<str>>>>;
-
-type DeferredKeys = Arc<nanocode_sync::Slot<Vec<String>>>;
 
 struct InFlight {
     expected: u64,
-    write: Option<Arc<LatestWrite>>,
-    deferred: Option<DeferredKeys>,
+    kind: Kind,
     done: oneshot::Receiver<Result<u64, StoreError>>,
     pending: Vec<String>,
-    /// The head payload this write puts.
-    payload: Arc<nanocode_sync::Slot<Arc<str>>>,
-    /// Where a deferred write's caller hears whether it committed.
-    committed: Option<Committed>,
+    payload: Arc<Slot<Arc<str>>>,
 }
 
 struct Unresolved {
@@ -124,322 +108,268 @@ struct Unresolved {
     committed: Option<Committed>,
 }
 
-/// A deferred write's caller, told once: by the store task for a known
-/// outcome, else by the writer once the head settles it.
-type Committed = Arc<nanocode_sync::Slot<oneshot::Sender<std::io::Result<()>>>>;
+struct Fenced {
+    state_id: Arc<str>,
+    store: SharedStore,
+    owner: Option<(OwnerToken, u64)>,
+    seed: Option<(oneshot::Receiver<OwnedState>, Arc<AtomicBool>)>,
+    next: u64,
+    stale: bool,
+    inflight: VecDeque<InFlight>,
+    unresolved: Vec<Unresolved>,
+    failure: Option<io::Error>,
+    retry: Vec<String>,
+    pending: Pending,
+}
 
-fn tell(committed: Option<&Committed>, outcome: std::io::Result<()>) {
-    if let Some(sender) = committed.and_then(|slot| slot.take()) {
+fn tell(committed: Option<&Committed>, outcome: io::Result<()>) {
+    if let Some(sender) = committed.and_then(|s| s.take()) {
         let _ = sender.send(outcome);
     }
 }
 
+fn stage_pending(
+    pending: &Pending,
+    records: Records,
+    retry: Records,
+) -> (Vec<StoreRecord>, Vec<String>) {
+    let mut staged = Vec::new();
+    let mut known = Vec::with_capacity(records.len() + retry.len());
+    for (key, json) in records.into_iter().chain(retry) {
+        known.push((key.to_string(), Arc::clone(&json)));
+        EncodedPayload::keyed(key, json).stage(&mut staged);
+    }
+    staged.sort_unstable_by(|a, b| a.key.cmp(&b.key));
+    staged.dedup_by(|a, b| a.key == b.key);
+    if !known.is_empty() {
+        pending.update(|overlay| {
+            for (k, v) in &known {
+                overlay.insert(k.clone(), Arc::clone(v));
+            }
+        });
+    }
+    (staged, known.into_iter().map(|(k, _)| k).collect())
+}
+
 impl Fenced {
-    async fn acquire(
-        &mut self,
-        store: &mut SharedStore,
-        state_id: &str,
-    ) -> std::io::Result<Option<String>> {
-        let seeded = match self.seed.as_mut() {
+    async fn acquire(&mut self) -> io::Result<Option<String>> {
+        let seeded = match self.seed.take() {
             Some((seed, awaited)) => {
                 awaited.store(true, Ordering::Release);
                 seed.await.ok()
             }
             None => None,
         };
-        self.seed = None;
         let owned = match seeded {
             Some(owned) => owned,
-            None => store
-                .acquire(state_id, OwnerId::new())
+            None => self
+                .store
+                .acquire(&self.state_id, OwnerId::new())
                 .await
-                .map_err(std::io::Error::other)?,
+                .map_err(err)?,
         };
-        store
-            .collect_unreachable(state_id)
+        self.store
+            .collect_unreachable(&self.state_id)
             .await
-            .map_err(std::io::Error::other)?;
+            .map_err(err)?;
         self.next = owned.state.revision;
         self.owner = Some((owned.owner, owned.state.revision));
         self.stale = false;
         Ok(owned.state.payload)
     }
 
-    /// Takes the head revision from the store after a write whose outcome is
-    /// unknown, keeping the owner token: a write that landed moved the head past
-    /// the cached revision, and a real takeover still fails the next write as
-    /// fenced rather than being taken back with a fresh owner.
-    async fn reread(&mut self, store: &mut SharedStore, state_id: &str) -> std::io::Result<()> {
-        // Writes still in flight settle the head themselves: one that commits
-        // proves the cached revision, and one that conflicts fails the chain.
-        // Waiting for them here could wait on a deferred write whose caller
-        // waits on this one.
-        if !self.stale || !self.inflight.is_empty() || !self.unresolved.is_empty() {
-            return Ok(());
-        }
-        let stored = store.peek(state_id).await.map_err(std::io::Error::other)?;
-        if let Some((owner, _)) = self.owner.take() {
-            self.owner = Some((owner, stored.revision));
-        }
-        self.next = stored.revision;
-        self.stale = false;
-        Ok(())
-    }
-
-    async fn save(
-        &mut self,
-        store: &mut SharedStore,
-        state_id: &str,
-        payload: String,
-        records: Vec<(Arc<str>, Arc<str>)>,
-    ) -> std::io::Result<()> {
+    async fn prepare(&mut self) -> io::Result<OwnerToken> {
         if self.failure.is_some() {
-            self.drain(store, state_id).await;
-            if let Some((_, revision)) = &self.owner {
-                self.next = *revision;
+            self.drain().await;
+            if let Some((_, rev)) = &self.owner {
+                self.next = *rev;
             }
             if let Some(error) = self.failure.take() {
                 return Err(error);
             }
         }
-        let retry = std::mem::take(&mut self.retry)
+        if self.owner.is_none() {
+            self.acquire().await?;
+        } else if self.stale && self.inflight.is_empty() && self.unresolved.is_empty() {
+            let stored = self.store.peek(&self.state_id).await.map_err(err)?;
+            if let Some((_, rev)) = &mut self.owner {
+                *rev = stored.revision;
+            }
+            self.next = stored.revision;
+            self.stale = false;
+        }
+        self.owner
+            .as_ref()
+            .map(|(o, _)| o.clone())
+            .ok_or_else(|| err("journal owner was not acquired"))
+    }
+
+    fn take_retry(&mut self) -> Records {
+        std::mem::take(&mut self.retry)
             .into_iter()
             .filter_map(|key| {
-                let json = self.pending.read(|pending| pending.get(&key).cloned())?;
+                let json = self.pending.read(|p| p.get(&key).cloned())?;
                 Some((Arc::<str>::from(key), json))
             })
-            .collect::<Vec<_>>();
-        let mut staged = Vec::new();
-        let mut pending = Vec::with_capacity(records.len() + retry.len());
-        for (key, json) in records.into_iter().chain(retry) {
-            pending.push((key.to_string(), Arc::clone(&json)));
-            EncodedPayload::keyed(key, json).stage(&mut staged);
+            .collect()
+    }
+
+    fn reserve_rev(&self) -> io::Result<(u64, u64)> {
+        let next = self
+            .next
+            .checked_add(1)
+            .ok_or_else(|| err("subagent journal revision overflow"))?;
+        Ok((self.next, next))
+    }
+
+    fn enqueue(&mut self, next: u64, entry: InFlight) {
+        if let Some(last) = self.inflight.back() {
+            assert_eq!(
+                last.expected.checked_add(1),
+                Some(entry.expected),
+                "pipelined journal writes name consecutive revisions"
+            );
         }
-        staged.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-        staged.dedup_by(|a, b| a.key == b.key);
-        if self.owner.is_none() {
-            self.acquire(store, state_id).await?;
-        } else if self.stale {
-            self.reread(store, state_id).await?;
-        }
-        let (owner, _) = self
-            .owner
-            .clone()
-            .ok_or_else(|| std::io::Error::other("journal owner was not acquired"))?;
-        if !pending.is_empty() {
-            self.pending.update(|known| {
-                for (key, json) in &pending {
-                    known.insert(key.clone(), Arc::clone(json));
-                }
-            });
-        }
-        let pending = pending.into_iter().map(|(key, _)| key);
+        self.next = next;
+        self.inflight.push_back(entry);
+    }
+
+    async fn save(&mut self, payload: String, records: Records) -> io::Result<()> {
+        let owner = self.prepare().await?;
+        let retry = self.take_retry();
+        let (staged, pending) = stage_pending(&self.pending, records, retry);
         let payload = Arc::<str>::from(payload);
         if let Some(last) = self.inflight.back_mut()
-            && last
-                .write
-                .as_ref()
-                .is_some_and(|write| write.update(&payload, &staged))
+            && let Kind::Latest(write) = &last.kind
+            && write.update(&payload, &staged)
         {
             last.payload.put(payload);
             last.pending.extend(pending);
             return Ok(());
         }
         let write = Arc::new(latest_write(payload.to_string(), staged));
-        let expected = self.next;
-        let next = self.next_revision()?;
-        let done = store
-            .replace_latest(state_id, &owner, expected, Arc::clone(&write))
-            .map_err(std::io::Error::other)?;
-        self.queue(expected, next);
-        self.inflight.push_back(InFlight {
-            expected,
-            write: Some(write),
-            deferred: None,
-            done,
-            pending: pending.collect(),
-            payload: Arc::new(nanocode_sync::Slot::new(Some(payload))),
-            committed: None,
-        });
+        let (expected, next) = self.reserve_rev()?;
+        let done = self
+            .store
+            .replace_latest(&self.state_id, &owner, expected, Arc::clone(&write))
+            .map_err(err)?;
+        self.enqueue(
+            next,
+            InFlight {
+                expected,
+                kind: Kind::Latest(write),
+                done,
+                pending,
+                payload: Arc::new(Slot::new(Some(payload))),
+            },
+        );
         Ok(())
     }
 
-    async fn save_deferred(
-        &mut self,
-        store: &mut SharedStore,
-        state_id: &str,
-    ) -> std::io::Result<DeferredJournal> {
-        if self.failure.is_some() {
-            self.drain(store, state_id).await;
-            if let Some((_, revision)) = &self.owner {
-                self.next = *revision;
-            }
-            if let Some(error) = self.failure.take() {
-                return Err(error);
-            }
-        }
-        if self.owner.is_none() {
-            self.acquire(store, state_id).await?;
-        } else if self.stale {
-            self.reread(store, state_id).await?;
-        }
-        let (owner, _) = self
-            .owner
-            .clone()
-            .ok_or_else(|| std::io::Error::other("journal owner was not acquired"))?;
-        let retry = std::mem::take(&mut self.retry)
-            .into_iter()
-            .filter_map(|key| {
-                let json = self.pending.read(|pending| pending.get(&key).cloned())?;
-                Some((Arc::<str>::from(key), json))
-            })
-            .collect::<Vec<_>>();
+    async fn save_deferred(&mut self) -> io::Result<DeferredJournal> {
+        let owner = self.prepare().await?;
+        let retry = self.take_retry();
         let (deliver, fill) = oneshot::channel::<(JournalFill, JournalCommit)>();
-        let (committed, commit) = oneshot::channel::<std::io::Result<()>>();
-        let keys = Arc::new(nanocode_sync::Slot::default());
-        let filled = Arc::clone(&keys);
-        let tip = Arc::new(nanocode_sync::Slot::default());
-        let put = Arc::clone(&tip);
-        let pending = Arc::clone(&self.pending);
+        let (committed, commit) = oneshot::channel::<io::Result<()>>();
+        let (keys, tip) = (Arc::new(Slot::default()), Arc::new(Slot::default()));
+        let (filled, put, pending) = (
+            Arc::clone(&keys),
+            Arc::clone(&tip),
+            Arc::clone(&self.pending),
+        );
         let content: crate::shared_store::DeferredContent = Box::pin(async move {
             let stopped =
                 || StoreError::NotCommitted("the subagent journal writer stopped".to_owned());
             let (send, receive) = oneshot::channel();
             deliver.send((send, commit)).map_err(|_| stopped())?;
             let (payload, records) = receive.await.map_err(|_| stopped())?;
-            let mut staged = Vec::new();
-            let mut known = Vec::with_capacity(records.len() + retry.len());
-            for (key, json) in records.into_iter().chain(retry) {
-                known.push((key.to_string(), Arc::clone(&json)));
-                EncodedPayload::keyed(key, json).stage(&mut staged);
-            }
-            staged.sort_unstable_by(|a, b| a.key.cmp(&b.key));
-            staged.dedup_by(|a, b| a.key == b.key);
-            if !known.is_empty() {
-                pending.update(|overlay| {
-                    for (key, json) in &known {
-                        overlay.insert(key.clone(), Arc::clone(json));
-                    }
-                });
-            }
-            filled.put(known.into_iter().map(|(key, _)| key).collect());
+            let (staged, known) = stage_pending(&pending, records, retry);
+            filled.put(known);
             put.put(Arc::<str>::from(payload.as_str()));
             Ok((payload, staged))
         });
-        let expected = self.next;
-        let next = self.next_revision()?;
-        let replaced = store
-            .replace_deferred(state_id, &owner, expected, content)
-            .map_err(std::io::Error::other)?;
+        let (expected, next) = self.reserve_rev()?;
+        let replaced = self
+            .store
+            .replace_deferred(&self.state_id, &owner, expected, content)
+            .map_err(err)?;
         let (settle, done) = oneshot::channel();
-        let committed: Committed = Arc::new(nanocode_sync::Slot::new(Some(committed)));
+        let committed: Committed = Arc::new(Slot::new(Some(committed)));
         let told = Arc::clone(&committed);
         crate::shared_store::spawn_operation(async move {
-            // A dropped reply says nothing about whether the write landed.
-            let result = replaced.await.unwrap_or_else(|_| {
-                Err(StoreError::Backend(
-                    "the durability store stopped".to_owned(),
-                ))
-            });
-            // The caller hears a known outcome at once; an unknown one waits
-            // for the writer to read it from the head.
-            let known = match &result {
-                Ok(_) => Some(Ok(())),
-                Err(error @ StoreError::NotCommitted(_)) => {
-                    Some(Err(std::io::Error::other(error.to_string())))
-                }
-                Err(_) => None,
-            };
-            if let Some(outcome) = known {
-                tell(Some(&told), outcome);
+            let result = replaced.await.unwrap_or_else(|_| Err(store_stopped()));
+            match &result {
+                Ok(_) => tell(Some(&told), Ok(())),
+                Err(e @ StoreError::NotCommitted(_)) => tell(Some(&told), Err(err(e.to_string()))),
+                Err(_) => {}
             }
             let _ = settle.send(result);
         });
-        self.queue(expected, next);
-        self.inflight.push_back(InFlight {
-            expected,
-            write: None,
-            deferred: Some(keys),
-            done,
-            pending: Vec::new(),
-            payload: tip,
-            committed: Some(committed),
-        });
+        self.enqueue(
+            next,
+            InFlight {
+                expected,
+                kind: Kind::Deferred(keys, committed),
+                done,
+                pending: Vec::new(),
+                payload: tip,
+            },
+        );
         Ok(fill)
     }
 
-    fn next_revision(&self) -> std::io::Result<u64> {
-        self.next
-            .checked_add(1)
-            .ok_or_else(|| std::io::Error::other("subagent journal revision overflow"))
-    }
-
-    fn queue(&mut self, expected: u64, next: u64) {
-        if let Some(last) = self.inflight.back() {
-            assert_eq!(
-                last.expected.checked_add(1),
-                Some(expected),
-                "pipelined journal writes name consecutive revisions"
-            );
-        }
-        self.next = next;
-    }
-
-    async fn drain(&mut self, store: &mut SharedStore, state_id: &str) {
+    async fn drain(&mut self) {
         while !self.inflight.is_empty() {
             let result = settled(&mut self.inflight).await;
             self.settled(result);
         }
-        self.resolve(store, state_id).await;
+        self.resolve().await;
     }
 
-    /// Settles writes whose outcome the store did not report: they landed when
-    /// the head holds the last one's revision and payload, as a write the store
-    /// answered fenced after it committed does. Otherwise writes still in
-    /// flight settle them, and with none they failed. It reads the head at
-    /// once rather than waiting on later writes, since a deferred write's
-    /// caller may fill the next one only after hearing about this one.
-    async fn resolve(&mut self, store: &mut SharedStore, state_id: &str) {
+    async fn resolve(&mut self) {
         let Some(last) = self.unresolved.last() else {
             return;
         };
         let revision = last.expected.checked_add(1);
-        let landed = match store.peek(state_id).await {
-            Ok(stored) => {
-                Some(stored.revision) == revision
+        let landed = matches!(
+            self.store.peek(&self.state_id).await,
+            Ok(stored)
+                if Some(stored.revision) == revision
                     && last.payload.is_some()
                     && stored.payload.as_deref() == last.payload.as_deref()
-            }
-            Err(_) => false,
-        };
+        );
         match revision {
-            Some(revision) if landed => self.committed(revision),
+            Some(rev) if landed => self.committed(rev),
             _ if self.inflight.is_empty() => self.fail_unresolved(),
             _ => {}
         }
     }
 
-    /// Every write up to one that committed at this revision landed.
     fn committed(&mut self, revision: u64) {
-        if let Some((owner, _)) = self.owner.take() {
-            self.owner = Some((owner, revision));
+        if let Some((_, rev)) = &mut self.owner {
+            *rev = revision;
         }
         self.stale = false;
-        for write in std::mem::take(&mut self.unresolved) {
-            self.forget(&write.pending);
-            tell(write.committed.as_ref(), Ok(()));
+        for w in std::mem::take(&mut self.unresolved) {
+            self.forget(&w.pending);
+            tell(w.committed.as_ref(), Ok(()));
         }
     }
 
+    fn fail_write(
+        &mut self,
+        committed: Option<&Committed>,
+        pending: Vec<String>,
+        error: StoreError,
+    ) {
+        tell(committed, Err(err(error.to_string())));
+        self.retry.extend(pending);
+        self.failure.get_or_insert(err(error));
+    }
+
     fn fail_unresolved(&mut self) {
-        for write in std::mem::take(&mut self.unresolved) {
-            tell(
-                write.committed.as_ref(),
-                Err(std::io::Error::other(write.error.to_string())),
-            );
-            self.retry.extend(write.pending);
-            self.failure
-                .get_or_insert(std::io::Error::other(write.error));
+        for w in std::mem::take(&mut self.unresolved) {
+            self.fail_write(w.committed.as_ref(), w.pending, w.error);
         }
     }
 
@@ -457,28 +387,32 @@ impl Fenced {
         let Some(mut entry) = self.inflight.pop_front() else {
             return;
         };
-        if let Some(pending) = entry.deferred.take().and_then(|keys| keys.take()) {
-            entry.pending.extend(pending);
-        }
-        let result = result.and_then(|revision| {
-            if Some(revision) == entry.expected.checked_add(1) {
-                return Ok(revision);
+        let committed = match entry.kind {
+            Kind::Latest(_) => None,
+            Kind::Deferred(keys, committed) => {
+                if let Some(pending) = keys.take() {
+                    entry.pending.extend(pending);
+                }
+                Some(committed)
             }
-            Err(StoreError::Backend(format!(
-                "the store committed journal revision {revision} over revision {}",
-                entry.expected
-            )))
+        };
+        let result = result.and_then(|rev| {
+            if Some(rev) == entry.expected.checked_add(1) {
+                Ok(rev)
+            } else {
+                Err(StoreError::Backend(format!(
+                    "the store committed journal revision {rev} over revision {}",
+                    entry.expected
+                )))
+            }
         });
         let payload = entry.payload.take();
         match result {
-            Ok(revision) => {
-                self.committed(revision);
+            Ok(rev) => {
+                self.committed(rev);
                 self.forget(&entry.pending);
-                tell(entry.committed.as_ref(), Ok(()));
+                tell(committed.as_ref(), Ok(()));
             }
-            // Only NotCommitted says the write did not land: the store may
-            // have committed any other failure, as a write it answers fenced
-            // after it landed, so it waits for the head to say.
             Err(error)
                 if !matches!(error, StoreError::NotCommitted(_))
                     && !crate::sim::mutated(crate::sim::Mutation::SubagentJournalKeepsRevision) =>
@@ -489,82 +423,66 @@ impl Fenced {
                     error,
                     pending: entry.pending,
                     payload,
-                    committed: entry.committed,
+                    committed,
                 });
             }
             Err(error) => {
                 self.fail_unresolved();
-                tell(
-                    entry.committed.as_ref(),
-                    Err(std::io::Error::other(error.to_string())),
-                );
-                self.retry.extend(entry.pending);
-                self.failure.get_or_insert(std::io::Error::other(error));
+                self.fail_write(committed.as_ref(), entry.pending, error);
             }
         }
     }
 }
 
-async fn settled(inflight: &mut std::collections::VecDeque<InFlight>) -> Result<u64, StoreError> {
+async fn settled(inflight: &mut VecDeque<InFlight>) -> Result<u64, StoreError> {
     match inflight.front_mut() {
-        Some(entry) => (&mut entry.done).await.unwrap_or_else(|_| {
-            Err(StoreError::Backend(
-                "the durability store stopped".to_owned(),
-            ))
-        }),
+        Some(entry) => (&mut entry.done)
+            .await
+            .unwrap_or_else(|_| Err(store_stopped())),
         None => std::future::pending().await,
     }
 }
 
 enum Write {
-    Load(oneshot::Sender<std::io::Result<Option<String>>>),
+    Load(oneshot::Sender<io::Result<Option<String>>>),
     Save {
         payload: String,
-        records: Vec<(Arc<str>, Arc<str>)>,
-        result: oneshot::Sender<std::io::Result<()>>,
+        records: Records,
+        result: oneshot::Sender<io::Result<()>>,
     },
-    Defer(oneshot::Sender<std::io::Result<DeferredJournal>>),
+    Defer(oneshot::Sender<io::Result<DeferredJournal>>),
 }
 
-async fn write_journal(
-    state_id: Arc<str>,
-    mut store: SharedStore,
-    mut fenced: Fenced,
-    mut writes: mpsc::UnboundedReceiver<Write>,
-) {
+async fn write_journal(mut fenced: Fenced, mut writes: mpsc::UnboundedReceiver<Write>) {
     loop {
         nanocode_sync::select! {
             result = settled(&mut fenced.inflight), if !fenced.inflight.is_empty() => {
                 fenced.settled(result);
-                fenced.resolve(&mut store, &state_id).await;
+                fenced.resolve().await;
             }
             write = writes.recv() => match write {
-                Some(Write::Load(result)) => {
-                    fenced.drain(&mut store, &state_id).await;
-                    drop(result.send(fenced.acquire(&mut store, &state_id).await));
+                Some(Write::Load(reply)) => {
+                    fenced.drain().await;
+                    drop(reply.send(fenced.acquire().await));
                 }
-                Some(Write::Save {
-                    payload,
-                    records,
-                    result,
-                }) => {
-                    drop(result.send(fenced.save(&mut store, &state_id, payload, records).await));
+                Some(Write::Save { payload, records, result }) => {
+                    drop(result.send(fenced.save(payload, records).await));
                 }
-                Some(Write::Defer(result)) => {
-                    drop(result.send(fenced.save_deferred(&mut store, &state_id).await));
+                Some(Write::Defer(reply)) => {
+                    drop(reply.send(fenced.save_deferred().await));
                 }
                 None => break,
             },
         }
     }
-    fenced.drain(&mut store, &state_id).await;
+    fenced.drain().await;
 }
 
 #[derive(Clone)]
 struct SharedJournal {
     state_id: Arc<str>,
     store: SharedStore,
-    writes: mpsc::UnboundedSender<Write>,
+    writes: Option<mpsc::UnboundedSender<Write>>,
     manifests: Arc<SwapOption<HashMap<String, String>>>,
     pending: Pending,
 }
@@ -572,46 +490,41 @@ struct SharedJournal {
 impl SharedJournal {
     async fn write<T>(
         &self,
-        write: impl FnOnce(oneshot::Sender<std::io::Result<T>>) -> Write,
-    ) -> std::io::Result<T> {
+        write: impl FnOnce(oneshot::Sender<io::Result<T>>) -> Write,
+    ) -> io::Result<T> {
+        let sender = self.writes.as_ref().ok_or_else(writer_stopped)?;
         let (result, receiver) = oneshot::channel();
-        self.writes
-            .send(write(result))
-            .map_err(|_| writer_stopped())?;
+        sender.send(write(result)).map_err(|_| writer_stopped())?;
         receiver.await.map_err(|_| writer_stopped())?
     }
 }
 
-fn writer_stopped() -> std::io::Error {
-    std::io::Error::other("subagent journal writer stopped")
-}
-
 impl ChildJournalStore for SharedJournal {
-    fn flush(&self) -> BackendFuture<std::io::Result<()>> {
+    fn flush(&self) -> IoFut<()> {
+        if self.writes.is_none() {
+            return Box::pin(async { Ok(()) });
+        }
         let mut store = self.store.clone();
-        Box::pin(async move { store.flush().await.map_err(std::io::Error::other) })
+        Box::pin(async move { store.flush().await.map_err(err) })
     }
 
-    fn pending_turn(
-        &self,
-        session_id: String,
-    ) -> BackendFuture<std::io::Result<Option<(String, serde_json::Value)>>> {
+    fn pending_turn(&self, session_id: String) -> IoFut<Option<(String, serde_json::Value)>> {
+        if self.writes.is_none() {
+            return Box::pin(async { Ok(None) });
+        }
         let mut store = self.store.clone();
         Box::pin(async move {
             match crate::session::pending_turn(&store, &session_id)
                 .await
-                .map_err(std::io::Error::other)?
+                .map_err(err)?
             {
                 PendingTurn::Unacquired => {}
                 PendingTurn::Idle => return Ok(None),
                 PendingTurn::Turn { id, input } => {
-                    return Ok(Some((id, input.decode().map_err(std::io::Error::other)?)));
+                    return Ok(Some((id, input.decode().map_err(err)?)));
                 }
             }
-            let stored = store
-                .peek(&session_id)
-                .await
-                .map_err(std::io::Error::other)?;
+            let stored = store.peek(&session_id).await.map_err(err)?;
             if stored
                 .payload
                 .as_deref()
@@ -619,19 +532,12 @@ impl ChildJournalStore for SharedJournal {
             {
                 return Ok(None);
             }
-            let state = crate::session::reduce_peeked(stored).map_err(std::io::Error::other)?;
-            let Some((id, operation)) = state.pending_operations().into_iter().next() else {
+            let state = crate::session::reduce_peeked(stored).map_err(err)?;
+            let Some((id, op)) = state.pending_operations().into_iter().next() else {
                 return Ok(None);
             };
-            let input = operation
-                .input
-                .load(&mut store, &session_id)
-                .await
-                .map_err(std::io::Error::other)?;
-            Ok(Some((
-                id.to_owned(),
-                input.decode().map_err(std::io::Error::other)?,
-            )))
+            let input = op.input.load(&mut store, &session_id).await.map_err(err)?;
+            Ok(Some((id.to_owned(), input.decode().map_err(err)?)))
         })
     }
 
@@ -639,35 +545,38 @@ impl ChildJournalStore for SharedJournal {
         &self,
         session_id: String,
         operation_ids: Vec<String>,
-    ) -> BackendFuture<std::io::Result<Vec<String>>> {
+    ) -> IoFut<Vec<String>> {
+        if self.writes.is_none() {
+            return Box::pin(async { Ok(Vec::new()) });
+        }
         let mut store = self.store.clone();
         Box::pin(async move {
-            let stored = store
-                .peek(&session_id)
-                .await
-                .map_err(std::io::Error::other)?;
-            let state = crate::session::reduce_peeked(stored).map_err(std::io::Error::other)?;
+            let stored = store.peek(&session_id).await.map_err(err)?;
+            let state = crate::session::reduce_peeked(stored).map_err(err)?;
             Ok(operation_ids
                 .into_iter()
                 .filter(|id| {
-                    state.operation(id).is_some_and(|operation| {
-                        matches!(operation.status, OperationStatus::Cancelled { .. })
-                    })
+                    state
+                        .operation(id)
+                        .is_some_and(|op| matches!(op.status, OperationStatus::Cancelled { .. }))
                 })
                 .collect())
         })
     }
 
-    fn load(&self) -> BackendFuture<std::io::Result<Option<String>>> {
+    fn load(&self) -> IoFut<Option<String>> {
         let journal = self.clone();
-        Box::pin(async move { journal.write(Write::Load).await })
+        Box::pin(async move {
+            if journal.writes.is_some() {
+                journal.write(Write::Load).await
+            } else {
+                let mut store = journal.store;
+                Ok(store.peek(&journal.state_id).await.map_err(err)?.payload)
+            }
+        })
     }
 
-    fn save(
-        &self,
-        payload: String,
-        records: Vec<(Arc<str>, Arc<str>)>,
-    ) -> BackendFuture<std::io::Result<()>> {
+    fn save(&self, payload: String, records: Records) -> IoFut<()> {
         let journal = self.clone();
         Box::pin(async move {
             journal
@@ -688,57 +597,40 @@ impl ChildJournalStore for SharedJournal {
         true
     }
 
-    fn save_deferred(&self) -> BackendFuture<std::io::Result<Option<DeferredJournal>>> {
+    fn save_deferred(&self) -> IoFut<Option<DeferredJournal>> {
         let journal = self.clone();
         Box::pin(async move { journal.write(Write::Defer).await.map(Some) })
     }
 
-    fn load_records(&self, keys: Vec<String>) -> BackendFuture<std::io::Result<Vec<String>>> {
-        if self
-            .pending
-            .read(|pending| keys.iter().any(|key| pending.contains_key(key)))
-        {
-            let loads = keys
-                .into_iter()
-                .map(|key| self.load_record(key))
-                .collect::<Vec<_>>();
-            return Box::pin(async move {
-                let mut records = Vec::with_capacity(loads.len());
-                for load in loads {
-                    records.push(load.await?);
-                }
-                Ok(records)
-            });
-        }
-        let mut store = self.store.clone();
-        let state_id = Arc::clone(&self.state_id);
-        let fallback = keys
-            .iter()
-            .map(|key| self.load_record(key.clone()))
-            .collect::<Vec<_>>();
+    fn load_records(&self, keys: Vec<String>) -> IoFut<Vec<String>> {
+        let journal = self.clone();
         Box::pin(async move {
-            let wanted = keys
-                .iter()
-                .map(|key| EncodedPayload::by_key(key))
-                .collect::<Vec<_>>();
-            if let Ok(loaded) = EncodedPayload::load_many(&wanted, &mut store, &state_id).await
-                && let Ok(records) = loaded
-                    .iter()
-                    .map(|payload| payload.json().map(str::to_owned))
-                    .collect::<Result<Vec<_>, _>>()
+            if !journal
+                .pending
+                .read(|p| keys.iter().any(|k| p.contains_key(k)))
             {
-                return Ok(records);
+                let mut store = journal.store.clone();
+                let wanted: Vec<_> = keys.iter().map(|k| EncodedPayload::by_key(k)).collect();
+                if let Ok(loaded) =
+                    EncodedPayload::load_many(&wanted, &mut store, &journal.state_id).await
+                    && let Ok(records) = loaded
+                        .iter()
+                        .map(|p| p.json().map(str::to_owned))
+                        .collect::<Result<Vec<_>, _>>()
+                {
+                    return Ok(records);
+                }
             }
-            let mut records = Vec::with_capacity(fallback.len());
-            for load in fallback {
-                records.push(load.await?);
+            let mut records = Vec::with_capacity(keys.len());
+            for key in keys {
+                records.push(journal.load_record(key).await?);
             }
             Ok(records)
         })
     }
 
-    fn load_record(&self, key: String) -> BackendFuture<std::io::Result<String>> {
-        if let Some(json) = self.pending.read(|pending| pending.get(&key).cloned()) {
+    fn load_record(&self, key: String) -> IoFut<String> {
+        if let Some(json) = self.pending.read(|p| p.get(&key).cloned()) {
             return Box::pin(async move { Ok(json.to_string()) });
         }
         let mut store = self.store.clone();
@@ -751,49 +643,38 @@ impl ChildJournalStore for SharedJournal {
             {
                 Ok(loaded) => loaded,
                 Err(error) => {
-                    let Some(filed) =
-                        filed_by_content(&mut store, &state_id, &manifests, &key).await?
-                    else {
-                        return Err(std::io::Error::other(error));
+                    if store
+                        .read_record(&state_id, &key)
+                        .await
+                        .map_err(err)?
+                        .is_some()
+                    {
+                        return Err(err(error));
+                    }
+                    let known = match manifests.load_full() {
+                        Some(known) => known,
+                        None => {
+                            let scanned = Arc::new(
+                                EncodedPayload::manifests_by_content(&mut store, &state_id)
+                                    .await
+                                    .map_err(err)?,
+                            );
+                            manifests.store(Some(Arc::clone(&scanned)));
+                            scanned
+                        }
                     };
-                    EncodedPayload::by_key(&filed)
+                    let Some(filed) = known.get(&key) else {
+                        return Err(err(error));
+                    };
+                    EncodedPayload::by_key(filed)
                         .load(&mut store, &state_id)
                         .await
-                        .map_err(std::io::Error::other)?
+                        .map_err(err)?
                 }
             };
-            Ok(loaded.json().map_err(std::io::Error::other)?.to_owned())
+            Ok(loaded.json().map_err(err)?.to_owned())
         })
     }
-}
-
-async fn filed_by_content(
-    store: &mut SharedStore,
-    state_id: &str,
-    manifests: &SwapOption<HashMap<String, String>>,
-    key: &str,
-) -> std::io::Result<Option<String>> {
-    if store
-        .read_record(state_id, key)
-        .await
-        .map_err(std::io::Error::other)?
-        .is_some()
-    {
-        return Ok(None);
-    }
-    let known = match manifests.load_full() {
-        Some(known) => known,
-        None => {
-            let scanned = Arc::new(
-                EncodedPayload::manifests_by_content(store, state_id)
-                    .await
-                    .map_err(std::io::Error::other)?,
-            );
-            manifests.store(Some(Arc::clone(&scanned)));
-            scanned
-        }
-    };
-    Ok(known.get(key).cloned())
 }
 
 fn journal(
@@ -805,14 +686,14 @@ fn journal(
     let (writes, received) = mpsc::unbounded_channel();
     let pending = Pending::default();
     spawn_writer(write_journal(
-        Arc::clone(&state_id),
-        store.clone(),
         Fenced {
+            state_id: Arc::clone(&state_id),
+            store: store.clone(),
             owner: None,
             seed,
             next: 0,
             stale: false,
-            inflight: std::collections::VecDeque::new(),
+            inflight: VecDeque::new(),
             unresolved: Vec::new(),
             failure: None,
             retry: Vec::new(),
@@ -823,84 +704,37 @@ fn journal(
     ChildJournal::new(Arc::new(SharedJournal {
         state_id,
         store,
-        writes,
+        writes: Some(writes),
         manifests: Arc::default(),
         pending,
     }))
 }
 
-#[derive(Clone)]
-struct PeekedJournal(SharedJournal);
-
-impl ChildJournalStore for PeekedJournal {
-    fn load(&self) -> BackendFuture<std::io::Result<Option<String>>> {
-        let mut store = self.0.store.clone();
-        let state_id = Arc::clone(&self.0.state_id);
-        Box::pin(async move {
-            Ok(store
-                .peek(&state_id)
-                .await
-                .map_err(std::io::Error::other)?
-                .payload)
-        })
-    }
-
-    fn save(
-        &self,
-        _payload: String,
-        _records: Vec<(Arc<str>, Arc<str>)>,
-    ) -> BackendFuture<std::io::Result<()>> {
-        Box::pin(async { Err(writer_stopped()) })
-    }
-
-    fn save_deferred(&self) -> BackendFuture<std::io::Result<Option<DeferredJournal>>> {
-        Box::pin(async { Err(writer_stopped()) })
-    }
-
-    fn load_record(&self, key: String) -> BackendFuture<std::io::Result<String>> {
-        self.0.load_record(key)
-    }
-
-    fn load_records(&self, keys: Vec<String>) -> BackendFuture<std::io::Result<Vec<String>>> {
-        self.0.load_records(keys)
-    }
-
-    fn records_children(&self) -> bool {
-        false
-    }
-
-    fn verifies_records(&self) -> bool {
-        true
-    }
-}
-
 struct FactsJournal;
 
-fn keeps_only_facts() -> std::io::Error {
-    std::io::Error::other(
-        "a minimum write set session keeps only facts; its subagent journal is never written",
-    )
+fn err_facts<T: Send + 'static>() -> IoFut<T> {
+    Box::pin(async {
+        Err(err(
+            "a minimum write set session keeps only facts; its subagent journal is never written",
+        ))
+    })
 }
 
 impl ChildJournalStore for FactsJournal {
-    fn load(&self) -> BackendFuture<std::io::Result<Option<String>>> {
+    fn load(&self) -> IoFut<Option<String>> {
         Box::pin(async { Ok(None) })
     }
 
-    fn save(
-        &self,
-        _payload: String,
-        _records: Vec<(Arc<str>, Arc<str>)>,
-    ) -> BackendFuture<std::io::Result<()>> {
-        Box::pin(async { Err(keeps_only_facts()) })
+    fn save(&self, _: String, _: Records) -> IoFut<()> {
+        err_facts()
     }
 
-    fn save_deferred(&self) -> BackendFuture<std::io::Result<Option<DeferredJournal>>> {
-        Box::pin(async { Err(keeps_only_facts()) })
+    fn save_deferred(&self) -> IoFut<Option<DeferredJournal>> {
+        err_facts()
     }
 
-    fn load_record(&self, _key: String) -> BackendFuture<std::io::Result<String>> {
-        Box::pin(async { Err(keeps_only_facts()) })
+    fn load_record(&self, _: String) -> IoFut<String> {
+        err_facts()
     }
 
     fn records_children(&self) -> bool {
@@ -912,27 +746,22 @@ impl ChildJournalStore for FactsJournal {
     }
 }
 
-fn facts_journal() -> ChildJournal {
-    ChildJournal::new(Arc::new(FactsJournal))
-}
-
 pub(crate) fn peeked_journal(store: SharedStore, root_state_id: &str) -> ChildJournal {
     if store.facts_only() {
-        return facts_journal();
+        return ChildJournal::new(Arc::new(FactsJournal));
     }
-    let (writes, _) = mpsc::unbounded_channel();
-    ChildJournal::new(Arc::new(PeekedJournal(SharedJournal {
+    ChildJournal::new(Arc::new(SharedJournal {
         state_id: Arc::from(format!("{root_state_id}:subagents")),
         store,
-        writes,
+        writes: None,
         manifests: Arc::default(),
         pending: Pending::default(),
-    })))
+    }))
 }
 
 pub(crate) fn child_journal(store: SharedStore, root_state_id: &str) -> ChildJournal {
     if store.facts_only() {
-        return facts_journal();
+        return ChildJournal::new(Arc::new(FactsJournal));
     }
     journal(store, format!("{root_state_id}:subagents"), None)
 }

@@ -1,10 +1,3 @@
-use std::{
-    io::ErrorKind,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::atomic::{AtomicU64, Ordering},
-};
-
 use nanocode_executor::{
     UnixListener, UnixStream,
     fs::{self, DirBuilder},
@@ -12,11 +5,24 @@ use nanocode_executor::{
 };
 use nanocode_io::AsyncReadExt;
 use nanocode_sync::future::{Either, select};
+use std::{
+    ffi::OsStr,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::atomic::{AtomicU64, Ordering},
+};
 
 pub const NAME: &str = "Nanocode Computer Use";
 pub const IDENTIFIER: &str = "xyz.nanocode.cua";
 pub const SERVE: &str = "mcp-socket";
+pub const SHIPPED: &str = "nanocode-cua.app";
 const EXECUTABLE: &str = "nanocode-cua-driver";
+
+pub enum Signature {
+    Release,
+    AdHoc,
+}
 
 pub fn path() -> Result<PathBuf, String> {
     let home =
@@ -56,8 +62,8 @@ fn info_text() -> String {
 pub async fn installed() -> Result<Option<PathBuf>, String> {
     let app = path()?;
     match fs::read_to_string(app.join("Contents/Info.plist")).await {
-        Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(format!("cannot read {}: {error}", app.display())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}", app.display())),
         Ok(text) if text == info_text() => Ok(Some(app)),
         Ok(_) => Err(format!(
             "{} is not this nanocode's ({}): run nc cua install",
@@ -67,30 +73,21 @@ pub async fn installed() -> Result<Option<PathBuf>, String> {
     }
 }
 
-pub const SHIPPED: &str = "nanocode-cua.app";
-
-pub enum Signature {
-    Release,
-    AdHoc,
-}
-
-fn team() -> Option<&'static str> {
-    option_env!("NANOCODE_APPLE_TEAM_ID").filter(|team| !team.is_empty())
-}
-
 pub fn requirement() -> Result<String, String> {
-    let team = team().ok_or("this nanocode was built without NANOCODE_APPLE_TEAM_ID, so it accepts no release signature for the computer use app")?;
+    let team = option_env!("NANOCODE_APPLE_TEAM_ID")
+        .filter(|t| !t.is_empty())
+        .ok_or("this nanocode was built without NANOCODE_APPLE_TEAM_ID, so it accepts no release signature for the computer use app")?;
     Ok(format!(
         "anchor apple generic and identifier \"{IDENTIFIER}\" and certificate 1[field.1.2.840.113635.100.6.2.6] and certificate leaf[field.1.2.840.113635.100.6.1.13] and certificate leaf[subject.OU] = \"{team}\""
     ))
 }
 
-async fn tool(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
+async fn tool(program: &str, args: &[&OsStr]) -> Result<(), String> {
     let output = Command::new(program)
         .args(args)
         .output()
         .await
-        .map_err(|error| format!("cannot run {program}: {error}"))?;
+        .map_err(|e| format!("cannot run {program}: {e}"))?;
     if output.status.success() {
         return Ok(());
     }
@@ -104,7 +101,7 @@ async fn tool(program: &str, args: &[&std::ffi::OsStr]) -> Result<(), String> {
 pub async fn verify(app: &Path) -> Result<(), String> {
     let info = fs::read_to_string(app.join("Contents/Info.plist"))
         .await
-        .map_err(|error| format!("cannot read {}: {error}", app.display()))?;
+        .map_err(|e| format!("cannot read {}: {e}", app.display()))?;
     if info != info_text() {
         return Err(format!(
             "{} is not this nanocode's ({}) computer use app",
@@ -112,52 +109,50 @@ pub async fn verify(app: &Path) -> Result<(), String> {
             env!("CARGO_PKG_VERSION")
         ));
     }
-    let requirement = format!("-R={}", requirement()?);
+    let req = format!("-R={}", requirement()?);
     tool(
         "/usr/bin/codesign",
         &[
             "--verify".as_ref(),
             "--strict".as_ref(),
-            requirement.as_ref(),
+            req.as_ref(),
             app.as_os_str(),
         ],
     )
     .await
-    .map_err(|error| {
+    .map_err(|e| {
         format!(
-            "{} does not carry nanocode's release signature: {error}",
+            "{} does not carry nanocode's release signature: {e}",
             app.display()
         )
     })
 }
 
 pub async fn write(app: &Path, driver: &Path) -> Result<(), String> {
-    let failed =
-        |what: &str, error: std::io::Error| format!("cannot {what} {}: {error}", app.display());
+    let failed = |what: &str, e: std::io::Error| format!("cannot {what} {}: {e}", app.display());
     let executable = app.join("Contents/MacOS");
     fs::create_dir_all(&executable)
         .await
-        .map_err(|error| failed("create", error))?;
+        .map_err(|e| failed("create", e))?;
     fs::write(app.join("Contents/Info.plist"), info_text())
         .await
-        .map_err(|error| failed("write", error))?;
+        .map_err(|e| failed("write", e))?;
     fs::copy(driver, executable.join(EXECUTABLE))
         .await
-        .map_err(|error| failed("copy the driver into", error))?;
+        .map_err(|e| failed("copy the driver into", e))?;
     Ok(())
 }
 
 pub async fn install(driver: &Path) -> Result<(PathBuf, Signature), String> {
     let app = path()?;
-    let failed =
-        |what: &str, error: std::io::Error| format!("cannot {what} {}: {error}", app.display());
+    let failed = |what: &str, e: std::io::Error| format!("cannot {what} {}: {e}", app.display());
     let shipped = driver
         .parent()
         .ok_or_else(|| format!("{} has no directory", driver.display()))?
         .join(SHIPPED);
     let release = fs::try_exists(&shipped)
         .await
-        .map_err(|error| format!("cannot read {}: {error}", shipped.display()))?;
+        .map_err(|e| format!("cannot read {}: {e}", shipped.display()))?;
     if release {
         verify(&shipped).await?;
     }
@@ -165,7 +160,7 @@ pub async fn install(driver: &Path) -> Result<(PathBuf, Signature), String> {
         Ok(text) if text.contains(&format!("<string>{IDENTIFIER}</string>")) => {
             fs::remove_dir_all(&app)
                 .await
-                .map_err(|error| failed("replace", error))?
+                .map_err(|e| failed("replace", e))?;
         }
         Ok(_) => {
             return Err(format!(
@@ -173,16 +168,15 @@ pub async fn install(driver: &Path) -> Result<(PathBuf, Signature), String> {
                 app.display()
             ));
         }
-        Err(error)
-            if error.kind() == ErrorKind::NotFound
-                && !fs::try_exists(&app).await.unwrap_or(true) => {}
-        Err(error) => return Err(failed("read", error)),
+        Err(e)
+            if e.kind() == ErrorKind::NotFound && !fs::try_exists(&app).await.unwrap_or(true) => {}
+        Err(e) => return Err(failed("read", e)),
     }
     if release {
         if let Some(parent) = app.parent() {
             fs::create_dir_all(parent)
                 .await
-                .map_err(|error| failed("create the folder of", error))?;
+                .map_err(|e| failed("create the folder of", e))?;
         }
         tool("/usr/bin/ditto", &[shipped.as_os_str(), app.as_os_str()]).await?;
         verify(&app).await?;
@@ -215,11 +209,11 @@ pub async fn launch(app: &Path) -> Result<UnixStream, String> {
         .mode(0o700)
         .create(&dir)
         .await
-        .map_err(|error| format!("cannot create {}: {error}", dir.display()))?;
+        .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     let connected = accept(app, &dir.join("driver.sock")).await;
     let removed = fs::remove_dir_all(&dir)
         .await
-        .map_err(|error| format!("cannot remove {}: {error}", dir.display()));
+        .map_err(|e| format!("cannot remove {}: {e}", dir.display()));
     let stream = connected?;
     removed?;
     Ok(stream)
@@ -227,32 +221,27 @@ pub async fn launch(app: &Path) -> Result<UnixStream, String> {
 
 async fn accept(app: &Path, socket: &Path) -> Result<UnixStream, String> {
     let listener = UnixListener::bind(socket)
-        .map_err(|error| format!("cannot listen on {}: {error}", socket.display()))?;
-    let mut open = Command::new("/usr/bin/open");
-    open.args(["-n", "-g", "-W", "-a"])
+        .map_err(|e| format!("cannot listen on {}: {e}", socket.display()))?;
+    let mut child = Command::new("/usr/bin/open")
+        .args(["-n", "-g", "-W", "-a"])
         .arg(app)
         .arg("--args")
         .arg(SERVE)
         .arg(socket)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    let mut child = open
+        .stderr(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("cannot open {}: {error}", app.display()))?;
-    let accepted = match select(Box::pin(listener.accept()), Box::pin(child.wait())).await {
-        Either::Left((accepted, _)) => Ok(accepted),
-        Either::Right((exited, _)) => Err(exited),
-    };
-    match accepted {
-        Ok(Ok((stream, _))) => {
+        .map_err(|e| format!("cannot open {}: {e}", app.display()))?;
+    match select(Box::pin(listener.accept()), Box::pin(child.wait())).await {
+        Either::Left((Ok((stream, _)), _)) => {
             drop(nanocode_platform::spawn_task(async move {
                 let _ = child.wait().await;
             }));
             Ok(stream)
         }
-        Ok(Err(error)) => Err(format!("{NAME} did not connect: {error}")),
-        Err(exited) => {
+        Either::Left((Err(e), _)) => Err(format!("{NAME} did not connect: {e}")),
+        Either::Right((exited, _)) => {
             let mut stderr = String::new();
             if let Some(mut pipe) = child.stderr.take() {
                 let _ = pipe.read_to_string(&mut stderr).await;
@@ -260,7 +249,7 @@ async fn accept(app: &Path, socket: &Path) -> Result<UnixStream, String> {
             Err(format!(
                 "{} exited before it connected ({}): {}",
                 app.display(),
-                exited.map_or_else(|error| error.to_string(), |status| status.to_string()),
+                exited.map_or_else(|e| e.to_string(), |s| s.to_string()),
                 stderr.trim()
             ))
         }

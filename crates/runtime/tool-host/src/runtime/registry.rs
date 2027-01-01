@@ -1,12 +1,43 @@
-use super::execution::{
-    OpenToolSpan, panicked_tool_output, record_tool_content, tool_execution_span,
+use std::sync::{LazyLock, OnceLock, Weak};
+
+use nanocode_code_mode::{
+    CodeModeToolObservation, CodeModeToolset,
+    embedded::{COPY_HOST_TOOL, declares_hand, take_hand, tool_not_available},
+    remote::{HandAuthorizer, HandCallDecision, parse_copy_request},
 };
-use super::*;
-use crate::attachment::{ProcessRouteStore, RemoteRoute, RunnerRouting};
-use nanocode_code_mode::embedded::{declares_hand, take_hand, tool_not_available};
-use nanocode_code_mode::remote::{HandAuthorizer, HandCallDecision};
 use nanocode_sync::Atom;
-use std::sync::OnceLock;
+
+use super::{execution::OpenToolSpan, *};
+use crate::{
+    CodeModeToolPolicy,
+    attachment::{ProcessRouteStore, RemoteRoute, RunnerRouting},
+    embedded::{HandCalls, HostFuture},
+};
+
+struct WeakPool<T>(LazyLock<Atom<Vec<Weak<T>>>>);
+
+impl<T> WeakPool<T> {
+    const fn new() -> Self {
+        Self(LazyLock::new(Atom::default))
+    }
+
+    fn get_or_insert(&self, matches: impl Fn(&T) -> bool, build: impl FnOnce() -> T) -> Arc<T> {
+        if let Some(found) = self.0.read(|live| {
+            live.iter()
+                .filter_map(Weak::upgrade)
+                .find(|item| matches(item))
+        }) {
+            return found;
+        }
+        let entry = Arc::new(build());
+        let weak = Arc::downgrade(&entry);
+        self.0.update(|live| {
+            live.retain(|item| item.strong_count() > 0);
+            live.push(Weak::clone(&weak));
+        });
+        entry
+    }
+}
 
 pub struct RoutingCatalog<'a> {
     registry: &'a mut ToolRegistry,
@@ -47,13 +78,12 @@ impl RoutingCatalog<'_> {
     }
 
     #[must_use]
-    pub fn policies(&self) -> &[Arc<dyn crate::CodeModeToolPolicy>] {
+    pub fn policies(&self) -> &[Arc<dyn CodeModeToolPolicy>] {
         &self.registry.policies
     }
 
-    pub fn add_policy(&mut self, policy: Arc<dyn crate::CodeModeToolPolicy>) {
-        self.registry.policies.push(policy);
-        self.registry.catalog = OnceLock::new();
+    pub fn add_policy(&mut self, policy: Arc<dyn CodeModeToolPolicy>) {
+        self.registry.add_policy(policy);
     }
 
     pub fn insert_provider_first(&mut self, provider: Arc<dyn DynamicToolProvider>) {
@@ -68,8 +98,8 @@ pub(crate) struct ToolRegistry {
     exposures: Vec<ToolExposure>,
     by_name: HashMap<Box<str>, usize>,
     pub(super) providers: Vec<Arc<dyn DynamicToolProvider>>,
-    pub(super) policies: Vec<Arc<dyn crate::CodeModeToolPolicy>>,
-    pub(super) hand_calls: Option<Arc<dyn crate::embedded::HandCalls>>,
+    pub(super) policies: Vec<Arc<dyn CodeModeToolPolicy>>,
+    pub(super) hand_calls: Option<Arc<dyn HandCalls>>,
     pub(super) hand_authorizer: Option<Arc<dyn HandAuthorizer>>,
     nested_gate: Arc<super::admission::AdmissionGate>,
     excluded_code_tools: HashSet<String>,
@@ -103,7 +133,7 @@ pub(super) struct Catalog {
     pub(super) names: HashSet<String>,
     normalized: HashSet<String>,
     nested: Vec<ToolDefinition>,
-    metadata: Atom<Option<std::sync::Weak<[Arc<Value>]>>>,
+    metadata: Atom<Option<Weak<[Arc<Value>]>>>,
 }
 
 impl Catalog {
@@ -112,67 +142,60 @@ impl Catalog {
         exposures: &[ToolExposure],
         excluded: &HashSet<String>,
     ) -> Arc<Self> {
-        static LIVE: std::sync::LazyLock<Atom<Vec<std::sync::Weak<Catalog>>>> =
-            std::sync::LazyLock::new(Atom::default);
-        let live = LIVE.read(|live| {
-            live.iter()
-                .filter_map(std::sync::Weak::upgrade)
-                .find(|catalog| {
-                    catalog.definitions == definitions
-                        && catalog.exposures == exposures
-                        && catalog.excluded == *excluded
-                })
-        });
-        if let Some(catalog) = live {
-            return catalog;
-        }
-        let offered = || {
-            definitions
-                .iter()
-                .zip(exposures)
-                .filter(|(definition, exposure)| {
-                    exposure.is_available_in_code_mode() && !excluded.contains(definition.name())
-                })
-                .map(|(definition, _)| nested_definition(definition.clone()))
-        };
-        let registered = first_normalized_definitions(offered());
-        let mut ordered = registered.clone();
-        let mut nested = first_normalized_definitions(
-            offered().filter(|definition| !host_owned_name(definition.name())),
-        );
-        if !crate::sim::mutated(crate::sim::Mutation::NestedToolsUnsorted) {
-            crate::code_mode_order::sort_definitions(&mut ordered);
-            crate::code_mode_order::sort_definitions(&mut nested);
-        }
-        let catalog = Arc::new(Self {
-            definitions: definitions.to_vec(),
-            exposures: exposures.to_vec(),
-            excluded: excluded.clone(),
-            names: registered
-                .iter()
-                .map(|definition| definition.name().to_owned())
-                .collect(),
-            normalized: registered
-                .iter()
-                .map(|definition| crate::selection::normalize_public_tool_name(definition.name()))
-                .collect(),
-            nested,
-            registered,
-            ordered,
-            metadata: Atom::new(None),
-        });
-        let weak = Arc::downgrade(&catalog);
-        LIVE.update(|live| {
-            live.retain(|catalog| catalog.strong_count() > 0);
-            live.push(std::sync::Weak::clone(&weak));
-        });
-        catalog
+        static LIVE: WeakPool<Catalog> = WeakPool::new();
+        LIVE.get_or_insert(
+            |catalog| {
+                catalog.definitions == definitions
+                    && catalog.exposures == exposures
+                    && catalog.excluded == *excluded
+            },
+            || {
+                let offered = || {
+                    definitions
+                        .iter()
+                        .zip(exposures)
+                        .filter(|(definition, exposure)| {
+                            exposure.is_available_in_code_mode()
+                                && !excluded.contains(definition.name())
+                        })
+                        .map(|(definition, _)| nested_definition(definition.clone()))
+                };
+                let registered = first_normalized_definitions(offered());
+                let mut ordered = registered.clone();
+                let mut nested = first_normalized_definitions(
+                    offered().filter(|definition| !host_owned_name(definition.name())),
+                );
+                if !crate::sim::mutated(crate::sim::Mutation::NestedToolsUnsorted) {
+                    crate::code_mode_order::sort_definitions(&mut ordered);
+                    crate::code_mode_order::sort_definitions(&mut nested);
+                }
+                Self {
+                    definitions: definitions.to_vec(),
+                    exposures: exposures.to_vec(),
+                    excluded: excluded.clone(),
+                    names: registered
+                        .iter()
+                        .map(|definition| definition.name().to_owned())
+                        .collect(),
+                    normalized: registered
+                        .iter()
+                        .map(|definition| {
+                            crate::selection::normalize_public_tool_name(definition.name())
+                        })
+                        .collect(),
+                    nested,
+                    registered,
+                    ordered,
+                    metadata: Atom::new(None),
+                }
+            },
+        )
     }
 
     fn metadata(&self) -> Arc<[Arc<Value>]> {
         if let Some(metadata) = self
             .metadata
-            .read(|metadata| metadata.as_ref().and_then(std::sync::Weak::upgrade))
+            .read(|metadata| metadata.as_ref().and_then(Weak::upgrade))
         {
             return metadata;
         }
@@ -245,62 +268,57 @@ impl ToolRegistry {
             ToolInput::SharedFunction(arguments) => ("function", arguments.get()),
             ToolInput::Freeform(arguments) => ("freeform", arguments.as_str()),
         };
-        let arguments_content = trace_content.then(|| arguments.to_owned());
-        let span = tool_execution_span(name, context, arguments.len(), arguments_kind, 1, "");
-        let open = OpenToolSpan::new(&span);
-        if let Some(arguments_content) = &arguments_content {
-            record_tool_content(&span, "tool.arguments", arguments_content);
-        }
-        let started_at = nanocode_platform::now();
-        let dispatch = async {
-            if let Some((handler, _definition)) = self.get(name) {
-                return match handler.execute(input, context).await {
-                    Ok(execution) => execution,
-                    Err(error) => ToolOutput::error(error.to_string()),
-                };
-            }
-            let provider_input = match input {
-                ToolInput::Function(_) | ToolInput::SharedFunction(_) => {
-                    match serde_json::from_str::<Value>(input.function_str().unwrap_or_default()) {
-                        Ok(arguments) => arguments,
-                        Err(error) => {
-                            return ToolOutput::error(format!(
-                                "failed to decode {name} arguments: {error}"
-                            ));
+        let open = OpenToolSpan::open(
+            name,
+            context,
+            arguments.len(),
+            arguments_kind,
+            1,
+            "",
+            trace_content.then_some(arguments),
+            trace_content,
+        );
+        open.run_guarded(
+            async {
+                if let Some((handler, _)) = self.get(name) {
+                    return handler
+                        .execute(input, context)
+                        .await
+                        .unwrap_or_else(|error| ToolOutput::error(error.to_string()));
+                }
+                let provider_input = match input {
+                    ToolInput::Function(_) | ToolInput::SharedFunction(_) => {
+                        match serde_json::from_str::<Value>(
+                            input.function_str().unwrap_or_default(),
+                        ) {
+                            Ok(arguments) => arguments,
+                            Err(error) => {
+                                return ToolOutput::error(format!(
+                                    "failed to decode {name} arguments: {error}"
+                                ));
+                            }
                         }
                     }
-                }
-                ToolInput::Freeform(_) => {
-                    return ToolOutput::error(format!(
-                        "dynamic tool {name} requires object arguments"
-                    ));
-                }
-            };
-            let Some(provider) = (!host_owned_name(name))
-                .then(|| {
-                    self.providers
+                    ToolInput::Freeform(_) => {
+                        return ToolOutput::error(format!(
+                            "dynamic tool {name} requires object arguments"
+                        ));
+                    }
+                };
+                if !host_owned_name(name)
+                    && let Some(provider) = self
+                        .providers
                         .iter()
                         .find(|provider| provider.contains(name))
-                })
-                .flatten()
-            else {
-                return ToolOutput::error(format!("unsupported tool call: {name}"));
-            };
-            if let Some(execution) = provider.execute(name, provider_input, context).await {
-                return execution;
-            }
-            ToolOutput::error(format!("unsupported tool call: {name}"))
-        }
-        .instrument(span.clone());
-        let execution = match AssertUnwindSafe(dispatch).catch_unwind().await {
-            Ok(execution) => execution,
-            Err(payload) => panicked_tool_output(&span, payload),
-        };
-        let output_content = trace_content
-            .then(|| serde_json::to_string(&execution.output).ok())
-            .flatten();
-        open.finish(started_at, &execution, output_content.as_deref());
-        execution
+                    && let Some(execution) = provider.execute(name, provider_input, context).await
+                {
+                    return execution;
+                }
+                ToolOutput::error(format!("unsupported tool call: {name}"))
+            },
+            |execution| execution,
+        )
+        .await
     }
 
     pub(crate) async fn execute_nested(
@@ -316,7 +334,6 @@ impl ToolRegistry {
         let arguments_content = trace_content
             .then(|| serde_json::to_string(&input).ok())
             .flatten();
-        let arguments_bytes = arguments_content.as_ref().map_or(0, String::len);
         let arguments_kind = match &input {
             Value::Null => "null",
             Value::Bool(_) => "boolean",
@@ -341,32 +358,26 @@ impl ToolRegistry {
             })
             .flatten()
             .unwrap_or_default();
-        let span = tool_execution_span(
+        let open = OpenToolSpan::open(
             name,
             context,
-            arguments_bytes,
+            arguments_content.as_ref().map_or(0, String::len),
             arguments_kind,
             arguments_count,
             &argument_keys,
+            arguments_content.as_deref(),
+            trace_content,
         );
-        let open = OpenToolSpan::new(&span);
-        if let Some(arguments_content) = &arguments_content {
-            record_tool_content(&span, "tool.arguments", arguments_content);
-        }
         if self.excluded_code_tools.contains(name) {
-            let refused = ToolOutput::error(format!(
+            return open.refuse(ToolOutput::error(format!(
                 "hand tool `{name}` is not permitted for this session"
-            ));
-            open.refuse(&refused);
-            return refused;
+            )));
         }
         if !self.lists(name)
             && !self.routes_to_hand(&input)
-            && !self.resolve(name).instrument(span.clone()).await
+            && !self.resolve(name).instrument(open.span.clone()).await
         {
-            let refused = tool_not_available(name);
-            open.refuse(&refused);
-            return refused;
+            return open.refuse(tool_not_available(name));
         }
         let (input, hand) = match &self.hand_calls {
             Some(calls) => match take_hand(self.declares_hand(name), calls.auto(name), input) {
@@ -374,95 +385,38 @@ impl ToolRegistry {
                     input,
                     hand.filter(|hand| !calls.here(hand)).zip(Some(calls)),
                 ),
-                Err(refused) => {
-                    open.refuse(&refused);
-                    return refused;
-                }
+                Err(refused) => return open.refuse(refused),
             },
             None => (input, None),
         };
         if let Some((hand, calls)) = hand {
-            span.record("tool.hand", hand.as_str());
+            open.span.record("tool.hand", hand.as_str());
             if let Some(authorizer) = &self.hand_authorizer
                 && let HandCallDecision::Refuse(refusal) = authorizer
                     .authorize_call(context.session_id(), &hand, name, &input)
-                    .instrument(span.clone())
+                    .instrument(open.span.clone())
                     .await
             {
-                let refused = ToolOutput::error(refusal);
-                open.refuse(&refused);
-                return refused;
+                return open.refuse(ToolOutput::error(refusal));
             }
             let started_at = nanocode_platform::now();
             let execution = calls
                 .call(&hand, name, input, context)
-                .instrument(span.clone())
+                .instrument(open.span.clone())
                 .await;
-            let output_content = trace_content
-                .then(|| serde_json::to_string(&execution.output).ok())
-                .flatten();
-            open.finish(started_at, &execution, output_content.as_deref());
+            open.finish_traced(started_at, &execution);
             return execution;
         }
-        let queued_at = nanocode_platform::now();
-        let mut paths = std::collections::BTreeMap::<String, bool>::new();
-        for access in self
-            .policies
-            .iter()
-            .flat_map(|policy| policy.file_access(name, &input))
-        {
-            let (path, writes) = match access {
-                crate::FileAccess::Read(path) => (path, false),
-                crate::FileAccess::Write(path) => (path, true),
-            };
-            *paths.entry(path).or_default() |= writes;
-        }
-        let written = paths
-            .iter()
-            .filter(|(_, writes)| **writes)
-            .map(|(path, _)| path.clone())
-            .collect::<Vec<_>>();
-        span.record(
-            "tool.admission",
-            match paths.values().max() {
-                None => "free",
-                Some(false) => "shared",
-                Some(true) => "exclusive",
-            },
-        );
         let origin = context.call_id().rsplit_once('/').map(|(origin, _)| origin);
-        let mut admissions = Vec::with_capacity(paths.len());
-        for (path, writes) in paths {
-            let access = if writes {
-                crate::FileAccess::Write(path)
-            } else {
-                crate::FileAccess::Read(path)
-            };
-            admissions.push(
-                self.nested_gate
-                    .admit(access, origin)
-                    .instrument(span.clone())
-                    .await,
-            );
-        }
-        span.record(
-            "tool.admission.wait_ns",
-            u64::try_from(nanocode_platform::elapsed(queued_at).as_nanos()).unwrap_or(u64::MAX),
-        );
-        let started_at = nanocode_platform::now();
-        let dispatch = self
-            .execute_nested_inner(name, input, context)
-            .instrument(span.clone());
-        let execution = match AssertUnwindSafe(dispatch).catch_unwind().await {
-            Ok(execution) => execution,
-            Err(payload) => panicked_tool_output(&span, payload),
-        };
-        let execution = with_written(execution, written);
-        let output_content = trace_content
-            .then(|| serde_json::to_string(&execution.output).ok())
-            .flatten();
-        open.finish(started_at, &execution, output_content.as_deref());
-        execution
+        let (_admissions, written) = self
+            .nested_gate
+            .admit_paths(&self.policies, name, &input, origin, &open.span)
+            .await;
+        open.run_guarded(
+            self.execute_nested_inner(name, input, context),
+            |execution| with_written(execution, written),
+        )
+        .await
     }
 
     async fn execute_nested_inner(
@@ -485,56 +439,21 @@ impl ToolRegistry {
             let Some(provider) = self.provider_of(name) else {
                 return tool_not_available(name);
             };
-            if let Some(execution) = provider.execute(name, input, context).await {
-                return execution;
-            }
-            return ToolOutput::error(format!("unsupported nested tool call: {name}"));
+            return provider
+                .execute(name, input, context)
+                .await
+                .unwrap_or_else(|| {
+                    ToolOutput::error(format!("unsupported nested tool call: {name}"))
+                });
         };
         let input = match nested_input(definition, name, &input) {
             Ok(input) => input,
             Err(refused) => return refused,
         };
-        match handler.execute(input, context).await {
-            Ok(execution) => execution,
-            Err(error) => ToolOutput::error(error.to_string()),
-        }
-    }
-
-    fn recover_nested<'a>(
-        &'a self,
-        name: &'a str,
-        input: Value,
-        context: ToolContext<'a>,
-    ) -> Option<crate::embedded::HostFuture<'a, Option<ToolOutput>>> {
-        let input = match &self.hand_calls {
-            Some(calls) => match take_hand(self.declares_hand(name), calls.auto(name), input) {
-                Ok((_, Some(hand))) if !calls.here(&hand) => {
-                    return Some(Box::pin(async move { calls.recover(&hand, context).await }));
-                }
-                Ok((input, _)) => input,
-                Err(_) => return None,
-            },
-            None => input,
-        };
-        if host_owned_name(name) {
-            return None;
-        }
-        if let Some((handler, definition)) = self.get(name) {
-            return handler.recover(nested_input(definition, name, &input).ok()?, context);
-        }
-        if self.providers.is_empty() {
-            return None;
-        }
-        Some(Box::pin(async move {
-            if !self.resolve(name).await {
-                return None;
-            }
-            let provider = self.provider_of(name)?;
-            if !provider.resumes(name) {
-                return None;
-            }
-            provider.recover(name, input, context).await
-        }))
+        handler
+            .execute(input, context)
+            .await
+            .unwrap_or_else(|error| ToolOutput::error(error.to_string()))
     }
 
     pub(crate) fn workspace_tool(&self, name: &str) -> bool {
@@ -565,13 +484,13 @@ impl ToolRegistry {
 
     pub(super) fn catalog(&self) -> &Arc<Catalog> {
         self.catalog.get_or_init(|| {
-            let definitions = self
+            let definitions: Vec<_> = self
                 .definitions
                 .iter()
                 .map(|definition| {
                     crate::policy::code_mode_definition(&self.policies, definition.clone())
                 })
-                .collect::<Vec<_>>();
+                .collect();
             Catalog::of(&definitions, &self.exposures, &self.excluded_code_tools)
         })
     }
@@ -587,13 +506,13 @@ impl ToolRegistry {
 
     pub(super) fn without_escalation(&mut self) {
         for (tool, definition) in self.ordered.iter_mut().zip(&mut self.definitions) {
-            *tool = crate::escalation::Unescalated::wrap(Arc::clone(tool));
+            *tool = crate::escalation::wrap(Arc::clone(tool));
             *definition = tool.definition();
         }
         self.catalog = OnceLock::new();
     }
 
-    pub(super) fn add_policy(&mut self, policy: Arc<dyn crate::CodeModeToolPolicy>) {
+    pub(super) fn add_policy(&mut self, policy: Arc<dyn CodeModeToolPolicy>) {
         self.policies.push(policy);
         self.catalog = OnceLock::new();
     }
@@ -603,22 +522,12 @@ impl ToolRegistry {
         self.catalog = OnceLock::new();
     }
 
-    fn provided_definitions(&self) -> Vec<ToolDefinition> {
-        self.providers
+    pub(crate) fn shared_nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
+        let provided: Vec<_> = self
+            .providers
             .iter()
             .flat_map(|provider| provider.available_definitions())
-            .collect()
-    }
-
-    pub(crate) fn nested_tool_metadata(&self) -> Vec<Value> {
-        self.shared_nested_tool_metadata()
-            .iter()
-            .map(|tool| Value::clone(tool))
-            .collect()
-    }
-
-    pub(crate) fn shared_nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
-        let provided = self.provided_definitions();
+            .collect();
         if provided.is_empty() {
             let metadata = self.catalog().metadata();
             if !self.held.catalog.read(|held| {
@@ -630,42 +539,29 @@ impl ToolRegistry {
             return metadata;
         }
         let definitions = self.code_mode_definitions_with(provided);
-        static LIVE: std::sync::LazyLock<Atom<Vec<std::sync::Weak<NestedMetadata>>>> =
-            std::sync::LazyLock::new(Atom::default);
-        let cached = self.held.nested.read(|cached| {
+        if let Some(metadata) = self.held.nested.read(|cached| {
             cached
                 .as_ref()
                 .filter(|cached| cached.offers(&definitions))
                 .map(|cached| Arc::clone(&cached.metadata))
-        });
-        if let Some(metadata) = cached {
+        }) {
             return metadata;
         }
-        let live = LIVE.read(|live| {
-            live.iter()
-                .filter_map(std::sync::Weak::upgrade)
-                .find(|entry| entry.offers(&definitions))
-        });
-        let entry = match live {
-            Some(entry) => entry,
-            None => {
+        static LIVE: WeakPool<NestedMetadata> = WeakPool::new();
+        let entry = LIVE.get_or_insert(
+            |entry| entry.offers(&definitions),
+            || {
                 let metadata = nanocode_code_mode::shared_tool_metadata(
                     definitions
                         .iter()
                         .map(|definition| definition_metadata(definition.name(), definition)),
                 );
-                let entry = Arc::new(NestedMetadata {
-                    definitions,
+                NestedMetadata {
+                    definitions: definitions.clone(),
                     metadata,
-                });
-                let weak = Arc::downgrade(&entry);
-                LIVE.update(|live| {
-                    live.retain(|entry| entry.strong_count() > 0);
-                    live.push(std::sync::Weak::clone(&weak));
-                });
-                entry
-            }
-        };
+                }
+            },
+        );
         let metadata = Arc::clone(&entry.metadata);
         self.held.nested.set(Some(entry));
         metadata
@@ -684,10 +580,7 @@ impl ToolRegistry {
     }
 
     pub(super) fn from_ordered(ordered: Vec<Arc<dyn Tool>>) -> Self {
-        let definitions = ordered
-            .iter()
-            .map(|tool| tool.definition())
-            .collect::<Vec<_>>();
+        let definitions: Vec<_> = ordered.iter().map(|tool| tool.definition()).collect();
         let by_name = definitions
             .iter()
             .enumerate()
@@ -821,16 +714,23 @@ impl ToolRegistry {
     }
 
     pub(crate) fn code_mode_tool_names(&self) -> Vec<(String, String)> {
-        let mut names = self
-            .model_code_mode_definitions()
-            .into_iter()
-            .map(|definition| {
-                (
-                    crate::selection::normalize_public_tool_name(definition.name()),
-                    definition.name().to_owned(),
-                )
-            })
-            .collect::<Vec<_>>();
+        let mut names: Vec<_> = first_normalized_definitions(
+            self.catalog().registered.iter().cloned().chain(
+                self.providers
+                    .iter()
+                    .filter(|provider| provider.model_catalog_visible())
+                    .flat_map(|provider| provider.available_definitions())
+                    .filter(|definition| !self.excluded_code_tools.contains(definition.name())),
+            ),
+        )
+        .into_iter()
+        .map(|definition| {
+            (
+                crate::selection::normalize_public_tool_name(definition.name()),
+                definition.name().to_owned(),
+            )
+        })
+        .collect();
         names.sort();
         names
     }
@@ -842,7 +742,7 @@ impl ToolRegistry {
     pub(crate) fn code_mode_tool_summaries(&self) -> Vec<(String, String)> {
         let registered = &self.catalog().normalized;
         let mut seen = HashSet::new();
-        let mut summaries = self
+        let mut summaries: Vec<_> = self
             .providers
             .iter()
             .flat_map(|provider| provider.code_mode_tool_summaries())
@@ -853,21 +753,9 @@ impl ToolRegistry {
                     && seen.insert(normalized.clone()))
                 .then_some((normalized, description))
             })
-            .collect::<Vec<_>>();
+            .collect();
         summaries.sort_by(|left, right| left.0.cmp(&right.0));
         summaries
-    }
-
-    fn model_code_mode_definitions(&self) -> Vec<ToolDefinition> {
-        first_normalized_definitions(
-            self.catalog().registered.iter().cloned().chain(
-                self.providers
-                    .iter()
-                    .filter(|provider| provider.model_catalog_visible())
-                    .flat_map(|provider| provider.available_definitions())
-                    .filter(|definition| !self.excluded_code_tools.contains(definition.name())),
-            ),
-        )
     }
 
     fn code_mode_definitions_with(&self, provided: Vec<ToolDefinition>) -> Vec<ToolDefinition> {
@@ -928,9 +816,8 @@ fn definition_metadata(name: &str, definition: &ToolDefinition) -> Value {
         ToolDefinition::ToolSearch { .. } => "tool_search",
         ToolDefinition::WebSearch { .. } => "web_search",
     };
-    let metadata_name = crate::selection::normalize_public_tool_name(name);
     json!({
-        "name": metadata_name,
+        "name": crate::selection::normalize_public_tool_name(name),
         "tool_name": name,
         "description": definition.description(),
         "kind": kind,
@@ -985,7 +872,7 @@ fn with_written(mut execution: ToolOutput, written: Vec<String>) -> ToolOutput {
         return execution;
     }
     metadata.insert("written".into(), Value::from(written));
-    if let Ok(raw) = serde_json::value::to_raw_value(&metadata) {
+    if let Ok(raw) = to_raw_value(&metadata) {
         execution.metadata = Some(raw);
     }
     execution
@@ -1007,13 +894,19 @@ fn nested_input(
         ToolDefinition::Function { .. } | ToolDefinition::ToolSearch { .. } => to_raw_value(input)
             .map(ToolInput::Function)
             .map_err(|error| ToolOutput::error(format!("failed to encode {name} input: {error}"))),
-        ToolDefinition::Custom { .. } => freeform(input)
-            .map(|input| ToolInput::Freeform(input.to_owned()))
-            .ok_or_else(|| {
-                ToolOutput::error(format!(
-                    "nested freeform tool {name} requires a string argument or {{ input }}"
-                ))
-            }),
+        ToolDefinition::Custom { .. } => match input {
+            Value::String(text) => Some(text.as_str()),
+            Value::Object(fields) if fields.len() == 1 => {
+                fields.get("input").and_then(Value::as_str)
+            }
+            _ => None,
+        }
+        .map(|input| ToolInput::Freeform(input.to_owned()))
+        .ok_or_else(|| {
+            ToolOutput::error(format!(
+                "nested freeform tool {name} requires a string argument or {{ input }}"
+            ))
+        }),
         ToolDefinition::WebSearch { .. } => Err(ToolOutput::error(
             "the Responses web_search tool runs on the provider and cannot execute as a nested Code Mode tool",
         )),
@@ -1023,17 +916,12 @@ fn nested_input(
     }
 }
 
-fn freeform(input: &Value) -> Option<&str> {
-    match input {
-        Value::String(input) => Some(input),
-        Value::Object(fields) if fields.len() == 1 => fields.get("input")?.as_str(),
-        _ => None,
-    }
-}
-
-impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
+impl CodeModeToolset for ToolRegistry {
     fn nested_tool_metadata(&self) -> Vec<Value> {
-        Self::nested_tool_metadata(self)
+        self.shared_nested_tool_metadata()
+            .iter()
+            .map(|tool| Value::clone(tool))
+            .collect()
     }
 
     fn shared_nested_tool_metadata(&self) -> Arc<[Arc<Value>]> {
@@ -1045,7 +933,7 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
         name: &'a str,
         input: Value,
         context: ToolContext<'a>,
-    ) -> crate::embedded::HostFuture<'a, ToolOutput> {
+    ) -> HostFuture<'a, ToolOutput> {
         Box::pin(Self::execute_nested(self, name, input, context))
     }
 
@@ -1054,14 +942,14 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
         name: &'a str,
         input: Value,
         context: ToolContext<'a>,
-    ) -> crate::embedded::HostFuture<'a, ToolOutput> {
-        if name == nanocode_code_mode::embedded::COPY_HOST_TOOL {
+    ) -> HostFuture<'a, ToolOutput> {
+        if name == COPY_HOST_TOOL {
             let calls = self.hand_calls.clone();
             return Box::pin(async move {
                 let Some(calls) = calls else {
                     return ToolOutput::error("cross-hand copy is not available in this host");
                 };
-                let req = match nanocode_code_mode::remote::parse_copy_request(input) {
+                let req = match parse_copy_request(input) {
                     Ok(req) => req,
                     Err(err) => return ToolOutput::error(err.to_string()),
                 };
@@ -1084,8 +972,36 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
         name: &'a str,
         input: Value,
         context: ToolContext<'a>,
-    ) -> Option<crate::embedded::HostFuture<'a, Option<ToolOutput>>> {
-        Self::recover_nested(self, name, input, context)
+    ) -> Option<HostFuture<'a, Option<ToolOutput>>> {
+        let input = match &self.hand_calls {
+            Some(calls) => match take_hand(self.declares_hand(name), calls.auto(name), input) {
+                Ok((_, Some(hand))) if !calls.here(&hand) => {
+                    return Some(Box::pin(async move { calls.recover(&hand, context).await }));
+                }
+                Ok((input, _)) => input,
+                Err(_) => return None,
+            },
+            None => input,
+        };
+        if host_owned_name(name) {
+            return None;
+        }
+        if let Some((handler, definition)) = self.get(name) {
+            return handler.recover(nested_input(definition, name, &input).ok()?, context);
+        }
+        if self.providers.is_empty() {
+            return None;
+        }
+        Some(Box::pin(async move {
+            if !self.resolve(name).await {
+                return None;
+            }
+            let provider = self.provider_of(name)?;
+            if !provider.resumes(name) {
+                return None;
+            }
+            provider.recover(name, input, context).await
+        }))
     }
 
     fn cell_observed(&self, origin_call_id: &str, observed: bool) {
@@ -1094,7 +1010,7 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
 
     fn append_observation_content(
         &self,
-        calls: &[nanocode_code_mode::CodeModeToolObservation<'_>],
+        calls: &[CodeModeToolObservation<'_>],
         content: &mut Vec<crate::ToolOutputContent>,
     ) {
         for policy in &self.policies {
@@ -1115,10 +1031,7 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
             .any(|policy| policy.session_busy(session_id))
     }
 
-    fn running_output<'a>(
-        &'a self,
-        call_id: &'a str,
-    ) -> crate::embedded::HostFuture<'a, Option<String>> {
+    fn running_output<'a>(&'a self, call_id: &'a str) -> HostFuture<'a, Option<String>> {
         Box::pin(async move {
             for policy in &self.policies {
                 if let Some(output) = policy.running_output(call_id).await {
@@ -1135,7 +1048,7 @@ impl nanocode_code_mode::CodeModeToolset for ToolRegistry {
             .find_map(|policy| policy.returns_within(name, input))
     }
 
-    fn session_notice<'a>(&'a self, session_id: &'a str) -> crate::embedded::HostFuture<'a, ()> {
+    fn session_notice<'a>(&'a self, session_id: &'a str) -> HostFuture<'a, ()> {
         let waits: Vec<_> = self
             .policies
             .iter()

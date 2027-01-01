@@ -1,9 +1,10 @@
 use std::{
     cell::RefCell,
+    collections::BTreeMap,
     fmt::{self, Write as _},
     io,
     sync::atomic::{AtomicU64, Ordering},
-    time::{Instant, SystemTime, UNIX_EPOCH},
+    time::{Instant, UNIX_EPOCH},
 };
 
 use nanocode_sync::Atom;
@@ -12,24 +13,124 @@ use nanocode_trace::{
     field::{self, Field, FieldSet, Value, Visit},
     span::{Attributes, Record},
 };
+use serde::ser::{SerializeMap, SerializeSeq, Serializer as _};
+use serde_json::{Serializer, Value as JsonValue};
 
-use crate::{
-    json, pretty,
-    style::{Color, Style},
-    subscriber::{Context, Layer, Scope, SpanRef},
-};
+use crate::subscriber::{Context, Layer, Scope, SpanRef};
 
-const NANOS_PER_SECOND: i64 = 1_000_000_000;
-const SECONDS_PER_DAY: i64 = 86_400;
-const NANOS_PER_MICRO: u32 = 1_000;
-const LARGEST_FOUR_DIGIT_YEAR: i64 = 9_999;
-const TIMING_UNITS: [&str; 4] = ["ns", "µs", "ms", "s"];
-const TIMING_STEP: f64 = 1_000.0;
-const SPAN_NEW: &str = "new";
-const SPAN_CLOSE: &str = "close";
-const MESSAGE: &[&str] = &["message"];
-const MESSAGE_AND_TIMES: &[&str] = &["message", "time.busy", "time.idle"];
-const NO_COLOR: &str = "NO_COLOR";
+const RESET: &str = "\x1b[0m";
+const BOLD: u8 = 1;
+const DIMMED: u8 = 2;
+const ITALIC: u8 = 4;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Color {
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Purple,
+    Fixed(u8),
+}
+
+impl Color {
+    pub(crate) const fn normal(self) -> Style {
+        Style(0, Some(self))
+    }
+    pub(crate) const fn bold(self) -> Style {
+        Style(BOLD, Some(self))
+    }
+    pub(crate) const fn paint<T: fmt::Display>(self, text: T) -> Painted<T> {
+        Painted(self.normal(), text)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Style(u8, Option<Color>);
+
+impl Style {
+    pub(crate) const fn new() -> Self {
+        Self(0, None)
+    }
+    pub(crate) const fn bold(self) -> Self {
+        Self(self.0 | BOLD, self.1)
+    }
+    const fn dimmed(self) -> Self {
+        Self(self.0 | DIMMED, self.1)
+    }
+    const fn italic(self) -> Self {
+        Self(self.0 | ITALIC, self.1)
+    }
+    const fn is_plain(self) -> bool {
+        self.0 == 0 && self.1.is_none()
+    }
+    pub(crate) const fn paint<T: fmt::Display>(self, text: T) -> Painted<T> {
+        Painted(self, text)
+    }
+    const fn suffix(self) -> &'static str {
+        if self.is_plain() { "" } else { RESET }
+    }
+    const fn infix(self, next: Self) -> Infix {
+        Infix(self, next)
+    }
+}
+
+impl fmt::Display for Style {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.is_plain() {
+            return Ok(());
+        }
+        f.write_str("\x1b[")?;
+        let mut sep = false;
+        for (bit, code) in [(BOLD, "1"), (DIMMED, "2"), (ITALIC, "3")] {
+            if self.0 & bit != 0 {
+                if sep {
+                    f.write_str(";")?;
+                }
+                sep = true;
+                f.write_str(code)?;
+            }
+        }
+        if let Some(c) = self.1 {
+            if sep {
+                f.write_str(";")?;
+            }
+            match c {
+                Color::Red => f.write_str("31")?,
+                Color::Green => f.write_str("32")?,
+                Color::Yellow => f.write_str("33")?,
+                Color::Blue => f.write_str("34")?,
+                Color::Purple => f.write_str("35")?,
+                Color::Fixed(n) => write!(f, "38;5;{n}")?,
+            }
+        }
+        f.write_str("m")
+    }
+}
+
+pub(crate) struct Painted<T>(Style, T);
+
+impl<T: fmt::Display> fmt::Display for Painted<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}{}{}", self.0, self.1, self.0.suffix())
+    }
+}
+
+struct Infix(Style, Style);
+
+impl fmt::Display for Infix {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let (a, b) = (self.0, self.1);
+        if a == b {
+            return Ok(());
+        }
+        if (a.0 & !b.0) != 0 || (a.1.is_some() && b.1.is_none()) {
+            write!(f, "{RESET}{b}")
+        } else {
+            Style(a.0 ^ b.0, (a.1 != b.1).then_some(b.1).flatten()).fmt(f)
+        }
+    }
+}
 
 pub trait Output: Send + Sync + 'static {
     fn write_line(&self, line: &[u8]) -> io::Result<()>;
@@ -50,8 +151,8 @@ pub struct FmtLayer<O> {
 
 impl<O: Output> FmtLayer<O> {
     pub fn new(format: Format, output: O) -> Self {
-        let ansi = format == Format::Pretty
-            && std::env::var(NO_COLOR).map_or(true, |value| value.is_empty());
+        let ansi =
+            format == Format::Pretty && std::env::var("NO_COLOR").map_or(true, |v| v.is_empty());
         Self {
             format,
             ansi,
@@ -59,102 +160,80 @@ impl<O: Output> FmtLayer<O> {
         }
     }
 
-    fn format_fields(&self, text: &mut String, fields: &dyn Fields) -> fmt::Result {
+    fn format_fields(
+        &self,
+        text: &mut String,
+        record: impl FnOnce(&mut dyn Visit),
+        empty: bool,
+    ) -> fmt::Result {
         match self.format {
             Format::Compact => {
-                let mut visitor = DefaultVisitor::new(text, true);
-                fields.record(&mut visitor);
-                visitor.result
-            }
-            Format::Pretty => {
-                let mut visitor = pretty::PrettyVisitor::new(text, true, self.ansi);
-                fields.record(&mut visitor);
-                visitor.finish()
-            }
-            Format::Json => json::format_fields(text, fields),
-        }
-    }
-
-    fn add_fields(&self, text: &mut String, values: &Record<'_>) -> fmt::Result {
-        match self.format {
-            Format::Compact => {
-                if !text.is_empty() {
+                if !empty {
                     text.push(' ');
                 }
-                self.format_fields(text, values)
+                let mut v = FieldVisitor::new(text, true, false, false, Style::new());
+                record(&mut v);
+                v.finish()
             }
             Format::Pretty => {
-                let empty = text.is_empty();
-                let mut visitor = pretty::PrettyVisitor::new(text, empty, self.ansi);
-                values.record(&mut visitor);
-                visitor.finish()
+                let mut v = FieldVisitor::new(text, empty, true, self.ansi, Style::new());
+                record(&mut v);
+                v.finish()
             }
-            Format::Json => json::add_fields(text, values),
+            Format::Json => {
+                let map = if empty {
+                    BTreeMap::new()
+                } else {
+                    serde_json::from_str(text).map_err(|_| fmt::Error)?
+                };
+                let mut v = JsonVisitor(map);
+                record(&mut v);
+                let out = serde_json::to_string(&v.0).map_err(|_| fmt::Error)?;
+                drop(v);
+                if empty {
+                    text.push_str(&out);
+                } else {
+                    *text = out;
+                }
+                Ok(())
+            }
         }
     }
 
     fn span_event(
         &self,
         span: &SpanRef<'_, SpanFields>,
-        context: &Context<'_, SpanFields>,
+        ctx: &Context<'_, SpanFields>,
         timings: Option<(TimingDisplay, TimingDisplay)>,
     ) {
-        let metadata = span.metadata();
-        let callsite = metadata.callsite();
+        let meta = span.metadata();
+        let cs = meta.callsite();
         match timings {
             None => {
-                let fields = FieldSet::new(MESSAGE, callsite);
-                let mut names = fields.iter();
-                let message = names.next().expect("the span event has a message field");
-                let values = [(&message, Some(&SPAN_NEW as &dyn Value))];
-                let value_set = fields.value_set(&values);
+                let fs = FieldSet::new(&["message"], cs);
+                let m = fs.iter().next().expect("message");
+                let vals = [(&m, Some(&"new" as &dyn Value))];
                 self.on_event(
-                    &Event::new_child_of(span.id(), metadata, &value_set),
-                    context,
+                    &Event::new_child_of(span.id(), meta, &fs.value_set(&vals)),
+                    ctx,
                 );
             }
-            Some((busy, idle)) => {
-                let fields = FieldSet::new(MESSAGE_AND_TIMES, callsite);
-                let mut names = fields.iter();
-                let message = names.next().expect("the close event has a message field");
-                let busy_field = names.next().expect("the close event has a busy field");
-                let idle_field = names.next().expect("the close event has an idle field");
-                let busy = field::display(busy);
-                let idle = field::display(idle);
-                let values = [
-                    (&message, Some(&SPAN_CLOSE as &dyn Value)),
-                    (&busy_field, Some(&busy as &dyn Value)),
-                    (&idle_field, Some(&idle as &dyn Value)),
+            Some((b, i)) => {
+                let fs = FieldSet::new(&["message", "time.busy", "time.idle"], cs);
+                let mut it = fs.iter();
+                let (m, bf, if_) = (it.next().unwrap(), it.next().unwrap(), it.next().unwrap());
+                let (b, i) = (field::display(b), field::display(i));
+                let vals = [
+                    (&m, Some(&"close" as &dyn Value)),
+                    (&bf, Some(&b as &dyn Value)),
+                    (&if_, Some(&i as &dyn Value)),
                 ];
-                let value_set = fields.value_set(&values);
                 self.on_event(
-                    &Event::new_child_of(span.id(), metadata, &value_set),
-                    context,
+                    &Event::new_child_of(span.id(), meta, &fs.value_set(&vals)),
+                    ctx,
                 );
             }
         }
-    }
-}
-
-pub(crate) trait Fields {
-    fn record(&self, visitor: &mut dyn Visit);
-}
-
-impl Fields for Attributes<'_> {
-    fn record(&self, visitor: &mut dyn Visit) {
-        Attributes::record(self, visitor);
-    }
-}
-
-impl Fields for Record<'_> {
-    fn record(&self, visitor: &mut dyn Visit) {
-        Record::record(self, visitor);
-    }
-}
-
-impl Fields for Event<'_> {
-    fn record(&self, visitor: &mut dyn Visit) {
-        Event::record(self, visitor);
     }
 }
 
@@ -164,8 +243,8 @@ pub struct SpanFields {
 }
 
 impl SpanFields {
-    pub(crate) fn text<R>(&self, read: impl FnOnce(Option<&str>) -> R) -> R {
-        self.fields.read(|fields| read(fields.as_deref()))
+    fn text<R>(&self, read: impl FnOnce(Option<&str>) -> R) -> R {
+        self.fields.read(|f| read(f.as_deref()))
     }
 }
 
@@ -174,7 +253,7 @@ struct Timings {
     idle: AtomicU64,
     busy: AtomicU64,
     last: AtomicU64,
-    entered_count: AtomicU64,
+    entered: AtomicU64,
 }
 
 impl Timings {
@@ -184,43 +263,37 @@ impl Timings {
             idle: AtomicU64::new(0),
             busy: AtomicU64::new(0),
             last: AtomicU64::new(0),
-            entered_count: AtomicU64::new(0),
+            entered: AtomicU64::new(0),
         }
     }
-
     fn now(&self) -> u64 {
         u64::try_from(
             nanocode_platform::now()
                 .saturating_duration_since(self.created)
                 .as_nanos(),
         )
-        .expect("a span's age fits in u64 nanoseconds")
+        .expect("span age")
     }
-
+    fn tick(&self, counter: &AtomicU64) {
+        let now = self.now();
+        let last = self.last.swap(now, Ordering::AcqRel);
+        counter.fetch_add(now.saturating_sub(last), Ordering::AcqRel);
+    }
     fn enter(&self) {
-        if self.entered_count.fetch_add(1, Ordering::AcqRel) == 0 {
-            let now = self.now();
-            let last = self.last.swap(now, Ordering::AcqRel);
-            self.idle
-                .fetch_add(now.saturating_sub(last), Ordering::AcqRel);
+        if self.entered.fetch_add(1, Ordering::AcqRel) == 0 {
+            self.tick(&self.idle);
         }
     }
-
     fn exit(&self) {
-        let previous = self
-            .entered_count
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |count| {
-                count.checked_sub(1)
-            })
-            .expect("a span exits after it entered");
-        if previous == 1 {
-            let now = self.now();
-            let last = self.last.swap(now, Ordering::AcqRel);
-            self.busy
-                .fetch_add(now.saturating_sub(last), Ordering::AcqRel);
+        if self
+            .entered
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |c| c.checked_sub(1))
+            .expect("exit after enter")
+            == 1
+        {
+            self.tick(&self.busy);
         }
     }
-
     fn close(&self) -> (TimingDisplay, TimingDisplay) {
         let idle = self.idle.load(Ordering::Acquire)
             + self.now().saturating_sub(self.last.load(Ordering::Acquire));
@@ -236,16 +309,19 @@ impl<O: Output> Layer for FmtLayer<O> {
 
     fn new_span(
         &self,
-        attributes: &Attributes<'_>,
-        _span: &SpanRef<'_, SpanFields>,
-        _context: &Context<'_, SpanFields>,
+        attrs: &Attributes<'_>,
+        _: &SpanRef<'_, SpanFields>,
+        _: &Context<'_, SpanFields>,
     ) -> SpanFields {
         let mut text = String::new();
-        let fields = if self.format_fields(&mut text, attributes).is_ok() {
+        let fields = if self
+            .format_fields(&mut text, |v| attrs.record(v), true)
+            .is_ok()
+        {
             Some(text)
         } else {
             eprintln!(
-                "[tracing-subscriber] Unable to format the following event, ignoring: {attributes:?}"
+                "[tracing-subscriber] Unable to format the following event, ignoring: {attrs:?}"
             );
             None
         };
@@ -257,63 +333,69 @@ impl<O: Output> Layer for FmtLayer<O> {
 
     fn on_new_span(
         &self,
-        _attributes: &Attributes<'_>,
+        _: &Attributes<'_>,
         span: &SpanRef<'_, SpanFields>,
-        context: &Context<'_, SpanFields>,
+        ctx: &Context<'_, SpanFields>,
     ) {
-        self.span_event(span, context, None);
+        self.span_event(span, ctx, None);
     }
 
     fn on_record(
         &self,
         span: &SpanRef<'_, SpanFields>,
         values: &Record<'_>,
-        _context: &Context<'_, SpanFields>,
+        _: &Context<'_, SpanFields>,
     ) {
-        let data = span.data().expect("a visible span has its layer's data");
-        data.fields.update(|fields| match fields {
-            Some(text) => drop(self.add_fields(text, values)),
-            None => {
-                let mut text = String::new();
-                if self.format_fields(&mut text, values).is_ok() {
-                    *fields = Some(text);
+        span.data()
+            .expect("span data")
+            .fields
+            .update(|fields| match fields {
+                Some(text) => drop(self.format_fields(text, |v| values.record(v), text.is_empty())),
+                None => {
+                    let mut text = String::new();
+                    if self
+                        .format_fields(&mut text, |v| values.record(v), true)
+                        .is_ok()
+                    {
+                        *fields = Some(text);
+                    }
                 }
-            }
-        });
+            });
     }
 
-    fn on_enter(&self, span: &SpanRef<'_, SpanFields>, _context: &Context<'_, SpanFields>) {
-        let data = span.data().expect("a visible span has its layer's data");
-        data.timings.enter();
+    fn on_enter(&self, span: &SpanRef<'_, SpanFields>, _: &Context<'_, SpanFields>) {
+        span.data().expect("span data").timings.enter();
     }
 
-    fn on_exit(&self, span: &SpanRef<'_, SpanFields>, _context: &Context<'_, SpanFields>) {
-        let data = span.data().expect("a visible span has its layer's data");
-        data.timings.exit();
+    fn on_exit(&self, span: &SpanRef<'_, SpanFields>, _: &Context<'_, SpanFields>) {
+        span.data().expect("span data").timings.exit();
     }
 
-    fn on_close(&self, span: &SpanRef<'_, SpanFields>, context: &Context<'_, SpanFields>) {
-        let data = span.data().expect("a visible span has its layer's data");
-        self.span_event(span, context, Some(data.timings.close()));
+    fn on_close(&self, span: &SpanRef<'_, SpanFields>, ctx: &Context<'_, SpanFields>) {
+        self.span_event(
+            span,
+            ctx,
+            Some(span.data().expect("span data").timings.close()),
+        );
     }
 
-    fn on_event(&self, event: &Event<'_>, context: &Context<'_, SpanFields>) {
+    fn on_event(&self, event: &Event<'_>, ctx: &Context<'_, SpanFields>) {
         thread_local! {
             static BUFFER: RefCell<String> = const { RefCell::new(String::new()) };
         }
-        BUFFER.with(|buffer| {
+        BUFFER.with(|buf| {
             let mut fresh = String::new();
-            let mut borrowed = buffer.try_borrow_mut();
+            let mut borrowed = buf.try_borrow_mut();
             let line = match &mut borrowed {
-                Ok(buffer) => &mut **buffer,
+                Ok(b) => &mut **b,
                 Err(_) => &mut fresh,
             };
-            let formatted = match self.format {
-                Format::Compact => format_compact(context, line, event),
-                Format::Pretty => pretty::format_event(context, line, event, self.ansi),
-                Format::Json => json::format_event(context, line, event),
+            let ok = match self.format {
+                Format::Compact => format_compact(ctx, line, event),
+                Format::Pretty => format_pretty(ctx, line, event, self.ansi),
+                Format::Json => format_json(ctx, line, event),
             };
-            if formatted.is_ok() {
+            if ok.is_ok() {
                 drop(self.output.write_line(line.as_bytes()));
             }
             line.clear();
@@ -321,137 +403,227 @@ impl<O: Output> Layer for FmtLayer<O> {
     }
 }
 
-pub(crate) struct EventMeta<'a> {
-    pub(crate) target: &'a str,
-    pub(crate) level: Level,
-    pub(crate) file: Option<&'a str>,
-    pub(crate) line: Option<u32>,
-}
-
-pub(crate) const fn event_meta<'a>(event: &'a Event<'a>) -> EventMeta<'a> {
-    let metadata = event.metadata();
-    EventMeta {
-        target: metadata.target(),
-        level: *metadata.level(),
-        file: metadata.file(),
-        line: metadata.line(),
-    }
-}
-
-pub(crate) fn write_timestamp(writer: &mut String) -> fmt::Result {
-    write!(
-        writer,
-        "{}",
-        DateTime::from(nanocode_platform::system_time())
-    )
-}
-
-pub(crate) fn current_scope<'a>(
-    context: &Context<'a, SpanFields>,
+fn current_scope<'a>(
+    ctx: &Context<'a, SpanFields>,
     event: &Event<'_>,
 ) -> Option<Scope<'a, SpanFields>> {
     event
         .parent()
-        .and_then(|id| context.span(id))
-        .or_else(|| context.lookup_current())
-        .map(|span| span.scope())
+        .and_then(|id| ctx.span(id))
+        .or_else(|| ctx.lookup_current())
+        .map(|s| s.scope())
 }
 
-fn format_compact(
-    context: &Context<'_, SpanFields>,
-    writer: &mut String,
-    event: &Event<'_>,
-) -> fmt::Result {
-    let meta = event_meta(event);
-    write_timestamp(writer)?;
-    writer.push(' ');
-    write!(writer, "{} ", FmtLevel::new(meta.level, false))?;
+const fn level_info(level: Level) -> (&'static str, Color) {
+    match level {
+        Level::TRACE => ("TRACE", Color::Purple),
+        Level::DEBUG => ("DEBUG", Color::Blue),
+        Level::INFO => (" INFO", Color::Green),
+        Level::WARN => (" WARN", Color::Yellow),
+        Level::ERROR => ("ERROR", Color::Red),
+    }
+}
+
+fn write_level(w: &mut String, level: Level, ansi: bool) -> fmt::Result {
+    let (text, color) = level_info(level);
+    if ansi {
+        write!(w, "{} ", color.paint(text))
+    } else {
+        write!(w, "{text} ")
+    }
+}
+
+fn format_compact(ctx: &Context<'_, SpanFields>, w: &mut String, event: &Event<'_>) -> fmt::Result {
+    let meta = event.metadata();
+    write_timestamp(w)?;
+    w.push(' ');
+    write_level(w, *meta.level(), false)?;
     let mut seen = false;
-    for span in current_scope(context, event)
+    for span in current_scope(ctx, event)
         .into_iter()
         .flat_map(Scope::from_root)
     {
         seen = true;
-        write!(writer, "{}:", span.name())?;
+        write!(w, "{}:", span.name())?;
     }
     if seen {
-        writer.push(' ');
+        w.push(' ');
     }
-    write!(writer, "{}:", meta.target)?;
-    writer.push(' ');
-    let mut visitor = DefaultVisitor::new(writer, true);
-    event.record(&mut visitor);
-    visitor.result?;
-    for span in context
+    write!(w, "{}: ", meta.target())?;
+    let mut v = FieldVisitor::new(w, true, false, false, Style::new());
+    event.record(&mut v);
+    v.finish()?;
+    for span in ctx
         .event_scope(event)
         .into_iter()
         .flat_map(Scope::from_root)
     {
         if let Some(data) = span.data() {
-            data.text(|text| match text {
-                Some(text) if !text.is_empty() => write!(writer, " {text}"),
+            data.text(|t| match t {
+                Some(t) if !t.is_empty() => write!(w, " {t}"),
                 _ => Ok(()),
             })?;
         }
     }
-    writer.push('\n');
+    w.push('\n');
     Ok(())
 }
 
-pub(crate) struct DefaultVisitor<'a> {
+fn format_pretty(
+    ctx: &Context<'_, SpanFields>,
+    w: &mut String,
+    event: &Event<'_>,
+    ansi: bool,
+) -> fmt::Result {
+    let meta = event.metadata();
+    w.push_str("  ");
+    if ansi {
+        let d = Style::new().dimmed();
+        write!(w, "{d}")?;
+        write_timestamp(w)?;
+        write!(w, "{} ", d.suffix())?;
+    } else {
+        write_timestamp(w)?;
+        w.push(' ');
+    }
+    let style = if ansi {
+        level_info(*meta.level()).1.normal()
+    } else {
+        Style::new()
+    };
+    write_level(w, *meta.level(), ansi)?;
+    let ts = if ansi { style.bold() } else { style };
+    write!(w, "{ts}{}{}: ", meta.target(), ts.infix(style))?;
+    let mut v = FieldVisitor::new(w, true, true, ansi, style);
+    event.record(&mut v);
+    v.finish()?;
+    w.push('\n');
+    let dimmed = if ansi {
+        Style::new().dimmed().italic()
+    } else {
+        Style::new()
+    };
+    if let Some(file) = meta.file() {
+        write!(w, "    {} {file}", dimmed.paint("at"))?;
+        if let Some(line) = meta.line() {
+            write!(w, ":{line}")?;
+        }
+        w.push('\n');
+    }
+    let bold = if ansi {
+        Style::new().bold()
+    } else {
+        Style::new()
+    };
+    for span in current_scope(ctx, event).into_iter().flatten() {
+        let sm = span.metadata();
+        write!(
+            w,
+            "    {} {}::{}",
+            dimmed.paint("in"),
+            sm.target(),
+            bold.paint(sm.name())
+        )?;
+        span.data().expect("span data").text(|t| {
+            let t = t.expect("Unable to find FormattedFields in extensions; this is a bug");
+            if t.is_empty() {
+                Ok(())
+            } else {
+                write!(w, " {} {t}", dimmed.paint("with"))
+            }
+        })?;
+        w.push('\n');
+    }
+    w.push('\n');
+    Ok(())
+}
+
+struct FieldVisitor<'a> {
     writer: &'a mut String,
     is_empty: bool,
+    pretty: bool,
+    ansi: bool,
+    style: Style,
     result: fmt::Result,
 }
 
-impl<'a> DefaultVisitor<'a> {
-    pub(crate) const fn new(writer: &'a mut String, is_empty: bool) -> Self {
+impl<'a> FieldVisitor<'a> {
+    const fn new(
+        writer: &'a mut String,
+        is_empty: bool,
+        pretty: bool,
+        ansi: bool,
+        style: Style,
+    ) -> Self {
         Self {
             writer,
             is_empty,
+            pretty,
+            ansi,
+            style,
             result: Ok(()),
         }
     }
-
-    fn maybe_pad(&mut self) {
+    const fn bold(&self) -> Style {
+        if self.ansi {
+            self.style.bold()
+        } else {
+            Style::new()
+        }
+    }
+    fn pad(&mut self) -> &'static str {
         if self.is_empty {
             self.is_empty = false;
+            ""
+        } else if self.pretty {
+            ", "
         } else {
-            self.result = write!(self.writer, " ");
+            " "
         }
+    }
+    fn finish(self) -> fmt::Result {
+        if self.pretty {
+            self.writer.push_str(self.style.suffix());
+        }
+        self.result
     }
 }
 
-impl Visit for DefaultVisitor<'_> {
+impl Visit for FieldVisitor<'_> {
     fn record_str(&mut self, field: &Field, value: &str) {
-        if self.result.is_err() {
-            return;
-        }
-        if field.name() == "message" {
-            self.record_debug(field, &format_args!("{value}"));
-        } else {
-            self.record_debug(field, &value);
+        if self.result.is_ok() {
+            if field.name() == "message" {
+                self.record_debug(field, &format_args!("{value}"));
+            } else {
+                self.record_debug(field, &value);
+            }
         }
     }
 
     fn record_error(&mut self, field: &Field, value: &(dyn std::error::Error + 'static)) {
-        if let Some(source) = value.source() {
-            self.record_debug(
+        match value.source() {
+            Some(src) if self.pretty => {
+                let (b, s) = (self.bold(), self.style);
+                self.record_debug(
+                    field,
+                    &format_args!(
+                        "{}, {b}{field}.sources{}: {}",
+                        EscapeGuard(format_args!("{value}")),
+                        b.infix(s),
+                        ErrorSourceList(src)
+                    ),
+                );
+            }
+            Some(src) => self.record_debug(
                 field,
                 &format_args!(
-                    "{} {}{}{}{}",
+                    "{} {}.sources={}",
                     EscapeGuard(format_args!("{value}")),
                     field.name(),
-                    ".sources",
-                    "=",
-                    ErrorSourceList(source)
+                    ErrorSourceList(src)
                 ),
-            );
-        } else {
-            self.record_debug(
-                field,
-                &format_args!("{}", EscapeGuard(format_args!("{value}"))),
-            );
+            ),
+            None => self.record_debug(field, &EscapeGuard(format_args!("{value}"))),
         }
     }
 
@@ -459,31 +631,39 @@ impl Visit for DefaultVisitor<'_> {
         if self.result.is_err() {
             return;
         }
+        let pad = self.pad();
         let name = field.name();
-        self.maybe_pad();
-        self.result = match name {
-            "message" => write!(self.writer, "{:?}", EscapeGuard(value)),
-            name if name.starts_with("r#") => write!(self.writer, "{}={value:?}", &name[2..]),
-            name => write!(self.writer, "{name}={value:?}"),
+        let key = name.strip_prefix("r#").unwrap_or(name);
+        self.result = if self.pretty {
+            let (b, s) = (self.bold(), self.style);
+            if name == "message" {
+                write!(self.writer, "{pad}{s}{:?}", EscapeGuard(value))
+            } else {
+                write!(self.writer, "{pad}{b}{key}{}: {value:?}", b.infix(s))
+            }
+        } else if name == "message" {
+            write!(self.writer, "{pad}{:?}", EscapeGuard(value))
+        } else {
+            write!(self.writer, "{pad}{key}={value:?}")
         };
     }
 }
 
-pub(crate) struct EscapeGuard<T>(pub(crate) T);
+struct EscapeGuard<T>(T);
 
 struct EscapingWriter<'a, 'b>(&'a mut fmt::Formatter<'b>);
 
 impl fmt::Write for EscapingWriter<'_, '_> {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        for character in text.chars() {
-            match character {
+        for c in text.chars() {
+            match c {
                 '\x1b' => self.0.write_str("\\x1b")?,
                 '\x07' => self.0.write_str("\\x07")?,
                 '\x08' => self.0.write_str("\\x08")?,
                 '\x0c' => self.0.write_str("\\x0c")?,
                 '\x7f' => self.0.write_str("\\x7f")?,
-                '\u{80}'..='\u{9f}' => write!(self.0, "\\u{{{:x}}}", character as u32)?,
-                _ => self.0.write_char(character)?,
+                '\u{80}'..='\u{9f}' => write!(self.0, "\\u{{{:x}}}", c as u32)?,
+                _ => self.0.write_char(c)?,
             }
         }
         Ok(())
@@ -491,186 +671,252 @@ impl fmt::Write for EscapingWriter<'_, '_> {
 }
 
 impl<T: fmt::Debug> fmt::Debug for EscapeGuard<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(EscapingWriter(formatter), "{:?}", self.0)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(EscapingWriter(f), "{:?}", self.0)
     }
 }
 
 impl<T: fmt::Display> fmt::Display for EscapeGuard<T> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(EscapingWriter(formatter), "{}", self.0)
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(EscapingWriter(f), "{}", self.0)
     }
 }
 
-pub(crate) struct ErrorSourceList<'a>(pub(crate) &'a (dyn std::error::Error + 'static));
+struct ErrorSourceList<'a>(&'a (dyn std::error::Error + 'static));
 
 impl fmt::Display for ErrorSourceList<'_> {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut list = formatter.debug_list();
-        let mut current = Some(self.0);
-        while let Some(error) = current {
-            list.entry(&EscapeGuard(format_args!("{error}")));
-            current = error.source();
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut list = f.debug_list();
+        let mut cur = Some(self.0);
+        while let Some(err) = cur {
+            list.entry(&EscapeGuard(format_args!("{err}")));
+            cur = err.source();
         }
         list.finish()
     }
 }
 
-pub(crate) struct FmtLevel {
-    level: Level,
-    ansi: bool,
-}
+struct WriteAdaptor<'a>(&'a mut String);
 
-impl FmtLevel {
-    pub(crate) const fn new(level: Level, ansi: bool) -> Self {
-        Self { level, ansi }
+impl io::Write for WriteAdaptor<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let s =
+            std::str::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        self.0.push_str(s);
+        Ok(s.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
-impl fmt::Display for FmtLevel {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let (text, color) = match self.level {
-            Level::TRACE => ("TRACE", Color::Purple),
-            Level::DEBUG => ("DEBUG", Color::Blue),
-            Level::INFO => (" INFO", Color::Green),
-            Level::WARN => (" WARN", Color::Yellow),
-            Level::ERROR => ("ERROR", Color::Red),
-        };
-        if self.ansi {
-            write!(formatter, "{}", color.paint(text))
-        } else {
-            formatter.pad(text)
+fn format_json(ctx: &Context<'_, SpanFields>, w: &mut String, event: &Event<'_>) -> fmt::Result {
+    let mut ts = String::new();
+    write_timestamp(&mut ts)?;
+    let meta = event.metadata();
+    let has_current = current_scope(ctx, event).is_some();
+    (|| {
+        let mut ser = Serializer::new(WriteAdaptor(w));
+        let mut map = ser.serialize_map(None)?;
+        map.serialize_entry("timestamp", &ts)?;
+        map.serialize_entry("level", meta.level().as_str())?;
+        map.serialize_entry("fields", &JsonEventFields(event))?;
+        map.serialize_entry("target", meta.target())?;
+        if has_current {
+            map.serialize_entry("spans", &CurrentSpans(ctx))?;
+        }
+        SerializeMap::end(map)
+    })()
+    .map_err(|_| fmt::Error)?;
+    w.push('\n');
+    Ok(())
+}
+
+struct JsonEventFields<'a, 'b>(&'a Event<'b>);
+
+impl serde::Serialize for JsonEventFields<'_, '_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let mut v = MapVisitor(ser.serialize_map(Some(self.0.fields().count()))?, Ok(()));
+        self.0.record(&mut v);
+        v.1?;
+        v.0.end()
+    }
+}
+
+struct MapVisitor<M: SerializeMap>(M, Result<(), M::Error>);
+
+impl<M: SerializeMap> MapVisitor<M> {
+    fn put<T: serde::Serialize + ?Sized>(&mut self, f: &Field, v: &T) {
+        if self.1.is_ok() {
+            self.1 = self.0.serialize_entry(f.name(), v);
         }
     }
 }
 
-pub(crate) const fn level_style(level: Level) -> Style {
-    let color = match level {
-        Level::TRACE => Color::Purple,
-        Level::DEBUG => Color::Blue,
-        Level::INFO => Color::Green,
-        Level::WARN => Color::Yellow,
-        Level::ERROR => Color::Red,
-    };
-    Style::new().foreground(color)
+impl<M: SerializeMap> Visit for MapVisitor<M> {
+    fn record_bool(&mut self, f: &Field, v: bool) {
+        self.put(f, &v);
+    }
+    fn record_u64(&mut self, f: &Field, v: u64) {
+        self.put(f, &v);
+    }
+    fn record_i64(&mut self, f: &Field, v: i64) {
+        self.put(f, &v);
+    }
+    fn record_f64(&mut self, f: &Field, v: f64) {
+        self.put(f, &v);
+    }
+    fn record_str(&mut self, f: &Field, v: &str) {
+        self.put(f, v);
+    }
+    fn record_debug(&mut self, f: &Field, v: &dyn fmt::Debug) {
+        self.put(f, &format_args!("{v:?}"));
+    }
 }
 
-pub(crate) struct TimingDisplay(pub(crate) u64);
+struct CurrentSpans<'a, 'b>(&'a Context<'b, SpanFields>);
+
+impl serde::Serialize for CurrentSpans<'_, '_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let mut seq = ser.serialize_seq(None)?;
+        if let Some(leaf) = self.0.lookup_current() {
+            for span in leaf.scope().from_root() {
+                seq.serialize_element(&SerializableSpan(&span))?;
+            }
+        }
+        seq.end()
+    }
+}
+
+struct SerializableSpan<'a, 'b>(&'a SpanRef<'b, SpanFields>);
+
+impl serde::Serialize for SerializableSpan<'_, '_> {
+    fn serialize<S: serde::Serializer>(&self, ser: S) -> Result<S::Ok, S::Error> {
+        let mut map = ser.serialize_map(None)?;
+        let fields = self.0.data().expect("span data").text(|t| {
+            let t = t.expect("Unable to find FormattedFields in extensions; this is a bug");
+            match serde_json::from_str::<JsonValue>(t) {
+                Ok(JsonValue::Object(fields)) => fields,
+                _ => panic!(
+                    "span '{}' had malformed fields! this is a bug.\n  fields: {t:?}",
+                    self.0.name()
+                ),
+            }
+        });
+        for (name, value) in &fields {
+            map.serialize_entry(name, value)?;
+        }
+        map.serialize_entry("name", self.0.name())?;
+        map.end()
+    }
+}
+
+struct JsonVisitor<'a>(BTreeMap<&'a str, JsonValue>);
+
+impl Visit for JsonVisitor<'_> {
+    fn record_f64(&mut self, f: &Field, v: f64) {
+        self.0.insert(f.name(), v.into());
+    }
+    fn record_i64(&mut self, f: &Field, v: i64) {
+        self.0.insert(f.name(), v.into());
+    }
+    fn record_u64(&mut self, f: &Field, v: u64) {
+        self.0.insert(f.name(), v.into());
+    }
+    fn record_bool(&mut self, f: &Field, v: bool) {
+        self.0.insert(f.name(), v.into());
+    }
+    fn record_str(&mut self, f: &Field, v: &str) {
+        self.0.insert(f.name(), v.into());
+    }
+    fn record_bytes(&mut self, f: &Field, v: &[u8]) {
+        self.0.insert(f.name(), v.into());
+    }
+    fn record_debug(&mut self, f: &Field, v: &dyn fmt::Debug) {
+        self.0.insert(
+            f.name().strip_prefix("r#").unwrap_or(f.name()),
+            format!("{v:?}").into(),
+        );
+    }
+}
+
+struct TimingDisplay(u64);
 
 impl fmt::Display for TimingDisplay {
     #[allow(clippy::cast_precision_loss)]
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut time = self.0 as f64;
-        for unit in TIMING_UNITS {
-            if time < 10.0 {
-                return write!(formatter, "{time:.2}{unit}");
-            } else if time < 100.0 {
-                return write!(formatter, "{time:.1}{unit}");
-            } else if time < 1000.0 {
-                return write!(formatter, "{time:.0}{unit}");
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut t = self.0 as f64;
+        for unit in ["ns", "µs", "ms", "s"] {
+            if t < 10.0 {
+                return write!(f, "{t:.2}{unit}");
             }
-            time /= TIMING_STEP;
-        }
-        write!(formatter, "{:.0}s", time * TIMING_STEP)
-    }
-}
-
-pub(crate) struct DateTime {
-    year: i64,
-    month: u8,
-    day: u8,
-    hour: u8,
-    minute: u8,
-    second: u8,
-    nanos: u32,
-}
-
-impl fmt::Display for DateTime {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.year > LARGEST_FOUR_DIGIT_YEAR {
-            write!(formatter, "+{}", self.year)?;
-        } else if self.year < 0 {
-            write!(formatter, "{:05}", self.year)?;
-        } else {
-            write!(formatter, "{:04}", self.year)?;
-        }
-        write!(
-            formatter,
-            "-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
-            self.month,
-            self.day,
-            self.hour,
-            self.minute,
-            self.second,
-            self.nanos / NANOS_PER_MICRO
-        )
-    }
-}
-
-impl From<SystemTime> for DateTime {
-    fn from(timestamp: SystemTime) -> Self {
-        const LEAP_EPOCH: i64 = 946_684_800 + SECONDS_PER_DAY * (31 + 29);
-        const DAYS_PER_400_YEARS: i64 = 365 * 400 + 97;
-        const DAYS_PER_100_YEARS: i64 = 365 * 100 + 24;
-        const DAYS_PER_4_YEARS: i64 = 365 * 4 + 1;
-        const DAYS_IN_MONTH: [i64; 12] = [31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 29];
-        let (seconds, nanos) = match timestamp.duration_since(UNIX_EPOCH) {
-            Ok(duration) => (
-                i64::try_from(duration.as_secs()).expect("seconds since 1970 fit in i64"),
-                duration.subsec_nanos(),
-            ),
-            Err(error) => {
-                let duration = error.duration();
-                let seconds =
-                    i64::try_from(duration.as_secs()).expect("seconds before 1970 fit in i64");
-                match duration.subsec_nanos() {
-                    0 => (-seconds, 0),
-                    nanos => (
-                        -seconds - 1,
-                        u32::try_from(NANOS_PER_SECOND).expect("a second's nanoseconds fit in u32")
-                            - nanos,
-                    ),
-                }
+            if t < 100.0 {
+                return write!(f, "{t:.1}{unit}");
             }
-        };
-        let mut days = seconds / SECONDS_PER_DAY - LEAP_EPOCH / SECONDS_PER_DAY;
-        let mut remaining_seconds = seconds % SECONDS_PER_DAY;
-        if remaining_seconds < 0 {
-            remaining_seconds += SECONDS_PER_DAY;
-            days -= 1;
+            if t < 1000.0 {
+                return write!(f, "{t:.0}{unit}");
+            }
+            t /= 1_000.0;
         }
-        let mut cycles_400 = days / DAYS_PER_400_YEARS;
-        let mut remaining_days = days % DAYS_PER_400_YEARS;
-        if remaining_days < 0 {
-            remaining_days += DAYS_PER_400_YEARS;
-            cycles_400 -= 1;
-        }
-        let cycles_100 = (remaining_days / DAYS_PER_100_YEARS).min(3);
-        remaining_days -= cycles_100 * DAYS_PER_100_YEARS;
-        let cycles_4 = (remaining_days / DAYS_PER_4_YEARS).min(24);
-        remaining_days -= cycles_4 * DAYS_PER_4_YEARS;
-        let remaining_years = (remaining_days / 365).min(3);
-        remaining_days -= remaining_years * 365;
-        let mut years = remaining_years + 4 * cycles_4 + 100 * cycles_100 + 400 * cycles_400;
-        let mut months = 0;
-        while DAYS_IN_MONTH[months] <= remaining_days {
-            remaining_days -= DAYS_IN_MONTH[months];
-            months += 1;
-        }
-        let mut month = i64::try_from(months).expect("a month index fits in i64");
-        if month >= 10 {
-            month -= 12;
-            years += 1;
-        }
-        let narrow = |value: i64| u8::try_from(value).expect("a date field fits in u8");
-        Self {
-            year: years + 2000,
-            month: narrow(month + 3),
-            day: narrow(remaining_days + 1),
-            hour: narrow(remaining_seconds / 3600),
-            minute: narrow(remaining_seconds / 60 % 60),
-            second: narrow(remaining_seconds % 60),
-            nanos,
-        }
+        write!(f, "{:.0}s", t * 1_000.0)
     }
+}
+
+fn write_timestamp(w: &mut String) -> fmt::Result {
+    const SECS_DAY: i64 = 86_400;
+    const LEAP_EPOCH: i64 = 946_684_800 + SECS_DAY * 60;
+    const D400: i64 = 365 * 400 + 97;
+    const D100: i64 = 365 * 100 + 24;
+    const D4: i64 = 365 * 4 + 1;
+    const DAYS: [i64; 12] = [31, 30, 31, 30, 31, 31, 30, 31, 30, 31, 31, 29];
+    let (secs, nanos) = match nanocode_platform::system_time().duration_since(UNIX_EPOCH) {
+        Ok(d) => (i64::try_from(d.as_secs()).expect("secs"), d.subsec_nanos()),
+        Err(e) => {
+            let d = e.duration();
+            let s = i64::try_from(d.as_secs()).expect("secs");
+            match d.subsec_nanos() {
+                0 => (-s, 0),
+                n => (-s - 1, 1_000_000_000 - n),
+            }
+        }
+    };
+    let mut days = (secs - LEAP_EPOCH).div_euclid(SECS_DAY);
+    let rem = (secs - LEAP_EPOCH).rem_euclid(SECS_DAY);
+    let c400 = days.div_euclid(D400);
+    days = days.rem_euclid(D400);
+    let c100 = (days / D100).min(3);
+    days -= c100 * D100;
+    let c4 = (days / D4).min(24);
+    days -= c4 * D4;
+    let rem_y = (days / 365).min(3);
+    days -= rem_y * 365;
+    let mut years = rem_y + 4 * c4 + 100 * c100 + 400 * c400;
+    let mut m = 0;
+    while DAYS[m] <= days {
+        days -= DAYS[m];
+        m += 1;
+    }
+    let mut month = m as i64;
+    if month >= 10 {
+        month -= 12;
+        years += 1;
+    }
+    let year = years + 2000;
+    if year > 9_999 {
+        write!(w, "+{year}")?;
+    } else if year < 0 {
+        write!(w, "{year:05}")?;
+    } else {
+        write!(w, "{year:04}")?;
+    }
+    write!(
+        w,
+        "-{:02}-{:02}T{:02}:{:02}:{:02}.{:06}Z",
+        month + 3,
+        days + 1,
+        rem / 3600,
+        rem / 60 % 60,
+        rem % 60,
+        nanos / 1_000
+    )
 }

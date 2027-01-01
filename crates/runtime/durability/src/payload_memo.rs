@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{collections::HashSet, sync::Arc};
 
 use nanocode_sync::{Atom, Budget, Evict, Map, Reservation};
 
@@ -10,38 +10,31 @@ struct Held {
     reserved: Option<Arc<Reservation>>,
 }
 
-#[derive(Clone)]
-enum Kept {
-    Keeping(Map<Arc<str>, Held>),
-    Forgotten,
-}
-
 fn held(budget: &Budget, payload: &EncodedPayload) -> Option<Held> {
-    if !budget.is_bounded() {
-        return Some(Held {
-            payload: payload.clone(),
-            reserved: None,
-        });
-    }
-    let bytes = payload.json().map_or(0, str::len) as u64;
-    let reserved = budget.try_reserve(bytes)?;
-    assert!(
-        reserved.bytes() == bytes,
-        "a kept payload reserves exactly its bytes"
-    );
+    let reserved = if budget.is_bounded() {
+        let bytes = payload.json().map_or(0, str::len) as u64;
+        let r = budget.try_reserve(bytes)?;
+        assert!(
+            r.bytes() == bytes,
+            "a kept payload reserves exactly its bytes"
+        );
+        Some(Arc::new(r))
+    } else {
+        None
+    };
     Some(Held {
         payload: payload.clone(),
-        reserved: Some(Arc::new(reserved)),
+        reserved,
     })
 }
 
-pub(crate) struct PayloadMemo(Atom<Kept>);
+pub(crate) struct PayloadMemo(Atom<Option<Map<Arc<str>, Held>>>);
 
 impl Evict for PayloadMemo {
     fn evict(&self) {
-        self.0.update(|kept| {
-            if let Kept::Keeping(map) = kept {
-                map.retain(|_, held| held.reserved.is_none());
+        self.0.update(|k| {
+            if let Some(m) = k {
+                m.retain(|_, h| h.reserved.is_none());
             }
         });
     }
@@ -49,110 +42,116 @@ impl Evict for PayloadMemo {
 
 impl PayloadMemo {
     pub(crate) fn new() -> Self {
-        Self(Atom::new(Kept::Keeping(Map::new())))
+        Self(Atom::new(Some(Map::new())))
     }
 
     pub(crate) fn forget(&self) {
-        self.0.set(Kept::Forgotten);
+        self.0.set(None);
     }
 
     pub(crate) fn release<'a>(&self, keys: impl IntoIterator<Item = &'a str>) {
-        let keys: Vec<&str> = keys.into_iter().collect();
-        if keys.is_empty() {
-            return;
-        }
-        self.0.update(|kept| {
-            if let Kept::Keeping(map) = kept {
-                for key in &keys {
-                    map.remove(*key);
+        let keys: Vec<_> = keys.into_iter().collect();
+        if !keys.is_empty() {
+            self.0.update(|k| {
+                if let Some(m) = k {
+                    for key in &keys {
+                        m.remove(*key);
+                    }
                 }
-            }
-        });
+            });
+        }
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.0.read(|kept| match kept {
-            Kept::Keeping(map) => map.len(),
-            Kept::Forgotten => 0,
-        })
+        self.0.read(|k| k.as_ref().map_or(0, Map::len))
     }
 
     pub(crate) fn held_bytes(&self) -> usize {
-        self.0.read(|kept| match kept {
-            Kept::Keeping(map) => map
-                .iter()
-                .map(|(key, held)| key.len() + held.payload.json().map_or(0, str::len))
-                .sum(),
-            Kept::Forgotten => 0,
+        self.0.read(|k| {
+            k.as_ref().map_or(0, |m| {
+                m.iter()
+                    .map(|(k, h)| k.len() + h.payload.json().map_or(0, str::len))
+                    .sum()
+            })
         })
     }
 
-    fn kept(&self, payloads: &[EncodedPayload]) -> Vec<Option<EncodedPayload>> {
-        self.0.read(|kept| match kept {
-            Kept::Keeping(map) => payloads
-                .iter()
-                .map(|payload| map.get(payload.key()).map(|held| held.payload.clone()))
-                .collect(),
-            Kept::Forgotten => vec![None; payloads.len()],
-        })
-    }
-
-    /// Keeps the payloads just loaded and drops every kept payload that this load
-    /// did not ask for and that nothing outside the memo still holds: keeping it
-    /// would hold its bytes as a copy no live history shares.
     fn keep(&self, budget: &Budget, requested: &[EncodedPayload], loaded: &[EncodedPayload]) {
-        let requested: std::collections::HashSet<&str> =
-            requested.iter().map(EncodedPayload::key).collect();
+        let req: HashSet<&str> = requested.iter().map(EncodedPayload::key).collect();
         let pressed = budget.is_pressed();
-        let held = loaded
-            .iter()
-            .filter(|_| !pressed)
-            .filter_map(|payload| held(budget, payload))
-            .collect::<Vec<_>>();
+        let kept: Vec<_> = if pressed {
+            Vec::new()
+        } else {
+            loaded.iter().filter_map(|p| held(budget, p)).collect()
+        };
         assert!(
-            held.len() <= loaded.len(),
+            kept.len() <= loaded.len(),
             "a memo keeps at most the payloads it loaded"
         );
-        self.0.update(|kept| {
-            if let Kept::Keeping(map) = kept {
-                map.retain(|key, held| {
-                    !pressed && (requested.contains(&**key) || held.payload.content_held_beyond(1))
+        self.0.update(|k| {
+            if let Some(m) = k {
+                m.retain(|key, h| {
+                    !pressed && (req.contains(&**key) || h.payload.content_held_beyond(1))
                 });
-                for kept in &held {
-                    map.insert(Arc::from(kept.payload.key()), kept.clone());
+                for entry in &kept {
+                    m.insert(Arc::from(entry.payload.key()), entry.clone());
                 }
             }
         });
     }
 
-    /// Loads payloads the caller decodes into values of its own and then drops:
-    /// hands back the copies kept for them and forgets them, and keeps none it
-    /// loads, since a kept copy would hold the bytes beside the decoded values.
+    async fn fetch(
+        &self,
+        payloads: &[EncodedPayload],
+        store: &SharedStore,
+        id: &str,
+        keep: bool,
+    ) -> Result<Vec<EncodedPayload>> {
+        let mut slots: Vec<Option<EncodedPayload>> = if keep {
+            self.0.read(|k| {
+                payloads
+                    .iter()
+                    .map(|p| k.as_ref()?.get(p.key()).map(|h| h.payload.clone()))
+                    .collect()
+            })
+        } else {
+            self.0.update(|k| {
+                payloads
+                    .iter()
+                    .map(|p| k.as_mut()?.remove(p.key()).map(|h| h.payload))
+                    .collect()
+            })
+        };
+        let missing: Vec<_> = payloads
+            .iter()
+            .zip(&slots)
+            .filter_map(|(p, kept)| kept.is_none().then(|| p.clone()))
+            .collect();
+        let loaded = if missing.is_empty() {
+            Vec::new()
+        } else {
+            EncodedPayload::load_many(&missing, &mut store.clone(), id).await?
+        };
+        if keep {
+            self.keep(&store.memory_budget, payloads, &loaded);
+        }
+        let mut loaded = loaded.into_iter();
+        for slot in slots.iter_mut().filter(|s| s.is_none()) {
+            *slot = loaded.next();
+        }
+        slots
+            .into_iter()
+            .map(|s| s.ok_or_else(|| Error::InvalidState("payload load lost a payload".into())))
+            .collect()
+    }
+
     pub(crate) async fn take_many(
         &self,
         payloads: &[EncodedPayload],
         store: &SharedStore,
         state_id: &str,
     ) -> Result<Vec<EncodedPayload>> {
-        let slots: Vec<Option<EncodedPayload>> = self.0.update(|kept| match kept {
-            Kept::Keeping(map) => payloads
-                .iter()
-                .map(|payload| map.remove(payload.key()).map(|held| held.payload))
-                .collect(),
-            Kept::Forgotten => vec![None; payloads.len()],
-        });
-        let missing: Vec<EncodedPayload> = payloads
-            .iter()
-            .zip(&slots)
-            .filter(|(_, kept)| kept.is_none())
-            .map(|(payload, _)| payload.clone())
-            .collect();
-        let loaded = if missing.is_empty() {
-            Vec::new()
-        } else {
-            EncodedPayload::load_many(&missing, &mut store.clone(), state_id).await?
-        };
-        fill(slots, loaded)
+        self.fetch(payloads, store, state_id, false).await
     }
 
     pub(crate) async fn load_many(
@@ -161,33 +160,6 @@ impl PayloadMemo {
         store: &SharedStore,
         state_id: &str,
     ) -> Result<Vec<EncodedPayload>> {
-        let slots = self.kept(payloads);
-        let missing: Vec<EncodedPayload> = payloads
-            .iter()
-            .zip(&slots)
-            .filter(|(_, kept)| kept.is_none())
-            .map(|(payload, _)| payload.clone())
-            .collect();
-        let loaded = if missing.is_empty() {
-            Vec::new()
-        } else {
-            EncodedPayload::load_many(&missing, &mut store.clone(), state_id).await?
-        };
-        self.keep(&store.memory_budget, payloads, &loaded);
-        fill(slots, loaded)
+        self.fetch(payloads, store, state_id, true).await
     }
-}
-
-fn fill(
-    mut slots: Vec<Option<EncodedPayload>>,
-    loaded: Vec<EncodedPayload>,
-) -> Result<Vec<EncodedPayload>> {
-    let mut loaded = loaded.into_iter();
-    for slot in slots.iter_mut().filter(|slot| slot.is_none()) {
-        *slot = loaded.next();
-    }
-    slots
-        .into_iter()
-        .map(|slot| slot.ok_or_else(|| Error::InvalidState("payload load lost a payload".into())))
-        .collect()
 }

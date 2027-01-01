@@ -21,56 +21,38 @@ pub struct FreehandCheckpoint {
     pub state: FreehandFold,
 }
 
-fn decode(checkpoint: &Value) -> Option<FreehandCheckpoint> {
-    FreehandCheckpoint::deserialize(checkpoint).ok()
-}
-
-enum Said {
-    User(String),
-    Assistant(String),
-}
-
-fn said(fold: &FreehandFold) -> Vec<Said> {
-    let mut out = Vec::new();
-    for item in &fold.items {
-        let text = ["content", "parts"]
-            .iter()
-            .find_map(|key| item.get(*key))
-            .map(text_of)
-            .unwrap_or_default();
-        if text.is_empty() || text.starts_with("[harness]") {
-            continue;
-        }
-        match item.get("role").and_then(Value::as_str) {
-            Some("user") => out.push(Said::User(text)),
-            Some("assistant" | "model") => out.push(Said::Assistant(text)),
-            _ => {}
-        }
-    }
-    out
-}
-
-fn text_of(content: &Value) -> String {
-    match content {
-        Value::String(text) => text.clone(),
-        Value::Array(blocks) => blocks
-            .iter()
-            .filter(|block| block.get("thought").is_none())
-            .filter_map(|block| block.get("text").and_then(Value::as_str))
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
+fn collect_said<T>(fold: &FreehandFold, f: impl Fn(bool, String) -> T) -> Vec<T> {
+    fold.items
+        .iter()
+        .filter_map(|item| {
+            let user = match item.get("role")?.as_str()? {
+                "user" => true,
+                "assistant" | "model" => false,
+                _ => return None,
+            };
+            let text = match item.get("content").or_else(|| item.get("parts"))? {
+                Value::String(s) => s.clone(),
+                Value::Array(bs) => bs
+                    .iter()
+                    .filter(|b| b.get("thought").is_none())
+                    .filter_map(|b| b.get("text").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                _ => return None,
+            };
+            (!text.is_empty() && !text.starts_with("[harness]")).then(|| f(user, text))
+        })
+        .collect()
 }
 
 pub(crate) fn prompt_messages(fold: &FreehandFold) -> Vec<PromptMessage> {
-    said(fold)
-        .into_iter()
-        .map(|said| match said {
-            Said::User(text) => PromptMessage::user(text),
-            Said::Assistant(text) => PromptMessage::assistant(text),
-        })
-        .collect()
+    collect_said(fold, |u, t| {
+        if u {
+            PromptMessage::user(t)
+        } else {
+            PromptMessage::assistant(t)
+        }
+    })
 }
 
 pub struct FreehandCheckpointFormat;
@@ -80,49 +62,52 @@ impl CheckpointFormat for FreehandCheckpointFormat {
         HarnessFamily::new(FAMILY)
     }
 
-    fn owns(&self, checkpoint: &Value) -> bool {
-        checkpoint.get("format").and_then(Value::as_str) == Some(FORMAT)
+    fn owns(&self, cp: &Value) -> bool {
+        cp.get("format").and_then(Value::as_str) == Some(FORMAT)
     }
 
-    fn encode(&self, checkpoint: Value) -> DurableResult<EncodedPayload> {
-        EncodedPayload::encode(&checkpoint)
+    fn encode(&self, cp: Value) -> DurableResult<EncodedPayload> {
+        EncodedPayload::encode(&cp)
     }
 
     fn session_checkpoint(
         &self,
-        record: &SessionRecord,
-        checkpoint: Value,
+        rec: &SessionRecord,
+        cp: Value,
     ) -> DurableResult<SessionCheckpoint> {
-        let decoded = decode(&checkpoint)
-            .ok_or_else(|| Error::InvalidState("a freehand checkpoint does not decode".into()))?;
+        let dec = FreehandCheckpoint::deserialize(&cp)
+            .map_err(|_| Error::InvalidState("a freehand checkpoint does not decode".into()))?;
         Ok(SessionCheckpoint::native(
-            record.session_id.clone(),
-            ModelSelection::new(HarnessFamily::new(FAMILY), decoded.model),
-            decoded.thinking,
-            record.lineage.clone(),
-            record.session_id.clone(),
+            rec.session_id.clone(),
+            ModelSelection::new(HarnessFamily::new(FAMILY), dec.model),
+            dec.thinking,
+            rec.lineage.clone(),
+            rec.session_id.clone(),
             None,
             true,
-            checkpoint,
+            cp,
         ))
     }
 
-    fn thinking(&self, record: &SessionRecord, checkpoint: &Value) -> DurableResult<Thinking> {
-        Ok(decode(checkpoint).map_or_else(
-            || default_thinking_for_model(record.model.model.as_str()),
-            |decoded| decoded.thinking,
+    fn thinking(&self, rec: &SessionRecord, cp: &Value) -> DurableResult<Thinking> {
+        Ok(FreehandCheckpoint::deserialize(cp).map_or_else(
+            |_| default_thinking_for_model(rec.model.model.as_str()),
+            |d| d.thinking,
         ))
     }
 
-    fn transcript(&self, checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
-        decode(checkpoint)
-            .map(|decoded| said(&decoded.state))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|said| match said {
-                Said::User(text) => TranscriptItem::User(text),
-                Said::Assistant(text) => TranscriptItem::Assistant(text),
-            })
-            .collect()
+    fn transcript(&self, cp: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
+        FreehandCheckpoint::deserialize(cp).map_or_else(
+            |_| Vec::new(),
+            |d| {
+                collect_said(&d.state, |u, t| {
+                    if u {
+                        TranscriptItem::User(t)
+                    } else {
+                        TranscriptItem::Assistant(t)
+                    }
+                })
+            },
+        )
     }
 }

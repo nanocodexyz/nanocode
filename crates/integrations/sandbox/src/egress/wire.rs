@@ -1,4 +1,7 @@
-use crate::egress::address::host_matches;
+use crate::egress::{
+    address::host_matches,
+    sim::{Mutation, mutated},
+};
 use serde::{Deserialize, Serialize};
 
 const FRAMING: [&str; 9] = [
@@ -38,14 +41,13 @@ pub struct Secret {
 }
 
 impl std::fmt::Debug for Secret {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let value = if crate::egress::sim::mutated(crate::egress::sim::Mutation::DebugShowsValue) {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let value = if mutated(Mutation::DebugShowsValue) {
             self.value.as_str()
         } else {
             "<redacted>"
         };
-        formatter
-            .debug_struct("Secret")
+        f.debug_struct("Secret")
             .field("header", &self.header)
             .field("hosts", &self.hosts)
             .field("name", &self.name)
@@ -63,63 +65,58 @@ pub fn valid_path(entry: &str) -> bool {
     let path = entry.strip_suffix(EXACT_PATH).unwrap_or(entry);
     path == "/"
         || path.strip_prefix('/').is_some_and(|rest| {
-            rest.split('/').all(|segment| {
-                !segment.is_empty()
-                    && segment != "."
-                    && segment != ".."
-                    && segment
-                        .bytes()
+            rest.split('/').all(|s| {
+                !s.is_empty()
+                    && s != "."
+                    && s != ".."
+                    && s.bytes()
                         .all(|b| b.is_ascii_graphic() && !b"$%;?#\\".contains(&b))
             })
         })
 }
 
-fn decoded(segment: &str) -> Option<Vec<u8>> {
+fn plain_segment(segment: &str) -> bool {
+    if segment.is_empty() || segment.contains('\\') {
+        return false;
+    }
     let hex = |b: u8| char::from(b).to_digit(16);
     let mut bytes = segment.bytes();
     let mut out = Vec::with_capacity(segment.len());
     while let Some(b) = bytes.next() {
         if b == b'%' {
-            let high = hex(bytes.next()?)?;
-            let low = hex(bytes.next()?)?;
-            out.push(u8::try_from(high * 16 + low).ok()?);
+            let (Some(hi), Some(lo)) = (bytes.next().and_then(hex), bytes.next().and_then(hex))
+            else {
+                return false;
+            };
+            out.push((hi * 16 + lo) as u8);
         } else {
             out.push(b);
         }
     }
-    Some(out)
-}
-
-fn plain_segment(segment: &str) -> bool {
-    !segment.is_empty()
-        && !segment.contains('\\')
-        && decoded(segment).is_some_and(|bytes| {
-            let name = bytes.split(|&b| b == b';').next().unwrap_or_default();
-            !bytes.iter().any(|b| b"/\\%".contains(b)) && name != b"." && name != b".."
-        })
-}
-
-fn plain_path(target: &str) -> Option<&str> {
-    let path = target.split(['?', '#']).next().unwrap_or_default();
-    let rest = path.strip_prefix('/')?;
-    let last = rest.split('/').count() - 1;
-    let plain = crate::egress::sim::mutated(crate::egress::sim::Mutation::AmbiguityIgnored)
-        || rest.split('/').enumerate().all(|(index, segment)| {
-            (index == last && segment.is_empty()) || plain_segment(segment)
-        });
-    plain.then_some(path)
+    let name = out.split(|&b| b == b';').next().unwrap_or_default();
+    !out.iter().any(|b| b"/\\%".contains(b)) && name != b"." && name != b".."
 }
 
 #[must_use]
 pub fn path_reached(paths: &[String], target: &str) -> bool {
-    if paths.is_empty() || crate::egress::sim::mutated(crate::egress::sim::Mutation::PathsIgnored) {
+    if paths.is_empty() || mutated(Mutation::PathsIgnored) {
         return true;
     }
-    let Some(path) = plain_path(target) else {
+    let raw = target.split(['?', '#']).next().unwrap_or_default();
+    let Some(rest) = raw.strip_prefix('/') else {
         return false;
     };
-    let path = path.to_ascii_lowercase();
-    paths.iter().filter(|entry| valid_path(entry)).any(|entry| {
+    let last = rest.split('/').count() - 1;
+    if !mutated(Mutation::AmbiguityIgnored)
+        && !rest
+            .split('/')
+            .enumerate()
+            .all(|(i, s)| (i == last && s.is_empty()) || plain_segment(s))
+    {
+        return false;
+    }
+    let path = raw.to_ascii_lowercase();
+    paths.iter().filter(|e| valid_path(e)).any(|entry| {
         let entry = entry.to_ascii_lowercase();
         if let Some(exact) = entry.strip_suffix(EXACT_PATH) {
             return path == exact;
@@ -136,8 +133,8 @@ impl Grant {
     pub fn invalid_path(&self) -> Option<&str> {
         self.secrets
             .iter()
-            .flat_map(|secret| &secret.paths)
-            .find(|entry| !valid_path(entry))
+            .flat_map(|s| &s.paths)
+            .find(|e| !valid_path(e))
             .map(String::as_str)
     }
 
@@ -145,7 +142,7 @@ impl Grant {
     pub fn bound(&self, host: &str, path: &str) -> Vec<&Secret> {
         self.secrets
             .iter()
-            .filter(|secret| secret.injects(host) && secret.reaches(path))
+            .filter(|s| s.injects(host) && s.reaches(path))
             .collect()
     }
 
@@ -153,7 +150,7 @@ impl Grant {
     pub fn set(&self, host: &str, path: &str) -> Vec<&Secret> {
         self.secrets
             .iter()
-            .filter(|secret| secret.sets(host) && secret.reaches(path))
+            .filter(|s| s.sets(host) && s.reaches(path))
             .take(1)
             .collect()
     }
@@ -169,7 +166,7 @@ impl Secret {
     pub fn binds(&self, host: &str) -> Option<&str> {
         self.hosts
             .iter()
-            .find(|pattern| binds(pattern, host))
+            .find(|p| binds(p, host))
             .map(String::as_str)
     }
 
@@ -180,14 +177,16 @@ impl Secret {
 
     #[must_use]
     pub fn sets(&self, host: &str) -> bool {
-        let token = |c: u8| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c);
         !self.header.is_empty()
-            && self.header.bytes().all(token)
+            && self
+                .header
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&c))
             && !self.value.bytes().any(|c| matches!(c, b'\r' | b'\n' | 0))
             && self
                 .hosts
                 .iter()
-                .any(|pattern| !pattern.is_empty() && host_matches(pattern, host))
+                .any(|p| !p.is_empty() && host_matches(p, host))
     }
 }
 
@@ -245,13 +244,12 @@ pub fn valid_host(pattern: &str) -> bool {
     pattern.len() <= 253
         && pattern.contains('.')
         && pattern.parse::<std::net::Ipv4Addr>().is_err()
-        && pattern.split('.').all(|label| {
-            !label.is_empty()
-                && label.len() <= 63
-                && !label.starts_with('-')
-                && !label.ends_with('-')
-                && label
-                    .bytes()
+        && pattern.split('.').all(|l| {
+            !l.is_empty()
+                && l.len() <= 63
+                && !l.starts_with('-')
+                && !l.ends_with('-')
+                && l.bytes()
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
         })
         && !pattern
@@ -267,10 +265,10 @@ pub fn normalize_hosts<'a>(
 ) -> Option<Vec<String>> {
     let mut hosts: Vec<String> = hosts
         .into_iter()
-        .map(|host| host.trim().trim_end_matches('.').to_ascii_lowercase())
+        .map(|h| h.trim().trim_end_matches('.').to_ascii_lowercase())
         .collect();
     hosts.sort();
     hosts.dedup();
-    (!hosts.is_empty() && hosts.len() <= most && hosts.iter().all(|host| valid_host(host)))
+    (!hosts.is_empty() && hosts.len() <= most && hosts.iter().all(|h| valid_host(h)))
         .then_some(hosts)
 }

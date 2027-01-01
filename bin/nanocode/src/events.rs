@@ -23,6 +23,9 @@ const ROUTED_TOOLS: [&str; 6] = [
     "TaskStop",
     "apply_patch",
 ];
+pub const COMPACTED: &str = "context compacted";
+const RECAP_PARTS: usize = 3;
+const STILL_RUNNING: &str = "still running";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RunnerRoute {
@@ -34,14 +37,6 @@ struct CodeLink {
     cell_id: String,
     latest: String,
 }
-
-pub const COMPACTED: &str = "context compacted";
-
-const RECAP_PARTS: usize = 3;
-const STILL_RUNNING: &str = "still running";
-const SECONDS_PER_MINUTE: i64 = 60;
-const SECONDS_PER_HOUR: i64 = 3_600;
-const SECONDS_PER_DAY: i64 = 86_400;
 
 pub struct Retry {
     pub reason: String,
@@ -74,13 +69,14 @@ impl Work {
                 if name == "Write" {
                     self.writes += 1;
                 }
-                let files = match name {
-                    "apply_patch" => patch_files(&patch_text(arguments)),
-                    _ => ["file_path", "notebook_path"]
+                let files = if name == "apply_patch" {
+                    patch_files(&patch_text(arguments))
+                } else {
+                    ["file_path", "notebook_path"]
                         .into_iter()
-                        .filter_map(|key| arguments.get(key).and_then(Value::as_str))
+                        .filter_map(|k| arguments.get(k).and_then(Value::as_str))
                         .map(str::to_owned)
-                        .collect(),
+                        .collect()
                 };
                 for file in files {
                     if !self.edited.contains(&file) {
@@ -95,7 +91,7 @@ impl Work {
             "WebFetch" => self.pages += 1,
             "Read" | "view_image" => self.reads += 1,
             "Grep" | "Glob" => self.searches += 1,
-            name if name.starts_with("mcp__") => self.mcp += 1,
+            n if n.starts_with("mcp__") => self.mcp += 1,
             "write_stdin" | "wait" | "TaskOutput" | "TaskStop" | "update_plan" | "TodoWrite"
             | "submit_result" | "send_agent_message" | "wait_agent" | "list_agents"
             | "close_agent" | "interrupt_agent" => {}
@@ -104,59 +100,41 @@ impl Work {
     }
 
     fn recap(&self) -> String {
-        let counted = |count: u64, verb: &str, one: &str, many: &str| {
-            format!("{verb} {count} {}", if count == 1 { one } else { many })
+        let fmt = |n: u64, v: &str, one: &str, many: &str| {
+            format!("{v} {n} {}", if n == 1 { one } else { many })
         };
-        let edited = u64::try_from(self.edited.len())
-            .unwrap_or(u64::MAX)
-            .max(self.edits.min(1));
-        let verb = if self.writes == self.edits {
-            "wrote"
-        } else {
-            "edited"
-        };
-        let mut parts = vec![
-            (
-                self.commands,
-                counted(self.commands, "ran", "command", "commands"),
-            ),
-            (self.mcp, counted(self.mcp, "made", "MCP call", "MCP calls")),
-            (
-                self.code,
-                counted(self.code, "ran", "code cell", "code cells"),
-            ),
-            (
-                self.subagents,
-                counted(self.subagents, "started", "subagent", "subagents"),
-            ),
-            (
-                self.web_searches,
-                counted(self.web_searches, "ran", "web search", "web searches"),
-            ),
-            (
-                self.pages,
-                counted(self.pages, "read", "web page", "web pages"),
-            ),
-            (self.reads, counted(self.reads, "read", "file", "files")),
-            (
-                self.searches,
-                counted(self.searches, "ran", "search", "searches"),
-            ),
-            (
-                self.other,
-                counted(self.other, "made", "other tool call", "other tool calls"),
-            ),
-        ];
-        parts.retain(|(count, _)| *count > 0);
-        parts.sort_by(|(left, _), (right, _)| right.cmp(left));
+        let mut parts: Vec<_> = [
+            (self.commands, "ran", "command", "commands"),
+            (self.mcp, "made", "MCP call", "MCP calls"),
+            (self.code, "ran", "code cell", "code cells"),
+            (self.subagents, "started", "subagent", "subagents"),
+            (self.web_searches, "ran", "web search", "web searches"),
+            (self.pages, "read", "web page", "web pages"),
+            (self.reads, "read", "file", "files"),
+            (self.searches, "ran", "search", "searches"),
+            (self.other, "made", "other tool call", "other tool calls"),
+        ]
+        .into_iter()
+        .filter(|(n, ..)| *n > 0)
+        .map(|(n, v, one, many)| (n, fmt(n, v, one, many)))
+        .collect();
+        parts.sort_by(|a, b| b.0.cmp(&a.0));
         if self.edits > 0 {
-            parts.insert(0, (edited, counted(edited, verb, "file", "files")));
+            let edited = u64::try_from(self.edited.len())
+                .unwrap_or(u64::MAX)
+                .max(self.edits.min(1));
+            let verb = if self.writes == self.edits {
+                "wrote"
+            } else {
+                "edited"
+            };
+            parts.insert(0, (edited, fmt(edited, verb, "file", "files")));
         }
         let more = parts.len() > RECAP_PARTS;
         let mut recap = parts
             .into_iter()
             .take(RECAP_PARTS)
-            .map(|(_, part)| part)
+            .map(|(_, s)| s)
             .collect::<Vec<_>>()
             .join(", ");
         if more {
@@ -184,52 +162,49 @@ pub fn plain_error(error: &str, class: Option<&str>, throttled: bool) -> String 
     if !reason.is_empty() {
         return reason.to_owned();
     }
-    let message = error
+    let msg = error
         .split_once("\"message\":\"")
         .and_then(|(_, rest)| rest.split_once('"'))
-        .map_or(error, |(message, _)| message);
-    message.lines().next().unwrap_or_default().trim().to_owned()
+        .map_or(error, |(msg, _)| msg);
+    msg.lines().next().unwrap_or_default().trim().to_owned()
 }
 
 fn wall_clock() -> String {
     let now = nanocode_platform::system_time();
     let unix = now
         .duration_since(nanocode_platform::UNIX_EPOCH)
-        .map_or(0, |since| {
-            i64::try_from(since.as_secs()).unwrap_or(i64::MAX)
-        });
-    let local =
-        (unix + i64::from(nanocode_platform::utc_offset_seconds(now))).rem_euclid(SECONDS_PER_DAY);
+        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+    let local = (unix + i64::from(nanocode_platform::utc_offset_seconds(now))).rem_euclid(86_400);
     format!(
         "{:02}:{:02}:{:02}",
-        local / SECONDS_PER_HOUR,
-        local % SECONDS_PER_HOUR / SECONDS_PER_MINUTE,
-        local % SECONDS_PER_MINUTE
+        local / 3_600,
+        local % 3_600 / 60,
+        local % 60
     )
 }
 
 fn model_call_line(payload: &Value) -> String {
     let mut parts = vec![wall_clock()];
-    if let Some(model) = payload["model"].as_str() {
-        parts.push(model.to_owned());
+    if let Some(m) = payload["model"].as_str() {
+        parts.push(m.to_owned());
     }
-    if let Some(duration) = payload["duration_ns"].as_u64() {
-        parts.push(nanocode_tui::format::format_duration(duration));
+    if let Some(d) = payload["duration_ns"].as_u64() {
+        parts.push(nanocode_tui::format::format_duration(d));
     }
-    let usage = &payload["usage"];
-    if let Some(input) = usage["input_tokens"].as_u64() {
-        parts.push(format!("{} in", tokens(input)));
+    let u = &payload["usage"];
+    if let Some(n) = u["input_tokens"].as_u64() {
+        parts.push(format!("{} in", tokens(n)));
     }
-    if let Some(cached) = usage["input_tokens_details"]["cached_tokens"]
+    if let Some(n) = u["input_tokens_details"]["cached_tokens"]
         .as_u64()
-        .filter(|cached| *cached > 0)
+        .filter(|&n| n > 0)
     {
-        parts.push(format!("{} cached", tokens(cached)));
+        parts.push(format!("{} cached", tokens(n)));
     }
-    if let Some(output) = usage["output_tokens"].as_u64() {
-        parts.push(format!("{} out", tokens(output)));
+    if let Some(n) = u["output_tokens"].as_u64() {
+        parts.push(format!("{} out", tokens(n)));
     }
-    if let Some(id) = payload["response_id"].as_str().filter(|id| !id.is_empty()) {
+    if let Some(id) = payload["response_id"].as_str().filter(|s| !s.is_empty()) {
         parts.push(id.to_owned());
     }
     parts.join(" · ")
@@ -273,12 +248,12 @@ pub fn subagent_prompt_display(text: &str) -> String {
             "\n\n{}",
             nanocode::subagents::COMPLETION_INSTRUCTIONS_LEAD
         ))
-        .map_or(rest, |(messages, _)| messages);
+        .map_or(rest, |(msgs, _)| msgs);
     let mut shown = Vec::new();
-    for message in rest.split("\n\nA directed message from ") {
+    for msg in rest.split("\n\nA directed message from ") {
         let (Some((sender, _)), Some((_, body))) = (
-            message.split_once(" was delivered by the sub-agent runtime."),
-            message.split_once("\n\nMessage body:\n"),
+            msg.split_once(" was delivered by the sub-agent runtime."),
+            msg.split_once("\n\nMessage body:\n"),
         ) else {
             return text.to_owned();
         };
@@ -323,24 +298,18 @@ fn retry_error_detail(error: &str) -> Option<String> {
         error.split_once(": ")?
     };
     let body: Value = serde_json::from_str(body).ok()?;
-    let message = body["error"]["message"]
+    let msg = body["error"]["message"]
         .as_str()
         .or_else(|| body["message"].as_str())
         .or_else(|| body["error"].as_str())
-        .and_then(|message| {
-            message
-                .lines()
-                .rev()
-                .map(str::trim)
-                .find(|line| !line.is_empty())
-        });
+        .and_then(|m| m.lines().rev().map(str::trim).find(|l| !l.is_empty()));
     let status = prefix
         .rsplit_once("HTTP ")
-        .and_then(|(_, status)| status.parse::<u16>().ok());
-    Some(match (status, message) {
-        (Some(status), Some(message)) => format!("HTTP {status}: {message}"),
-        (Some(status), None) => format!("HTTP {status}"),
-        (None, Some(message)) => message.to_owned(),
+        .and_then(|(_, s)| s.parse::<u16>().ok());
+    Some(match (status, msg) {
+        (Some(s), Some(m)) => format!("HTTP {s}: {m}"),
+        (Some(s), None) => format!("HTTP {s}"),
+        (None, Some(m)) => m.to_owned(),
         (None, None) => prefix.to_owned(),
     })
 }
@@ -375,26 +344,24 @@ fn completion_agent(text: &str) -> Option<&str> {
 pub fn background_notices(text: &str) -> Option<Vec<(NoticeLevel, String)>> {
     const OPEN: &str = "<task-notification>";
     let rest = text.trim_start().strip_prefix(OPEN)?;
-    let tag = |notification: &str, name: &str| {
-        notification
-            .split_once(&format!("<{name}>"))
-            .and_then(|(_, rest)| rest.split_once(&format!("</{name}>")))
-            .map(|(value, _)| {
-                value
-                    .replace("&lt;", "<")
+    let tag = |n: &str, name: &str| {
+        n.split_once(&format!("<{name}>"))
+            .and_then(|(_, r)| r.split_once(&format!("</{name}>")))
+            .map(|(v, _)| {
+                v.replace("&lt;", "<")
                     .replace("&gt;", ">")
                     .replace("&amp;", "&")
             })
     };
     Some(
         rest.split(OPEN)
-            .map(|notification| {
-                let level = match tag(notification, "status").as_deref() {
+            .map(|n| {
+                let level = match tag(n, "status").as_deref() {
                     Some("completed") => NoticeLevel::Info,
                     _ => NoticeLevel::Warning,
                 };
-                let summary = tag(notification, "summary").unwrap_or_else(|| {
-                    tag(notification, "task-id").map_or_else(
+                let summary = tag(n, "summary").unwrap_or_else(|| {
+                    tag(n, "task-id").map_or_else(
                         || "background task finished".to_owned(),
                         |id| format!("background task {id} finished"),
                     )
@@ -409,15 +376,14 @@ pub fn text_payload<'a>(
     event: &'a AgentEvent,
     delta: Option<TextDeltaRef<'a>>,
 ) -> Option<TextDeltaRef<'a>> {
-    if !matches!(
+    matches!(
         event.kind,
         AgentEventKind::AssistantDelta
             | AgentEventKind::AssistantMessage
             | AgentEventKind::ReasoningSummaryDelta
-    ) {
-        return None;
-    }
-    delta.or_else(|| serde_json::from_str(event.payload.get()).ok())
+    )
+    .then(|| delta.or_else(|| serde_json::from_str(event.payload.get()).ok()))
+    .flatten()
 }
 
 pub enum Accepted {
@@ -428,6 +394,21 @@ pub enum Accepted {
 pub struct Mapped {
     pub accepted: Option<Accepted>,
     pub changed: bool,
+}
+
+fn update_tool(
+    transcript: &mut Transcript,
+    index: usize,
+    call_id: &str,
+    f: impl FnOnce(&mut ToolCell),
+) -> bool {
+    transcript.update(index, |cell| {
+        if let CellKind::Tool(top) = cell
+            && let Some(tool) = top.find_mut(call_id)
+        {
+            f(tool);
+        }
+    })
 }
 
 impl EventMapper {
@@ -494,7 +475,6 @@ impl EventMapper {
         let Some(name) = self.names.get(call_id).cloned() else {
             return;
         };
-        let status_str = if failed { "failed" } else { "completed" };
         if output.trim_start().starts_with('[')
             && let Ok(content @ Value::Array(_)) = serde_json::from_str::<Value>(&output)
         {
@@ -503,7 +483,7 @@ impl EventMapper {
                 &serde_json::json!({
                     "call_id": call_id,
                     "tool": name,
-                    "status": status_str,
+                    "status": if failed { "failed" } else { "completed" },
                     "result": content,
                 }),
             );
@@ -525,39 +505,30 @@ impl EventMapper {
     pub const fn retry(&self) -> Option<&Retry> {
         self.retry.as_ref()
     }
-
     pub fn tool_activity(&self) -> Option<&'static str> {
-        self.active_tools.last().map(|(_, activity)| *activity)
+        self.active_tools.last().map(|(_, a)| *a)
     }
-
     pub fn take_undelivered(&mut self) -> Vec<String> {
         self.undelivered.drain(..).collect()
     }
-
     pub const fn begin_turn(&mut self) {
         self.reported = false;
     }
-
     pub const fn reported(&self) -> bool {
         self.reported
     }
-
     pub const fn session_usage(&self) -> Usage {
         self.session
     }
-
     pub const fn last_usage(&self) -> Usage {
         self.last
     }
-
     pub const fn turn_start(&self) -> usize {
         self.turn_start
     }
-
     pub const fn mark_turn_start(&mut self, index: usize) {
         self.turn_start = index;
     }
-
     pub fn replayed_prompt(&mut self, request_id: String) {
         self.replayed = Some(request_id);
     }
@@ -668,10 +639,10 @@ impl EventMapper {
                 false
             }
             AgentEventKind::ModelCallCompleted => {
-                let usage = &payload["usage"];
-                self.usage.input += usage["input_tokens"].as_u64().unwrap_or_default();
-                self.usage.output += usage["output_tokens"].as_u64().unwrap_or_default();
-                self.usage.cached += usage["input_tokens_details"]["cached_tokens"]
+                let u = &payload["usage"];
+                self.usage.input += u["input_tokens"].as_u64().unwrap_or_default();
+                self.usage.output += u["output_tokens"].as_u64().unwrap_or_default();
+                self.usage.cached += u["input_tokens_details"]["cached_tokens"]
                     .as_u64()
                     .unwrap_or_default();
                 self.retry = None;
@@ -711,12 +682,11 @@ impl EventMapper {
             AgentEventKind::ToolNotification => self.tool_notification(transcript, &payload),
             AgentEventKind::RunError => {
                 let full = payload["message"].as_str().unwrap_or("run error");
-                let message = plain_error(full, None, false);
-                let fresh =
-                    !transcript.has_notice_since(self.turn_start, NoticeLevel::Error, &message);
+                let msg = plain_error(full, None, false);
+                let fresh = !transcript.has_notice_since(self.turn_start, NoticeLevel::Error, &msg);
                 if fresh {
-                    let detailed = message != full.trim();
-                    transcript.push(CellKind::Notice(NoticeLevel::Error, message));
+                    let detailed = msg != full.trim();
+                    transcript.push(CellKind::Notice(NoticeLevel::Error, msg));
                     if detailed {
                         transcript.push_detail(full.to_owned());
                     }
@@ -726,12 +696,12 @@ impl EventMapper {
             AgentEventKind::ModelCallFailed => {
                 self.retry = None;
                 let full = payload["error"].as_str().unwrap_or_default();
-                let message = plain_error(full, None, false);
+                let msg = plain_error(full, None, false);
                 transcript.push(CellKind::Notice(
                     NoticeLevel::Warning,
-                    format!("model call failed: {message}"),
+                    format!("model call failed: {msg}"),
                 ));
-                if message != full.trim() {
+                if msg != full.trim() {
                     transcript.push_detail(full.to_owned());
                 }
                 true
@@ -740,17 +710,15 @@ impl EventMapper {
                 self.restart(payload["model_call_index"].as_u64());
                 let delay = Duration::from_nanos(payload["delay_ns"].as_u64().unwrap_or_default());
                 let error = payload["error"].as_str().unwrap_or_default();
-                let message = retry_error_detail(error);
-                let detail = message.as_deref().unwrap_or(error);
+                let msg = retry_error_detail(error);
+                let detail = msg.as_deref().unwrap_or(error);
                 let reason = retry_reason(&payload, detail);
                 let notice = format_retry_notice(&payload, &reason, detail);
                 self.retry = Some(Retry {
-                    reason: message
+                    reason: msg
                         .as_deref()
-                        .filter(|message| !message.is_empty())
-                        .map_or(reason, |message| {
-                            escape_terminal_controls_inline(message).into_owned()
-                        }),
+                        .filter(|m| !m.is_empty())
+                        .map_or(reason, |m| escape_terminal_controls_inline(m).into_owned()),
                     at: Instant::now() + delay,
                     attempt: payload["attempt"].as_u64().unwrap_or_default(),
                     attempts: payload["max_attempts"].as_u64(),
@@ -788,12 +756,11 @@ impl EventMapper {
             }
             AgentEventKind::RunCompleted | AgentEventKind::RunFailed => {
                 let status = payload["status"].as_str().unwrap_or("failed");
-                let tool_status = match status {
+                transcript.finish_running_tools(match status {
                     "completed" => ToolStatus::Completed,
                     "cancelled" => ToolStatus::Cancelled,
                     _ => ToolStatus::Failed,
-                };
-                transcript.finish_running_tools(tool_status);
+                });
                 self.retry = None;
                 transcript.push(CellKind::Summary(summary(
                     &payload,
@@ -823,11 +790,11 @@ impl EventMapper {
     }
 
     fn restart(&mut self, call: Option<u64>) {
-        let dead: Vec<String> = self
+        let dead: Vec<_> = self
             .calls
             .iter()
             .filter(|(_, owner)| **owner == call)
-            .map(|(key, _)| key.clone())
+            .map(|(k, _)| k.clone())
             .collect();
         for key in dead {
             self.calls.remove(&key);
@@ -846,9 +813,9 @@ impl EventMapper {
     ) -> bool {
         if !self.assistant.contains_key(key)
             && !text.is_empty()
-            && let Some(position) = self.restarted.iter().position(|(owner, _)| *owner == call)
+            && let Some(pos) = self.restarted.iter().position(|(owner, _)| *owner == call)
         {
-            let (_, index) = self.restarted.remove(position);
+            let (_, index) = self.restarted.remove(pos);
             self.assistant.insert(key.to_owned(), index);
             self.calls.insert(key.to_owned(), call);
             return transcript.update(index, |cell| {
@@ -905,11 +872,7 @@ impl EventMapper {
         let parent = payload["parent_call_id"]
             .as_str()
             .map(str::to_owned)
-            .or_else(|| {
-                call_id
-                    .rsplit_once('/')
-                    .map(|(parent, _)| parent.to_owned())
-            });
+            .or_else(|| call_id.rsplit_once('/').map(|(p, _)| p.to_owned()));
         let arguments = arguments(payload);
         if name == "write_stdin"
             && let Some(session) = arguments["session_id"].as_i64()
@@ -934,10 +897,7 @@ impl EventMapper {
         self.names.insert(call_id.clone(), name.clone());
         if name == "wait"
             && let Some(cell_id) = cell_id_argument(&arguments)
-            && let Some((origin, link)) = self
-                .links
-                .iter_mut()
-                .find(|(_, link)| link.cell_id == cell_id)
+            && let Some((origin, link)) = self.links.iter_mut().find(|(_, l)| l.cell_id == cell_id)
         {
             link.latest.clone_from(&call_id);
             self.waits.insert(call_id.clone(), origin.clone());
@@ -945,28 +905,22 @@ impl EventMapper {
         if let Some(parent) = parent
             && let Some(target) = self.target(&parent)
             && let Some(index) = self.index(transcript, &target)
+            && update_tool(transcript, index, &target, |owner| {
+                owner.children.push(cell.clone())
+            })
         {
-            let pushed = transcript.update(index, |kind| {
-                if let CellKind::Tool(tool) = kind
-                    && let Some(owner) = tool.find_mut(&target)
-                {
-                    owner.children.push(cell.clone());
-                }
-            });
-            if pushed {
-                self.tools.insert(call_id, index);
-                return;
-            }
+            self.tools.insert(call_id, index);
+            return;
         }
         let index = transcript.push(CellKind::Tool(cell));
         self.tools.insert(call_id, index);
     }
 
     fn target(&self, parent: &str) -> Option<String> {
-        if let Some(link) = self.links.get(parent) {
-            return Some(link.latest.clone());
-        }
-        self.names.contains_key(parent).then(|| parent.to_owned())
+        self.links
+            .get(parent)
+            .map(|l| l.latest.clone())
+            .or_else(|| self.names.contains_key(parent).then(|| parent.to_owned()))
     }
 
     fn index(&self, transcript: &Transcript, call_id: &str) -> Option<usize> {
@@ -1007,31 +961,30 @@ impl EventMapper {
     }
 
     fn runner(&self, name: &str, arguments: &Value) -> Option<String> {
-        let mut paths = ["workdir", "cwd", "path", "file_path", "notebook_path"]
+        let mut paths: Vec<_> = ["workdir", "cwd", "path", "file_path", "notebook_path"]
             .into_iter()
-            .filter_map(|key| arguments.get(key).and_then(Value::as_str))
+            .filter_map(|k| arguments.get(k).and_then(Value::as_str))
             .map(str::to_owned)
-            .collect::<Vec<_>>();
+            .collect();
         if name == "apply_patch" {
             paths.extend(patch_files(&patch_text(arguments)));
         }
         self.runners
             .iter()
-            .find(|runner| {
-                let mount = format!("/{}", runner.name);
-                paths.iter().any(|path| {
-                    path == &mount
-                        || path
-                            .strip_prefix(&mount)
+            .find(|r| {
+                let mount = format!("/{}", r.name);
+                paths.iter().any(|p| {
+                    p == &mount
+                        || p.strip_prefix(&mount)
                             .is_some_and(|rest| rest.starts_with('/'))
                 })
             })
             .or_else(|| {
                 (!paths.is_empty() || ROUTED_TOOLS.contains(&name))
-                    .then(|| self.runners.iter().find(|runner| runner.replace))
+                    .then(|| self.runners.iter().find(|r| r.replace))
                     .flatten()
             })
-            .map(|runner| runner.name.clone())
+            .map(|r| r.name.clone())
     }
 
     fn tool_result(&mut self, transcript: &mut Transcript, payload: &Value) {
@@ -1098,8 +1051,7 @@ impl EventMapper {
             outcome.status = Some(ToolStatus::Yielded);
             status = ToolStatus::Yielded;
         }
-        let flagged = self.background.remove(call_id);
-        let background = (outcome.background || flagged)
+        let background = (outcome.background || self.background.remove(call_id))
             && name != "write_stdin"
             && status == ToolStatus::Completed;
         let status = if background {
@@ -1114,14 +1066,11 @@ impl EventMapper {
             && outcome.session.is_none()
             && let Some(session) = self.stdin.remove(call_id)
             && let Some(origin) = self.sessions.remove(&session)
-            && let Some(index) = self.index(transcript, &origin)
+            && let Some(idx) = self.index(transcript, &origin)
         {
             let exit_code = outcome.exit_code;
-            transcript.update(index, |cell| {
-                if let CellKind::Tool(top) = cell
-                    && let Some(tool) = top.find_mut(&origin)
-                    && tool.status == ToolStatus::Yielded
-                {
+            update_tool(transcript, idx, &origin, |tool| {
+                if tool.status == ToolStatus::Yielded {
                     tool.status = ToolStatus::Completed;
                     tool.exit_code = exit_code;
                     if tool.name == STILL_RUNNING {
@@ -1136,40 +1085,33 @@ impl EventMapper {
         } else {
             outcome.raw
         };
-        transcript.update(index, |cell| {
-            if let CellKind::Tool(top) = cell
-                && let Some(tool) = top.find_mut(call_id)
-            {
-                tool.status = status;
-                if background && tool.name == "run" {
-                    STILL_RUNNING.clone_into(&mut tool.name);
-                }
-                tool.duration = duration;
-                if tool.output_body == ToolBody::Text && looks_like_diff(&outcome.text) {
-                    tool.output_body = ToolBody::Diff;
-                }
-                if let Some(cell_id) = &yielded {
-                    tool.title = format!("cell {cell_id}");
-                }
-                tool.exit_code = outcome.exit_code;
-                tool.details.extend(outcome.details);
-                if outcome.text.capacity() > outcome.text.len() + 1024 {
-                    outcome.text.shrink_to_fit();
-                }
-                tool.output = outcome.text;
-                tool.raw_output = raw_output;
+        update_tool(transcript, index, call_id, |tool| {
+            tool.status = status;
+            if background && tool.name == "run" {
+                STILL_RUNNING.clone_into(&mut tool.name);
             }
+            tool.duration = duration;
+            if tool.output_body == ToolBody::Text && looks_like_diff(&outcome.text) {
+                tool.output_body = ToolBody::Diff;
+            }
+            if let Some(cell_id) = &yielded {
+                tool.title = format!("cell {cell_id}");
+            }
+            tool.exit_code = outcome.exit_code;
+            tool.details.extend(outcome.details);
+            if outcome.text.capacity() > outcome.text.len() + 1024 {
+                outcome.text.shrink_to_fit();
+            }
+            tool.output = outcome.text;
+            tool.raw_output = raw_output;
         });
         if status != ToolStatus::Yielded
             && let Some(origin) = self.waits.get(call_id).cloned()
         {
             self.links.remove(&origin);
-            if let Some(index) = self.index(transcript, &origin) {
-                transcript.update(index, |cell| {
-                    if let CellKind::Tool(top) = cell
-                        && let Some(tool) = top.find_mut(&origin)
-                        && tool.status == ToolStatus::Yielded
-                    {
+            if let Some(idx) = self.index(transcript, &origin) {
+                update_tool(transcript, idx, &origin, |tool| {
+                    if tool.status == ToolStatus::Yielded {
                         tool.status = status;
                         tool.details.push("finished below".to_owned());
                     }
@@ -1187,11 +1129,8 @@ impl EventMapper {
         let Some(index) = self.index(transcript, &target) else {
             return false;
         };
-        transcript.update(index, |cell| {
-            if let CellKind::Tool(top) = cell
-                && let Some(tool) = top.find_mut(&target)
-                && tool.status == ToolStatus::Running
-            {
+        update_tool(transcript, index, &target, |tool| {
+            if tool.status == ToolStatus::Running {
                 text.clone_into(&mut tool.output);
             }
         })
@@ -1207,11 +1146,11 @@ impl EventMapper {
         let mut texts = Vec::new();
         collect_text(&payload["result"], &mut texts);
         let parsed = serde_json::from_str::<Value>(texts.concat().trim()).ok();
-        for value in [parsed.as_ref(), Some(&payload["structured_result"])]
+        for v in [parsed.as_ref(), Some(&payload["structured_result"])]
             .into_iter()
             .flatten()
         {
-            self.learn_agent_values(value);
+            self.learn_agent_values(v);
         }
     }
 
@@ -1224,10 +1163,9 @@ impl EventMapper {
                     let id = id.as_str().map_or_else(|| id.to_string(), str::to_owned);
                     self.agents.insert(id, role.to_owned());
                 }
-                map.values()
-                    .for_each(|value| self.learn_agent_values(value));
+                map.values().for_each(|v| self.learn_agent_values(v));
             }
-            Value::Array(items) => items.iter().for_each(|item| self.learn_agent_values(item)),
+            Value::Array(items) => items.iter().for_each(|v| self.learn_agent_values(v)),
             _ => {}
         }
     }
@@ -1254,7 +1192,7 @@ fn joined(mut texts: Vec<String>) -> String {
         return texts.pop().unwrap_or_default();
     }
     let mut raw = String::new();
-    for text in texts.iter().filter(|text| !text.is_empty()) {
+    for text in texts.iter().filter(|t| !t.is_empty()) {
         if !raw.is_empty() && !raw.ends_with('\n') && !text.starts_with('\n') {
             raw.push('\n');
         }
@@ -1265,19 +1203,19 @@ fn joined(mut texts: Vec<String>) -> String {
 
 fn outcome_from_raw(name: &str, raw: String, structured: &Value) -> Outcome {
     let parsed = tool_display::parse_tool_outcome(name, &raw, structured, false);
-    let status = parsed.code_status.map(|code| match code {
+    let status = parsed.code_status.map(|c| match c {
         CodeStatus::Completed => ToolStatus::Completed,
         CodeStatus::Failed => ToolStatus::Failed,
         CodeStatus::Cancelled => ToolStatus::Cancelled,
         CodeStatus::Yielded => ToolStatus::Yielded,
     });
     let (text, saved_raw) = if parsed.formatted {
-        let keep_raw = if matches!(name, "exec_command" | "write_stdin") {
+        let keep = if matches!(name, "exec_command" | "write_stdin") {
             String::new()
         } else {
             raw
         };
-        (parsed.text, keep_raw)
+        (parsed.text, keep)
     } else if parsed.raw_preserved && !parsed.text.trim_start().starts_with('{') {
         (raw, String::new())
     } else {
@@ -1296,9 +1234,7 @@ fn outcome_from_raw(name: &str, raw: String, structured: &Value) -> Outcome {
 
 fn arguments(payload: &Value) -> Value {
     match &payload["arguments"] {
-        Value::String(text) => {
-            serde_json::from_str(text).unwrap_or_else(|_| Value::String(text.clone()))
-        }
+        Value::String(s) => serde_json::from_str(s).unwrap_or_else(|_| Value::String(s.clone())),
         other => other.clone(),
     }
 }
@@ -1308,24 +1244,22 @@ pub fn tool_label(name: &str, arguments: &Value) -> String {
 }
 
 pub fn describe_tool(cell: &mut ToolCell, name: &str, arguments: &Value) {
-    let summary = tool_display::describe_tool(name, arguments);
-    cell.name = summary.name;
-    cell.title = summary.title;
-    cell.input = summary.input;
-    cell.input_body = match summary.input_body {
+    let s = tool_display::describe_tool(name, arguments);
+    cell.name = s.name;
+    cell.title = s.title;
+    cell.input = s.input;
+    cell.input_body = match s.input_body {
         ToolInputBody::Text => ToolBody::Text,
         ToolInputBody::Code => ToolBody::Code,
         ToolInputBody::Diff => ToolBody::Diff,
     };
-    cell.language = summary.language;
-    cell.files = summary.files;
-    cell.details = summary.details;
-    cell.output_preview = summary.output_preview;
-    if let Some(workdir) = arguments.get("workdir").and_then(Value::as_str) {
-        cell.details.push(format!(
-            "in {}",
-            shorten_home(std::path::Path::new(workdir))
-        ));
+    cell.language = s.language;
+    cell.files = s.files;
+    cell.details = s.details;
+    cell.output_preview = s.output_preview;
+    if let Some(wd) = arguments.get("workdir").and_then(Value::as_str) {
+        cell.details
+            .push(format!("in {}", shorten_home(std::path::Path::new(wd))));
     }
 }
 
@@ -1333,10 +1267,10 @@ pub fn runner_routes(runtime: &nanocode::Nanocode) -> Vec<RunnerRoute> {
     runtime
         .list_runners()
         .into_iter()
-        .filter(|runner| runner.protocol == nanocode::RunnerProtocol::Tools)
-        .map(|runner| RunnerRoute {
-            replace: runner.mode == nanocode::code_mode::attachment::RemoteMode::Replace,
-            name: runner.name,
+        .filter(|r| r.protocol == nanocode::RunnerProtocol::Tools)
+        .map(|r| RunnerRoute {
+            replace: r.mode == nanocode::code_mode::attachment::RemoteMode::Replace,
+            name: r.name,
         })
         .collect()
 }
@@ -1358,32 +1292,35 @@ fn prompt_text(input: &Value) -> String {
 
 fn collect_text(value: &Value, texts: &mut Vec<String>) {
     match value {
-        Value::String(text) => texts.push(text.clone()),
-        Value::Array(items) => items.iter().for_each(|item| collect_text(item, texts)),
+        Value::String(s) => texts.push(s.clone()),
+        Value::Array(items) => items.iter().for_each(|i| collect_text(i, texts)),
         Value::Object(map) => {
             let kind = map.get("type").and_then(Value::as_str);
             if let Some(Value::String(text)) = map.get("text") {
                 texts.push(crate::rex_mentions::prompt_display(text).to_owned());
-            } else if kind.is_some_and(|kind| kind.contains("image")) {
+            } else if kind.is_some_and(|k| k.contains("image")) {
                 texts.push(media_label("image", map, &["path", "image_url", "file_id"]));
             } else if matches!(kind, Some("input_file" | "file" | "document")) {
                 if let Some(text) = map
                     .get("source")
                     .and_then(Value::as_object)
-                    .filter(|source| source.get("type").and_then(Value::as_str) == Some("text"))
-                    .and_then(|source| source.get("data").and_then(Value::as_str))
+                    .filter(|s| s.get("type").and_then(Value::as_str) == Some("text"))
+                    .and_then(|s| s.get("data").and_then(Value::as_str))
                 {
                     texts.push(crate::rex_mentions::prompt_display(text).to_owned());
                 } else {
-                    let keys = ["filename", "path", "file_data", "file_url", "file_id"];
-                    texts.push(media_label("file", map, &keys));
+                    texts.push(media_label(
+                        "file",
+                        map,
+                        &["filename", "path", "file_data", "file_url", "file_id"],
+                    ));
                 }
-            } else if kind.is_some_and(|kind| kind.contains("audio")) {
+            } else if kind.is_some_and(|k| k.contains("audio")) {
                 texts.push(media_label("audio", map, &["path", "audio_url", "file_id"]));
             } else if kind == Some("encrypted_content") {
                 texts.push("[encrypted content]".to_owned());
             } else {
-                map.values().for_each(|item| collect_text(item, texts));
+                map.values().for_each(|v| collect_text(v, texts));
             }
         }
         _ => {}
@@ -1394,17 +1331,17 @@ fn media_label(kind: &str, map: &serde_json::Map<String, Value>, keys: &[&str]) 
     let source = map.get("source").and_then(Value::as_object);
     let name = keys
         .iter()
-        .filter_map(|key| map.get(*key).and_then(Value::as_str))
-        .chain(source.into_iter().flat_map(|source| {
+        .filter_map(|k| map.get(*k).and_then(Value::as_str))
+        .chain(source.into_iter().flat_map(|s| {
             ["url", "file_id"]
                 .into_iter()
-                .filter_map(|key| source.get(key).and_then(Value::as_str))
+                .filter_map(|k| s.get(k).and_then(Value::as_str))
         }))
         .find_map(media_name)
         .or_else(|| {
             source
-                .and_then(|source| source.get("media_type").and_then(Value::as_str))
-                .filter(|mime| !mime.is_empty())
+                .and_then(|s| s.get("media_type").and_then(Value::as_str))
+                .filter(|m| !m.is_empty())
         })
         .unwrap_or("attached");
     format!("[{kind}: {name}]")
@@ -1432,20 +1369,15 @@ pub fn humanize(text: &str) -> String {
     };
     match &value {
         Value::Object(map) if map.contains_key("stdout") || map.contains_key("stderr") => {
-            let mut parts = Vec::new();
-            for key in ["stdout", "stderr", "output"] {
-                if let Some(text) = map
-                    .get(key)
-                    .and_then(Value::as_str)
-                    .filter(|text| !text.is_empty())
-                {
-                    parts.push(text.trim_end().to_owned());
-                }
-            }
+            let mut parts: Vec<_> = ["stdout", "stderr", "output"]
+                .into_iter()
+                .filter_map(|k| map.get(k).and_then(Value::as_str).filter(|s| !s.is_empty()))
+                .map(|s| s.trim_end().to_owned())
+                .collect();
             if let Some(code) = map
                 .get("exit_code")
                 .and_then(Value::as_i64)
-                .filter(|code| *code != 0)
+                .filter(|&c| c != 0)
             {
                 parts.push(format!("exit code {code}"));
             }
@@ -1466,9 +1398,9 @@ pub fn humanize(text: &str) -> String {
         }
         Value::Object(map) => map
             .iter()
-            .map(|(key, value)| match value {
-                Value::String(text) => format!("{key}: {text}"),
-                other => format!("{key}: {other}"),
+            .map(|(k, v)| match v {
+                Value::String(s) => format!("{k}: {s}"),
+                other => format!("{k}: {other}"),
             })
             .collect::<Vec<_>>()
             .join("\n"),
@@ -1489,27 +1421,25 @@ fn agent_lines(value: &Value, lines: &mut Vec<String>) {
             let mut line = format!("#{id} {role} · {state}");
             match &status["output"] {
                 Value::Null => {}
-                Value::String(output) => {
-                    line.push_str(&format!(" · {}", output.lines().next().unwrap_or_default()));
+                Value::String(s) => {
+                    line.push_str(&format!(" · {}", s.lines().next().unwrap_or_default()))
                 }
                 other => line.push_str(&format!(" · {other}")),
             }
-            if let Some(error) = status["error"].as_str() {
-                line.push_str(&format!(" · {error}"));
+            if let Some(err) = status["error"].as_str() {
+                line.push_str(&format!(" · {err}"));
             }
-            let usage = &value["usage"];
-            let reported = usage["estimated_cost_turns"].as_u64().is_none();
-            let cost = usage["cost_usd"]
-                .as_str()
-                .and_then(|cost| cost.parse::<f64>().ok());
-            let unpriced = usage["unpriced_turns"].as_u64().unwrap_or_default() != 0;
-            if let Some(label) = cost_label(cost.map(|cost| (cost, reported)), unpriced) {
+            let u = &value["usage"];
+            let reported = u["estimated_cost_turns"].as_u64().is_none();
+            let cost = u["cost_usd"].as_str().and_then(|c| c.parse::<f64>().ok());
+            let unpriced = u["unpriced_turns"].as_u64().unwrap_or_default() != 0;
+            if let Some(label) = cost_label(cost.map(|c| (c, reported)), unpriced) {
                 line.push_str(&format!(" · {label}"));
             }
             lines.push(line);
         }
-        Value::Object(map) => map.values().for_each(|value| agent_lines(value, lines)),
-        Value::Array(items) => items.iter().for_each(|item| agent_lines(item, lines)),
+        Value::Object(map) => map.values().for_each(|v| agent_lines(v, lines)),
+        Value::Array(items) => items.iter().for_each(|v| agent_lines(v, lines)),
         _ => {}
     }
 }
@@ -1523,8 +1453,8 @@ fn summary(payload: &Value, status: &str, observed: Usage, recap: &str) -> Strin
     if status != "completed" {
         parts.push(status.to_owned());
     }
-    if let Some(duration) = payload["duration_ns"].as_u64() {
-        parts.push(nanocode_tui::format::format_duration(duration));
+    if let Some(d) = payload["duration_ns"].as_u64() {
+        parts.push(nanocode_tui::format::format_duration(d));
     }
     let tools = payload["tool_calls"]
         .as_u64()
@@ -1537,27 +1467,20 @@ fn summary(payload: &Value, status: &str, observed: Usage, recap: &str) -> Strin
             if tools == 1 { "" } else { "s" }
         ));
     }
-    let usage = &payload["usage"];
-    let (input, output, cached) = match (
-        usage["input_tokens"].as_u64(),
-        usage["output_tokens"].as_u64(),
-    ) {
-        (Some(input), Some(output)) => (
-            input,
-            output,
-            usage["cached_input_tokens"].as_u64().unwrap_or_default(),
-        ),
+    let u = &payload["usage"];
+    let (input, output, cached) = match (u["input_tokens"].as_u64(), u["output_tokens"].as_u64()) {
+        (Some(i), Some(o)) => (i, o, u["cached_input_tokens"].as_u64().unwrap_or_default()),
         _ => (observed.input, observed.output, observed.cached),
     };
     if input > 0 || output > 0 {
-        let mut usage_text = format!("{} in · {} out", tokens(input), tokens(output));
+        let mut t = format!("{} in · {} out", tokens(input), tokens(output));
         if cached > 0 {
-            usage_text.push_str(&format!(" · {} cached", tokens(cached)));
+            t.push_str(&format!(" · {} cached", tokens(cached)));
         }
-        parts.push(usage_text);
+        parts.push(t);
     }
     let reported = payload["cost_status"] == "reported_by_provider";
-    let cost = payload["cost_usd"].as_f64().map(|cost| (cost, reported));
+    let cost = payload["cost_usd"].as_f64().map(|c| (c, reported));
     if let Some(label) = cost_label(cost, payload["cost_status"] == "unpriced") {
         parts.push(label);
     }
@@ -1566,17 +1489,18 @@ fn summary(payload: &Value, status: &str, observed: Usage, recap: &str) -> Strin
 
 pub(crate) fn cost_label(cost: Option<(f64, bool)>, unpriced: bool) -> Option<String> {
     match (cost, unpriced) {
-        (Some((cost, reported)), false) => Some(dollars(cost, reported)),
-        (Some((cost, reported)), true) => Some(format!("{} (partial)", dollars(cost, reported))),
+        (Some((c, r)), false) => Some(dollars(c, r)),
+        (Some((c, r)), true) => Some(format!("{} (partial)", dollars(c, r))),
         (None, true) => Some("cost unknown".to_owned()),
         (None, false) => None,
     }
 }
 
 fn dollars(cost: f64, reported: bool) -> String {
-    match reported {
-        true => format!("{}{cost:.6}", '$'),
-        false => format!("~{}{cost:.4}", '$'),
+    if reported {
+        format!("{}{cost:.6}", '$')
+    } else {
+        format!("~{}{cost:.4}", '$')
     }
 }
 

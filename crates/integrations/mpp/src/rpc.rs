@@ -1,18 +1,18 @@
-use std::fmt;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::time::Duration;
+use std::{
+    fmt,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
 
-use nanocode_http::Url;
+use nanocode_http::{Url, header};
 use serde_json::{Value, json};
 
 const MAX_RATE_LIMIT_RETRIES: u32 = 20;
 const INITIAL_BACKOFF: Duration = Duration::from_millis(10);
-const COMPUTE_UNITS_PER_SECOND: u64 = 1_000;
-const AVERAGE_REQUEST_COST: u64 = 20;
 const MAX_BACKOFF_HINT: Duration = Duration::from_secs(5 * 60);
-const TOO_MANY_REQUESTS: u16 = 429;
-const SERVICE_UNAVAILABLE: u16 = 503;
 const RATE_LIMIT_CODES: [i64; 4] = [429, -32005, -32055, 1008];
 const RATE_LIMIT_MESSAGES: [&str; 6] = [
     "rate limit",
@@ -57,17 +57,17 @@ impl fmt::Display for RpcFault {
                     f,
                     "server returned an error response: error code {code}: {message}"
                 )?;
-                match data {
-                    Some(data) => write!(f, ", data: {data}"),
-                    None => Ok(()),
+                if let Some(d) = data {
+                    write!(f, ", data: {d}")?;
                 }
+                Ok(())
             }
-            Self::Transport(error) => write!(f, "{error}"),
-            Self::Decode(error) => write!(f, "deserialization error: {error}"),
+            Self::Transport(e) => f.write_str(e),
+            Self::Decode(e) => write!(f, "deserialization error: {e}"),
             Self::NullResponse => {
                 f.write_str("server returned a null response when a non-null response was expected")
             }
-            Self::MaxRetries(error) => write!(f, "Max retries exceeded {error}"),
+            Self::MaxRetries(e) => write!(f, "Max retries exceeded {e}"),
         }
     }
 }
@@ -103,11 +103,19 @@ impl RpcFault {
                 retry_after: Some(_),
                 ..
             } => *status >= 400,
-            Self::Http { status, .. } => {
-                *status == TOO_MANY_REQUESTS || *status == SERVICE_UNAVAILABLE
+            Self::Http { status, .. } => matches!(*status, 429 | 503),
+            Self::Response {
+                code, message: m, ..
+            } => {
+                RATE_LIMIT_CODES.contains(code)
+                    || (*code == -32012 && m.contains("credits"))
+                    || matches!(
+                        m.as_str(),
+                        "header not found" | "daily request count exceeded, request rate limited"
+                    )
+                    || RATE_LIMIT_MESSAGES.iter().any(|s| m.contains(s))
             }
-            Self::Response { code, message, .. } => rate_limited(*code, message),
-            Self::Transport(error) => error.contains("429 Too Many Requests"),
+            Self::Transport(e) => e.contains("429 Too Many Requests"),
             Self::NullResponse => true,
             Self::Decode(_) | Self::MaxRetries(_) => false,
         }
@@ -115,54 +123,33 @@ impl RpcFault {
 
     fn backoff_hint(&self) -> Option<Duration> {
         let hint = match self {
-            Self::Http {
-                retry_after: Some(after),
-                ..
-            } => Some(*after),
-            Self::Response { message, data, .. } => {
-                let seconds = data.as_ref().map(|data| &data["rate"]["backoff_seconds"]);
-                match seconds {
-                    Some(seconds) if seconds.as_u64().is_some() => {
-                        seconds.as_u64().map(Duration::from_secs)
+            Self::Http { retry_after, .. } => *retry_after,
+            Self::Response { message, data, .. } => data
+                .as_ref()
+                .map(|d| &d["rate"]["backoff_seconds"])
+                .and_then(|s| {
+                    s.as_u64().map(Duration::from_secs).or_else(|| {
+                        s.as_f64()
+                            .map(|f| Duration::from_secs((f as u64).saturating_add(1)))
+                    })
+                })
+                .or_else(|| {
+                    let after = message.split_once("try again in ")?.1.trim_start();
+                    let (digits, rest) =
+                        after.split_at(after.bytes().take_while(u8::is_ascii_digit).count());
+                    let n: u64 = digits.parse().ok()?;
+                    match rest
+                        .trim()
+                        .trim_end_matches(|c: char| c.is_ascii_punctuation())
+                    {
+                        "ms" => Some(Duration::from_millis(n)),
+                        "s" => Some(Duration::from_secs(n)),
+                        _ => None,
                     }
-                    Some(seconds) if seconds.as_f64().is_some() => seconds
-                        .as_f64()
-                        .map(|seconds| Duration::from_secs((seconds as u64).saturating_add(1))),
-                    _ => retry_after(message),
-                }
-            }
+                }),
             _ => None,
         };
-        hint.map(|hint| hint.min(MAX_BACKOFF_HINT))
-    }
-}
-
-fn rate_limited(code: i64, message: &str) -> bool {
-    RATE_LIMIT_CODES.contains(&code)
-        || (code == -32016 && message.contains("rate limit"))
-        || (code == -32012 && message.contains("credits"))
-        || (code == -32007 && message.contains("request limit reached"))
-        || matches!(
-            message,
-            "header not found" | "daily request count exceeded, request rate limited"
-        )
-        || RATE_LIMIT_MESSAGES
-            .iter()
-            .any(|needle| message.contains(needle))
-}
-
-fn retry_after(message: &str) -> Option<Duration> {
-    let after = message.split_once("try again in ")?.1.trim_start();
-    let length = after.bytes().take_while(u8::is_ascii_digit).count();
-    let (digits, rest) = after.split_at(length);
-    let value: u64 = digits.parse().ok()?;
-    match rest
-        .trim()
-        .trim_end_matches(|character: char| character.is_ascii_punctuation())
-    {
-        "ms" => Some(Duration::from_millis(value)),
-        "s" => Some(Duration::from_secs(value)),
-        _ => None,
+        hint.map(|h| h.min(MAX_BACKOFF_HINT))
     }
 }
 
@@ -193,26 +180,24 @@ impl Rpc {
     }
 
     async fn once(&self, body: &[u8]) -> Result<Value, RpcFault> {
-        let response = self
+        let tx_err = |e: nanocode_http::Error| RpcFault::Transport(e.to_string());
+        let resp = self
             .client
             .post(self.url.clone())
-            .header(nanocode_http::header::CONTENT_TYPE, "application/json")
+            .header(header::CONTENT_TYPE, "application/json")
             .body(body.to_vec())
             .send()
             .await
             .map(nanocode_http::decode_flate_response)
-            .map_err(|error| RpcFault::Transport(error.to_string()))?;
-        let status = response.status();
-        let retry_after = response
+            .map_err(tx_err)?;
+        let status = resp.status();
+        let retry_after = resp
             .headers()
-            .get(nanocode_http::header::RETRY_AFTER)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u64>().ok())
+            .get(header::RETRY_AFTER)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.trim().parse::<u64>().ok())
             .map(Duration::from_secs);
-        let text = response
-            .text()
-            .await
-            .map_err(|error| RpcFault::Transport(error.to_string()))?;
+        let text = resp.text().await.map_err(tx_err)?;
         if !status.is_success() {
             return Err(RpcFault::Http {
                 status: status.as_u16(),
@@ -220,76 +205,53 @@ impl Rpc {
                 retry_after,
             });
         }
-        let answer: Value =
-            serde_json::from_str(&text).map_err(|error| RpcFault::Decode(format!("{error}")))?;
-        if let Some(error) = answer.get("error") {
+        let ans: Value =
+            serde_json::from_str(&text).map_err(|e| RpcFault::Decode(e.to_string()))?;
+        if let Some(err) = ans.get("error") {
             return Err(RpcFault::Response {
-                code: error
-                    .get("code")
-                    .and_then(Value::as_i64)
-                    .unwrap_or_default(),
-                message: error
-                    .get("message")
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned(),
-                data: error.get("data").filter(|data| !data.is_null()).cloned(),
+                code: err["code"].as_i64().unwrap_or_default(),
+                message: err["message"].as_str().unwrap_or_default().to_owned(),
+                data: err.get("data").filter(|d| !d.is_null()).cloned(),
             });
         }
-        match answer.get("result") {
-            Some(result) => Ok(result.clone()),
-            None => Err(RpcFault::Decode(format!("no result in {text}"))),
+        ans.get("result")
+            .cloned()
+            .ok_or_else(|| RpcFault::Decode(format!("no result in {text}")))
+    }
+
+    async fn request(&self, method: &str, params: Option<Value>) -> Result<Value, RpcFault> {
+        let id = self.ids.fetch_add(1, Ordering::Relaxed);
+        let mut payload = json!({ "method": method, "id": id, "jsonrpc": "2.0" });
+        if let Some(p) = params {
+            payload["params"] = p;
+        }
+        let body = serde_json::to_vec(&payload).map_err(|e| RpcFault::Decode(e.to_string()))?;
+        let ahead = u64::from(self.queued.fetch_add(1, Ordering::SeqCst));
+        let _guard = Queued(self.queued.clone());
+        let mut retries = 0;
+        loop {
+            let err = match self.once(&body).await {
+                Ok(v) => return Ok(v),
+                Err(e) if e.retryable() => e,
+                Err(e) => return Err(e),
+            };
+            retries += 1;
+            if retries > MAX_RATE_LIMIT_RETRIES {
+                return Err(RpcFault::MaxRetries(err.to_string()));
+            }
+            let cur = u64::from(self.queued.load(Ordering::SeqCst));
+            let budget = if cur > 50 { cur.min(ahead) / 50 } else { 0 };
+            let wait = err.backoff_hint().unwrap_or(INITIAL_BACKOFF);
+            nanocode_platform::sleep(wait.saturating_add(Duration::from_secs(budget))).await;
         }
     }
 
     pub(crate) async fn call(&self, method: &str, params: Value) -> Result<Value, RpcFault> {
-        let id = self.ids.fetch_add(1, Ordering::Relaxed);
-        let body = serde_json::to_vec(&json!({
-            "method": method,
-            "params": params,
-            "id": id,
-            "jsonrpc": "2.0",
-        }))
-        .map_err(|error| RpcFault::Decode(error.to_string()))?;
-        self.send(&body).await
+        self.request(method, Some(params)).await
     }
 
     pub(crate) async fn call_without_params(&self, method: &str) -> Result<Value, RpcFault> {
-        let id = self.ids.fetch_add(1, Ordering::Relaxed);
-        let body = serde_json::to_vec(&json!({
-            "method": method,
-            "id": id,
-            "jsonrpc": "2.0",
-        }))
-        .map_err(|error| RpcFault::Decode(error.to_string()))?;
-        self.send(&body).await
-    }
-
-    async fn send(&self, body: &[u8]) -> Result<Value, RpcFault> {
-        let ahead = u64::from(self.queued.fetch_add(1, Ordering::SeqCst));
-        let _queued = Queued(self.queued.clone());
-        let mut retries = 0;
-        loop {
-            let error = match self.once(body).await {
-                Ok(result) => return Ok(result),
-                Err(error) => error,
-            };
-            if !error.retryable() {
-                return Err(error);
-            }
-            retries += 1;
-            if retries > MAX_RATE_LIMIT_RETRIES {
-                return Err(RpcFault::MaxRetries(error.to_string()));
-            }
-            let current = u64::from(self.queued.load(Ordering::SeqCst));
-            let capacity = (COMPUTE_UNITS_PER_SECOND / AVERAGE_REQUEST_COST).max(1);
-            let budget = match current > capacity {
-                true => current.min(ahead) / capacity,
-                false => 0,
-            };
-            let backoff = error.backoff_hint().unwrap_or(INITIAL_BACKOFF);
-            nanocode_platform::sleep(backoff.saturating_add(Duration::from_secs(budget))).await;
-        }
+        self.request(method, None).await
     }
 
     pub(crate) async fn call_as<T: serde::de::DeserializeOwned>(
@@ -297,10 +259,10 @@ impl Rpc {
         method: &str,
         params: Value,
     ) -> Result<T, RpcFault> {
-        let result = self.call(method, params).await?;
-        if result.is_null() {
+        let res = self.call(method, params).await?;
+        if res.is_null() {
             return Err(RpcFault::NullResponse);
         }
-        serde_json::from_value(result).map_err(|error| RpcFault::Decode(error.to_string()))
+        serde_json::from_value(res).map_err(|e| RpcFault::Decode(e.to_string()))
     }
 }

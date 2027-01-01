@@ -21,16 +21,14 @@ impl App {
             self.flash("no prompt from this window to rewind to");
             return;
         }
-        let items = self
-            .rewinds
+        let rewinds: Vec<_> = self.rewinds.iter().rev().cloned().collect();
+        let items = rewinds
             .iter()
-            .rev()
-            .map(|rewind| PickerItem::choice(rewind.text.replace('\n', " ⏎ ")))
+            .map(|r| PickerItem::choice(r.text.replace('\n', " ⏎ ")))
             .collect();
         let picker = Picker::new("Rewind to before", items).footer(
             "enter forks the session before that prompt and puts it in the composer · esc cancel",
         );
-        let rewinds = self.rewinds.iter().rev().cloned().collect();
         self.overlay = Some(Overlay::Picker(PickerPurpose::Rewind(rewinds), picker));
     }
 
@@ -44,12 +42,14 @@ impl App {
             return;
         };
         self.composer.set_text(rewind.text);
-        let host = self.host.clone();
-        let model = self.model.clone();
-        let route = self.route;
-        let thinking = self.thinking;
-        let tier = self.tier;
-        let tx = self.tx.clone();
+        let (host, model, route, thinking, tier, tx) = (
+            self.host.clone(),
+            self.model.clone(),
+            self.route,
+            self.thinking,
+            self.tier,
+            self.tx.clone(),
+        );
         self.starting = true;
         nanocode_platform::spawn_task(async move {
             let ready = async {

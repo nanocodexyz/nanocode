@@ -1,5 +1,6 @@
 use std::{sync::Arc, time::Duration};
 
+use nanocode_sync::future::BoxFuture;
 use nanocode_tool_provider::{DynamicToolProvider, ToolExposure};
 use nanocode_tools::{Tool, ToolContext, ToolDefinition, ToolOutput};
 use serde_json::Value;
@@ -98,43 +99,37 @@ impl DynamicToolProvider for Mcp {
         self.0.supports_parallel_tool_calls(name)
     }
 
-    fn execute<'life0, 'life1, 'life2, 'async_trait>(
-        &'life0 self,
-        name: &'life1 str,
+    fn execute<'a, 'b, 'c, 'r>(
+        &'a self,
+        name: &'b str,
         input: Value,
-        context: ToolContext<'life2>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Option<ToolOutput>> + Send + 'async_trait>>
+        context: ToolContext<'c>,
+    ) -> BoxFuture<'r, Option<ToolOutput>>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        Self: 'async_trait,
+        'a: 'r,
+        'b: 'r,
+        'c: 'r,
+        Self: 'r,
     {
-        Box::pin(async move {
-            let output: Option<ToolOutput> = { self.0.execute(name, input, context).await };
-            output
-        })
+        self.0.execute(name, input, context)
     }
 
     fn resumes(&self, name: &str) -> bool {
         self.0.resumes(name)
     }
 
-    fn recover<'life0, 'life1, 'life2, 'async_trait>(
-        &'life0 self,
-        name: &'life1 str,
+    fn recover<'a, 'b, 'c, 'r>(
+        &'a self,
+        name: &'b str,
         input: Value,
-        context: ToolContext<'life2>,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Option<ToolOutput>> + Send + 'async_trait>>
+        context: ToolContext<'c>,
+    ) -> BoxFuture<'r, Option<ToolOutput>>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        Self: 'async_trait,
+        'a: 'r,
+        'b: 'r,
+        'c: 'r,
+        Self: 'r,
     {
-        Box::pin(async move {
-            let output: Option<ToolOutput> = { self.0.recover(name, input, context).await };
-            output
-        })
+        self.0.recover(name, input, context)
     }
 }

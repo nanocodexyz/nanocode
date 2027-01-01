@@ -1,5 +1,6 @@
 use std::{
     collections::HashSet,
+    io,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -36,12 +37,6 @@ impl KeptCheckpoint {
     }
 }
 
-#[derive(Clone)]
-enum Kept {
-    Keeping(Map<Arc<str>, Arc<KeptCheckpoint>>),
-    Forgotten,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct ChildPreload {
     pub kept: bool,
@@ -61,7 +56,7 @@ pub struct ChildReuse {
 }
 
 pub(crate) struct KeptCheckpoints {
-    kept: Atom<Kept>,
+    kept: Atom<Option<Map<Arc<str>, Arc<KeptCheckpoint>>>>,
     exact: AtomicUsize,
     advanced: AtomicUsize,
     reused: AtomicUsize,
@@ -71,7 +66,7 @@ pub(crate) struct KeptCheckpoints {
 impl KeptCheckpoints {
     pub(crate) fn new() -> Self {
         Self {
-            kept: Atom::new(Kept::Keeping(Map::new())),
+            kept: Atom::new(Some(Map::new())),
             exact: AtomicUsize::new(0),
             advanced: AtomicUsize::new(0),
             reused: AtomicUsize::new(0),
@@ -80,50 +75,39 @@ impl KeptCheckpoints {
     }
 
     pub(crate) fn forget(&self) {
-        self.kept.set(Kept::Forgotten);
+        self.kept.set(None);
     }
 
     pub(crate) fn len(&self) -> usize {
-        self.kept.read(|kept| match kept {
-            Kept::Keeping(map) => map.len(),
-            Kept::Forgotten => 0,
-        })
+        self.kept.read(|k| k.as_ref().map_or(0, Map::len))
     }
 
     pub(crate) fn held_bytes(&self) -> usize {
-        self.kept.read(|kept| match kept {
-            Kept::Keeping(map) => map
-                .iter()
-                .map(|(id, kept)| id.len() + kept.held_bytes())
-                .sum(),
-            Kept::Forgotten => 0,
+        self.kept.read(|k| {
+            k.as_ref().map_or(0, |m| {
+                m.iter().map(|(id, c)| id.len() + c.held_bytes()).sum()
+            })
         })
     }
 
     pub(crate) fn key(&self, id: &str) -> Option<String> {
-        self.kept.read(|kept| match kept {
-            Kept::Keeping(map) => map.get(id).map(|kept| kept.key.clone()),
-            Kept::Forgotten => None,
-        })
+        self.kept
+            .read(|k| k.as_ref()?.get(id).map(|c| c.key.clone()))
     }
 
     pub(crate) fn take(&self, id: &str) -> Option<KeptCheckpoint> {
         self.kept
-            .update(|kept| match kept {
-                Kept::Keeping(map) => map.remove(id),
-                Kept::Forgotten => None,
-            })
-            .map(|kept| Arc::try_unwrap(kept).unwrap_or_else(|kept| (*kept).clone()))
+            .update(|k| k.as_mut()?.remove(id))
+            .map(Arc::unwrap_or_clone)
     }
 
     pub(crate) fn keep(&self, id: &str, checkpoint: KeptCheckpoint) -> bool {
         let checkpoint = Arc::new(checkpoint);
-        self.kept.update(|kept| match kept {
-            Kept::Keeping(map) => {
-                map.insert(Arc::from(id), Arc::clone(&checkpoint));
+        self.kept.update(|k| {
+            k.as_mut().is_some_and(|m| {
+                m.insert(Arc::from(id), Arc::clone(&checkpoint));
                 true
-            }
-            Kept::Forgotten => false,
+            })
         })
     }
 
@@ -148,30 +132,27 @@ impl KeptCheckpoints {
 }
 
 pub(crate) fn checkpoint_bytes(checkpoint: &Checkpoint) -> usize {
-    checkpoint.value().map_or(0, |value| value_bytes(&value))
+    checkpoint.value().map_or(0, |v| value_bytes(&v))
 }
 
 pub(crate) fn value_bytes(value: &Value) -> usize {
     match value {
         Value::Null | Value::Bool(_) | Value::Number(_) => 8,
-        Value::String(text) => text.len(),
+        Value::String(s) => s.len(),
         Value::Array(items) => items.iter().map(value_bytes).sum(),
-        Value::Object(fields) => fields
-            .iter()
-            .map(|(key, value)| key.len() + value_bytes(value))
-            .sum(),
+        Value::Object(fields) => fields.iter().map(|(k, v)| k.len() + value_bytes(v)).sum(),
     }
 }
 
 struct Counted(usize);
 
-impl std::io::Write for Counted {
-    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+impl io::Write for Counted {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
         self.0 += bytes.len();
         Ok(bytes.len())
     }
 
-    fn flush(&mut self) -> std::io::Result<()> {
+    fn flush(&mut self) -> io::Result<()> {
         Ok(())
     }
 }

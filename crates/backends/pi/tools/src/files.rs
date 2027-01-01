@@ -8,39 +8,34 @@ pub struct LocalFiles;
 fn read_local(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match std::fs::read(path) {
         Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
     }
 }
 
-fn write_local(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
+fn write_local(path: &Path, bytes: &[u8], append: bool) -> Result<(), String> {
+    if let Some(p) = path.parent()
+        && !p.as_os_str().is_empty()
     {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
     }
-    std::fs::write(path, bytes).map_err(|error| error.to_string())
-}
-
-fn append_local(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(bytes))
-        .map_err(|error| error.to_string())
+    let res = if append {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .and_then(|mut f| f.write_all(bytes))
+    } else {
+        std::fs::write(path, bytes)
+    };
+    res.map_err(|e| e.to_string())
 }
 
 impl FileHost for LocalFiles {
     fn read<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<Option<String>, String>> {
         Box::pin(async move {
             read_local(path)?
-                .map(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))
+                .map(|b| String::from_utf8(b).map_err(|e| e.to_string()))
                 .transpose()
         })
     }
@@ -50,11 +45,11 @@ impl FileHost for LocalFiles {
         path: &'a Path,
         contents: &'a str,
     ) -> ProcessFuture<'a, Result<(), String>> {
-        Box::pin(async move { write_local(path, contents.as_bytes()) })
+        Box::pin(async move { write_local(path, contents.as_bytes(), false) })
     }
 
     fn remove<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<(), String>> {
-        Box::pin(async move { std::fs::remove_file(path).map_err(|error| error.to_string()) })
+        Box::pin(async move { std::fs::remove_file(path).map_err(|e| e.to_string()) })
     }
 
     fn append<'a>(
@@ -62,7 +57,7 @@ impl FileHost for LocalFiles {
         path: &'a Path,
         contents: &'a str,
     ) -> ProcessFuture<'a, Result<(), String>> {
-        Box::pin(async move { append_local(path, contents.as_bytes()) })
+        Box::pin(async move { write_local(path, contents.as_bytes(), true) })
     }
 
     fn read_bytes<'a>(
@@ -77,6 +72,6 @@ impl FileHost for LocalFiles {
         path: &'a Path,
         bytes: &'a [u8],
     ) -> ProcessFuture<'a, Result<(), String>> {
-        Box::pin(async move { write_local(path, bytes) })
+        Box::pin(async move { write_local(path, bytes, false) })
     }
 }

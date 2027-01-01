@@ -1,17 +1,24 @@
-use std::collections::HashSet;
-use std::fmt::{self, Display};
-use std::future::Future;
-
-use nanocode_http::header::{AUTHORIZATION, HOST, HeaderName, HeaderValue};
-use nanocode_http::{Method, Request, Response, StatusCode, Url};
-
-use super::error::Fault;
-use super::events::{Events, PaymentResponse};
-use super::protocol::{
-    self, ACCEPT_PAYMENT_HEADER, Challenge, Credential, INTENT_CHARGE, INTENT_SESSION, METHOD_NAME,
-    PAYMENT_RECEIPT_HEADER, Receipt,
+use std::{
+    collections::HashSet,
+    fmt::{self, Display},
+    future::Future,
 };
-use super::provider::{PaymentContext, PaymentProvider, PendingPayment};
+
+use nanocode_http::{
+    Method, Request, Response, StatusCode, Url,
+    header::{AUTHORIZATION, HOST, HeaderMap, HeaderName, HeaderValue, WWW_AUTHENTICATE},
+};
+
+use super::{
+    error::Fault,
+    events::{Events, PaymentResponse},
+    protocol::{
+        self, ACCEPT_PAYMENT_HEADER, Challenge, Credential, INTENT_CHARGE, INTENT_SESSION,
+        METHOD_NAME, PAYMENT_RECEIPT_HEADER, Receipt,
+    },
+    provider::{PaymentContext, PaymentProvider, PendingPayment},
+    sim::{Mutation, mutated},
+};
 
 pub const DEFAULT_MAX_PAYMENT_RETRIES: usize = 3;
 
@@ -25,20 +32,15 @@ impl Policy {
     pub(crate) fn allows(&self, url: &Url) -> bool {
         match self {
             Self::Always => true,
-            Self::Origins(patterns) => patterns.iter().any(|pattern| matches_origin(url, pattern)),
+            Self::Origins(ps) => ps.iter().any(|p| match p.strip_prefix("*.") {
+                Some(s) => url.host_str().is_some_and(|h| {
+                    let (h, s) = (h.to_ascii_lowercase(), s.to_ascii_lowercase());
+                    h == s || h.ends_with(&format!(".{s}"))
+                }),
+                None => Url::parse(p).is_ok_and(|p| url.origin() == p.origin()),
+            }),
         }
     }
-}
-
-fn matches_origin(url: &Url, pattern: &str) -> bool {
-    if let Some(suffix) = pattern.strip_prefix("*.") {
-        let Some(host) = url.host_str().map(str::to_ascii_lowercase) else {
-            return false;
-        };
-        let suffix = suffix.to_ascii_lowercase();
-        return host == suffix || host.ends_with(&format!(".{suffix}"));
-    }
-    Url::parse(pattern).is_ok_and(|pattern| url.origin() == pattern.origin())
 }
 
 #[derive(Debug)]
@@ -59,26 +61,30 @@ impl Display for HttpFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::MissingChallenge => f.write_str("402 response missing WWW-Authenticate header"),
-            Self::NoSupportedChallenge(message) => f.write_str(message),
-            Self::InvalidCredential(message) => write!(f, "invalid credential: {message}"),
+            Self::NoSupportedChallenge(m) => f.write_str(m),
+            Self::InvalidCredential(m) => write!(f, "invalid credential: {m}"),
             Self::CloneFailed => f.write_str("request could not be cloned for retry"),
-            Self::CrossOriginRedirect => f.write_str("Refusing to send payment credential across redirect"),
-            Self::RedirectedRequest(method) => {
-                write!(f, "Cannot automatically pay a redirected {method} request")
+            Self::CrossOriginRedirect => {
+                f.write_str("Refusing to send payment credential across redirect")
             }
-            Self::CrossRealmProof => f.write_str("Refusing to sign Tempo proof for a different HTTP realm"),
+            Self::RedirectedRequest(m) => {
+                write!(f, "Cannot automatically pay a redirected {m} request")
+            }
+            Self::CrossRealmProof => {
+                f.write_str("Refusing to sign Tempo proof for a different HTTP realm")
+            }
             Self::UnsafeCredentialHeader => f.write_str(
                 "Payment-Authorization requires a redirect-safe client; refusing to create a credential",
             ),
-            Self::Payment(error) => write!(f, "payment failed: {error}"),
-            Self::Request(error) => write!(f, "HTTP request failed: {error}"),
+            Self::Payment(e) => write!(f, "payment failed: {e}"),
+            Self::Request(e) => write!(f, "HTTP request failed: {e}"),
         }
     }
 }
 
 impl From<Fault> for HttpFault {
-    fn from(error: Fault) -> Self {
-        Self::Payment(error)
+    fn from(e: Fault) -> Self {
+        Self::Payment(e)
     }
 }
 
@@ -89,8 +95,8 @@ pub enum FlowError<E> {
 }
 
 impl<E> From<HttpFault> for FlowError<E> {
-    fn from(error: HttpFault) -> Self {
-        Self::Payment(error)
+    fn from(e: HttpFault) -> Self {
+        Self::Payment(e)
     }
 }
 
@@ -98,10 +104,9 @@ pub trait Exchange: Send {
     type Error: Display + Send;
 
     fn check_challenge(&self, challenge: &Challenge) -> Result<(), HttpFault> {
-        match challenge.credential_header() == "Authorization" {
-            true => Ok(()),
-            false => Err(HttpFault::UnsafeCredentialHeader),
-        }
+        (challenge.credential_header() == "Authorization")
+            .then_some(())
+            .ok_or(HttpFault::UnsafeCredentialHeader)
     }
 
     fn http_client(&self) -> Option<nanocode_http::Client>;
@@ -123,21 +128,8 @@ impl Exchange for nanocode_http::Client {
         self.execute(request)
             .await
             .map(nanocode_http::decode_flate_response)
-            .map_err(|error| HttpFault::Request(error.without_url().to_string()))
+            .map_err(|e| HttpFault::Request(e.without_url().to_string()))
     }
-}
-
-enum Prepaid {
-    Answered(Response),
-    Unpaid(Response),
-}
-
-enum PayAttempt {
-    Paid {
-        challenge: Challenge,
-        credential: Credential,
-    },
-    Stop,
 }
 
 pub(crate) enum Selection {
@@ -146,127 +138,85 @@ pub(crate) enum Selection {
     None(String),
 }
 
-pub(crate) fn select(
-    challenges: &[Challenge],
+pub(crate) fn select<'c>(
+    challenges: &'c [Challenge],
     ranking: Option<&str>,
     supports: impl Fn(&Challenge) -> bool,
     choose: impl for<'a> Fn(&[&'a Challenge]) -> Option<&'a Challenge>,
 ) -> Selection {
-    let preferences = ranking.and_then(protocol::preferences);
-    let rank = |candidates| ranked(candidates, preferences.as_deref());
-    let supported: Vec<&Challenge> = challenges
-        .iter()
-        .filter(|challenge| supports(challenge))
-        .collect();
-    let payable = rank(
-        supported
+    let prefs = ranking.and_then(protocol::preferences);
+    let rank = |c: Vec<&'c Challenge>| match prefs.as_deref() {
+        Some(p) => protocol::rank(&c, p),
+        None => c,
+    };
+    let sup: Vec<&Challenge> = challenges.iter().filter(|c| supports(c)).collect();
+    let pay = rank(sup.iter().copied().filter(|c| !c.is_expired()).collect());
+    let none = || {
+        let list: Vec<_> = challenges
             .iter()
-            .copied()
-            .filter(|challenge| !challenge.is_expired())
-            .collect(),
-    );
-    if !payable.is_empty() {
-        return match choose(&payable) {
-            Some(challenge) => Selection::Chosen(challenge.clone()),
-            None => Selection::None(no_method_found(challenges)),
-        };
-    }
-    let supported = rank(supported);
-    match choose(&supported) {
-        Some(challenge) => Selection::Expired(challenge.clone()),
-        None => Selection::None(no_method_found(challenges)),
+            .map(|c| format!("{}.{}", c.method, c.intent))
+            .collect();
+        Selection::None(format!(
+            "No method found for challenges: {}",
+            list.join(", ")
+        ))
+    };
+    if !pay.is_empty() {
+        choose(&pay).map_or_else(none, |c| Selection::Chosen(c.clone()))
+    } else {
+        choose(&rank(sup)).map_or_else(none, |c| Selection::Expired(c.clone()))
     }
 }
 
-fn ranked<'a>(
-    candidates: Vec<&'a Challenge>,
-    preferences: Option<&[protocol::Preference]>,
-) -> Vec<&'a Challenge> {
-    match preferences {
-        Some(preferences) => protocol::rank(&candidates, preferences),
-        None => candidates,
-    }
-}
-
-fn no_method_found(challenges: &[Challenge]) -> String {
-    let offered: Vec<String> = challenges
-        .iter()
-        .map(|challenge| format!("{}.{}", challenge.method, challenge.intent))
-        .collect();
-    format!("No method found for challenges: {}", offered.join(", "))
-}
-
-fn with_available_methods(message: String, accept: Option<&str>) -> String {
-    let available: Vec<String> = accept
-        .and_then(protocol::preferences)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|entry| format!("{}.{}", entry.method, entry.intent))
-        .collect();
-    format!("{message}. Available: {}", available.join(", "))
-}
-
-fn same_resource(a: &Url, b: &Url) -> bool {
-    a.as_str().split('#').next() == b.as_str().split('#').next()
-}
-
-pub(crate) fn cross_realm_proof(
-    challenge: &Challenge,
-    url: &Url,
-    headers: &nanocode_http::header::HeaderMap,
-) -> bool {
-    let requested = headers
+pub(crate) fn cross_realm_proof(c: &Challenge, url: &Url, hdrs: &HeaderMap) -> bool {
+    let req = hdrs
         .get(HOST)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| Url::parse(&format!("http://{value}")).ok())
-        .and_then(|host| host.host_str().map(str::to_owned))
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Url::parse(&format!("http://{v}")).ok())
+        .and_then(|h| h.host_str().map(str::to_owned))
         .or_else(|| url.host_str().map(str::to_owned))
         .unwrap_or_default();
-    challenge.method == METHOD_NAME
-        && challenge.intent == INTENT_CHARGE
-        && super::charge::requested_amount(challenge) == Some(0)
-        && !challenge.realm.eq_ignore_ascii_case(&requested)
+    c.method == METHOD_NAME
+        && c.intent == INTENT_CHARGE
+        && super::charge::requested_amount(c) == Some(0)
+        && !c.realm.eq_ignore_ascii_case(&req)
 }
 
-fn credential_header(challenge: &Challenge) -> HeaderName {
-    HeaderName::from_bytes(challenge.credential_header().as_bytes()).unwrap_or(AUTHORIZATION)
+fn cred_hdr(c: &Challenge) -> HeaderName {
+    HeaderName::from_bytes(c.credential_header().as_bytes()).unwrap_or(AUTHORIZATION)
 }
 
-fn authorization_value(credential: &Credential) -> Result<HeaderValue, HttpFault> {
-    let header = credential
+fn auth_val(c: &Credential) -> Result<HeaderValue, HttpFault> {
+    let h = c
         .authorization()
-        .map_err(|error| HttpFault::InvalidCredential(error.to_string()))?;
-    HeaderValue::from_str(&header).map_err(|error| HttpFault::InvalidCredential(error.to_string()))
+        .map_err(|e| HttpFault::InvalidCredential(e.to_string()))?;
+    HeaderValue::from_str(&h).map_err(|e| HttpFault::InvalidCredential(e.to_string()))
 }
 
-fn receipt_header(response: &Response) -> Option<Receipt> {
-    response
+fn paid_receipt(resp: &Response, ch: &Challenge, cr: &Credential) -> Option<Receipt> {
+    let r = resp
         .headers()
         .get(PAYMENT_RECEIPT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| Receipt::parse(value).ok())
-}
-
-fn paid_receipt(
-    response: &Response,
-    challenge: &Challenge,
-    credential: &Credential,
-) -> Option<Receipt> {
-    let receipt = receipt_header(response)?;
-    if challenge.intent != INTENT_SESSION {
-        return Some(receipt);
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| Receipt::parse(v).ok())?;
+    if ch.intent != INTENT_SESSION {
+        return Some(r);
     }
-    (receipt.is_success()
-        && receipt.method == challenge.method
-        && receipt.extension("challengeId") == Some(challenge.id.as_str())
-        && credential
+    (r.is_success()
+        && r.method == ch.method
+        && r.extension("challengeId") == Some(ch.id.as_str())
+        && cr
             .payload_str("channelId")
-            .is_some_and(|id| receipt.reference.eq_ignore_ascii_case(id)))
-    .then_some(receipt)
+            .is_some_and(|id| r.reference.eq_ignore_ascii_case(id)))
+    .then_some(r)
 }
 
-fn session_origin_mismatch() -> HttpFault {
+fn origin_mismatch() -> HttpFault {
     HttpFault::Payment(Fault::config("session response origin mismatch"))
+}
+
+async fn send<X: Exchange>(ex: &mut X, req: Request) -> Result<Response, FlowError<X::Error>> {
+    ex.send(req).await.map_err(FlowError::Send)
 }
 
 pub async fn send_with_exchange<P: PaymentProvider, X: Exchange>(
@@ -281,7 +231,7 @@ pub async fn send_with_exchange<P: PaymentProvider, X: Exchange>(
         provider,
         policy,
         events,
-        max_payment_retries,
+        max_retries: max_payment_retries,
     }
     .run(exchange, request)
     .await
@@ -291,54 +241,45 @@ struct Flow<'a, P> {
     provider: &'a P,
     policy: &'a Policy,
     events: &'a Events,
-    max_payment_retries: usize,
+    max_retries: usize,
 }
 
 impl<P: PaymentProvider> Flow<'_, P> {
-    fn supported(&self, challenge: &Challenge) -> bool {
-        self.provider.supports(&challenge.method, &challenge.intent)
+    fn sup(&self, c: &Challenge) -> bool {
+        self.provider.supports(&c.method, &c.intent)
     }
 
     fn check<X: Exchange>(
         &self,
-        exchange: &X,
-        challenge: &Challenge,
-        ranking: Option<&str>,
+        ex: &X,
+        ch: &Challenge,
+        rank: Option<&str>,
     ) -> Result<(), HttpFault> {
-        exchange.check_challenge(challenge)?;
+        ex.check_challenge(ch)?;
         match select(
-            std::slice::from_ref(challenge),
-            ranking,
-            |challenge| self.supported(challenge),
-            |candidates| candidates.first().copied(),
+            std::slice::from_ref(ch),
+            rank,
+            |c| self.sup(c),
+            |cs| cs.first().copied(),
         ) {
             Selection::Chosen(_) => Ok(()),
-            Selection::Expired(challenge) => {
-                Err(HttpFault::Payment(Fault::Expired(challenge.expires)))
-            }
-            Selection::None(message) => Err(HttpFault::NoSupportedChallenge(message)),
+            Selection::Expired(c) => Err(Fault::Expired(c.expires).into()),
+            Selection::None(m) => Err(HttpFault::NoSupportedChallenge(m)),
         }
     }
 
-    fn charged(
-        &self,
-        context: &PaymentContext,
-        challenge: &Challenge,
-        receipt: Option<&Receipt>,
-    ) -> Option<u128> {
-        if challenge.intent == INTENT_SESSION {
-            return receipt
-                .and_then(|receipt| self.provider.record_receipt(context, challenge, receipt));
-        }
-        challenge.amount()
-    }
-
-    fn responded(&self, context: &PaymentContext, challenge: Challenge, receipt: Option<Receipt>) {
-        let amount = self.charged(context, &challenge, receipt.as_ref());
-        let funding_currency = self.provider.funding_currency(&challenge);
+    fn responded(&self, ctx: &PaymentContext, ch: Challenge, receipt: Option<Receipt>) {
+        let amount = if ch.intent == INTENT_SESSION {
+            receipt
+                .as_ref()
+                .and_then(|r| self.provider.record_receipt(ctx, &ch, r))
+        } else {
+            ch.amount()
+        };
+        let funding_currency = self.provider.funding_currency(&ch);
         self.events.payment_response(&PaymentResponse {
-            challenge,
-            url: context.url.clone(),
+            challenge: ch,
+            url: ctx.url.clone(),
             receipt,
             amount,
             funding_currency,
@@ -347,75 +288,72 @@ impl<P: PaymentProvider> Flow<'_, P> {
 
     async fn select_and_pay<X: Exchange>(
         &self,
-        exchange: &mut X,
+        ex: &mut X,
         challenges: &[Challenge],
-        ranking: Option<&str>,
-        context: &PaymentContext,
-        paid_ids: &mut HashSet<String>,
-    ) -> Result<PayAttempt, HttpFault> {
-        let mut remaining = challenges.to_vec();
-        let mut first_failure: Option<Fault> = None;
+        rank: Option<&str>,
+        ctx: &PaymentContext,
+        paid: &mut HashSet<String>,
+    ) -> Result<Option<(Challenge, Credential)>, HttpFault> {
+        let mut rem = challenges.to_vec();
+        let mut fail: Option<Fault> = None;
         loop {
-            let challenge = match select(
-                &remaining,
-                ranking,
-                |challenge| {
-                    exchange.check_challenge(challenge).is_ok() && self.supported(challenge)
-                },
-                |candidates| self.provider.select_challenge(candidates),
+            let ch = match select(
+                &rem,
+                rank,
+                |c| ex.check_challenge(c).is_ok() && self.sup(c),
+                |cs| self.provider.select_challenge(cs),
             ) {
-                Selection::Chosen(challenge) => challenge,
-                Selection::Expired(challenge) => {
-                    return Err(HttpFault::Payment(
-                        first_failure.unwrap_or(Fault::Expired(challenge.expires)),
-                    ));
+                Selection::Chosen(c) => c,
+                Selection::Expired(c) => {
+                    return Err(fail.unwrap_or(Fault::Expired(c.expires)).into());
                 }
-                Selection::None(message) => {
-                    if let Some(error) = first_failure {
-                        return Err(HttpFault::Payment(error));
+                Selection::None(msg) => {
+                    if let Some(e) = fail {
+                        return Err(e.into());
                     }
-                    if !paid_ids.is_empty() {
-                        return Ok(PayAttempt::Stop);
+                    if !paid.is_empty() {
+                        return Ok(None);
                     }
-                    let message = with_available_methods(
-                        message,
-                        self.provider.accept_payment_header().as_deref(),
-                    );
-                    return Err(HttpFault::NoSupportedChallenge(message));
+                    let avail: Vec<_> = self
+                        .provider
+                        .accept_payment_header()
+                        .as_deref()
+                        .and_then(protocol::preferences)
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|e| format!("{}.{}", e.method, e.intent))
+                        .collect();
+                    return Err(HttpFault::NoSupportedChallenge(format!(
+                        "{msg}. Available: {}",
+                        avail.join(", ")
+                    )));
                 }
             };
-            self.check(exchange, &challenge, ranking)?;
-            if cross_realm_proof(&challenge, &context.url, &context.headers) {
+            self.check(ex, &ch, rank)?;
+            if cross_realm_proof(&ch, &ctx.url, &ctx.headers) {
                 return Err(HttpFault::CrossRealmProof);
             }
-            if paid_ids.contains(&challenge.id) {
-                return Ok(PayAttempt::Stop);
+            if paid.contains(&ch.id) {
+                return Ok(None);
             }
-            match self
-                .provider
-                .pay_with_context(&challenge, context.clone())
-                .await
-            {
-                Ok(credential) => {
-                    paid_ids.insert(challenge.id.clone());
-                    return Ok(PayAttempt::Paid {
-                        challenge,
-                        credential,
-                    });
+            match self.provider.pay_with_context(&ch, ctx.clone()).await {
+                Ok(cr) => {
+                    paid.insert(ch.id.clone());
+                    return Ok(Some((ch, cr)));
                 }
-                Err(
-                    error @ (Fault::OutcomeUnknown { .. } | Fault::SessionOutcomeUnknown { .. }),
-                ) => return Err(HttpFault::Payment(error)),
-                Err(error) => {
-                    if super::sim::mutated(super::sim::Mutation::SkipOfferFallback) {
-                        return Err(HttpFault::Payment(error));
-                    }
-                    first_failure.get_or_insert(error);
-                    remaining.retain(|candidate| {
-                        candidate.id != challenge.id
-                            || candidate.method != challenge.method
-                            || candidate.intent != challenge.intent
-                            || candidate.request != challenge.request
+                Err(e)
+                    if matches!(
+                        e,
+                        Fault::OutcomeUnknown { .. } | Fault::SessionOutcomeUnknown { .. }
+                    ) || mutated(Mutation::SkipOfferFallback) =>
+                {
+                    return Err(e.into());
+                }
+                Err(e) => {
+                    fail.get_or_insert(e);
+                    rem.retain(|c| {
+                        (&c.id, &c.method, &c.intent, &c.request)
+                            != (&ch.id, &ch.method, &ch.intent, &ch.request)
                     });
                 }
             }
@@ -424,256 +362,219 @@ impl<P: PaymentProvider> Flow<'_, P> {
 
     async fn run<X: Exchange>(
         &self,
-        exchange: &mut X,
-        mut request: Request,
+        ex: &mut X,
+        mut req: Request,
     ) -> Result<Response, FlowError<X::Error>> {
-        let caller_accept = request
+        let caller = req
             .headers()
             .get(ACCEPT_PAYMENT_HEADER)
-            .and_then(|value| value.to_str().ok())
+            .and_then(|v| v.to_str().ok())
             .map(String::from);
-        let payment_allowed = match request.headers().contains_key(ACCEPT_PAYMENT_HEADER) {
-            true => caller_accept.as_deref().is_some_and(|value| {
-                protocol::preferences(value).is_some_and(|entries| !entries.is_empty())
-            }),
-            false => self.policy.allows(request.url()),
-        };
-        let provider_accept = self.provider.accept_payment_header();
-        let mut injected = false;
-        if caller_accept.is_none()
-            && self.policy.allows(request.url())
-            && let Some(value) = provider_accept
+        let allowed = if req.headers().contains_key(ACCEPT_PAYMENT_HEADER) {
+            caller
                 .as_deref()
-                .and_then(|header| HeaderValue::from_str(header).ok())
+                .is_some_and(|v| protocol::preferences(v).is_some_and(|e| !e.is_empty()))
+        } else {
+            self.policy.allows(req.url())
+        };
+        let prov = self.provider.accept_payment_header();
+        let mut injected = false;
+        if caller.is_none()
+            && self.policy.allows(req.url())
+            && let Some(v) = prov.as_deref().and_then(|h| HeaderValue::from_str(h).ok())
         {
-            request.headers_mut().append(ACCEPT_PAYMENT_HEADER, value);
+            req.headers_mut().append(ACCEPT_PAYMENT_HEADER, v);
             injected = true;
         }
-        let ranking = caller_accept.or(provider_accept);
-        let ranking = ranking.as_deref();
-        let retry = request.try_clone();
-        let context = retry.as_ref().map(|retry| {
-            let mut headers = retry.headers().clone();
+        let rank_owned = caller.or(prov);
+        let rank = rank_owned.as_deref();
+        let retry = req.try_clone();
+        let ctx = retry.as_ref().map(|r| {
+            let mut headers = r.headers().clone();
             if injected {
                 headers.remove(ACCEPT_PAYMENT_HEADER);
             }
             PaymentContext {
-                http_client: exchange.http_client(),
-                url: retry.url().clone(),
+                http_client: ex.http_client(),
+                url: r.url().clone(),
                 headers,
             }
         });
-        let prepaid = match &context {
-            Some(context) if payment_allowed => {
-                self.provider.prepaid_credential(context.clone()).await
+        let prepaid = match &ctx {
+            Some(c) if allowed => {
+                self.provider
+                    .prepaid_credential(c.clone())
+                    .await
+                    .filter(|(ch, cr)| {
+                        let ok = self.check(ex, ch, rank).is_ok();
+                        if !ok {
+                            self.provider.abandon_payment(ch, cr);
+                        }
+                        ok
+                    })
             }
             _ => None,
         };
-        let prepaid = prepaid.filter(|(challenge, credential)| {
-            let usable = self.check(exchange, challenge, ranking).is_ok();
-            if !usable {
-                self.provider.abandon_payment(challenge, credential);
-            }
-            usable
-        });
-        let mut response = match (prepaid, &context) {
-            (Some((challenge, credential)), Some(context)) => {
-                match self
-                    .send_prepaid(
-                        exchange,
-                        request,
-                        retry.as_ref(),
-                        context,
-                        challenge,
-                        credential,
-                    )
-                    .await?
-                {
-                    Prepaid::Answered(response) => return Ok(response),
-                    Prepaid::Unpaid(response) => response,
+        let mut resp = match (prepaid, &ctx) {
+            (Some((ch, cr)), Some(c)) => {
+                let (done, r) = self
+                    .send_prepaid(ex, req, retry.as_ref(), c, ch, cr)
+                    .await?;
+                if done {
+                    return Ok(r);
                 }
+                r
             }
-            _ => exchange.send(request).await.map_err(FlowError::Send)?,
+            _ => send(ex, req).await?,
         };
-        if response.status() != StatusCode::PAYMENT_REQUIRED || !payment_allowed {
-            return Ok(response);
+        if resp.status() != StatusCode::PAYMENT_REQUIRED || !allowed {
+            return Ok(resp);
         }
-        let (Some(retry), Some(context)) = (retry, context) else {
+        let (Some(retry), Some(ctx)) = (retry, ctx) else {
             return Err(HttpFault::CloneFailed.into());
         };
-        let mut paid_ids = HashSet::new();
-        let mut retried_stale_session = false;
-        let mut attempt = 0;
-        while attempt < self.max_payment_retries {
-            if response.status() != StatusCode::PAYMENT_REQUIRED {
-                return Ok(response);
+        let (mut paid, mut stale, mut attempt) = (HashSet::new(), false, 0);
+        while attempt < self.max_retries {
+            if resp.status() != StatusCode::PAYMENT_REQUIRED {
+                return Ok(resp);
             }
-            if context.url.origin() != response.url().origin() {
+            if ctx.url.origin() != resp.url().origin() {
                 return Err(HttpFault::CrossOriginRedirect.into());
             }
-            let method = retry.method();
-            if *method != Method::GET
-                && *method != Method::HEAD
-                && !same_resource(&context.url, response.url())
+            let m = retry.method();
+            if !matches!(*m, Method::GET | Method::HEAD)
+                && ctx.url.as_str().split('#').next() != resp.url().as_str().split('#').next()
             {
-                if attempt > 0 {
-                    return Ok(response);
-                }
-                return Err(HttpFault::RedirectedRequest(method.to_string()).into());
+                return if attempt > 0 {
+                    Ok(resp)
+                } else {
+                    Err(HttpFault::RedirectedRequest(m.to_string()).into())
+                };
             }
-            let values: Vec<&[u8]> = response
+            let vals: Vec<_> = resp
                 .headers()
-                .get_all(nanocode_http::header::WWW_AUTHENTICATE)
+                .get_all(WWW_AUTHENTICATE)
                 .iter()
                 .map(HeaderValue::as_bytes)
                 .collect();
-            if values.is_empty() {
-                if !paid_ids.is_empty() {
-                    return Ok(response);
-                }
-                return Err(HttpFault::MissingChallenge.into());
+            if vals.is_empty() {
+                return if !paid.is_empty() {
+                    Ok(resp)
+                } else {
+                    Err(HttpFault::MissingChallenge.into())
+                };
             }
-            let challenges = protocol::challenges(values);
-            let safe = challenges.iter().any(|challenge| {
-                exchange.check_challenge(challenge).is_ok() && self.supported(challenge)
-            });
-            if !safe {
-                for challenge in challenges
-                    .iter()
-                    .filter(|challenge| self.supported(challenge))
-                {
-                    exchange.check_challenge(challenge)?;
-                }
-            }
-            let (challenge, credential) = match self
-                .select_and_pay(exchange, &challenges, ranking, &context, &mut paid_ids)
-                .await?
+            let chs = protocol::challenges(vals);
+            if !chs
+                .iter()
+                .any(|c| ex.check_challenge(c).is_ok() && self.sup(c))
             {
-                PayAttempt::Paid {
-                    challenge,
-                    credential,
-                } => (challenge, credential),
-                PayAttempt::Stop => return Ok(response),
+                chs.iter()
+                    .filter(|c| self.sup(c))
+                    .try_for_each(|c| ex.check_challenge(c))?;
+            }
+            let Some((ch, cr)) = self.select_and_pay(ex, &chs, rank, &ctx, &mut paid).await? else {
+                return Ok(resp);
             };
             attempt += 1;
-            let pending =
-                PendingPayment::new(self.provider.clone(), challenge.clone(), credential.clone());
-            let header = match authorization_value(&credential) {
-                Ok(header) => header,
-                Err(error) => {
-                    pending.rollback().await.map_err(HttpFault::Payment)?;
-                    return Err(error.into());
+            let pending = PendingPayment::new(self.provider.clone(), ch.clone(), cr.clone());
+            let built = auth_val(&cr).and_then(|h| {
+                retry
+                    .try_clone()
+                    .map(|p| (h, p))
+                    .ok_or(HttpFault::CloneFailed)
+            });
+            let (hdr, mut paid_req) = match built {
+                Ok(v) => v,
+                Err(e) => {
+                    pending.rollback().await.map_err(HttpFault::from)?;
+                    return Err(e.into());
                 }
             };
-            let Some(mut paid) = retry.try_clone() else {
-                pending.rollback().await.map_err(HttpFault::Payment)?;
-                return Err(HttpFault::CloneFailed.into());
-            };
-            *paid.url_mut() = response.url().clone();
-            paid.headers_mut()
-                .insert(credential_header(&challenge), header);
-            response = exchange.send(paid).await.map_err(FlowError::Send)?;
-            let session = challenge.intent == INTENT_SESSION;
-            if session && response.url().origin() != context.url.origin() {
+            *paid_req.url_mut() = resp.url().clone();
+            paid_req.headers_mut().insert(cred_hdr(&ch), hdr);
+            resp = send(ex, paid_req).await?;
+            let sess = ch.intent == INTENT_SESSION;
+            if sess && resp.url().origin() != ctx.url.origin() {
                 drop(pending);
-                return Err(session_origin_mismatch().into());
+                return Err(origin_mismatch().into());
             }
-            let status = response.status();
-            let receipt = paid_receipt(&response, &challenge, &credential);
-            let receipt_valid = !session || receipt.is_some();
-            if status.is_success() {
-                self.responded(&context, challenge, receipt);
-                match receipt_valid {
-                    true => pending.commit().await.map_err(HttpFault::Payment)?,
-                    false => drop(pending),
+            let st = resp.status();
+            let rcpt = paid_receipt(&resp, &ch, &cr);
+            if st.is_success() {
+                let valid = !sess || rcpt.is_some();
+                self.responded(&ctx, ch, rcpt);
+                if valid {
+                    pending.commit().await.map_err(HttpFault::from)?;
+                } else {
+                    drop(pending);
                 }
-                return Ok(response);
+                return Ok(resp);
             }
-            if status == StatusCode::GONE && session {
-                pending.invalidate().await.map_err(HttpFault::Payment)?;
-                if retried_stale_session {
-                    return Ok(response);
+            if st == StatusCode::GONE && sess {
+                pending.invalidate().await.map_err(HttpFault::from)?;
+                if stale {
+                    return Ok(resp);
                 }
-                retried_stale_session = true;
-                paid_ids.clear();
-                response = exchange
-                    .send(retry.try_clone().ok_or(HttpFault::CloneFailed)?)
-                    .await
-                    .map_err(FlowError::Send)?;
+                stale = true;
+                paid.clear();
+                resp = send(ex, retry.try_clone().ok_or(HttpFault::CloneFailed)?).await?;
                 continue;
             }
-            let has_receipt = response.headers().contains_key(PAYMENT_RECEIPT_HEADER);
-            let settled_receipt = receipt.is_some()
-                || (!session && super::sim::mutated(super::sim::Mutation::InvalidReceiptCommits));
-            if status.is_server_error() {
-                match has_receipt && settled_receipt {
-                    true => pending.commit().await.map_err(HttpFault::Payment)?,
-                    false => drop(pending),
-                }
-                return Ok(response);
+            let has_rcpt = resp.headers().contains_key(PAYMENT_RECEIPT_HEADER);
+            let settled = rcpt.is_some() || (!sess && mutated(Mutation::InvalidReceiptCommits));
+            if has_rcpt && settled {
+                pending.commit().await.map_err(HttpFault::from)?;
+            } else if has_rcpt || st.is_server_error() {
+                drop(pending);
+            } else {
+                pending.rollback().await.map_err(HttpFault::from)?;
             }
-            match (has_receipt, settled_receipt) {
-                (true, true) => pending.commit().await.map_err(HttpFault::Payment)?,
-                (true, false) => drop(pending),
-                (false, _) => pending.rollback().await.map_err(HttpFault::Payment)?,
-            }
-            if credential.is_hash() {
-                return Ok(response);
-            }
-            if status != StatusCode::PAYMENT_REQUIRED || attempt == self.max_payment_retries {
-                return Ok(response);
+            if st.is_server_error()
+                || cr.is_hash()
+                || st != StatusCode::PAYMENT_REQUIRED
+                || attempt == self.max_retries
+            {
+                return Ok(resp);
             }
         }
-        Ok(response)
+        Ok(resp)
     }
 
     async fn send_prepaid<X: Exchange>(
         &self,
-        exchange: &mut X,
-        mut request: Request,
+        ex: &mut X,
+        mut req: Request,
         retry: Option<&Request>,
-        context: &PaymentContext,
-        challenge: Challenge,
-        credential: Credential,
-    ) -> Result<Prepaid, FlowError<X::Error>> {
-        let Ok(header) = authorization_value(&credential) else {
-            return exchange
-                .send(request)
-                .await
-                .map(Prepaid::Unpaid)
-                .map_err(FlowError::Send);
+        ctx: &PaymentContext,
+        ch: Challenge,
+        cr: Credential,
+    ) -> Result<(bool, Response), FlowError<X::Error>> {
+        let Ok(hdr) = auth_val(&cr) else {
+            return Ok((false, send(ex, req).await?));
         };
-        request
-            .headers_mut()
-            .insert(credential_header(&challenge), header);
-        let response = exchange.send(request).await.map_err(FlowError::Send)?;
-        if challenge.intent == INTENT_SESSION && response.url().origin() != context.url.origin() {
-            return Err(session_origin_mismatch().into());
+        req.headers_mut().insert(cred_hdr(&ch), hdr);
+        let resp = send(ex, req).await?;
+        if ch.intent == INTENT_SESSION && resp.url().origin() != ctx.url.origin() {
+            return Err(origin_mismatch().into());
         }
-        let status = response.status();
-        if status.is_server_error() {
-            return Ok(Prepaid::Answered(response));
-        }
-        if status == StatusCode::PAYMENT_REQUIRED || status == StatusCode::GONE {
-            if status == StatusCode::GONE {
+        let st = resp.status();
+        if matches!(st, StatusCode::PAYMENT_REQUIRED | StatusCode::GONE) {
+            if st == StatusCode::GONE {
                 self.provider
-                    .invalidate_payment(&challenge, &credential)
+                    .invalidate_payment(&ch, &cr)
                     .await
-                    .map_err(HttpFault::Payment)?;
+                    .map_err(HttpFault::from)?;
             }
             let retry = retry
                 .and_then(Request::try_clone)
                 .ok_or(HttpFault::CloneFailed)?;
-            return exchange
-                .send(retry)
-                .await
-                .map(Prepaid::Unpaid)
-                .map_err(FlowError::Send);
+            return Ok((false, send(ex, retry).await?));
         }
-        if status.is_success() {
-            let receipt = paid_receipt(&response, &challenge, &credential);
-            self.responded(context, challenge, receipt);
+        if st.is_success() {
+            let rcpt = paid_receipt(&resp, &ch, &cr);
+            self.responded(ctx, ch, rcpt);
         }
-        Ok(Prepaid::Answered(response))
+        Ok((true, resp))
     }
 }

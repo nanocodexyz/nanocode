@@ -2,7 +2,9 @@ use crate::anthropic::AnthropicEndpoint;
 #[cfg(not(target_family = "wasm"))]
 use crate::anthropic::DEFAULT_ANTHROPIC_BASE_URL;
 use crate::driver::{Driver, DriverConfig, decode_checkpoint_messages};
-use crate::durability::{FAMILY, PiCheckpointFormat, decode_messages};
+use crate::durability::{
+    FAMILY, PiCheckpointFormat, PiCheckpointPayload, decode_messages, parse_thinking,
+};
 use crate::extract::PiExtract;
 use crate::fold::PiFold;
 use crate::google::GoogleEndpoint;
@@ -10,10 +12,11 @@ use crate::google::GoogleEndpoint;
 use crate::openai::DEFAULT_OPENAI_BASE_URL;
 use crate::openai::OpenAiEndpoint;
 use crate::prompts::ContextFile;
-use crate::tools::local_tools;
-use crate::types::CacheRetention;
+use crate::sim::{Mutation, mutated};
+use crate::tools::{HAND_TOOLS, local_tools};
+use crate::types::{CacheRetention, PiMessage};
 use nanocode_agent_config::configuration::{
-    AgentResult, BuiltinFormats, RuntimeBackend, RuntimeRequest,
+    AgentResult, BuiltinFormats, HostServices, RuntimeBackend, RuntimeRequest,
 };
 use nanocode_agent_core::{
     Agent, AgentHandle, BackendId, ForkRequest, HarnessFamily, Lineage, ModelSelection,
@@ -21,7 +24,10 @@ use nanocode_agent_core::{
     backend::{AgentFactory, BackendFuture, BackendRuntime},
     events::AgentEvents,
 };
-use nanocode_durability::{CheckpointFormat, agent_error, facts::fold_facts};
+use nanocode_durability::{
+    CheckpointFormat, DurableOwner, DurableSession, agent_error,
+    facts::{FactLog, Folded, fold_facts},
+};
 use nanocode_http::layer::Sender;
 use nanocode_process_contracts::ShellExecutor;
 use nanocode_tool_host::deadline::Deadline;
@@ -32,14 +38,18 @@ use std::sync::Arc;
 
 pub const DEFAULT_MODEL: &str = "claude-opus-5-5";
 
+fn inv(e: impl ToString) -> NanocodeError {
+    NanocodeError::InvalidRequest(e.to_string())
+}
+
 struct UnsupportedFactory;
 
 impl AgentFactory for UnsupportedFactory {
     fn spawn(
         &self,
-        _parent: AgentHandle,
-        _options: SpawnOptions,
-        _host_context: Option<Arc<str>>,
+        _: AgentHandle,
+        _: SpawnOptions,
+        _: Option<Arc<str>>,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         Box::pin(async {
             Err(NanocodeError::UnsupportedCapability {
@@ -48,11 +58,7 @@ impl AgentFactory for UnsupportedFactory {
         })
     }
 
-    fn fork(
-        &self,
-        _parent: AgentHandle,
-        _request: ForkRequest,
-    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+    fn fork(&self, _: AgentHandle, _: ForkRequest) -> BackendFuture<Result<(Agent, AgentEvents)>> {
         Box::pin(async { Err(NanocodeError::UnsupportedCapability { capability: "fork" }) })
     }
 }
@@ -64,104 +70,128 @@ struct NativeSender(nanocode_http::Client);
 impl Sender for NativeSender {
     fn send(
         &self,
-        request: nanocode_http::layer::Request,
+        req: nanocode_http::layer::Request,
     ) -> nanocode_http::layer::BoxFuture<
         '_,
         std::result::Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
     > {
-        Box::pin(async move {
-            nanocode_http::ClientSender::new(&self.0)
-                .send(request)
-                .await
-        })
+        Box::pin(async move { nanocode_http::ClientSender::new(&self.0).send(req).await })
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
-pub fn native_sender() -> Result<Arc<dyn Sender>> {
-    nanocode_tls::install_default_rustls_crypto_provider();
-    let http = nanocode_http::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(30))
-        .read_timeout(std::time::Duration::from_secs(600))
-        .build()
-        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-    Ok(Arc::new(NativeSender(http)))
+fn env_str(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
-#[cfg(target_family = "wasm")]
 pub fn native_sender() -> Result<Arc<dyn Sender>> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        nanocode_tls::install_default_rustls_crypto_provider();
+        let http = nanocode_http::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .read_timeout(std::time::Duration::from_secs(600))
+            .build()
+            .map_err(inv)?;
+        Ok(Arc::new(NativeSender(http)))
+    }
+    #[cfg(target_family = "wasm")]
     Err(NanocodeError::InvalidRequest(
         "the pi harness on wasm needs a host sender: PiHarness::sender".into(),
     ))
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn default_anthropic_endpoint() -> Option<AnthropicEndpoint> {
-    let key = std::env::var("ANTHROPIC_API_KEY")
-        .ok()
-        .filter(|val| !val.trim().is_empty())?;
-    let base_url = std::env::var("ANTHROPIC_BASE_URL")
-        .ok()
-        .filter(|val| !val.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_owned());
-    Some(AnthropicEndpoint {
-        base_url,
-        api_key: Some(key),
-        subscription: false,
-    })
+fn default_endpoints() -> (
+    Option<AnthropicEndpoint>,
+    Option<OpenAiEndpoint>,
+    Option<GoogleEndpoint>,
+) {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        let a = env_str("ANTHROPIC_API_KEY").map(|key| AnthropicEndpoint {
+            base_url: env_str("ANTHROPIC_BASE_URL")
+                .unwrap_or_else(|| DEFAULT_ANTHROPIC_BASE_URL.to_owned()),
+            api_key: Some(key),
+            subscription: false,
+        });
+        let o = env_str("OPENAI_API_KEY").map(|key| OpenAiEndpoint {
+            base_url: env_str("OPENAI_BASE_URL")
+                .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned()),
+            api_key: Some(key),
+            subscription: false,
+            model_prefix: None,
+        });
+        (a, o, GoogleEndpoint::from_env())
+    }
+    #[cfg(target_family = "wasm")]
+    (None, None, None)
 }
 
-#[cfg(target_family = "wasm")]
-fn default_anthropic_endpoint() -> Option<AnthropicEndpoint> {
-    None
+fn default_shell(services: &dyn HostServices) -> Result<Arc<dyn ShellExecutor>> {
+    #[cfg(not(target_family = "wasm"))]
+    {
+        Ok(services.process_executors().shell(Vec::new()))
+    }
+    #[cfg(target_family = "wasm")]
+    {
+        let _ = services;
+        Err(NanocodeError::InvalidRequest(
+            "the pi harness on wasm needs its tools from the host: pi::host_tools".into(),
+        ))
+    }
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn default_openai_endpoint() -> Option<OpenAiEndpoint> {
-    let key = std::env::var("OPENAI_API_KEY")
-        .ok()
-        .filter(|val| !val.trim().is_empty())?;
-    let base_url = std::env::var("OPENAI_BASE_URL")
-        .ok()
-        .filter(|val| !val.trim().is_empty())
-        .unwrap_or_else(|| DEFAULT_OPENAI_BASE_URL.to_owned());
-    Some(OpenAiEndpoint {
-        base_url,
-        api_key: Some(key),
-        subscription: false,
-        model_prefix: None,
-    })
+#[derive(Default)]
+struct LoadedDurable {
+    owner: Option<Arc<DurableOwner>>,
+    journal: Option<nanocode_agent_core::backend::ChildJournal>,
+    store: Option<nanocode_durability::SharedStore>,
+    facts: Option<Arc<dyn FactLog>>,
+    fold: Option<Folded<PiFold>>,
+    messages: Vec<PiMessage>,
+    payload: Option<PiCheckpointPayload>,
 }
 
-#[cfg(target_family = "wasm")]
-fn default_openai_endpoint() -> Option<OpenAiEndpoint> {
-    None
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn default_google_endpoint() -> Option<GoogleEndpoint> {
-    GoogleEndpoint::from_env()
-}
-
-#[cfg(target_family = "wasm")]
-fn default_google_endpoint() -> Option<GoogleEndpoint> {
-    None
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn default_shell(
-    services: &dyn nanocode_agent_config::configuration::HostServices,
-) -> Result<Arc<dyn ShellExecutor>> {
-    Ok(services.process_executors().shell(Vec::new()))
-}
-
-#[cfg(target_family = "wasm")]
-fn default_shell(
-    _services: &dyn nanocode_agent_config::configuration::HostServices,
-) -> Result<Arc<dyn ShellExecutor>> {
-    Err(NanocodeError::InvalidRequest(
-        "the pi harness on wasm needs its tools from the host: pi::host_tools".into(),
-    ))
+async fn load_durable(state: Option<DurableSession>) -> Result<LoadedDurable> {
+    let Some(state) = state else {
+        return Ok(LoadedDurable::default());
+    };
+    let mut out = LoadedDurable {
+        journal: Some(state.child_journal()),
+        store: Some(state.shared_store()),
+        facts: state.facts(),
+        ..Default::default()
+    };
+    if let Some(log) = &out.facts {
+        out.fold = Some(
+            fold_facts::<PiFold>(log.as_ref())
+                .await
+                .map_err(|e| agent_error(e.into()))?,
+        );
+    }
+    let fold_msgs = out
+        .fold
+        .as_ref()
+        .map(|f| f.state().messages.clone())
+        .unwrap_or_default();
+    if state.facts_only() && out.facts.is_some() {
+        out.messages = fold_msgs;
+        return Ok(out);
+    }
+    let (owner, cp) = state.acquire_agent().await.map_err(agent_error)?;
+    let decoded = cp
+        .as_ref()
+        .and_then(|e| e.decode::<serde_json::Value>().ok());
+    out.payload = decoded
+        .as_ref()
+        .and_then(|v| serde_json::from_value::<PiCheckpointPayload>(v.clone()).ok());
+    out.messages = if !fold_msgs.is_empty() {
+        fold_msgs
+    } else {
+        decoded.as_ref().map(decode_messages).unwrap_or_default()
+    };
+    out.owner = Some(Arc::new(owner));
+    Ok(out)
 }
 
 #[derive(Clone, Default)]
@@ -185,71 +215,59 @@ pub struct PiHarness {
 }
 
 impl PiHarness {
-    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    #[must_use]
     pub fn selection(model: impl Into<String>) -> ModelSelection {
         ModelSelection::new(HarnessFamily::new(FAMILY), model)
     }
 
-    #[must_use]
     pub fn anthropic(mut self, endpoint: AnthropicEndpoint) -> Self {
         self.anthropic = Some(endpoint);
         self
     }
 
-    #[must_use]
     pub fn anthropic_sender(mut self, sender: Arc<dyn Sender>) -> Self {
         self.anthropic_sender = Some(sender);
         self
     }
 
-    #[must_use]
     pub fn openai(mut self, endpoint: OpenAiEndpoint) -> Self {
         self.openai = Some(endpoint);
         self
     }
 
-    #[must_use]
     pub fn google(mut self, endpoint: GoogleEndpoint) -> Self {
         self.google = Some(endpoint);
         self
     }
 
-    #[must_use]
     pub fn google_sender(mut self, sender: Arc<dyn Sender>) -> Self {
         self.google_sender = Some(sender);
         self
     }
 
-    #[must_use]
     pub fn context_files(mut self, files: Vec<ContextFile>) -> Self {
         self.context_files = files;
         self
     }
 
-    #[must_use]
     pub fn sender(mut self, sender: Arc<dyn Sender>) -> Self {
         self.sender = Some(sender);
         self
     }
 
-    #[must_use]
     pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
         self.workspace = Some(Arc::from(workspace.into()));
         self
     }
 
-    #[must_use]
     pub fn tools(mut self, tools: Tools) -> Self {
         self.tools = Some(tools);
         self
     }
 
-    #[must_use]
     pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
         let text = instructions.into();
         if !text.trim().is_empty() {
@@ -258,37 +276,31 @@ impl PiHarness {
         self
     }
 
-    #[must_use]
     pub const fn max_output_tokens(mut self, tokens: u32) -> Self {
         self.max_output_tokens = Some(tokens);
         self
     }
 
-    #[must_use]
     pub const fn cache_retention(mut self, retention: CacheRetention) -> Self {
         self.cache_retention = Some(retention);
         self
     }
 
-    #[must_use]
     pub const fn context_window_tokens(mut self, tokens: u64) -> Self {
         self.context_window_tokens = Some(tokens);
         self
     }
 
-    #[must_use]
     pub const fn auto_compact_window_tokens(mut self, tokens: Option<u64>) -> Self {
         self.auto_compact_window_tokens = tokens;
         self
     }
 
-    #[must_use]
     pub const fn headless(mut self, headless: bool) -> Self {
         self.headless = headless;
         self
     }
 
-    #[must_use]
     pub const fn deadline(mut self, deadline: Deadline) -> Self {
         self.deadline = Some(deadline);
         self
@@ -301,15 +313,8 @@ impl BuiltinFormats for PiHarness {
     }
 
     fn gate_extracts() -> Vec<(BackendId, Arc<dyn nanocode_gates::Extract>)> {
-        vec![(
-            BackendId::new(FAMILY),
-            Arc::new(PiExtract::new(
-                crate::tools::HAND_TOOLS
-                    .iter()
-                    .map(|name| (*name).to_owned())
-                    .collect(),
-            )),
-        )]
+        let tools = HAND_TOOLS.iter().map(|&n| n.to_owned()).collect();
+        vec![(BackendId::new(FAMILY), Arc::new(PiExtract::new(tools)))]
     }
 }
 
@@ -348,7 +353,7 @@ impl RuntimeBackend for PiHarness {
     }
 
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
-        let harness = self.clone();
+        let h = self.clone();
         Box::pin(async move {
             let RuntimeRequest {
                 request: mut spec,
@@ -358,288 +363,157 @@ impl RuntimeBackend for PiHarness {
                 services,
                 ..
             } = request;
-
-            let workspace = harness.workspace.clone().unwrap_or(workspace);
+            let workspace = h.workspace.clone().unwrap_or(workspace);
             let settings = settings.or(&defaults);
             let model = spec.model.clone();
-            let session_id = spec
+            let sid = spec
                 .durable_state
                 .as_ref()
-                .map(|state| state.state_id().to_owned())
+                .map(|s| s.state_id().to_owned())
                 .or_else(|| spec.options.session_id.clone())
                 .unwrap_or_else(|| format!("pi-{}", nanocode_platform::uuid_v4()));
-
             let workspace = spec
                 .spawn_factory
-                .working_directory(&session_id)?
+                .working_directory(&sid)?
                 .map_or(workspace, Arc::from);
-
-            let (
-                durable,
-                durable_journal,
-                durable_store,
-                fact_log,
-                initial_fold,
-                stored_messages,
-                durable_payload,
-            ) = match spec.durable_state.take() {
-                Some(state) => {
-                    let journal = state.child_journal();
-                    let store = state.shared_store();
-                    let facts = state.facts();
-                    let initial_fold = match &facts {
-                        Some(log) => Some(
-                            fold_facts::<PiFold>(log.as_ref())
-                                .await
-                                .map_err(|error| agent_error(error.into()))?,
-                        ),
-                        None => None,
-                    };
-                    if state.facts_only() && facts.is_some() {
-                        let msgs = initial_fold
-                            .as_ref()
-                            .map(|folded| folded.state().messages.clone())
-                            .unwrap_or_default();
-                        (
-                            None,
-                            Some(journal),
-                            Some(store),
-                            facts,
-                            initial_fold,
-                            msgs,
-                            None,
-                        )
-                    } else {
-                        let (owner, checkpoint) =
-                            state.acquire_agent().await.map_err(agent_error)?;
-                        let decoded_val = checkpoint
-                            .as_ref()
-                            .and_then(|encoded| encoded.decode::<serde_json::Value>().ok());
-                        let checkpoint_payload = decoded_val.as_ref().and_then(|val| {
-                            serde_json::from_value::<crate::durability::PiCheckpointPayload>(
-                                val.clone(),
-                            )
-                            .ok()
-                        });
-                        let checkpoint_msgs = decoded_val
-                            .as_ref()
-                            .map(decode_messages)
-                            .unwrap_or_default();
-                        let fold_msgs = initial_fold
-                            .as_ref()
-                            .map(|folded| folded.state().messages.clone())
-                            .unwrap_or_default();
-                        let msgs = if !fold_msgs.is_empty() {
-                            fold_msgs
-                        } else {
-                            checkpoint_msgs
-                        };
-                        (
-                            Some(Arc::new(owner)),
-                            Some(journal),
-                            Some(store),
-                            facts,
-                            initial_fold,
-                            msgs,
-                            checkpoint_payload,
-                        )
-                    }
-                }
-                None => (None, None, None, None, None, Vec::new(), None),
-            };
-
-            let checkpoint_payload = durable_payload.or_else(|| {
-                spec.checkpoint.as_ref().and_then(|checkpoint| {
-                    checkpoint
-                        .payload()
-                        .decode::<crate::durability::PiCheckpointPayload>()
-                        .ok()
-                })
+            let loaded = load_durable(spec.durable_state.take()).await?;
+            let cp_payload = loaded.payload.or_else(|| {
+                spec.checkpoint
+                    .as_ref()
+                    .and_then(|c| c.payload().decode().ok())
             });
-
-            let initial_messages = if !stored_messages.is_empty() {
-                stored_messages
-            } else if let Some(checkpoint) = &spec.checkpoint {
-                decode_checkpoint_messages(checkpoint)
+            let initial_messages = if !loaded.messages.is_empty() {
+                loaded.messages
             } else {
-                Vec::new()
+                spec.checkpoint
+                    .as_ref()
+                    .map(decode_checkpoint_messages)
+                    .unwrap_or_default()
             };
-
             let lineage = spec
                 .checkpoint
                 .as_ref()
-                .map(|checkpoint| checkpoint.lineage().clone())
+                .map(|c| c.lineage().clone())
                 .or_else(|| {
-                    spec.parent.as_ref().map(|parent| {
+                    spec.parent.as_ref().map(|p| {
                         Lineage::new(
-                            parent.root_session_id(),
-                            Some(parent.session_id().to_owned()),
+                            p.root_session_id(),
+                            Some(p.session_id().to_owned()),
                             Origin::Subagent,
                             1,
                         )
                     })
                 })
-                .unwrap_or_else(|| Lineage::root(session_id.clone()));
+                .unwrap_or_else(|| Lineage::root(sid.clone()));
 
-            let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
-            let handle = AgentHandle::new(
-                session_id.clone(),
-                model.clone(),
-                Arc::new(UnsupportedFactory),
-            )
-            .with_root_session_id(lineage.root_session_id.clone())
-            .with_origin(lineage.origin)
-            .with_spawn_factory(spec.spawn_factory.clone())
-            .with_child_journal(durable_journal);
+            let (backend_runtime, events) = BackendRuntime::new(sid.clone());
+            let handle = AgentHandle::new(sid.clone(), model.clone(), Arc::new(UnsupportedFactory))
+                .with_root_session_id(lineage.root_session_id.clone())
+                .with_origin(lineage.origin)
+                .with_spawn_factory(spec.spawn_factory.clone())
+                .with_child_journal(loaded.journal);
 
-            let selected_tools = if let Some(tools) = harness.tools.clone() {
-                tools
-            } else if let Some(tools) = settings.tools.as_ref() {
-                tools
-                    .materialize(handle.clone())
-                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
+            let tools = if let Some(t) = h.tools.clone() {
+                t
+            } else if let Some(t) = settings.tools.as_ref() {
+                t.materialize(handle.clone()).map_err(inv)?
             } else {
-                let shell = default_shell(services.as_ref())?;
-                local_tools(workspace.to_path_buf(), shell)
-                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
+                local_tools(workspace.to_path_buf(), default_shell(services.as_ref())?)
+                    .map_err(inv)?
             };
-
-            let selected_tools = services
-                .prepare_tools(&handle, selected_tools, durable_store)
-                .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-
-            let builder = selected_tools
+            let builder = services
+                .prepare_tools(&handle, tools, loaded.store)
+                .map_err(inv)?
                 .into_builder()
                 .exposure(ToolExposure::DirectOnly);
             #[cfg(not(target_family = "wasm"))]
-            let builder = if crate::sim::mutated(crate::sim::Mutation::ConfiguredProvidersMissing) {
+            let builder = if mutated(Mutation::ConfiguredProvidersMissing) {
                 builder
             } else {
                 settings
                     .providers
                     .iter()
-                    .fold(builder, |builder, provider| {
-                        builder.shared_provider(Arc::clone(provider))
-                    })
+                    .fold(builder, |b, p| b.shared_provider(Arc::clone(p)))
             };
-            let selected_tools = builder
+            let tools = builder
                 .build()
-                .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?
+                .map_err(inv)?
                 .for_session(&handle.session_environment())
                 .for_backend(handle.session_id(), FAMILY);
+            let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &tools);
 
-            let tool_runtime =
-                ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected_tools);
-
-            let anthropic = harness
-                .anthropic
-                .clone()
-                .or_else(default_anthropic_endpoint);
-            let openai = harness.openai.clone().or_else(default_openai_endpoint);
-            let google = harness.google.clone().or_else(default_google_endpoint);
-            let sender = match harness.sender.clone() {
-                Some(sender) => Some(sender),
-                None => native_sender().ok(),
-            };
-            let anthropic_sender = harness.anthropic_sender.clone().or_else(|| sender.clone());
-            let google_sender = harness.google_sender.clone().or_else(|| sender.clone());
-
-            let append_system_prompt = harness
-                .instructions
-                .clone()
-                .or_else(|| settings.instructions.as_deref().map(str::to_owned));
-
-            let restored_thinking =
-                (!crate::sim::mutated(crate::sim::Mutation::ResumeDropsThinking))
-                    .then(|| {
-                        initial_fold
-                            .as_ref()
-                            .and_then(|folded| folded.state().thinking)
-                            .or_else(|| {
-                                checkpoint_payload.as_ref().and_then(|payload| {
-                                    crate::durability::parse_thinking(&payload.thinking)
-                                })
-                            })
-                    })
-                    .flatten();
-            let thinking = restored_thinking.unwrap_or(spec.thinking);
-            let initial_template =
-                (!crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix))
-                    .then(|| {
-                        initial_fold
-                            .as_ref()
-                            .and_then(|folded| folded.state().template.clone())
-                            .or_else(|| {
-                                checkpoint_payload
-                                    .as_ref()
-                                    .and_then(|payload| payload.template.clone())
-                            })
-                    })
-                    .flatten();
-            let (restored_cache_retention, initial_last_request_unix_ms) =
-                if crate::sim::mutated(crate::sim::Mutation::ResumeDropsOneHourCache) {
+            let (def_a, def_o, def_g) = default_endpoints();
+            let sender = h.sender.clone().or_else(|| native_sender().ok());
+            let fs = loaded.fold.as_ref().map(Folded::state);
+            let cp = cp_payload.as_ref();
+            let thinking = (!mutated(Mutation::ResumeDropsThinking))
+                .then(|| {
+                    fs.and_then(|s| s.thinking)
+                        .or_else(|| cp.and_then(|p| parse_thinking(&p.thinking)))
+                })
+                .flatten()
+                .unwrap_or(spec.thinking);
+            let initial_template = (!mutated(Mutation::ResumeRebuildsPrefix))
+                .then(|| {
+                    fs.and_then(|s| s.template.clone())
+                        .or_else(|| cp.and_then(|p| p.template.clone()))
+                })
+                .flatten();
+            let (restored_ret, initial_last_request_unix_ms) =
+                if mutated(Mutation::ResumeDropsOneHourCache) {
                     (None, 0)
-                } else if let Some(folded) = initial_fold.as_ref() {
-                    (
-                        folded.state().resolved_cache_retention(),
-                        folded.state().last_request_unix_ms,
-                    )
-                } else if let Some(payload) = checkpoint_payload.as_ref() {
-                    (
-                        payload.resolved_cache_retention(),
-                        payload.last_request_unix_ms,
-                    )
+                } else if let Some(s) = fs {
+                    (s.resolved_cache_retention(), s.last_request_unix_ms)
+                } else if let Some(p) = cp {
+                    (p.resolved_cache_retention(), p.last_request_unix_ms)
                 } else {
                     (None, 0)
                 };
-            let is_subagent = lineage.depth > 0 && lineage.origin == Origin::Subagent;
-            let cache_retention = if is_subagent {
-                if crate::sim::mutated(crate::sim::Mutation::SubagentPromotesOneHourCache) {
+            let is_sub = lineage.depth > 0 && lineage.origin == Origin::Subagent;
+            let cache_retention = if is_sub {
+                if mutated(Mutation::SubagentPromotesOneHourCache) {
                     CacheRetention::Long
                 } else {
-                    restored_cache_retention.unwrap_or(CacheRetention::Short)
+                    restored_ret.unwrap_or(CacheRetention::Short)
                 }
             } else {
-                harness
-                    .cache_retention
-                    .or(restored_cache_retention)
+                h.cache_retention
+                    .or(restored_ret)
                     .unwrap_or(CacheRetention::Short)
             };
-            let (initial_last_input_tokens, initial_last_est_tokens) =
-                if let Some(folded) = initial_fold.as_ref() {
-                    (
-                        folded.state().last_input_tokens,
-                        folded.state().last_est_tokens,
-                    )
-                } else if let Some(payload) = checkpoint_payload.as_ref() {
-                    (payload.last_input_tokens, payload.last_est_tokens)
-                } else {
-                    (0, 0)
-                };
+            let (initial_last_input_tokens, initial_last_est_tokens) = match (fs, cp) {
+                (Some(s), _) => (s.last_input_tokens, s.last_est_tokens),
+                (None, Some(p)) => (p.last_input_tokens, p.last_est_tokens),
+                (None, None) => (0, 0),
+            };
+
             let driver = Driver::new(DriverConfig {
-                session_id,
+                session_id: sid,
                 lineage,
                 workspace: workspace.to_path_buf(),
                 model,
                 thinking,
-                max_output_tokens: harness.max_output_tokens,
-                context_window: harness.context_window_tokens,
-                auto_compact_window: harness.auto_compact_window_tokens,
-                headless: harness.headless,
-                deadline: harness.deadline,
-                append_system_prompt,
-                context_files: harness.context_files.clone(),
-                anthropic,
-                anthropic_sender,
-                openai,
-                google,
-                google_sender,
+                max_output_tokens: h.max_output_tokens,
+                context_window: h.context_window_tokens,
+                auto_compact_window: h.auto_compact_window_tokens,
+                headless: h.headless,
+                deadline: h.deadline,
+                append_system_prompt: h
+                    .instructions
+                    .clone()
+                    .or_else(|| settings.instructions.as_deref().map(str::to_owned)),
+                context_files: h.context_files.clone(),
+                anthropic: h.anthropic.clone().or(def_a),
+                anthropic_sender: h.anthropic_sender.clone().or_else(|| sender.clone()),
+                openai: h.openai.clone().or(def_o),
+                google: h.google.clone().or(def_g),
+                google_sender: h.google_sender.clone().or_else(|| sender.clone()),
                 sender,
-                runtime: tool_runtime,
+                runtime,
                 handle,
-                durable,
-                fact_log,
-                initial_fold,
+                durable: loaded.owner,
+                fact_log: loaded.facts,
+                initial_fold: loaded.fold,
                 initial_messages,
                 initial_template,
                 cache_retention,
@@ -647,9 +521,7 @@ impl RuntimeBackend for PiHarness {
                 initial_last_input_tokens,
                 initial_last_est_tokens,
             });
-
-            let agent = backend_runtime.bind(driver);
-            Ok((agent, events))
+            Ok((backend_runtime.bind(driver), events))
         })
     }
 }

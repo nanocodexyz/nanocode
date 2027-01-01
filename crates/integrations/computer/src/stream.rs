@@ -1,7 +1,9 @@
 use crate::policy;
 use nanocode_sync::{Atom, Notify};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 pub const BATCH_STEPS_MAX: usize = 64;
 pub const HOLD_DURATION_MAX_MS: u64 = 10_000;
@@ -63,6 +65,47 @@ pub mod sim {
         IgnoreStreamLimit,
     }
 
+    const NAMES: [&str; 38] = [
+        "none",
+        "accept_stale_frame",
+        "accept_reordered_frame",
+        "skip_focus_check",
+        "replay_uncertain",
+        "ignore_interrupt",
+        "allow_sensitive_app",
+        "skip_confirmation",
+        "blind_sleep_only",
+        "stale_process_cache",
+        "stale_window_resize",
+        "unbounded_frame_queue",
+        "drop_steer_event",
+        "replay_duplicate_handoff",
+        "admit_after_retire",
+        "allow_write_in_observe_only",
+        "ignore_deadline",
+        "ignore_app_lease",
+        "leak_typed_text_in_hud",
+        "skip_ax_diff",
+        "clobber_clipboard_on_paste",
+        "flat_slow_settle_budget",
+        "repl_skip_interrupt",
+        "drop_ink_primitives",
+        "corrupt_ink_coords",
+        "ignore_quiet_period",
+        "excessive_key_delay",
+        "ignore_transceiver_limits",
+        "skip_session_created_match",
+        "ignore_batch_seq_order",
+        "ignore_stale_context",
+        "corrupt_stime_sei",
+        "ignore_usage_limits",
+        "assume_dispatch_success",
+        "replay_scroll",
+        "skip_offer_video_check",
+        "ignore_geometry_bounds",
+        "ignore_stream_limit",
+    ];
+
     impl Mutation {
         pub const ALL: [Self; 37] = [
             Self::AcceptStaleFrame,
@@ -106,53 +149,14 @@ pub mod sim {
 
         #[must_use]
         pub const fn name(self) -> &'static str {
-            match self {
-                Self::None => "none",
-                Self::AcceptStaleFrame => "accept_stale_frame",
-                Self::AcceptReorderedFrame => "accept_reordered_frame",
-                Self::SkipFocusCheck => "skip_focus_check",
-                Self::ReplayUncertain => "replay_uncertain",
-                Self::IgnoreInterrupt => "ignore_interrupt",
-                Self::AllowSensitiveApp => "allow_sensitive_app",
-                Self::SkipConfirmation => "skip_confirmation",
-                Self::BlindSleepOnly => "blind_sleep_only",
-                Self::StaleProcessCache => "stale_process_cache",
-                Self::StaleWindowResize => "stale_window_resize",
-                Self::UnboundedFrameQueue => "unbounded_frame_queue",
-                Self::DropSteerEvent => "drop_steer_event",
-                Self::ReplayDuplicateHandoff => "replay_duplicate_handoff",
-                Self::AdmitAfterRetire => "admit_after_retire",
-                Self::AllowWriteInObserveOnly => "allow_write_in_observe_only",
-                Self::IgnoreDeadline => "ignore_deadline",
-                Self::IgnoreAppLease => "ignore_app_lease",
-                Self::LeakTypedTextInHud => "leak_typed_text_in_hud",
-                Self::SkipAxDiff => "skip_ax_diff",
-                Self::ClobberClipboardOnPaste => "clobber_clipboard_on_paste",
-                Self::FlatSlowSettleBudget => "flat_slow_settle_budget",
-                Self::ReplSkipInterrupt => "repl_skip_interrupt",
-                Self::DropInkPrimitives => "drop_ink_primitives",
-                Self::CorruptInkCoords => "corrupt_ink_coords",
-                Self::IgnoreQuietPeriod => "ignore_quiet_period",
-                Self::ExcessiveKeyDelay => "excessive_key_delay",
-                Self::IgnoreTransceiverLimits => "ignore_transceiver_limits",
-                Self::SkipSessionCreatedMatch => "skip_session_created_match",
-                Self::IgnoreBatchSeqOrder => "ignore_batch_seq_order",
-                Self::IgnoreStaleContext => "ignore_stale_context",
-                Self::CorruptStimeSei => "corrupt_stime_sei",
-                Self::IgnoreUsageLimits => "ignore_usage_limits",
-                Self::AssumeDispatchSuccess => "assume_dispatch_success",
-                Self::ReplayScroll => "replay_scroll",
-                Self::SkipOfferVideoCheck => "skip_offer_video_check",
-                Self::IgnoreGeometryBounds => "ignore_geometry_bounds",
-                Self::IgnoreStreamLimit => "ignore_stream_limit",
-            }
+            NAMES[self as usize]
         }
 
         #[must_use]
         pub fn parse(name: &str) -> Option<Self> {
             std::iter::once(Self::None)
                 .chain(Self::ALL)
-                .find(|mutation| mutation.name() == name)
+                .find(|m| m.name() == name)
         }
     }
 
@@ -177,9 +181,6 @@ pub fn settle_budget_for_action(action: &str) -> u64 {
         "press_key" | "type_text" | "paste" | "set_value" | "select_text" => {
             crate::session::TURBO_KEY_WAIT_MS
         }
-        "click" | "drag" | "scroll" | "perform_secondary_action" => {
-            crate::session::TURBO_POINTER_WAIT_MS
-        }
         _ => crate::session::TURBO_POINTER_WAIT_MS,
     }
 }
@@ -196,15 +197,11 @@ pub fn repl_should_abort(gate: &ControlGate) -> Option<InterruptReason> {
 pub fn hash_bytes(bytes: &[u8]) -> u64 {
     let mut hash = FNV_OFFSET ^ (bytes.len() as u64);
     let stride = (bytes.len() / HASH_SAMPLES_MAX).max(1);
-    let mut index = 0;
-    while index < bytes.len() {
-        hash ^= u64::from(bytes[index]);
-        hash = hash.wrapping_mul(FNV_PRIME);
-        index += stride;
+    for &b in bytes.iter().step_by(stride) {
+        hash = (hash ^ u64::from(b)).wrapping_mul(FNV_PRIME);
     }
     if let Some(&last) = bytes.last() {
-        hash ^= u64::from(last);
-        hash = hash.wrapping_mul(FNV_PRIME);
+        hash = (hash ^ u64::from(last)).wrapping_mul(FNV_PRIME);
     }
     hash
 }
@@ -320,16 +317,14 @@ impl WindowStream {
     }
 
     pub fn note_drop(&self) {
-        self.state.update(|state| {
-            state.stats.dropped += 1;
-        });
+        self.state.update(|s| s.stats.dropped += 1);
     }
 
     pub fn note_ax_change(&self, at_ms: u64) -> u64 {
-        let epoch = self.state.update(|state| {
-            state.ax_epoch += 1;
-            state.ax_at_ms = state.ax_at_ms.max(at_ms);
-            state.ax_epoch
+        let epoch = self.state.update(|s| {
+            s.ax_epoch += 1;
+            s.ax_at_ms = s.ax_at_ms.max(at_ms);
+            s.ax_epoch
         });
         self.notify.notify_waiters();
         epoch
@@ -337,33 +332,33 @@ impl WindowStream {
 
     #[must_use]
     pub fn latest(&self) -> Option<Frame> {
-        self.state.read(|state| state.latest.clone())
+        self.state.read(|s| s.latest.clone())
     }
 
     #[must_use]
     pub fn stats(&self) -> FrameStats {
-        self.state.read(|state| state.stats)
+        self.state.read(|s| s.stats)
     }
 
     #[must_use]
     pub fn ax_epoch(&self) -> u64 {
-        self.state.read(|state| state.ax_epoch)
+        self.state.read(|s| s.ax_epoch)
     }
 
     #[must_use]
     pub fn fence(&self, id: u64, dispatched_at_ms: u64) -> ActionFence {
-        self.state.read(|state| {
-            let (baseline_seq, baseline_hash) = state
+        self.state.read(|s| {
+            let (baseline_seq, baseline_hash) = s
                 .latest
                 .as_ref()
-                .map_or((0, 0), |frame| (frame.seq, frame.content_hash));
+                .map_or((0, 0), |f| (f.seq, f.content_hash));
             ActionFence {
                 id,
                 window_id: self.window_id,
                 dispatched_at_ms,
                 baseline_seq,
                 baseline_hash,
-                ax_epoch: state.ax_epoch,
+                ax_epoch: s.ax_epoch,
             }
         })
     }
@@ -403,6 +398,18 @@ impl InterruptReason {
             Self::CallerCancelled => "caller_cancelled",
             Self::FocusLost => "focus_lost",
             Self::WindowClosed => "window_closed",
+        }
+    }
+
+    pub(crate) fn parse_or(raw: Option<&str>, default: Self) -> Self {
+        match raw {
+            Some("user_pointer_move") => Self::UserPointerMove,
+            Some("user_escape") => Self::UserEscape,
+            Some("user_voice_barge_in") => Self::UserVoiceBargeIn,
+            Some("caller_cancelled") => Self::CallerCancelled,
+            Some("focus_lost") => Self::FocusLost,
+            Some("window_closed") => Self::WindowClosed,
+            _ => default,
         }
     }
 }
@@ -491,23 +498,21 @@ pub fn evaluate_freshness(
     }
     let waited_ms = now_ms.saturating_sub(fence.dispatched_at_ms);
     if sim::mutated(sim::Mutation::BlindSleepOnly) {
-        if let Some(frame) = latest {
-            return ObservationStep::Ready(Freshness::Changed {
+        return ObservationStep::Ready(match latest {
+            Some(frame) => Freshness::Changed {
                 frame: frame.clone(),
                 via_ax: false,
                 latency_ms: waited_ms,
-            });
-        }
-        return ObservationStep::Ready(Freshness::StaleTimeout {
-            latest: None,
-            waited_ms,
+            },
+            None => Freshness::StaleTimeout {
+                latest: None,
+                waited_ms,
+            },
         });
     }
-    let post_action = latest.filter(|frame| {
-        if sim::mutated(sim::Mutation::AcceptStaleFrame) {
-            return true;
-        }
-        frame.seq > fence.baseline_seq && frame.captured_at_ms >= fence.dispatched_at_ms
+    let post_action = latest.filter(|f| {
+        sim::mutated(sim::Mutation::AcceptStaleFrame)
+            || (f.seq > fence.baseline_seq && f.captured_at_ms >= fence.dispatched_at_ms)
     });
     if let Some(frame) = post_action {
         let visual_changed = fence.baseline_seq == 0 || frame.content_hash != fence.baseline_hash;
@@ -519,13 +524,14 @@ pub fn evaluate_freshness(
                 latency_ms: frame.captured_at_ms.saturating_sub(fence.dispatched_at_ms),
             });
         }
-        if waited_ms >= settle_budget_ms {
-            return ObservationStep::Ready(Freshness::Unchanged {
+        return if waited_ms >= settle_budget_ms {
+            ObservationStep::Ready(Freshness::Unchanged {
                 frame: frame.clone(),
                 waited_ms,
-            });
-        }
-        return ObservationStep::Pending;
+            })
+        } else {
+            ObservationStep::Pending
+        };
     }
     if waited_ms >= settle_budget_ms {
         return ObservationStep::Ready(Freshness::StaleTimeout {
@@ -563,30 +569,26 @@ impl ControlGate {
     }
 
     pub fn interrupt(&self, reason: InterruptReason) {
-        self.state.update(|state| {
-            if state.interrupt.is_none() {
-                state.interrupt = Some(reason);
-            }
+        self.state.update(|s| {
+            s.interrupt.get_or_insert(reason);
         });
         self.notify.notify_waiters();
     }
 
     pub fn clear_interrupt(&self) {
-        self.state.update(|state| {
-            state.interrupt = None;
-        });
+        self.state.update(|s| s.interrupt = None);
     }
 
     #[must_use]
     pub fn interrupted(&self) -> Option<InterruptReason> {
-        self.state.read(|state| state.interrupt)
+        self.state.read(|s| s.interrupt)
     }
 
     pub fn set_focus(&self, target: Option<FocusTarget>) -> u64 {
-        let epoch = self.state.update(|state| {
-            state.focus = target;
-            state.focus_epoch += 1;
-            state.focus_epoch
+        let epoch = self.state.update(|s| {
+            s.focus = target;
+            s.focus_epoch += 1;
+            s.focus_epoch
         });
         self.notify.notify_waiters();
         epoch
@@ -594,13 +596,11 @@ impl ControlGate {
 
     #[must_use]
     pub fn focus(&self) -> Option<FocusTarget> {
-        self.state.read(|state| state.focus)
+        self.state.read(|s| s.focus)
     }
 
     pub fn set_audio_consent(&self, granted: bool) {
-        self.state.update(|state| {
-            state.audio_consent = granted;
-        });
+        self.state.update(|s| s.audio_consent = granted);
     }
 
     pub fn check_policy(&self, app_name: &str, app_id: &str) -> Result<(), String> {
@@ -640,7 +640,7 @@ impl ControlGate {
     }
 
     pub fn check_audio_consent(&self) -> Result<(), String> {
-        if !self.state.read(|state| state.audio_consent) {
+        if !self.state.read(|s| s.audio_consent) {
             return Err(
                 "Audio recording requires explicit microphone consent and is disabled by default."
                     .into(),
@@ -706,105 +706,61 @@ pub fn run_batch(
         ));
     }
     let mut records = Vec::with_capacity(steps.len());
-    let mut completed = 0;
-    let mut uncertain_at = None;
-    let mut interrupted = None;
-    let mut refused_at = None;
+    let (mut completed, mut uncertain_at, mut interrupted, mut refused_at) = (0, None, None, None);
     for (index, step) in steps.iter().enumerate() {
-        if let Some(reason) = gate.interrupted()
+        let mut state = if let Some(reason) = gate.interrupted()
             && !sim::mutated(sim::Mutation::IgnoreInterrupt)
         {
-            interrupted = Some(reason);
-            records.push(StepRecord {
-                index,
-                tool: step.tool.clone(),
-                state: DispatchState::Interrupted(reason),
-            });
-            break;
-        }
-        if let Err(message) = gate.check_policy(&step.app_name, &step.app_id) {
-            refused_at = Some(index);
-            records.push(StepRecord {
-                index,
-                tool: step.tool.clone(),
-                state: DispatchState::Refused(message),
-            });
-            break;
-        }
-        if let Err(message) = gate.check_confirmation(step.destructive, step.confirmed) {
-            refused_at = Some(index);
-            records.push(StepRecord {
-                index,
-                tool: step.tool.clone(),
-                state: DispatchState::Refused(message),
-            });
-            break;
-        }
-        if step.requires_focus
-            && let Err(message) = gate.check_focus(step.target)
-        {
-            refused_at = Some(index);
-            records.push(StepRecord {
-                index,
-                tool: step.tool.clone(),
-                state: DispatchState::Refused(message),
-            });
-            break;
-        }
-        let outcome = executor.execute(index, step);
-        match outcome {
-            DispatchState::Confirmed(message) => {
-                completed += 1;
-                records.push(StepRecord {
-                    index,
-                    tool: step.tool.clone(),
-                    state: DispatchState::Confirmed(message),
-                });
-            }
-            DispatchState::Uncertain(message) => {
-                if sim::mutated(sim::Mutation::ReplayUncertain) {
-                    let retry = executor.execute(index, step);
-                    if let DispatchState::Confirmed(retried) = retry {
-                        completed += 1;
-                        records.push(StepRecord {
-                            index,
-                            tool: step.tool.clone(),
-                            state: DispatchState::Confirmed(retried),
-                        });
-                        continue;
-                    }
+            DispatchState::Interrupted(reason)
+        } else if let Err(msg) = gate
+            .check_policy(&step.app_name, &step.app_id)
+            .and_then(|()| gate.check_confirmation(step.destructive, step.confirmed))
+            .and_then(|()| {
+                if step.requires_focus {
+                    gate.check_focus(step.target)
+                } else {
+                    Ok(())
                 }
+            })
+        {
+            DispatchState::Refused(msg)
+        } else {
+            executor.execute(index, step)
+        };
+        if matches!(state, DispatchState::Uncertain(_))
+            && sim::mutated(sim::Mutation::ReplayUncertain)
+            && let DispatchState::Confirmed(retried) = executor.execute(index, step)
+        {
+            state = DispatchState::Confirmed(retried);
+        }
+        let halt = match &state {
+            DispatchState::Confirmed(_) => {
+                completed += 1;
+                false
+            }
+            DispatchState::Uncertain(_) => {
                 uncertain_at = Some(index);
-                records.push(StepRecord {
-                    index,
-                    tool: step.tool.clone(),
-                    state: DispatchState::Uncertain(message),
-                });
-                break;
+                true
             }
             DispatchState::Interrupted(reason) => {
-                interrupted = Some(reason);
-                records.push(StepRecord {
-                    index,
-                    tool: step.tool.clone(),
-                    state: DispatchState::Interrupted(reason),
-                });
-                break;
+                interrupted = Some(*reason);
+                true
             }
-            DispatchState::Refused(message) => {
+            DispatchState::Refused(_) => {
                 refused_at = Some(index);
-                records.push(StepRecord {
-                    index,
-                    tool: step.tool.clone(),
-                    state: DispatchState::Refused(message),
-                });
-                break;
+                true
             }
+        };
+        records.push(StepRecord {
+            index,
+            tool: step.tool.clone(),
+            state,
+        });
+        if halt {
+            break;
         }
     }
-    let processed = records.len();
-    assert!(processed <= steps.len(), "processed exceeds step count");
-    let skipped = steps.len() - processed;
+    let skipped = steps.len() - records.len();
     Ok(BatchOutcome {
         records,
         completed,
@@ -832,13 +788,11 @@ pub fn summarize_latencies(samples: &[u64]) -> LatencySummary {
     let mut sorted = samples.to_vec();
     sorted.sort_unstable();
     let count = sorted.len();
-    let p50_index = (count - 1) / 2;
-    let p95_index = ((count - 1) * 95) / 100;
     LatencySummary {
         count,
         min_ms: sorted[0],
-        p50_ms: sorted[p50_index],
-        p95_ms: sorted[p95_index],
+        p50_ms: sorted[(count - 1) / 2],
+        p95_ms: sorted[((count - 1) * 95) / 100],
         max_ms: sorted[count - 1],
     }
 }
@@ -856,6 +810,18 @@ pub struct LoopMetrics {
     pub connection_reuses: u64,
 }
 
+const ZERO_METRICS: LoopMetrics = LoopMetrics {
+    steps: 0,
+    ax_reads: 0,
+    screenshot_only_reads: 0,
+    fresh_changes: 0,
+    fresh_unchanged: 0,
+    stale_timeouts: 0,
+    interrupts: 0,
+    uncertain_halts: 0,
+    connection_reuses: 0,
+};
+
 pub struct FastLoop {
     next_fence: AtomicU64,
     mode: ObservationMode,
@@ -871,17 +837,7 @@ impl FastLoop {
             next_fence: AtomicU64::new(1),
             mode,
             session_open: false,
-            metrics: LoopMetrics {
-                steps: 0,
-                ax_reads: 0,
-                screenshot_only_reads: 0,
-                fresh_changes: 0,
-                fresh_unchanged: 0,
-                stale_timeouts: 0,
-                interrupts: 0,
-                uncertain_halts: 0,
-                connection_reuses: 0,
-            },
+            metrics: ZERO_METRICS,
             latencies_ms: Vec::new(),
         }
     }
@@ -927,12 +883,8 @@ impl FastLoop {
                 self.metrics.fresh_unchanged += 1;
                 self.latencies_ms.push(*waited_ms);
             }
-            Freshness::StaleTimeout { .. } => {
-                self.metrics.stale_timeouts += 1;
-            }
-            Freshness::Interrupted(_) => {
-                self.metrics.interrupts += 1;
-            }
+            Freshness::StaleTimeout { .. } => self.metrics.stale_timeouts += 1,
+            Freshness::Interrupted(_) => self.metrics.interrupts += 1,
         }
     }
 
@@ -951,13 +903,13 @@ impl FastLoop {
     }
 }
 
-pub fn validate_hold_duration_ms(duration_ms: u64) -> Result<std::time::Duration, String> {
+pub fn validate_hold_duration_ms(duration_ms: u64) -> Result<Duration, String> {
     if duration_ms > HOLD_DURATION_MAX_MS {
         return Err(format!(
             "Hold duration {duration_ms} ms exceeds maximum {HOLD_DURATION_MAX_MS} ms, so nothing ran."
         ));
     }
-    Ok(std::time::Duration::from_millis(duration_ms))
+    Ok(Duration::from_millis(duration_ms))
 }
 
 pub fn validate_wait_budget_ms(wait_ms: u64) -> Result<u64, String> {
@@ -998,8 +950,8 @@ pub struct CacheStats {
 
 #[derive(Default)]
 pub struct TargetCache {
-    apps: std::collections::HashMap<i64, crate::App>,
-    windows: std::collections::HashMap<i64, CachedWindow>,
+    apps: HashMap<i64, crate::App>,
+    windows: HashMap<i64, CachedWindow>,
     stats: CacheStats,
 }
 
@@ -1035,12 +987,10 @@ impl TargetCache {
 
     pub fn seed_apps(&mut self, running: &[crate::App]) {
         self.apps.clear();
-        let mut live_pids = std::collections::HashSet::with_capacity(running.len());
-        for app in running {
-            if app.pid > 0 {
-                live_pids.insert(app.pid);
-                self.apps.insert(app.pid, app.clone());
-            }
+        let mut live_pids = HashSet::with_capacity(running.len());
+        for app in running.iter().filter(|a| a.pid > 0) {
+            live_pids.insert(app.pid);
+            self.apps.insert(app.pid, app.clone());
         }
         self.windows.retain(|pid, _| live_pids.contains(pid));
     }
@@ -1063,10 +1013,18 @@ impl TargetCache {
             }
             return None;
         };
-        let width_px = frame.2.round().max(1.0) as usize;
-        let height_px = frame.3.round().max(1.0) as usize;
-        if let Some(prev) = self.windows.get(&pid).copied() {
-            if sim::mutated(sim::Mutation::StaleWindowResize) && prev.window_id == window_id {
+        let window = CachedWindow {
+            window_id,
+            frame,
+            width_px: frame.2.round().max(1.0) as usize,
+            height_px: frame.3.round().max(1.0) as usize,
+            focus_epoch,
+        };
+        let (window_changed, resized) = match self.windows.get(&pid).copied() {
+            Some(prev)
+                if sim::mutated(sim::Mutation::StaleWindowResize)
+                    && prev.window_id == window_id =>
+            {
                 self.stats.window_hits += 1;
                 return Some(WindowUpdate {
                     window: prev,
@@ -1074,41 +1032,26 @@ impl TargetCache {
                     resized: false,
                 });
             }
-            let window_changed = prev.window_id != window_id;
-            let resized = prev.width_px != width_px || prev.height_px != height_px;
-            if window_changed {
-                self.stats.window_changes += 1;
-            } else if resized {
-                self.stats.window_resizes += 1;
-            } else {
-                self.stats.window_hits += 1;
+            Some(prev) => {
+                let changed = prev.window_id != window_id;
+                let resized =
+                    prev.width_px != window.width_px || prev.height_px != window.height_px;
+                if changed {
+                    self.stats.window_changes += 1;
+                } else if resized {
+                    self.stats.window_resizes += 1;
+                } else {
+                    self.stats.window_hits += 1;
+                }
+                (changed, resized)
             }
-            let updated = CachedWindow {
-                window_id,
-                frame,
-                width_px,
-                height_px,
-                focus_epoch,
-            };
-            self.windows.insert(pid, updated);
-            return Some(WindowUpdate {
-                window: updated,
-                window_changed,
-                resized,
-            });
-        }
-        let inserted = CachedWindow {
-            window_id,
-            frame,
-            width_px,
-            height_px,
-            focus_epoch,
+            None => (true, false),
         };
-        self.windows.insert(pid, inserted);
+        self.windows.insert(pid, window);
         Some(WindowUpdate {
-            window: inserted,
-            window_changed: true,
-            resized: false,
+            window,
+            window_changed,
+            resized,
         })
     }
 
@@ -1159,29 +1102,28 @@ impl FrameFlow {
     }
 
     pub fn offer(&self, frame: Frame) {
-        self.state.update(|state| {
-            state.offered += 1;
+        self.state.update(|s| {
+            s.offered += 1;
             if sim::mutated(sim::Mutation::UnboundedFrameQueue) {
-                state.backlog.push(frame.clone());
+                s.backlog.push(frame.clone());
                 return;
             }
-            if state.latest.is_some() {
-                state.dropped_superseded += 1;
+            if s.latest.replace(frame.clone()).is_some() {
+                s.dropped_superseded += 1;
             }
-            state.latest = Some(frame.clone());
         });
     }
 
     #[must_use]
     pub fn take_latest(&self) -> Option<Frame> {
-        self.state.update(|state| {
-            if !state.backlog.is_empty() {
-                state.delivered += 1;
-                return Some(state.backlog.remove(0));
-            }
-            let frame = state.latest.take();
+        self.state.update(|s| {
+            let frame = if !s.backlog.is_empty() {
+                Some(s.backlog.remove(0))
+            } else {
+                s.latest.take()
+            };
             if frame.is_some() {
-                state.delivered += 1;
+                s.delivered += 1;
             }
             frame
         })
@@ -1189,11 +1131,11 @@ impl FrameFlow {
 
     #[must_use]
     pub fn stats(&self) -> FrameFlowStats {
-        self.state.read(|state| FrameFlowStats {
-            offered: state.offered,
-            delivered: state.delivered,
-            dropped_superseded: state.dropped_superseded,
-            pending: usize::from(state.latest.is_some()) + state.backlog.len(),
+        self.state.read(|s| FrameFlowStats {
+            offered: s.offered,
+            delivered: s.delivered,
+            dropped_superseded: s.dropped_superseded,
+            pending: usize::from(s.latest.is_some()) + s.backlog.len(),
         })
     }
 }
@@ -1293,21 +1235,19 @@ impl DesktopMode {
         match self {
             Self::Interactive => true,
             Self::ObserveOnly => {
-                if sim::mutated(sim::Mutation::AllowWriteInObserveOnly) {
-                    return true;
-                }
-                matches!(
-                    action,
-                    "list_apps"
-                        | "list_windows"
-                        | "observe"
-                        | "scroll"
-                        | "stream_status"
-                        | "screen_annotate"
-                        | "interrupt"
-                        | "resume"
-                        | "turn_ended"
-                )
+                sim::mutated(sim::Mutation::AllowWriteInObserveOnly)
+                    || matches!(
+                        action,
+                        "list_apps"
+                            | "list_windows"
+                            | "observe"
+                            | "scroll"
+                            | "stream_status"
+                            | "screen_annotate"
+                            | "interrupt"
+                            | "resume"
+                            | "turn_ended"
+                    )
             }
         }
     }
@@ -1322,11 +1262,8 @@ impl DesktopMode {
 }
 
 pub fn check_deadline(now_ms: u64, deadline_ms: Option<u64>) -> Result<(), String> {
-    if sim::mutated(sim::Mutation::IgnoreDeadline) {
-        return Ok(());
-    }
-    if let Some(deadline) = deadline_ms
-        && now_ms >= deadline
+    if !sim::mutated(sim::Mutation::IgnoreDeadline)
+        && deadline_ms.is_some_and(|deadline| now_ms >= deadline)
     {
         return Err("Action deadline expired before dispatch, so nothing ran.".into());
     }
@@ -1348,24 +1285,19 @@ pub fn step_line(action: &str, app_name: &str, args: &serde_json::Value) -> Stri
         "click" => format!("Clicked in {target}"),
         "drag" => format!("Dragged in {target}"),
         "press_key" => format!("Pressed key in {target}"),
-        "type_text" => {
+        "type_text" | "paste" => {
+            let verb = if action == "type_text" {
+                "Typed"
+            } else {
+                "Pasted"
+            };
             if sim::mutated(sim::Mutation::LeakTypedTextInHud) {
                 format!(
-                    "Typed {} in {target}",
+                    "{verb} {} in {target}",
                     args["text"].as_str().unwrap_or_default()
                 )
             } else {
-                format!("Typed text in {target}")
-            }
-        }
-        "paste" => {
-            if sim::mutated(sim::Mutation::LeakTypedTextInHud) {
-                format!(
-                    "Pasted {} in {target}",
-                    args["text"].as_str().unwrap_or_default()
-                )
-            } else {
-                format!("Pasted text in {target}")
+                format!("{verb} text in {target}")
             }
         }
         "scroll" => format!("Scrolled {target}"),
@@ -1442,23 +1374,20 @@ impl InputQuietGuard {
 
     pub fn on_user_click(&self, now_ms: u64) {
         let until = now_ms.saturating_add(self.click_quiet_ms);
-        self.state.update(|state| {
-            state.click_until_ms = state.click_until_ms.max(until);
-        });
+        self.state
+            .update(|s| s.click_until_ms = s.click_until_ms.max(until));
     }
 
     pub fn on_user_pointer(&self, now_ms: u64) {
         let until = now_ms.saturating_add(self.pointer_quiet_ms);
-        self.state.update(|state| {
-            state.pointer_until_ms = state.pointer_until_ms.max(until);
-        });
+        self.state
+            .update(|s| s.pointer_until_ms = s.pointer_until_ms.max(until));
     }
 
     pub fn on_user_keyboard(&self, now_ms: u64) {
         let until = now_ms.saturating_add(self.keyboard_quiet_ms);
-        self.state.update(|state| {
-            state.keyboard_until_ms = state.keyboard_until_ms.max(until);
-        });
+        self.state
+            .update(|s| s.keyboard_until_ms = s.keyboard_until_ms.max(until));
     }
 
     #[must_use]
@@ -1466,19 +1395,19 @@ impl InputQuietGuard {
         if sim::mutated(sim::Mutation::IgnoreQuietPeriod) {
             return 0;
         }
-        let state = self.state.read(|s| *s);
+        let s = self.state.read(|s| *s);
         let until = match action {
             "observe" | "list_apps" | "list_windows" | "screen_annotate" | "stream_status"
             | "interrupt" | "resume" | "turn_ended" => 0,
             "click" | "drag" | "scroll" | "pointer" | "move" | "mouse" => {
-                state.click_until_ms.max(state.pointer_until_ms)
+                s.click_until_ms.max(s.pointer_until_ms)
             }
             "type_text" | "press_key" | "paste" | "keyboard" | "key" | "set_value"
-            | "select_text" => state.keyboard_until_ms.max(state.click_until_ms),
-            _ => state
+            | "select_text" => s.keyboard_until_ms.max(s.click_until_ms),
+            _ => s
                 .click_until_ms
-                .max(state.pointer_until_ms)
-                .max(state.keyboard_until_ms),
+                .max(s.pointer_until_ms)
+                .max(s.keyboard_until_ms),
         };
         until.saturating_sub(now_ms)
     }

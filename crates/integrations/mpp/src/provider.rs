@@ -30,56 +30,45 @@ pub struct PaymentContext {
 
 pub trait PaymentProvider: Clone + Send + Sync {
     fn supports(&self, method: &str, intent: &str) -> bool;
-
     fn select_challenge<'a>(&self, challenges: &[&'a Challenge]) -> Option<&'a Challenge>;
-
     fn pay_with_context(
         &self,
         challenge: &Challenge,
         context: PaymentContext,
     ) -> impl Future<Output = Result<Credential, Fault>> + Send;
-
     fn pay_with_management(
         &self,
         challenge: &Challenge,
         context: PaymentContext,
         management: &dyn ManagementTransport,
     ) -> impl Future<Output = Result<Credential, Fault>> + Send;
-
     fn commit_payment(
         &self,
         challenge: &Challenge,
         credential: &Credential,
     ) -> impl Future<Output = Result<(), Fault>> + Send;
-
     fn rollback_payment(
         &self,
         challenge: &Challenge,
         credential: &Credential,
     ) -> impl Future<Output = Result<(), Fault>> + Send;
-
     fn invalidate_payment(
         &self,
         challenge: &Challenge,
         credential: &Credential,
     ) -> impl Future<Output = Result<(), Fault>> + Send;
-
     fn abandon_payment(&self, challenge: &Challenge, credential: &Credential);
-
     fn prepaid_credential(
         &self,
         context: PaymentContext,
     ) -> impl Future<Output = Option<(Challenge, Credential)>> + Send;
-
     fn record_receipt(
         &self,
         context: &PaymentContext,
         challenge: &Challenge,
         receipt: &Receipt,
     ) -> Option<u128>;
-
     fn funding_currency(&self, challenge: &Challenge) -> Option<String>;
-
     fn stream_event(
         &self,
         client: &nanocode_http::Client,
@@ -87,7 +76,6 @@ pub trait PaymentProvider: Clone + Send + Sync {
         name: &str,
         data: &str,
     ) -> Option<PaymentEventFuture>;
-
     fn accept_payment_header(&self) -> Option<String>;
 }
 

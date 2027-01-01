@@ -115,8 +115,9 @@ impl Naming {
             }
             Self::Untitled { session } => {
                 let session = std::mem::take(session);
-                let early = NAME_WITH_THE_TURN.load(Ordering::Relaxed);
-                if timing == TitleTiming::BetweenTurns && !early {
+                if timing == TitleTiming::BetweenTurns
+                    && !NAME_WITH_THE_TURN.load(Ordering::Relaxed)
+                {
                     *self = Self::Waiting {
                         session,
                         prompt: prompt.to_owned(),

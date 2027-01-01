@@ -3,7 +3,7 @@ use nanocode_agent::configuration::{
 };
 use nanocode_agent_core::{Agent, AgentHandle, BackendId, Result, backend::BackendFuture};
 use nanocode_durability::{SessionStore, SharedStore};
-use nanocode_tool_host::{Tools, ToolsBuildError};
+use nanocode_tool_host::{Tools, ToolsBuildError, embedded::HostFuture};
 use std::{marker::PhantomData, sync::Arc};
 
 #[cfg(not(target_family = "wasm"))]
@@ -12,7 +12,6 @@ use nanocode_agent::configuration::{NativeDefaults, RunnerServices};
 use nanocode_agent_core::{NanocodeError, WeakAgent};
 #[cfg(all(not(target_family = "wasm"), feature = "cua"))]
 pub use nanocode_computer::{ComputerConfig, ComputerTools};
-/// Built without the `cua` feature: no computer tools can exist.
 #[cfg(all(not(target_family = "wasm"), not(feature = "cua")))]
 #[derive(Clone)]
 pub enum ComputerTools {}
@@ -26,7 +25,6 @@ mod cell_journals;
 mod computer;
 #[cfg(not(target_family = "wasm"))]
 #[doc(hidden)]
-#[cfg(not(target_family = "wasm"))]
 mod gate_sessions;
 #[cfg(not(target_family = "wasm"))]
 pub use gate_sessions::{GateLogs, gate_sessions};
@@ -47,27 +45,26 @@ pub fn cell_journal_sink(
     cell_journals::DurableCellJournals::new(store)
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[derive(Clone, Default)]
+struct NativeConfig {
+    computer: Option<ComputerTools>,
+    computer_disabled: bool,
+    management_disabled: bool,
+    runners_disabled: bool,
+    #[cfg(target_os = "macos")]
+    machine_tools_disabled: bool,
+    runners: Vec<Runner>,
+    servers: Vec<RunnerServerConfig>,
+    tool_environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+    direct_code_tools: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct Defaults<C, A, F = ()> {
     backends: PhantomData<fn() -> (C, A, F)>,
     #[cfg(not(target_family = "wasm"))]
-    computer: Option<ComputerTools>,
-    #[cfg(not(target_family = "wasm"))]
-    computer_disabled: bool,
-    #[cfg(not(target_family = "wasm"))]
-    management_disabled: bool,
-    #[cfg(not(target_family = "wasm"))]
-    runners_disabled: bool,
-    #[cfg(target_os = "macos")]
-    machine_tools_disabled: bool,
-    #[cfg(not(target_family = "wasm"))]
-    runners: Vec<Runner>,
-    #[cfg(not(target_family = "wasm"))]
-    servers: Vec<RunnerServerConfig>,
-    #[cfg(not(target_family = "wasm"))]
-    tool_environment: Vec<(std::ffi::OsString, std::ffi::OsString)>,
-    #[cfg(not(target_family = "wasm"))]
-    direct_code_tools: Vec<String>,
+    native: NativeConfig,
 }
 
 impl<C, A, F> Default for Defaults<C, A, F> {
@@ -75,23 +72,7 @@ impl<C, A, F> Default for Defaults<C, A, F> {
         Self {
             backends: PhantomData,
             #[cfg(not(target_family = "wasm"))]
-            computer: None,
-            #[cfg(not(target_family = "wasm"))]
-            computer_disabled: false,
-            #[cfg(not(target_family = "wasm"))]
-            management_disabled: false,
-            #[cfg(not(target_family = "wasm"))]
-            runners_disabled: false,
-            #[cfg(target_os = "macos")]
-            machine_tools_disabled: false,
-            #[cfg(not(target_family = "wasm"))]
-            runners: Vec::new(),
-            #[cfg(not(target_family = "wasm"))]
-            servers: Vec::new(),
-            #[cfg(not(target_family = "wasm"))]
-            tool_environment: Vec::new(),
-            #[cfg(not(target_family = "wasm"))]
-            direct_code_tools: Vec::new(),
+            native: NativeConfig::default(),
         }
     }
 }
@@ -110,6 +91,17 @@ pub struct Services {
     direct_code_tools: Arc<[String]>,
 }
 
+fn push_default<B: DefaultRuntimeBackend>(
+    existing: &[BackendId],
+    out: &mut Vec<Arc<dyn RuntimeBackend>>,
+) {
+    if !existing.contains(&B::backend_id())
+        && let Some(backend) = B::native_default()
+    {
+        out.push(Arc::new(backend));
+    }
+}
+
 impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clone + 'static>
     RuntimeDefaults for Defaults<C, A, F>
 {
@@ -124,17 +116,9 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
     }
 
     fn default_backends(existing: &[BackendId]) -> Vec<Arc<dyn RuntimeBackend>> {
-        let mut backends: Vec<Arc<dyn RuntimeBackend>> = Vec::new();
-        if !existing.contains(&C::backend_id())
-            && let Some(backend) = C::native_default()
-        {
-            backends.push(Arc::new(backend));
-        }
-        if !existing.contains(&A::backend_id())
-            && let Some(backend) = A::native_default()
-        {
-            backends.push(Arc::new(backend));
-        }
+        let mut backends = Vec::new();
+        push_default::<C>(existing, &mut backends);
+        push_default::<A>(existing, &mut backends);
         backends
     }
 
@@ -164,31 +148,32 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
     fn build(self) -> Result<Arc<Services>> {
         #[cfg(not(target_family = "wasm"))]
         {
-            for runner in &self.runners {
+            let cfg = self.native;
+            for runner in &cfg.runners {
                 runner
                     .validate()
-                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+                    .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
             }
-            for config in &self.servers {
+            for config in &cfg.servers {
                 config
                     .validate()
-                    .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
+                    .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
             }
             #[cfg(target_os = "macos")]
-            if !self.machine_tools_disabled {
+            if !cfg.machine_tools_disabled {
                 nanocode_home::shell::warm_user_shell();
             }
-            let pool = RunnerPool::new().with_model_management(!self.management_disabled);
-            let agents = runners::RunnerAgents::new(pool.clone(), self.runners, self.servers);
+            let pool = RunnerPool::new().with_model_management(!cfg.management_disabled);
+            let agents = runners::RunnerAgents::new(pool.clone(), cfg.runners, cfg.servers);
             Ok(Arc::new(Services {
-                computer: (!self.computer_disabled).then(|| computer::cell(self.computer)),
+                computer: (!cfg.computer_disabled).then(|| computer::cell(cfg.computer)),
                 pool,
                 agents,
-                runners_disabled: self.runners_disabled,
+                runners_disabled: cfg.runners_disabled,
                 processes: nanocode_process::NativeProcessExecutors::with_environment(
-                    self.tool_environment,
+                    cfg.tool_environment,
                 ),
-                direct_code_tools: self.direct_code_tools.into(),
+                direct_code_tools: cfg.direct_code_tools.into(),
             }))
         }
         #[cfg(target_family = "wasm")]
@@ -200,12 +185,12 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
     fn disable_machine_tools(&mut self) {
         #[cfg(not(target_family = "wasm"))]
         {
-            self.computer = None;
-            self.computer_disabled = true;
-            self.management_disabled = true;
+            self.native.computer = None;
+            self.native.computer_disabled = true;
+            self.native.management_disabled = true;
             #[cfg(target_os = "macos")]
             {
-                self.machine_tools_disabled = true;
+                self.native.machine_tools_disabled = true;
             }
         }
     }
@@ -219,29 +204,29 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
     type Runner = Runner;
     type RunnerServerConfig = RunnerServerConfig;
     fn computer(&mut self, computer: Option<ComputerTools>) {
-        self.computer_disabled = computer.is_none();
-        self.computer = computer;
+        self.native.computer_disabled = computer.is_none();
+        self.native.computer = computer;
     }
     fn runner_management(&mut self, enabled: bool) {
-        self.management_disabled = !enabled;
+        self.native.management_disabled = !enabled;
     }
     fn without_runners(&mut self) {
-        self.runners_disabled = true;
-        self.management_disabled = true;
-        self.runners.clear();
-        self.servers.clear();
+        self.native.runners_disabled = true;
+        self.native.management_disabled = true;
+        self.native.runners.clear();
+        self.native.servers.clear();
     }
     fn runner(&mut self, runner: Runner) {
-        self.runners.push(runner);
+        self.native.runners.push(runner);
     }
     fn runner_server(&mut self, config: RunnerServerConfig) {
-        self.servers.push(config);
+        self.native.servers.push(config);
     }
     fn tool_environment(&mut self, environment: Vec<(std::ffi::OsString, std::ffi::OsString)>) {
-        self.tool_environment.extend(environment);
+        self.native.tool_environment.extend(environment);
     }
     fn direct_code_tools(&mut self, names: Vec<String>) {
-        self.direct_code_tools.extend(names);
+        self.native.direct_code_tools.extend(names);
     }
 }
 
@@ -262,10 +247,11 @@ impl HostServices for Services {
     ) -> BackendFuture<Result<Vec<Arc<dyn nanocode_tool_contracts::Tool>>>> {
         let computer = self.computer.clone();
         Box::pin(async move {
-            if remote {
-                return Ok(Vec::new());
-            }
-            Ok(computer::connect(computer).await)
+            Ok(if remote {
+                Vec::new()
+            } else {
+                computer::connect(computer).await
+            })
         })
     }
 
@@ -281,20 +267,18 @@ impl HostServices for Services {
         store: Option<SharedStore>,
     ) -> std::result::Result<Tools, ToolsBuildError> {
         #[cfg(not(target_family = "wasm"))]
-        let tools = match self.direct_code_tools.is_empty() {
-            true => tools,
-            false => tools.direct_code_tools(self.direct_code_tools.iter().cloned()),
-        };
-        #[cfg(not(target_family = "wasm"))]
         {
+            let mut tools = if self.direct_code_tools.is_empty() {
+                tools
+            } else {
+                tools.direct_code_tools(self.direct_code_tools.iter().cloned())
+            };
             self.agents
                 .code_mode_host(handle.session_id(), tools.has_code_mode_host());
             if !tools.has_code_mode_host() {
-                let mut tools = if self.runners_disabled {
-                    tools
-                } else {
-                    tools.with_runner_pool(self.pool.clone())
-                };
+                if !self.runners_disabled {
+                    tools = tools.with_runner_pool(self.pool.clone());
+                }
                 if let Some(store) = store {
                     if tools.cell_journals().is_none() {
                         tools = tools.with_cell_journals(
@@ -307,12 +291,14 @@ impl HostServices for Services {
                         process_routes::DurableProcessRoutes::new(store),
                     );
                 }
-                return Ok(tools);
             }
+            Ok(tools)
         }
         #[cfg(target_family = "wasm")]
-        let _ = (handle, store);
-        Ok(tools)
+        {
+            let _ = (handle, store);
+            Ok(tools)
+        }
     }
 
     #[cfg(not(target_family = "wasm"))]
@@ -326,11 +312,7 @@ impl HostServices for Services {
     ) -> Arc<dyn nanocode_tool_host::attachment::ProcessRouteStore> {
         process_routes::DurableProcessRoutes::new(store)
     }
-    fn register<'a>(
-        &'a self,
-        agent: &'a Agent,
-        initial: bool,
-    ) -> nanocode_tool_host::embedded::HostFuture<'a, Result<()>> {
+    fn register<'a>(&'a self, agent: &'a Agent, initial: bool) -> HostFuture<'a, Result<()>> {
         #[cfg(not(target_family = "wasm"))]
         {
             Box::pin(self.agents.register(agent, initial))
@@ -370,9 +352,9 @@ impl HostServices for Services {
             Box::pin(async move {
                 pool.shutdown()
                     .await
-                    .map_err(|error| NanocodeError::Backend {
+                    .map_err(|source| NanocodeError::Backend {
                         backend: "runners",
-                        source: Arc::new(error),
+                        source: Arc::new(source),
                     })
             })
         }
@@ -382,6 +364,9 @@ impl HostServices for Services {
         }
     }
 }
+
+#[cfg(not(target_family = "wasm"))]
+type AttachmentFuture<'a, T> = HostFuture<'a, std::result::Result<T, AttachmentError>>;
 
 #[cfg(not(target_family = "wasm"))]
 impl RunnerServices for Services {
@@ -397,31 +382,16 @@ impl RunnerServices for Services {
         self.agents.activate();
         self.pool.clone()
     }
-    fn initialize_runners(
-        &self,
-    ) -> nanocode_tool_host::embedded::HostFuture<'_, std::result::Result<(), AttachmentError>>
-    {
+    fn initialize_runners(&self) -> AttachmentFuture<'_, ()> {
         Box::pin(self.agents.initialize())
     }
     fn runner_servers(&self) -> Vec<RunnerServer> {
         self.runner_pool().servers()
     }
-    fn connect_runner(
-        &self,
-        runner: Runner,
-    ) -> nanocode_tool_host::embedded::HostFuture<
-        '_,
-        std::result::Result<RunnerHandle, AttachmentError>,
-    > {
+    fn connect_runner(&self, runner: Runner) -> AttachmentFuture<'_, RunnerHandle> {
         Box::pin(async move { self.runner_pool().connect(runner).await })
     }
-    fn listen_for_runners(
-        &self,
-        config: RunnerServerConfig,
-    ) -> nanocode_tool_host::embedded::HostFuture<
-        '_,
-        std::result::Result<RunnerServer, AttachmentError>,
-    > {
+    fn listen_for_runners(&self, config: RunnerServerConfig) -> AttachmentFuture<'_, RunnerServer> {
         Box::pin(async move { self.runner_pool().listen(config).await })
     }
     fn runner_events(&self) -> nanocode_sync::mpsc::UnboundedReceiver<RunnerEvent> {
@@ -432,11 +402,7 @@ impl RunnerServices for Services {
     fn list_runners(&self) -> Vec<RunnerInfo> {
         self.runner_pool().list()
     }
-    fn disconnect_runner<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> nanocode_tool_host::embedded::HostFuture<'a, std::result::Result<(), AttachmentError>>
-    {
+    fn disconnect_runner<'a>(&'a self, name: &'a str) -> AttachmentFuture<'a, ()> {
         Box::pin(async move { self.runner_pool().disconnect(name).await })
     }
 }
@@ -450,13 +416,13 @@ pub fn run_runner_with_workspace_tools(
     Box::pin(async move {
         config.workspace = nanocode_executor::fs::canonicalize(&config.workspace)
             .await
-            .map_err(|error| AttachmentError::Transport(error.to_string().into()))?;
+            .map_err(|e| AttachmentError::Transport(e.to_string().into()))?;
         let tools = tools
             .into_builder()
             .without_defaults()
             .add(factory(config.workspace.clone()))
             .build()
-            .map_err(|error| AttachmentError::Catalog(error.to_string().into()))?;
+            .map_err(|e| AttachmentError::Catalog(e.to_string().into()))?;
         nanocode_tool_runtime::attachment::run_runner_with_tools(config, tools).await
     })
 }
@@ -470,28 +436,27 @@ impl<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats + Clo
 }
 
 #[cfg(not(target_family = "wasm"))]
+fn backend_extract<B: DefaultRuntimeBackend>()
+-> Option<(BackendId, Arc<dyn nanocode_gates::Extract>)> {
+    B::native_default()?
+        .gate_extract(Vec::new())
+        .map(|e| (B::backend_id(), e))
+}
+
+#[cfg(not(target_family = "wasm"))]
 fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinFormats>()
 -> nanocode_durability::Result<Arc<nanocode_gates::GateFacts>> {
+    use nanocode_durability::StoreError;
     let home = nanocode_home::AgentHome::from_env()
-        .map_err(|error| nanocode_durability::StoreError::Backend(error.to_string()))?;
-    let home = home.nanocode_home().to_path_buf();
-    let extracts = [
-        C::native_default().and_then(|backend| {
-            backend
-                .gate_extract(Vec::new())
-                .map(|extract| (C::backend_id(), extract))
-        }),
-        A::native_default().and_then(|backend| {
-            backend
-                .gate_extract(Vec::new())
-                .map(|extract| (A::backend_id(), extract))
-        }),
-    ]
-    .into_iter()
-    .flatten()
-    .chain(F::gate_extracts())
-    .map(|(id, extract)| (nanocode_agent_core::HarnessFamily::from(id), extract))
-    .collect::<Vec<_>>();
+        .map_err(|e| StoreError::Backend(e.to_string()))?
+        .nanocode_home()
+        .to_path_buf();
+    let extracts: Vec<_> = [backend_extract::<C>(), backend_extract::<A>()]
+        .into_iter()
+        .flatten()
+        .chain(F::gate_extracts())
+        .map(|(id, e)| (nanocode_agent_core::HarnessFamily::from(id), e))
+        .collect();
     let Some((_, first)) = extracts.first() else {
         return Err(nanocode_durability::Error::InvalidState(
             "no default backend keeps a gate log".to_owned(),
@@ -504,20 +469,18 @@ fn default_gates<C: DefaultRuntimeBackend, A: DefaultRuntimeBackend, F: BuiltinF
                 let runtime = nanocode_executor::Builder::new_current_thread()
                     .enable_all()
                     .build()
-                    .map_err(|error| nanocode_durability::StoreError::Backend(error.to_string()))?;
+                    .map_err(|e| StoreError::Backend(e.to_string()))?;
                 runtime.block_on(async {
                     match F::home_gates(home) {
                         Some(open) => open.await,
-                        None => Err(nanocode_durability::StoreError::Backend(
+                        None => Err(StoreError::Backend(
                             "no default gate store: give the runtime builder durability".to_owned(),
                         )),
                     }
                 })
             })
             .join()
-            .map_err(|_| {
-                nanocode_durability::StoreError::Backend("opening the gate log panicked".to_owned())
-            })?
+            .map_err(|_| StoreError::Backend("opening the gate log panicked".to_owned()))?
     })?;
     let (_, logs) = gate_sessions(gates, first);
     for (family, extract) in extracts {

@@ -1,19 +1,24 @@
 use std::{
-    cmp::{Ordering, Reverse},
-    collections::{BinaryHeap, HashMap},
+    collections::{HashMap, VecDeque},
     sync::Arc,
 };
 
 use crate::{
     Committed, EventCursor, EventHit, EventHits, EventOrder, EventPage, EventQuery, EventRange,
     IndexedState, OwnedState, OwnerId, OwnerToken, StateCommit, StateCursor, StatePage, StateQuery,
-    StateReader, StateStore, StateSummary, StoreError, StoreEvent, StoreFuture, StoredEvent,
-    StoredState, SummaryUpdate,
+    StateReader, StateStore, StateSummary, StoreError, StoreEvent, StoreFuture, StoreRecord,
+    StoredEvent, StoredState, SummaryUpdate,
 };
+
+type Fut<'a, T> = StoreFuture<'a, Result<T, StoreError>>;
+
+fn not_committed(msg: impl Into<String>) -> StoreError {
+    StoreError::NotCommitted(msg.into())
+}
 
 struct Write {
     payload: String,
-    records: Vec<crate::StoreRecord>,
+    records: Vec<StoreRecord>,
     events: Vec<StoreEvent>,
     summary: SummaryUpdate,
 }
@@ -21,7 +26,7 @@ struct Write {
 #[derive(Default)]
 struct Tables {
     records: HashMap<(String, String), Arc<str>>,
-    record_order: std::collections::VecDeque<(String, String)>,
+    record_order: VecDeque<(String, String)>,
     states: HashMap<String, StoredState>,
     owners: HashMap<String, OwnerToken>,
     created: Vec<String>,
@@ -33,31 +38,29 @@ struct Tables {
 }
 
 impl Tables {
-    fn acquire(&mut self, state_id: String, owner_id: OwnerId) -> Result<OwnedState, StoreError> {
+    fn acquire(&mut self, id: String, owner_id: OwnerId) -> Result<OwnedState, StoreError> {
         let fence = self
             .owners
-            .get(&state_id)
-            .map_or(Some(1), |owner| owner.fence().checked_add(1))
-            .ok_or_else(|| {
-                StoreError::NotCommitted("in-memory durability owner fence overflow".to_owned())
-            })?;
+            .get(&id)
+            .map_or(Some(1), |o| o.fence().checked_add(1))
+            .ok_or_else(|| not_committed("in-memory durability owner fence overflow"))?;
         let owner = OwnerToken::new(owner_id, fence);
-        let previous = self.owners.insert(state_id.clone(), owner.clone());
+        let prev = self.owners.insert(id.clone(), owner.clone());
         assert!(
-            previous.is_none_or(|previous| previous.fence() < fence),
+            prev.is_none_or(|p| p.fence() < fence),
             "an acquire grants a fence past the previous owner's"
         );
         Ok(OwnedState {
             owner,
-            state: self.states.get(&state_id).cloned().unwrap_or_default(),
+            state: self.states.get(&id).cloned().unwrap_or_default(),
         })
     }
 
     fn commit(
         &mut self,
-        state_id: &str,
+        id: &str,
         owner: &OwnerToken,
-        expected_revision: u64,
+        expected: u64,
         write: Write,
     ) -> Result<Committed, StoreError> {
         let Write {
@@ -66,60 +69,50 @@ impl Tables {
             events,
             summary,
         } = write;
-        if self.owners.get(state_id) != Some(owner) {
+        if self.owners.get(id) != Some(owner) {
             return Err(StoreError::Fenced);
         }
-        let current = self.states.get(state_id).map_or(0, |state| state.revision);
-        if current != expected_revision {
+        let current = self.states.get(id).map_or(0, |s| s.revision);
+        if current != expected {
             return Err(StoreError::Conflict {
-                expected: expected_revision,
+                expected,
                 actual: current,
             });
         }
-        let revision = current.checked_add(1).ok_or_else(|| {
-            StoreError::NotCommitted("in-memory durability revision overflow".to_owned())
-        })?;
-        let mut staged = HashMap::new();
-        for record in records.iter().filter(|record| !record.value.is_empty()) {
+        let revision = current
+            .checked_add(1)
+            .ok_or_else(|| not_committed("in-memory durability revision overflow"))?;
+        let mut staged: HashMap<&str, &str> = HashMap::new();
+        for r in records.iter().filter(|r| !r.value.is_empty()) {
             let retained = self
                 .records
-                .get(&(state_id.to_owned(), record.key.clone()))
-                .map(|value| &**value)
-                .or_else(|| staged.get(&record.key).copied());
-            if retained.is_some_and(|value| value != record.value.as_str()) {
-                return Err(StoreError::NotCommitted(format!(
+                .get(&(id.to_owned(), r.key.clone()))
+                .map(|v| &**v)
+                .or_else(|| staged.get(r.key.as_str()).copied());
+            if retained.is_some_and(|v| v != r.value.as_str()) {
+                return Err(not_committed(format!(
                     "durability record `{}` has conflicting content",
-                    record.key
+                    r.key
                 )));
             }
-            staged.insert(record.key.clone(), record.value.as_str());
+            staged.insert(&r.key, r.value.as_str());
         }
+        drop(staged);
         let first_event = self
             .next_event_seq
-            .get(state_id)
+            .get(id)
             .copied()
-            .or_else(|| {
-                self.events
-                    .get(state_id)
-                    .and_then(|events| events.last())
-                    .and_then(|last| last.seq.checked_add(1))
-            })
+            .or_else(|| self.events.get(id)?.last()?.seq.checked_add(1))
             .or(Some(1))
             .filter(|first| first.checked_add(events.len() as u64).is_some())
-            .ok_or_else(|| {
-                StoreError::NotCommitted("in-memory durability event sequence overflow".to_owned())
-            })?;
-        drop(staged);
-        for record in records {
-            let key = (state_id.to_owned(), record.key);
-            if record.value.is_empty() {
+            .ok_or_else(|| not_committed("in-memory durability event sequence overflow"))?;
+        for r in records {
+            let key = (id.to_owned(), r.key);
+            if r.value.is_empty() {
                 self.records.remove(&key);
-            } else {
-                let inserted = !self.records.contains_key(&key);
-                self.records
-                    .entry(key.clone())
-                    .or_insert(record.value.into_arc());
-                if inserted && let Some(limit) = self.max_records {
+            } else if !self.records.contains_key(&key) {
+                self.records.insert(key.clone(), r.value.into_arc());
+                if let Some(limit) = self.max_records {
                     self.record_order.push_back(key);
                     while self.record_order.len() > limit {
                         if let Some(evicted) = self.record_order.pop_front() {
@@ -129,14 +122,14 @@ impl Tables {
                 }
             }
         }
-        let state = self.states.entry(state_id.to_owned()).or_default();
+        let state = self.states.entry(id.to_owned()).or_default();
         if state.payload.is_none() {
-            self.created.push(state_id.to_owned());
+            self.created.push(id.to_owned());
         }
         state.payload = Some(payload);
         state.revision = revision;
         let count = u64::try_from(events.len()).expect("an event count fits in u64");
-        let stored = self.events.entry(state_id.to_owned()).or_default();
+        let stored = self.events.entry(id.to_owned()).or_default();
         stored.extend((first_event..).zip(events).map(|(seq, event)| StoredEvent {
             seq,
             revision,
@@ -144,216 +137,171 @@ impl Tables {
         }));
         if count > 0 {
             self.next_event_seq
-                .insert(state_id.to_owned(), first_event + count);
+                .insert(id.to_owned(), first_event + count);
             if let Some(limit) = self.max_events
                 && stored.len() > limit
             {
-                let drop_count = stored.len() - limit;
-                stored.drain(..drop_count);
+                stored.drain(..stored.len() - limit);
             }
         }
         assert!(
-            count == 0 || stored.last().map(|last| last.seq) == Some(first_event + count - 1),
+            count == 0 || stored.last().map(|l| l.seq) == Some(first_event + count - 1),
             "a commit's events take consecutive sequence numbers from its first"
         );
-        let appended = count > 0;
         match summary {
             SummaryUpdate::Unchanged => {}
-            SummaryUpdate::Set(summary) => {
-                self.summaries
-                    .insert(state_id.to_owned(), (revision, Some(summary)));
+            SummaryUpdate::Set(s) => {
+                self.summaries.insert(id.to_owned(), (revision, Some(s)));
             }
             SummaryUpdate::Remove => {
-                self.summaries.insert(state_id.to_owned(), (revision, None));
+                self.summaries.insert(id.to_owned(), (revision, None));
             }
         }
         Ok(Committed {
             revision,
-            first_event: appended.then_some(first_event),
+            first_event: (count > 0).then_some(first_event),
         })
     }
 
-    fn read_events(&self, state_id: &str, range: &EventRange) -> EventPage {
+    fn read_events(&self, id: &str, range: &EventRange) -> EventPage {
         if range.limit == 0 {
             return EventPage::default();
         }
-        let events = self.events.get(state_id).map_or(&[][..], Vec::as_slice);
-        let start = range.after.map_or(0, |after| {
-            events.partition_point(|event| event.seq <= after)
-        });
-        let end = range.before.map_or(events.len(), |before| {
-            events.partition_point(|event| event.seq < before)
-        });
+        let events = self.events.get(id).map_or(&[][..], Vec::as_slice);
+        let start = range
+            .after
+            .map_or(0, |a| events.partition_point(|e| e.seq <= a));
+        let end = range
+            .before
+            .map_or(events.len(), |b| events.partition_point(|e| e.seq < b));
         let matching = events
             .get(start..end)
             .unwrap_or_default()
             .iter()
-            .filter(|event| matches_kind(&range.kinds, &event.event));
-        let mut events: Vec<&StoredEvent> = match range.order {
-            EventOrder::Ascending => matching.take(range.limit.saturating_add(1)).collect(),
-            EventOrder::Descending => matching.rev().take(range.limit.saturating_add(1)).collect(),
+            .filter(|e| matches_kind(&range.kinds, &e.event));
+        let take = range.limit.saturating_add(1);
+        let mut page: Vec<&StoredEvent> = match range.order {
+            EventOrder::Ascending => matching.take(take).collect(),
+            EventOrder::Descending => matching.rev().take(take).collect(),
         };
-        let more = events.len() > range.limit;
-        events.truncate(range.limit);
+        let more = page.len() > range.limit;
+        page.truncate(range.limit);
         EventPage {
-            next: more.then(|| events.last().map(|event| event.seq)).flatten(),
-            events: events.into_iter().cloned().collect(),
+            next: more.then_some(()).and_then(|()| page.last()).map(|e| e.seq),
+            events: page.into_iter().cloned().collect(),
         }
     }
 
-    fn query_states(&self, query: &StateQuery) -> StatePage {
-        if query.limit == 0 {
+    fn query_states(&self, q: &StateQuery) -> StatePage {
+        if q.limit == 0 {
             return StatePage::default();
         }
-        let after = query
+        let after = q
             .after
             .as_ref()
-            .map(|after| (after.updated_at_ms, after.state_id.as_str()));
-        let states = self
-            .summaries
-            .iter()
-            .filter_map(|(state_id, (revision, summary))| {
-                let summary = summary.as_ref()?;
-                let cursor = (summary.updated_at_ms, state_id.as_str());
-                let listed = after.is_none_or(|after| cursor < after)
-                    && matches_value(query.scope.as_ref(), summary.scope.as_ref())
-                    && matches_value(query.parent.as_ref(), summary.parent.as_ref())
-                    && query
-                        .attributes
-                        .iter()
-                        .all(|(key, value)| summary.attributes.get(key) == Some(value))
-                    && (query.text.is_empty()
-                        || matches_text(&query.text, summary.title.as_deref())
-                        || matches_text(&query.text, summary.preview.as_deref())
-                        || self.events.get(state_id).is_some_and(|events| {
-                            events
-                                .iter()
-                                .any(|event| matches_text(&query.text, event.event.text.as_deref()))
-                        }));
-                listed.then_some((cursor, (*revision, summary)))
+            .map(|a| (a.updated_at_ms, a.state_id.as_str()));
+        let states = self.summaries.iter().filter_map(|(id, (rev, s))| {
+            let s = s.as_ref()?;
+            let cursor = (s.updated_at_ms, id.as_str());
+            let ok = after.is_none_or(|a| cursor < a)
+                && matches_value(q.scope.as_ref(), s.scope.as_ref())
+                && matches_value(q.parent.as_ref(), s.parent.as_ref())
+                && q.attributes
+                    .iter()
+                    .all(|(k, v)| s.attributes.get(k) == Some(v))
+                && (q.text.is_empty()
+                    || matches_text(&q.text, s.title.as_deref())
+                    || matches_text(&q.text, s.preview.as_deref())
+                    || self.events.get(id).is_some_and(|ev| {
+                        ev.iter()
+                            .any(|e| matches_text(&q.text, e.event.text.as_deref()))
+                    }));
+            ok.then_some((cursor, (*rev, s)))
+        });
+        let (states, more) = newest(states, q.limit);
+        let next = more
+            .then_some(())
+            .and_then(|()| states.last())
+            .map(|((ms, id), _)| StateCursor {
+                updated_at_ms: *ms,
+                state_id: (*id).to_owned(),
             });
-        let (states, more) = newest(states, query.limit);
         StatePage {
-            next: more
-                .then(|| {
-                    states
-                        .last()
-                        .map(|((updated_at_ms, state_id), _)| StateCursor {
-                            updated_at_ms: *updated_at_ms,
-                            state_id: (*state_id).to_owned(),
-                        })
-                })
-                .flatten(),
+            next,
             states: states
                 .into_iter()
-                .map(|((_, state_id), (revision, summary))| IndexedState {
-                    state_id: state_id.to_owned(),
+                .map(|((_, id), (revision, s))| IndexedState {
+                    state_id: id.to_owned(),
                     revision,
-                    summary: summary.clone(),
+                    summary: s.clone(),
                 })
                 .collect(),
         }
     }
 
-    fn query_events(&self, query: &EventQuery) -> EventHits {
-        if query.limit == 0 {
+    fn query_events(&self, q: &EventQuery) -> EventHits {
+        if q.limit == 0 {
             return EventHits::default();
         }
-        let after = query
+        let after = q
             .after
             .as_ref()
-            .map(|after| (after.at_ms, after.state_id.as_str(), after.seq));
+            .map(|a| (a.at_ms, a.state_id.as_str(), a.seq));
         let hits = self
             .summaries
             .iter()
-            .filter_map(|(state_id, (_, summary))| Some((state_id, summary.as_ref()?)))
-            .filter(|(state_id, summary)| {
-                matches_value(query.state_id.as_ref(), Some(*state_id))
-                    && matches_value(query.scope.as_ref(), summary.scope.as_ref())
+            .filter_map(|(id, (_, s))| Some((id, s.as_ref()?)))
+            .filter(|(id, s)| {
+                matches_value(q.state_id.as_ref(), Some(*id))
+                    && matches_value(q.scope.as_ref(), s.scope.as_ref())
             })
-            .flat_map(|(state_id, _)| {
+            .flat_map(|(id, _)| {
                 self.events
-                    .get(state_id)
+                    .get(id)
                     .into_iter()
                     .flatten()
-                    .map(move |event| ((event.event.at_ms, state_id.as_str(), event.seq), event))
+                    .map(move |e| ((e.event.at_ms, id.as_str(), e.seq), e))
             })
-            .filter(|(cursor, event)| {
-                after.is_none_or(|after| *cursor < after)
-                    && matches_kind(&query.kinds, &event.event)
-                    && (query.text.is_empty()
-                        || matches_text(&query.text, event.event.text.as_deref()))
+            .filter(|(cursor, e)| {
+                after.is_none_or(|a| *cursor < a)
+                    && matches_kind(&q.kinds, &e.event)
+                    && (q.text.is_empty() || matches_text(&q.text, e.event.text.as_deref()))
             });
-        let (hits, more) = newest(hits, query.limit);
+        let (hits, more) = newest(hits, q.limit);
+        let next = more
+            .then_some(())
+            .and_then(|()| hits.last())
+            .map(|((at_ms, id, seq), _)| EventCursor {
+                at_ms: *at_ms,
+                state_id: (*id).to_owned(),
+                seq: *seq,
+            });
         EventHits {
-            next: more
-                .then(|| {
-                    hits.last().map(|((at_ms, state_id, seq), _)| EventCursor {
-                        at_ms: *at_ms,
-                        state_id: (*state_id).to_owned(),
-                        seq: *seq,
-                    })
-                })
-                .flatten(),
+            next,
             hits: hits
                 .into_iter()
-                .map(|((_, state_id, _), event)| EventHit {
-                    state_id: state_id.to_owned(),
-                    event: event.clone(),
+                .map(|((_, id, _), e)| EventHit {
+                    state_id: id.to_owned(),
+                    event: e.clone(),
                 })
                 .collect(),
         }
-    }
-}
-
-struct Ranked<K, V>(K, V);
-
-impl<K: Ord, V> PartialEq for Ranked<K, V> {
-    fn eq(&self, other: &Self) -> bool {
-        self.0 == other.0
-    }
-}
-
-impl<K: Ord, V> Eq for Ranked<K, V> {}
-
-impl<K: Ord, V> PartialOrd for Ranked<K, V> {
-    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl<K: Ord, V> Ord for Ranked<K, V> {
-    fn cmp(&self, other: &Self) -> Ordering {
-        self.0.cmp(&other.0)
     }
 }
 
 fn newest<K: Ord, V>(items: impl Iterator<Item = (K, V)>, limit: usize) -> (Vec<(K, V)>, bool) {
-    let mut kept = BinaryHeap::new();
-    let mut more = false;
-    for (key, value) in items {
-        if kept.len() == limit {
-            more = true;
-            if kept
-                .peek()
-                .is_some_and(|Reverse(Ranked(oldest, _))| *oldest >= key)
-            {
-                continue;
-            }
-            kept.pop();
-        }
-        kept.push(Reverse(Ranked(key, value)));
+    let mut page: Vec<(K, V)> = items.collect();
+    let more = page.len() > limit;
+    if more {
+        page.select_nth_unstable_by(limit, |a, b| b.0.cmp(&a.0));
+        page.truncate(limit);
     }
-    let page = kept
-        .into_sorted_vec()
-        .into_iter()
-        .map(|Reverse(Ranked(key, value))| (key, value))
-        .collect();
+    page.sort_by(|a, b| b.0.cmp(&a.0));
     (page, more)
 }
 
 fn matches_value(expected: Option<&String>, actual: Option<&String>) -> bool {
-    expected.is_none_or(|expected| actual == Some(expected))
+    expected.is_none_or(|e| actual == Some(e))
 }
 
 fn matches_kind(kinds: &[String], event: &StoreEvent) -> bool {
@@ -361,15 +309,14 @@ fn matches_kind(kinds: &[String], event: &StoreEvent) -> bool {
 }
 
 fn matches_text(patterns: &[String], text: Option<&str>) -> bool {
-    let Some(text) = text else {
-        return false;
-    };
-    patterns.iter().any(|pattern| {
-        pattern.is_empty()
-            || text
-                .as_bytes()
-                .windows(pattern.len())
-                .any(|window| window.eq_ignore_ascii_case(pattern.as_bytes()))
+    text.is_some_and(|text| {
+        patterns.iter().any(|p| {
+            p.is_empty()
+                || text
+                    .as_bytes()
+                    .windows(p.len())
+                    .any(|w| w.eq_ignore_ascii_case(p.as_bytes()))
+        })
     })
 }
 
@@ -380,106 +327,65 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    fn build(tables: Tables, owned: bool) -> crate::Result<Self> {
+        Ok(Self {
+            tables: nanocode_sync::Mailbox::new(tables),
+            owned,
+        })
+    }
+
     pub fn new() -> crate::Result<Self> {
-        Ok(Self::with_owner(false))
+        Self::build(Tables::default(), false)
+    }
+
+    pub fn owned() -> crate::Result<Self> {
+        Self::build(Tables::default(), true)
     }
 
     pub(crate) fn new_bounded(max_events: usize, max_records: usize) -> crate::Result<Self> {
-        let tables = Tables {
-            max_events: Some(max_events),
-            max_records: Some(max_records),
-            ..Tables::default()
-        };
-        Ok(Self {
-            tables: nanocode_sync::Mailbox::new(tables),
-            owned: false,
-        })
+        Self::build(
+            Tables {
+                max_events: Some(max_events),
+                max_records: Some(max_records),
+                ..Tables::default()
+            },
+            false,
+        )
     }
 
     pub(crate) async fn forget_session(&self, state_id: &str) -> Result<(), StoreError> {
         let id = state_id.to_owned();
-        self.request(move |tables| {
-            tables.states.remove(&id);
-            tables.owners.remove(&id);
-            tables.events.remove(&id);
-            tables.next_event_seq.remove(&id);
-            tables.summaries.remove(&id);
-            tables.created.retain(|state| state != &id);
-            tables.records.retain(|(state, _), _| state != &id);
-            tables.record_order.retain(|(state, _)| state != &id);
-            Ok(())
-        })
-        .await
+        self.tables
+            .call(move |t| {
+                t.states.remove(&id);
+                t.owners.remove(&id);
+                t.events.remove(&id);
+                t.next_event_seq.remove(&id);
+                t.summaries.remove(&id);
+                t.created.retain(|s| s != &id);
+                t.records.retain(|(s, _), _| s != &id);
+                t.record_order.retain(|(s, _)| s != &id);
+                Ok(())
+            })
+            .await
     }
 
-    pub fn owned() -> crate::Result<Self> {
-        Ok(Self::with_owner(true))
-    }
-
-    fn with_owner(owned: bool) -> Self {
-        Self {
-            tables: nanocode_sync::Mailbox::new(Tables::default()),
-            owned,
-        }
-    }
-
-    fn request<T, F>(
+    fn run<'a, T: Send + 'static>(
         &self,
-        job: F,
-    ) -> impl std::future::Future<Output = Result<T, StoreError>> + Send + use<T, F>
-    where
-        T: Send + 'static,
-        F: FnOnce(&mut Tables) -> Result<T, StoreError> + Send + 'static,
-    {
-        self.tables.call(job)
+        job: impl FnOnce(&mut Tables) -> Result<T, StoreError> + Send + 'static,
+    ) -> Fut<'a, T> {
+        Box::pin(self.tables.call(job))
+    }
+
+    fn read_stored<'a>(&self, id: &str) -> Fut<'a, StoredState> {
+        let id = id.to_owned();
+        self.run(move |t| Ok(t.states.get(&id).cloned().unwrap_or_default()))
     }
 }
 
 impl StateStore for MemoryStore {
     fn owned_by_caller(&self) -> bool {
         self.owned
-    }
-
-    fn read_record<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        key: &'a str,
-    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
-        let key = (state_id.to_owned(), key.to_owned());
-        Box::pin(self.request(move |tables| {
-            Ok(tables.records.get(&key).map(|value| value.to_string()))
-        }))
-    }
-
-    fn acquire<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        owner_id: OwnerId,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        let state_id = state_id.to_owned();
-        Box::pin(self.request(move |tables| tables.acquire(state_id, owner_id)))
-    }
-
-    fn replace<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        owner: &'a OwnerToken,
-        expected_revision: u64,
-        payload: &'a str,
-        records: &'a [crate::StoreRecord],
-    ) -> StoreFuture<'a, Result<u64, StoreError>> {
-        let (state_id, owner) = (state_id.to_owned(), owner.clone());
-        let write = Write {
-            payload: payload.to_owned(),
-            records: records.to_vec(),
-            events: Vec::new(),
-            summary: SummaryUpdate::Unchanged,
-        };
-        Box::pin(self.request(move |tables| {
-            tables
-                .commit(&state_id, &owner, expected_revision, write)
-                .map(|committed| committed.revision)
-        }))
     }
 
     fn supports_events(&self) -> bool {
@@ -490,109 +396,96 @@ impl StateStore for MemoryStore {
         true
     }
 
+    fn read_record<'a>(&'a mut self, id: &'a str, key: &'a str) -> Fut<'a, Option<String>> {
+        let key = (id.to_owned(), key.to_owned());
+        self.run(move |t| Ok(t.records.get(&key).map(|v| v.to_string())))
+    }
+
+    fn acquire<'a>(&'a mut self, id: &'a str, owner_id: OwnerId) -> Fut<'a, OwnedState> {
+        let id = id.to_owned();
+        self.run(move |t| t.acquire(id, owner_id))
+    }
+
+    fn replace<'a>(
+        &'a mut self,
+        id: &'a str,
+        owner: &'a OwnerToken,
+        expected: u64,
+        payload: &'a str,
+        records: &'a [StoreRecord],
+    ) -> Fut<'a, u64> {
+        let (id, owner) = (id.to_owned(), owner.clone());
+        let write = Write {
+            payload: payload.to_owned(),
+            records: records.to_vec(),
+            events: Vec::new(),
+            summary: SummaryUpdate::Unchanged,
+        };
+        self.run(move |t| t.commit(&id, &owner, expected, write).map(|c| c.revision))
+    }
+
     fn commit<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner: &'a OwnerToken,
-        expected_revision: u64,
+        expected: u64,
         commit: StateCommit<'a>,
-    ) -> StoreFuture<'a, Result<Committed, StoreError>> {
-        let (state_id, owner) = (state_id.to_owned(), owner.clone());
+    ) -> Fut<'a, Committed> {
+        let (id, owner) = (id.to_owned(), owner.clone());
         let write = Write {
             payload: commit.payload.to_owned(),
             records: commit.records.to_vec(),
             events: commit.events.to_vec(),
             summary: commit.summary.clone(),
         };
-        Box::pin(self.request(move |tables| {
-            tables.commit(&state_id, &owner, expected_revision, write)
-        }))
+        self.run(move |t| t.commit(&id, &owner, expected, write))
     }
 
-    fn peek<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
-        Box::pin(self.read_stored(state_id))
+    fn peek<'a>(&'a mut self, id: &'a str) -> Fut<'a, StoredState> {
+        self.read_stored(id)
     }
 
-    fn list_states<'a>(
-        &'a mut self,
-        limit: usize,
-    ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
-        Box::pin(self.request(move |tables| {
-            Ok(tables.created.iter().rev().take(limit).cloned().collect())
-        }))
+    fn list_states<'a>(&'a mut self, limit: usize) -> Fut<'a, Vec<String>> {
+        self.run(move |t| Ok(t.created.iter().rev().take(limit).cloned().collect()))
     }
 
-    fn owner<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<Option<OwnerToken>, StoreError>> {
-        let state_id = state_id.to_owned();
-        Box::pin(self.request(move |tables| Ok(tables.owners.get(&state_id).cloned())))
-    }
-}
-
-impl MemoryStore {
-    fn read_stored(
-        &self,
-        state_id: &str,
-    ) -> impl std::future::Future<Output = Result<StoredState, StoreError>> + Send + use<> {
-        let state_id = state_id.to_owned();
-        self.request(move |tables| Ok(tables.states.get(&state_id).cloned().unwrap_or_default()))
+    fn owner<'a>(&'a mut self, id: &'a str) -> Fut<'a, Option<OwnerToken>> {
+        let id = id.to_owned();
+        self.run(move |t| Ok(t.owners.get(&id).cloned()))
     }
 }
 
 impl StateReader for MemoryStore {
-    fn read_state<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
-        Box::pin(self.read_stored(state_id))
+    fn read_state<'a>(&'a mut self, id: &'a str) -> Fut<'a, StoredState> {
+        self.read_stored(id)
     }
 
     fn read_records<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         keys: &'a [String],
-    ) -> StoreFuture<'a, Result<Vec<Option<String>>, StoreError>> {
-        let (state_id, keys) = (state_id.to_owned(), keys.to_vec());
-        Box::pin(self.request(move |tables| {
+    ) -> Fut<'a, Vec<Option<String>>> {
+        let (id, keys) = (id.to_owned(), keys.to_vec());
+        self.run(move |t| {
             Ok(keys
                 .into_iter()
-                .map(|key| {
-                    tables
-                        .records
-                        .get(&(state_id.clone(), key))
-                        .map(|value| value.to_string())
-                })
+                .map(|k| t.records.get(&(id.clone(), k)).map(|v| v.to_string()))
                 .collect())
-        }))
+        })
     }
 
-    fn read_events<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        range: &'a EventRange,
-    ) -> StoreFuture<'a, Result<EventPage, StoreError>> {
-        let (state_id, range) = (state_id.to_owned(), range.clone());
-        Box::pin(self.request(move |tables| Ok(tables.read_events(&state_id, &range))))
+    fn read_events<'a>(&'a mut self, id: &'a str, range: &'a EventRange) -> Fut<'a, EventPage> {
+        let (id, range) = (id.to_owned(), range.clone());
+        self.run(move |t| Ok(t.read_events(&id, &range)))
     }
 
-    fn query_states<'a>(
-        &'a mut self,
-        query: &'a StateQuery,
-    ) -> StoreFuture<'a, Result<StatePage, StoreError>> {
+    fn query_states<'a>(&'a mut self, query: &'a StateQuery) -> Fut<'a, StatePage> {
         let query = query.clone();
-        Box::pin(self.request(move |tables| Ok(tables.query_states(&query))))
+        self.run(move |t| Ok(t.query_states(&query)))
     }
 
-    fn query_events<'a>(
-        &'a mut self,
-        query: &'a EventQuery,
-    ) -> StoreFuture<'a, Result<EventHits, StoreError>> {
+    fn query_events<'a>(&'a mut self, query: &'a EventQuery) -> Fut<'a, EventHits> {
         let query = query.clone();
-        Box::pin(self.request(move |tables| Ok(tables.query_events(&query))))
+        self.run(move |t| Ok(t.query_events(&query)))
     }
 }

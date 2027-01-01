@@ -15,7 +15,7 @@ use nanocode_sync::{
     oneshot,
 };
 use nanocode_tool_host::embedded::HostFuture;
-use serde::{Deserialize, Serialize, Serializer, ser::SerializeMap};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, value::RawValue};
 
 use crate::{
@@ -25,6 +25,9 @@ use crate::{
         build_index_concurrently, drop_index_concurrently, get_blob, migrate_format,
     },
     input::{Prompt, PromptInput, UserInput},
+    log_common::{
+        Lifecycle, Outcome, Replacement, mark_started, page_of, queued_record, steered_fields,
+    },
     stored_event::Stored,
     turn_inbox::{Envelope, accepted_bytes},
     turn_log::{EventLog, Guarded, Logged, Recording, TurnLog},
@@ -269,14 +272,14 @@ impl TurnState {
     }
 
     pub fn parse(value: &str) -> Result<Self, StoreError> {
-        Ok(match value {
-            "queued" => Self::Queued,
-            "running" => Self::Running,
-            "completed" => Self::Completed,
-            "failed" => Self::Failed,
-            "cancelled" => Self::Cancelled,
-            other => return Err(invalid(format!("turn status `{other}`"))),
-        })
+        match value {
+            "queued" => Ok(Self::Queued),
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            other => Err(invalid(format!("turn status `{other}`"))),
+        }
     }
 }
 
@@ -373,23 +376,12 @@ pub struct ImportedTurn {
     pub result: Option<Map<String, Value>>,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LoggedEvent {
     pub seq: u64,
     pub request_id: Option<String>,
     pub created_at: u64,
     pub event: Box<RawValue>,
-}
-
-impl Serialize for LoggedEvent {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(4))?;
-        map.serialize_entry("seq", &self.seq)?;
-        map.serialize_entry("request_id", &self.request_id)?;
-        map.serialize_entry("created_at", &self.created_at)?;
-        map.serialize_entry("event", &self.event)?;
-        map.end()
-    }
 }
 
 #[derive(Clone, Debug)]
@@ -410,32 +402,6 @@ pub struct LogPage {
 pub struct LogEntry {
     pub request_id: Option<String>,
     pub event: Box<RawValue>,
-}
-
-#[derive(Serialize)]
-struct Lifecycle<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: &'a str,
-}
-
-#[derive(Serialize)]
-struct Outcome<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: &'a str,
-    status: &'static str,
-    #[serde(flatten)]
-    fields: &'a Map<String, Value>,
-}
-
-#[derive(Serialize)]
-struct Replacement<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: &'a str,
-    edit_id: &'a str,
-    digest: &'a str,
 }
 
 #[derive(Serialize)]
@@ -537,6 +503,15 @@ impl Writer {
         self.outstanding += 1;
         Ok(seq)
     }
+
+    fn new_line(&mut self, request_id: &str, body: Box<RawValue>) -> Result<Line, StoreError> {
+        Ok(Line {
+            seq: self.allocate()?,
+            created_at: now(),
+            request_id: Some(request_id.to_owned()),
+            body,
+        })
+    }
 }
 
 #[derive(Clone)]
@@ -568,6 +543,24 @@ struct Placed {
     guard: Option<(String, u64)>,
 }
 
+impl Placed {
+    const fn plain(
+        own: Option<(u64, u64, String)>,
+        statements: Vec<Stmt>,
+        holder: Option<Holder>,
+        last: u64,
+    ) -> Self {
+        Self {
+            own,
+            statements,
+            holder,
+            last,
+            started: None,
+            guard: None,
+        }
+    }
+}
+
 struct Guard<'a> {
     request_id: &'a str,
     status: TurnState,
@@ -587,7 +580,45 @@ struct Change {
     result: Option<Option<String>>,
 }
 
+impl Change {
+    const fn for_record(record: &TurnRecord) -> Self {
+        Self {
+            state: record.state,
+            digest: None,
+            prompt: None,
+            cancel_requested: record.cancel_requested,
+            note: None,
+            retry: None,
+            edits: None,
+            last_seq: None,
+            result: None,
+        }
+    }
+}
+
 type Event = (u64, u64, Option<String>, Box<RawValue>);
+type BlobWrites = BTreeMap<BlobKey, Vec<u8>>;
+
+#[derive(Default)]
+struct Spill {
+    parts: Vec<(String, String)>,
+    blobs: BlobWrites,
+}
+
+struct Blobs {
+    store: SharedBlobStore,
+    threshold: usize,
+}
+
+struct Submit {
+    request_id: String,
+    digest: String,
+    prompt: String,
+    body: Box<RawValue>,
+    stored: Prompt,
+    hand: Option<String>,
+    metadata: Box<RawValue>,
+}
 
 fn invalid(detail: impl std::fmt::Display) -> StoreError {
     StoreError::Backend(format!(
@@ -634,32 +665,43 @@ fn encoded(value: &impl Serialize) -> Result<Box<RawValue>, StoreError> {
     serde_json::value::to_raw_value(value).map_err(encoding)
 }
 
+fn outcome_body(
+    request_id: &str,
+    state: TurnState,
+    fields: &Map<String, Value>,
+) -> Result<Box<RawValue>, StoreError> {
+    encoded(&Outcome {
+        kind: "result",
+        request_id,
+        status: state.as_str(),
+        fields,
+    })
+}
+
 const fn record_bytes(texts: usize, text_bytes: usize, integers: usize) -> usize {
     VARINT_BYTES * (1 + texts + integers) + INTEGER_BYTES * integers + text_bytes
 }
 
 const fn event_bytes(scope: &str, request_id: Option<&str>, body: usize) -> usize {
-    let request_id = match request_id {
+    let id_len = match request_id {
         Some(request_id) => request_id.len(),
         None => 0,
     };
-    record_bytes(EVENT_TEXTS, scope.len() + request_id + body, EVENT_INTEGERS)
+    record_bytes(EVENT_TEXTS, scope.len() + id_len + body, EVENT_INTEGERS)
 }
 
 fn omitted(request_id: Option<&str>, body: &str) -> Result<Box<RawValue>, StoreError> {
     let described = serde_json::from_str::<Value>(body).unwrap_or_default();
     let named = |pointer: &str| described.pointer(pointer).and_then(Value::as_str);
-    let source = named("/source").map(str::to_owned);
-    let event_type = named("/event/type")
-        .or_else(|| named("/update/event/type"))
-        .or_else(|| named("/update/type"))
-        .or_else(|| named("/type"))
-        .map(str::to_owned);
     encoded(&Omitted {
         kind: "omitted",
         request_id,
-        source,
-        event_type,
+        source: named("/source").map(str::to_owned),
+        event_type: named("/event/type")
+            .or_else(|| named("/update/event/type"))
+            .or_else(|| named("/update/type"))
+            .or_else(|| named("/type"))
+            .map(str::to_owned),
         bytes: body.len(),
     })
 }
@@ -684,11 +726,12 @@ fn decode_lines(body: &str) -> Result<Vec<Event>, StoreError> {
 }
 
 fn row(row: &SqlRow) -> Result<Row, StoreError> {
+    let status = TurnState::parse(text(row, 1)?)?;
     Ok(Row {
-        status: TurnState::parse(text(row, 1)?)?,
+        status,
         record: TurnRecord {
             request_id: text(row, 0)?.to_owned(),
-            state: TurnState::parse(text(row, 1)?)?,
+            state: status,
             digest: text(row, 2)?.to_owned(),
             prompt: optional(row, 3)
                 .map(|prompt| {
@@ -747,51 +790,12 @@ pub(crate) fn edited(prompt: &Prompt, text: &str) -> Result<Prompt, StoreError> 
     Ok(prompt)
 }
 
-type BlobWrites = BTreeMap<BlobKey, Vec<u8>>;
-
-#[derive(Default)]
-struct Spill {
-    parts: Vec<(String, String)>,
-    blobs: BlobWrites,
-}
-
-struct Blobs {
-    store: SharedBlobStore,
-    threshold: usize,
-}
-
 fn flag(value: Option<&Option<String>>) -> (&'static str, String) {
     match value {
         None => ("k", String::new()),
         Some(None) => ("n", String::new()),
         Some(Some(value)) => ("s", value.clone()),
     }
-}
-
-fn started(record: &mut TurnRecord) {
-    if !record.state.is_terminal() {
-        record.state = TurnState::Running;
-        record.note = None;
-        record.retry = None;
-    }
-}
-
-fn page_of(events: Vec<LoggedEvent>, start: u64, has_more: bool) -> LogPage {
-    LogPage {
-        next_cursor: events.last().map_or(start, |event| event.seq),
-        has_more,
-        events,
-    }
-}
-
-struct Submit {
-    request_id: String,
-    digest: String,
-    prompt: String,
-    body: Box<RawValue>,
-    stored: Prompt,
-    hand: Option<String>,
-    metadata: Box<RawValue>,
 }
 
 struct Log<H: ?Sized> {
@@ -818,6 +822,42 @@ impl<H: Sql + ?Sized> Log<H> {
     fn event_fits(&self, request_id: Option<&str>, body: &str) -> bool {
         self.limit
             .is_none_or(|limit| event_bytes(&self.scope, request_id, body.len()) <= limit)
+    }
+
+    fn turn_over_limit(
+        &self,
+        id: &str,
+        digest: &str,
+        prompt_len: usize,
+        hand: Option<&str>,
+        metadata_len: usize,
+        instruction: &PromptInput,
+        extra_event: Option<usize>,
+    ) -> Result<Option<(usize, usize)>, StoreError> {
+        let Some(limit) = self.limit else {
+            return Ok(None);
+        };
+        let row = record_bytes(
+            TURN_TEXTS,
+            self.scope.len()
+                + id.len()
+                + digest.len()
+                + TurnState::Running.as_str().len()
+                + prompt_len
+                + hand.map_or(0, str::len)
+                + metadata_len,
+            TURN_INTEGERS,
+        );
+        let accepted = event_bytes(
+            &self.scope,
+            Some(id),
+            accepted_bytes(id, instruction).map_err(encoding)?,
+        );
+        let mut bytes = row.max(accepted);
+        if let Some(extra) = extra_event {
+            bytes = bytes.max(event_bytes(&self.scope, Some(id), extra));
+        }
+        Ok((bytes > limit).then_some((bytes, limit)))
     }
 
     async fn run(
@@ -1056,13 +1096,6 @@ impl<H: Sql + ?Sized> Log<H> {
         Ok(decoded)
     }
 
-    async fn loaded(&self, value: &mut Box<RawValue>) -> Result<(), StoreError> {
-        if value.get().starts_with(PAYLOAD_MARK) {
-            *value = raw(self.load_value(value.get()).await?)?;
-        }
-        Ok(())
-    }
-
     async fn load_cells(&self, rows: &mut [SqlRow], columns: &[usize]) -> Result<(), StoreError> {
         for row in rows {
             for &column in columns {
@@ -1089,20 +1122,10 @@ impl<H: Sql + ?Sized> Log<H> {
                 params: vec![scope.clone()],
             });
         }
-        open.extend([
-            Stmt {
-                sql: &SEQ_HIGH,
-                params: vec![scope.clone()],
-            },
-            Stmt {
-                sql: &LAST_CHUNK,
-                params: vec![scope.clone()],
-            },
-            Stmt {
-                sql: &HOLDER,
-                params: vec![scope],
-            },
-        ]);
+        open.extend([&SEQ_HIGH, &LAST_CHUNK, &HOLDER].map(|sql| Stmt {
+            sql,
+            params: vec![scope.clone()],
+        }));
         let mut results = self
             .execute("log_open", &open, &Spill::default(), None)
             .await?;
@@ -1114,16 +1137,15 @@ impl<H: Sql + ?Sized> Log<H> {
             writer.epoch
         };
         let turns = single(&results[0])?;
-        let referenced = turns
-            .and_then(|row| optional(row, 0))
-            .map(counter)
-            .transpose()?
-            .unwrap_or(0);
-        let tails = turns
-            .and_then(|row| optional(row, 1))
-            .map(counter)
-            .transpose()?
-            .unwrap_or(0);
+        let opt_counter = |col| -> Result<u64, StoreError> {
+            Ok(turns
+                .and_then(|row| optional(row, col))
+                .map(counter)
+                .transpose()?
+                .unwrap_or(0))
+        };
+        let referenced = opt_counter(0)?;
+        let tails = opt_counter(1)?;
         let chunks = single(&results[1])?
             .map(|row| text(row, 0).and_then(counter))
             .transpose()?
@@ -1162,6 +1184,15 @@ impl<H: Sql + ?Sized> Log<H> {
         Ok(())
     }
 
+    async fn open_turn(
+        &self,
+        writer: &mut Writer,
+        request_id: &str,
+    ) -> Result<Option<Row>, StoreError> {
+        self.open(writer, true).await?;
+        self.read(writer, request_id).await
+    }
+
     fn turn_fits(&self, request_id: &str, other: usize, tail: usize, add: usize) -> bool {
         tail.saturating_add(add) <= SEAL_BYTES
             && self.physical_limit.is_none_or(|limit| {
@@ -1171,16 +1202,6 @@ impl<H: Sql + ?Sized> Log<H> {
                     TURN_INTEGERS,
                 ) <= limit
             })
-    }
-
-    fn chunk_capacity(&self) -> usize {
-        self.physical_limit.map_or(SEAL_BYTES, |limit| {
-            SEAL_BYTES.min(limit.saturating_sub(record_bytes(
-                CHUNK_TEXTS,
-                self.scope.len(),
-                CHUNK_INTEGERS,
-            )))
-        })
     }
 
     fn encode_line(&self, line: &Line, spill: &mut Spill) -> Result<String, StoreError> {
@@ -1198,7 +1219,13 @@ impl<H: Sql + ?Sized> Log<H> {
     }
 
     fn chunks(&self, texts: &[(u64, String)]) -> Vec<Stmt> {
-        let capacity = self.chunk_capacity();
+        let capacity = self.physical_limit.map_or(SEAL_BYTES, |limit| {
+            SEAL_BYTES.min(limit.saturating_sub(record_bytes(
+                CHUNK_TEXTS,
+                self.scope.len(),
+                CHUNK_INTEGERS,
+            )))
+        });
         let mut statements = Vec::new();
         let mut start = 0;
         while start < texts.len() {
@@ -1223,17 +1250,10 @@ impl<H: Sql + ?Sized> Log<H> {
     }
 
     fn spread(&self, writer: &Writer, texts: &[(u64, String)], last: u64) -> Placed {
-        let total: usize = texts.iter().map(|(_, text)| text.len()).sum();
         if texts.is_empty() {
-            return Placed {
-                own: None,
-                statements: Vec::new(),
-                holder: writer.holder.clone(),
-                last,
-                started: None,
-                guard: None,
-            };
+            return Placed::plain(None, Vec::new(), writer.holder.clone(), last);
         }
+        let total: usize = texts.iter().map(|(_, text)| text.len()).sum();
         if let Some(holder) = &writer.holder
             && (holder
                 .other
@@ -1268,14 +1288,7 @@ impl<H: Sql + ?Sized> Log<H> {
                 guard: Some((holder.request_id.clone(), holder.last)),
             };
         }
-        Placed {
-            own: None,
-            statements: self.chunks(texts),
-            holder: None,
-            last,
-            started: None,
-            guard: None,
-        }
+        Placed::plain(None, self.chunks(texts), None, last)
     }
 
     fn place(
@@ -1291,11 +1304,11 @@ impl<H: Sql + ?Sized> Log<H> {
             .map(|line| Ok((line.seq, self.encode_line(line, spill)?)))
             .collect::<Result<Vec<_>, StoreError>>()?;
         let last = lines.last().map_or(writer.durable, |line| line.seq);
-        let joined = |texts: &[(u64, String)]| {
+        let joined = |slice: &[(u64, String)]| {
             (
-                texts.first().map_or(0, |(seq, _)| *seq),
+                slice.first().map_or(0, |(seq, _)| *seq),
                 last,
-                texts
+                slice
                     .iter()
                     .map(|(_, text)| text.as_str())
                     .collect::<String>(),
@@ -1314,14 +1327,12 @@ impl<H: Sql + ?Sized> Log<H> {
                 other: own.other,
             };
             if self.turn_fits(own.request_id, own.other, 0, total) {
-                return Ok(Placed {
-                    own: Some(joined(&texts)),
-                    statements: Vec::new(),
-                    holder: Some(held(total)),
+                return Ok(Placed::plain(
+                    Some(joined(&texts)),
+                    Vec::new(),
+                    Some(held(total)),
                     last,
-                    started: None,
-                    guard: None,
-                });
+                ));
             }
             let mine = &texts[split..];
             let bytes: usize = mine.iter().map(|(_, text)| text.len()).sum();
@@ -1342,41 +1353,30 @@ impl<H: Sql + ?Sized> Log<H> {
         match &writer.holder {
             Some(holder) if holder.request_id == own.request_id => {
                 if total == 0 {
-                    return Ok(Placed {
-                        own: None,
-                        statements: Vec::new(),
-                        holder: Some(Holder {
+                    return Ok(Placed::plain(
+                        None,
+                        Vec::new(),
+                        Some(Holder {
                             other: own.other,
                             ..holder.clone()
                         }),
                         last,
-                        started: None,
-                        guard: None,
-                    });
+                    ));
                 }
                 if self.turn_fits(own.request_id, own.other, holder.tail, total) {
-                    return Ok(Placed {
-                        own: Some(joined(&texts)),
-                        statements: Vec::new(),
-                        holder: Some(Holder {
+                    return Ok(Placed::plain(
+                        Some(joined(&texts)),
+                        Vec::new(),
+                        Some(Holder {
                             request_id: own.request_id.to_owned(),
                             last,
                             tail: holder.tail + total,
                             other: own.other,
                         }),
                         last,
-                        started: None,
-                        guard: None,
-                    });
+                    ));
                 }
-                Ok(Placed {
-                    own: None,
-                    statements: self.chunks(&texts),
-                    holder: None,
-                    last,
-                    started: None,
-                    guard: None,
-                })
+                Ok(Placed::plain(None, self.chunks(&texts), None, last))
             }
             _ => Ok(self.spread(writer, &texts, last)),
         }
@@ -1471,7 +1471,7 @@ impl<H: Sql + ?Sized> Log<H> {
             writer.started.remove(&id);
             if let Some(row) = writer.rows.get_mut(&id) {
                 row.status = TurnState::Running;
-                started(&mut row.record);
+                mark_started(&mut row.record);
             }
         }
         Ok(results)
@@ -1516,15 +1516,10 @@ impl<H: Sql + ?Sized> Log<H> {
         .map(drop)
     }
 
-    fn buffer(&self, writer: &mut Writer, line: Line) {
-        writer.buffered += line.estimate();
-        writer.buffer.push(line);
-    }
-
     async fn stage(
         &self,
         writer: &mut Writer,
-        entries: &[LogEntry],
+        entries: Vec<LogEntry>,
     ) -> Result<Vec<LoggedEvent>, StoreError> {
         let created_at = now();
         self.open(writer, true).await?;
@@ -1532,18 +1527,19 @@ impl<H: Sql + ?Sized> Log<H> {
         for entry in entries {
             let request_id = entry.request_id.as_deref();
             let body = if self.event_fits(request_id, entry.event.get()) {
-                entry.event.clone()
+                entry.event
             } else {
                 omitted(request_id, entry.event.get())?
             };
             let line = Line {
                 seq: writer.allocate()?,
                 created_at,
-                request_id: entry.request_id.clone(),
+                request_id: entry.request_id,
                 body,
             };
             logged.push(line.logged());
-            self.buffer(writer, line);
+            writer.buffered += line.estimate();
+            writer.buffer.push(line);
         }
         self.flush_locked(writer).await?;
         Ok(logged)
@@ -1572,37 +1568,20 @@ impl<H: Sql + ?Sized> Log<H> {
             }
         };
         if writer.started.contains(request_id) {
-            started(&mut found.record);
+            mark_started(&mut found.record);
         }
         if found.record.result.is_none()
             && let Some(seq) = found.record.last_seq
         {
-            found.record.result = self.event_at(&*writer, seq).await?;
+            let (events, _) = self
+                .select(writer, seq.saturating_sub(1), Some(seq), None, 1, None)
+                .await?;
+            found.record.result = events
+                .into_iter()
+                .find(|event| event.seq == seq)
+                .map(|event| event.event);
         }
         Ok(Some(found))
-    }
-
-    async fn event_at(
-        &self,
-        writer: &Writer,
-        seq: u64,
-    ) -> Result<Option<Box<RawValue>>, StoreError> {
-        let (events, _) = self
-            .select(writer, seq.saturating_sub(1), Some(seq), None, 1, None)
-            .await?;
-        Ok(events
-            .into_iter()
-            .find(|event| event.seq == seq)
-            .map(|event| event.event))
-    }
-
-    async fn turn(
-        &self,
-        writer: &mut Writer,
-        request_id: &str,
-    ) -> Result<Option<TurnRecord>, StoreError> {
-        self.open(writer, false).await?;
-        Ok(self.read(writer, request_id).await?.map(|row| row.record))
     }
 
     async fn pending(&self, writer: &mut Writer) -> Result<Vec<TurnRecord>, StoreError> {
@@ -1617,25 +1596,11 @@ impl<H: Sql + ?Sized> Log<H> {
             let mut record = found.record.clone();
             writer.rows.insert(record.request_id.clone(), found);
             if writer.started.contains(&record.request_id) {
-                started(&mut record);
+                mark_started(&mut record);
             }
             records.push(record);
         }
         Ok(records)
-    }
-
-    fn line(
-        &self,
-        writer: &mut Writer,
-        request_id: &str,
-        body: Box<RawValue>,
-    ) -> Result<Line, StoreError> {
-        Ok(Line {
-            seq: writer.allocate()?,
-            created_at: now(),
-            request_id: Some(request_id.to_owned()),
-            body,
-        })
     }
 
     async fn submit(&self, writer: &mut Writer, submit: Submit) -> Result<Submitted, StoreError> {
@@ -1671,7 +1636,7 @@ impl<H: Sql + ?Sized> Log<H> {
         let prompt = self
             .store_value(&prompt, overhead, false, &mut spill)?
             .into_owned();
-        let line = self.line(writer, id, body)?;
+        let line = writer.new_line(id, body)?;
         let event = line.logged();
         let seq = line.seq;
         let other = digest.len() + prompt.len() + hand.len() + metadata.len();
@@ -1715,20 +1680,7 @@ impl<H: Sql + ?Sized> Log<H> {
                 _ => Err(error),
             };
         }
-        let record = TurnRecord {
-            request_id: id.to_owned(),
-            state: TurnState::Queued,
-            digest: digest.clone(),
-            prompt: Some(stored),
-            hand: chosen,
-            metadata: raw,
-            cancel_requested: false,
-            note: None,
-            first_seq: seq,
-            last_seq: None,
-            result: None,
-            retry: None,
-        };
+        let record = queued_record(id.to_owned(), digest, Some(stored), chosen, raw, seq);
         let tail_last = writer
             .holder
             .as_ref()
@@ -1749,36 +1701,29 @@ impl<H: Sql + ?Sized> Log<H> {
     async fn start(
         &self,
         writer: &mut Writer,
-        request_id: &str,
+        request_id: String,
     ) -> Result<Option<Started>, StoreError> {
         let body = encoded(&Lifecycle {
             kind: "running",
-            request_id,
+            request_id: &request_id,
         })?;
-        self.open(writer, true).await?;
-        let Some(found) = self.read(writer, request_id).await? else {
+        let Some(found) = self
+            .open_turn(writer, &request_id)
+            .await?
+            .filter(|found| !found.record.state.is_terminal())
+        else {
             return Ok(None);
         };
-        if found.record.state.is_terminal() {
-            return Ok(None);
-        }
         let previous = found.record.state;
         let mut record = found.record.clone();
-        started(&mut record);
-        let line = self.line(writer, request_id, body)?;
+        mark_started(&mut record);
+        let line = writer.new_line(&request_id, body)?;
         let event = line.logged();
-        let mut change = Self::change(&record);
+        let mut change = Change::for_record(&record);
         change.note = Some(None);
         change.retry = Some(None);
-        self.update(
-            writer,
-            "start",
-            &found,
-            change,
-            vec![line],
-            Spill::default(),
-        )
-        .await?;
+        self.update(writer, "start", &found, change, vec![line])
+            .await?;
         Ok(Some(Started {
             previous,
             record,
@@ -1793,27 +1738,24 @@ impl<H: Sql + ?Sized> Log<H> {
         found: &Row,
         mut change: Change,
         lines: Vec<Line>,
-        mut spill: Spill,
     ) -> Result<(), StoreError> {
         let request_id = found.record.request_id.as_str();
         if writer.started.contains(request_id) {
             change.note.get_or_insert(None);
             change.retry.get_or_insert(None);
         }
+        let mut spill = Spill::default();
         let overhead = record_bytes(
             TURN_TEXTS,
             self.scope.len() + request_id.len() + found.record.metadata.get().len() + SEAL_BYTES,
             TURN_INTEGERS,
         );
-        if let Some(Some(prompt)) = &mut change.prompt {
-            *prompt = self
-                .store_value(prompt, overhead, false, &mut spill)?
-                .into_owned();
-        }
-        if let Some(Some(result)) = &mut change.result {
-            *result = self
-                .store_value(result, overhead, false, &mut spill)?
-                .into_owned();
+        for slot in [&mut change.prompt, &mut change.result] {
+            if let Some(Some(value)) = slot {
+                *value = self
+                    .store_value(value, overhead, false, &mut spill)?
+                    .into_owned();
+            }
         }
         let added: usize = [
             &change.prompt,
@@ -1823,12 +1765,7 @@ impl<H: Sql + ?Sized> Log<H> {
             &change.result,
         ]
         .into_iter()
-        .map(|value| {
-            value
-                .as_ref()
-                .and_then(Option::as_ref)
-                .map_or(0, String::len)
-        })
+        .map(|v| v.as_ref().and_then(Option::as_ref).map_or(0, String::len))
         .sum();
         let other = writer
             .holder
@@ -1843,54 +1780,19 @@ impl<H: Sql + ?Sized> Log<H> {
             .clone()
             .unwrap_or_else(|| found.record.digest.clone());
         let forget = change.state.is_terminal() || matches!(change.prompt, Some(Some(_)));
-        let known = (
-            change.state,
-            change.digest.clone(),
-            change.cancel_requested,
-            change.note.clone(),
-            change.retry.clone(),
-            change.edits.clone(),
-        );
         let (prompt_flag, prompt) = flag(change.prompt.as_ref());
         let (note_flag, note) = flag(change.note.as_ref());
         let (retry_flag, retry) = flag(change.retry.as_ref());
         let (edits_flag, edits) = flag(change.edits.as_ref());
         let (result_flag, result) = flag(change.result.as_ref());
-        let params = move |own: Option<&(u64, u64, String)>| {
-            let (first, last, tail) = own.map_or(
-                (String::new(), String::new(), String::new()),
-                |(first, last, tail)| (first.to_string(), last.to_string(), tail.clone()),
-            );
-            vec![
-                scope,
-                request_id.to_owned(),
-                change.state.as_str().to_owned(),
-                digest,
-                prompt_flag.to_owned(),
-                prompt,
-                u8::from(change.cancel_requested).to_string(),
-                note_flag.to_owned(),
-                note,
-                retry_flag.to_owned(),
-                retry,
-                edits_flag.to_owned(),
-                edits,
-                change
-                    .last_seq
-                    .map(|seq| seq.to_string())
-                    .unwrap_or_default(),
-                result_flag.to_owned(),
-                result,
-                first,
-                last,
-                tail,
-                found.status.as_str().to_owned(),
-                found.record.digest.clone(),
-                found
-                    .tail_last
-                    .map_or_else(|| "-1".to_owned(), |seq| seq.to_string()),
-            ]
-        };
+        let last_seq = change.last_seq.map(|s| s.to_string()).unwrap_or_default();
+        let tail_last = found
+            .tail_last
+            .map_or_else(|| "-1".to_owned(), |s| s.to_string());
+        let state_str = change.state.as_str().to_owned();
+        let cancel_str = u8::from(change.cancel_requested).to_string();
+        let old_status = found.status.as_str().to_owned();
+        let old_digest = found.record.digest.clone();
         let applied = self
             .commit(
                 writer,
@@ -1909,9 +1811,35 @@ impl<H: Sql + ?Sized> Log<H> {
                 }),
                 spill,
                 |own| {
+                    let (first, last, tail) = own.map_or_else(Default::default, |(f, l, t)| {
+                        (f.to_string(), l.to_string(), t.clone())
+                    });
                     vec![Stmt {
                         sql: &UPDATE_TURN,
-                        params: params(own),
+                        params: vec![
+                            scope,
+                            request_id.to_owned(),
+                            state_str,
+                            digest,
+                            prompt_flag.to_owned(),
+                            prompt,
+                            cancel_str,
+                            note_flag.to_owned(),
+                            note,
+                            retry_flag.to_owned(),
+                            retry,
+                            edits_flag.to_owned(),
+                            edits,
+                            last_seq,
+                            result_flag.to_owned(),
+                            result,
+                            first,
+                            last,
+                            tail,
+                            old_status,
+                            old_digest,
+                            tail_last,
+                        ],
                     }]
                 },
             )
@@ -1929,27 +1857,26 @@ impl<H: Sql + ?Sized> Log<H> {
             writer.rows.remove(request_id);
             return Ok(());
         }
-        let (state, digest, cancel_requested, note, retry, edits) = known;
         let mut row = writer
             .rows
             .remove(request_id)
             .unwrap_or_else(|| found.clone());
-        row.status = state;
-        row.record.state = state;
-        row.record.cancel_requested = cancel_requested;
-        if let Some(digest) = digest {
+        row.status = change.state;
+        row.record.state = change.state;
+        row.record.cancel_requested = change.cancel_requested;
+        if let Some(digest) = change.digest {
             row.record.digest = digest;
         }
-        if let Some(note) = note {
+        if let Some(note) = change.note {
             row.record.note = note;
         }
-        if let Some(retry) = retry {
+        if let Some(retry) = change.retry {
             row.record.retry = retry
                 .map(|retry| serde_json::from_str(&retry))
                 .transpose()
                 .map_err(|error| invalid(format!("retry: {error}")))?;
         }
-        if let Some(edits) = edits {
+        if let Some(edits) = change.edits {
             row.edits = edits;
         }
         if let Some(holder) = writer
@@ -1971,28 +1898,18 @@ impl<H: Sql + ?Sized> Log<H> {
         state: TurnState,
         body: Box<RawValue>,
     ) -> Result<(TurnRecord, LoggedEvent), StoreError> {
-        let line = self.line(writer, &found.record.request_id, body.clone())?;
+        let line = writer.new_line(&found.record.request_id, body.clone())?;
         let event = line.logged();
         let seq = line.seq;
-        self.update(
-            writer,
-            operation,
-            &found,
-            Change {
-                state,
-                digest: None,
-                prompt: Some(None),
-                cancel_requested: found.record.cancel_requested,
-                note: Some(None),
-                retry: Some(None),
-                edits: None,
-                last_seq: Some(seq),
-                result: Some(Some(body.get().to_owned())),
-            },
-            vec![line],
-            Spill::default(),
-        )
-        .await?;
+        let mut change = Change::for_record(&found.record);
+        change.state = state;
+        change.prompt = Some(None);
+        change.note = Some(None);
+        change.retry = Some(None);
+        change.last_seq = Some(seq);
+        change.result = Some(Some(body.get().to_owned()));
+        self.update(writer, operation, &found, change, vec![line])
+            .await?;
         let mut record = found.record;
         record.state = state;
         record.prompt = None;
@@ -2003,26 +1920,12 @@ impl<H: Sql + ?Sized> Log<H> {
         Ok((record, event))
     }
 
-    const fn change(record: &TurnRecord) -> Change {
-        Change {
-            state: record.state,
-            digest: None,
-            prompt: None,
-            cancel_requested: record.cancel_requested,
-            note: None,
-            retry: None,
-            edits: None,
-            last_seq: None,
-            result: None,
-        }
-    }
-
     async fn finish(
         &self,
         writer: &mut Writer,
-        request_id: &str,
-        state: TurnState,
-        fields: &Map<String, Value>,
+        request_id: String,
+        mut state: TurnState,
+        fields: Map<String, Value>,
     ) -> Result<Option<(TurnRecord, LoggedEvent)>, StoreError> {
         if !state.is_terminal() {
             return Err(StoreError::NotCommitted(format!(
@@ -2030,19 +1933,12 @@ impl<H: Sql + ?Sized> Log<H> {
                 state.as_str()
             )));
         }
-        let mut state = state;
-        let mut body = encoded(&Outcome {
-            kind: "result",
-            request_id,
-            status: state.as_str(),
-            fields,
-        })?;
+        let mut body = outcome_body(&request_id, state, &fields)?;
         if let Some(limit) = self
             .limit
-            .filter(|_| !self.event_fits(Some(request_id), body.get()))
+            .filter(|_| !self.event_fits(Some(&request_id), body.get()))
         {
-            let mut failure = Map::new();
-            failure.insert(
+            let failure = Map::from_iter([(
                 "error".into(),
                 format!(
                     "the turn's {} result is {} bytes, more than the {limit} bytes the session log stores in one event",
@@ -2050,22 +1946,17 @@ impl<H: Sql + ?Sized> Log<H> {
                     body.get().len()
                 )
                 .into(),
-            );
+            )]);
             state = TurnState::Failed;
-            body = encoded(&Outcome {
-                kind: "result",
-                request_id,
-                status: state.as_str(),
-                fields: &failure,
-            })?;
+            body = outcome_body(&request_id, state, &failure)?;
         }
-        self.open(writer, true).await?;
-        let Some(found) = self.read(writer, request_id).await? else {
+        let Some(found) = self
+            .open_turn(writer, &request_id)
+            .await?
+            .filter(|found| !found.record.state.is_terminal())
+        else {
             return Ok(None);
         };
-        if found.record.state.is_terminal() {
-            return Ok(None);
-        }
         self.close(writer, "finish", found, state, body)
             .await
             .map(Some)
@@ -2074,32 +1965,19 @@ impl<H: Sql + ?Sized> Log<H> {
     async fn cancel(
         &self,
         writer: &mut Writer,
-        request_id: &str,
-        fields: &Map<String, Value>,
+        request_id: String,
+        fields: Map<String, Value>,
     ) -> Result<Option<(TurnRecord, Option<LoggedEvent>)>, StoreError> {
-        let body = encoded(&Outcome {
-            kind: "result",
-            request_id,
-            status: TurnState::Cancelled.as_str(),
-            fields,
-        })?;
-        self.open(writer, true).await?;
-        let Some(found) = self.read(writer, request_id).await? else {
+        let body = outcome_body(&request_id, TurnState::Cancelled, &fields)?;
+        let Some(found) = self.open_turn(writer, &request_id).await? else {
             return Ok(None);
         };
         match found.record.state {
             TurnState::Running if !found.record.cancel_requested => {
-                let mut change = Self::change(&found.record);
+                let mut change = Change::for_record(&found.record);
                 change.cancel_requested = true;
-                self.update(
-                    writer,
-                    "cancel",
-                    &found,
-                    change,
-                    Vec::new(),
-                    Spill::default(),
-                )
-                .await?;
+                self.update(writer, "cancel", &found, change, Vec::new())
+                    .await?;
                 let mut record = found.record;
                 record.cancel_requested = true;
                 Ok(Some((record, None)))
@@ -2117,9 +1995,9 @@ impl<H: Sql + ?Sized> Log<H> {
     async fn replace_queued(
         &self,
         writer: &mut Writer,
-        request_id: &str,
-        edit_id: &str,
-        text: &str,
+        request_id: String,
+        edit_id: String,
+        text: String,
         steering: bool,
     ) -> Result<Guarded<Replaced>, StoreError> {
         if edit_id.is_empty() {
@@ -2127,15 +2005,14 @@ impl<H: Sql + ?Sized> Log<H> {
                 "an edit ID must not be empty".into(),
             ));
         }
-        let edit = submission_digest(&Prompt::new(text), None)?;
+        let edit = submission_digest(&Prompt::new(&text), None)?;
         let body = encoded(&Replacement {
             kind: "replaced",
-            request_id,
-            edit_id,
+            request_id: &request_id,
+            edit_id: &edit_id,
             digest: &edit,
         })?;
-        self.open(writer, true).await?;
-        let Some(found) = self.read(writer, request_id).await? else {
+        let Some(found) = self.open_turn(writer, &request_id).await? else {
             return Ok(Guarded::Ready(Replaced::NotQueued));
         };
         let mut edits: BTreeMap<String, String> = match &found.edits {
@@ -2143,7 +2020,7 @@ impl<H: Sql + ?Sized> Log<H> {
                 .map_err(|error| invalid(format!("edit receipts: {error}")))?,
             None => BTreeMap::new(),
         };
-        if let Some(applied) = edits.get(edit_id) {
+        if let Some(applied) = edits.get(&edit_id) {
             return Ok(Guarded::Ready(if *applied == edit {
                 Replaced::Applied(None)
             } else {
@@ -2161,77 +2038,49 @@ impl<H: Sql + ?Sized> Log<H> {
         else {
             return Ok(Guarded::Ready(Replaced::NotQueued));
         };
-        let prompt = edited(prompt, text)?;
+        let prompt = edited(prompt, &text)?;
         let digest = submission_digest(&prompt, found.record.hand.as_deref())?;
         let mut images = BlobWrites::new();
-        let stored = self.stored_prompt(&prompt, &mut images);
-        let stored = serde_json::to_string(&*stored).map_err(encoding)?;
-        if let Some(limit) = self.limit {
-            let row = record_bytes(
-                TURN_TEXTS,
-                self.scope.len()
-                    + request_id.len()
-                    + digest.len()
-                    + TurnState::Running.as_str().len()
-                    + stored.len()
-                    + found.record.hand.as_deref().map_or(0, str::len)
-                    + found.record.metadata.get().len(),
-                TURN_INTEGERS,
-            );
-            let accepted = event_bytes(
-                &self.scope,
-                Some(request_id),
-                accepted_bytes(request_id, &prompt.instruction).map_err(encoding)?,
-            );
-            let receipt = event_bytes(&self.scope, Some(request_id), body.get().len());
-            let bytes = row.max(accepted).max(receipt);
-            if bytes > limit {
-                return Ok(Guarded::Ready(Replaced::TooLarge { bytes, limit }));
-            }
+        let stored =
+            serde_json::to_string(&*self.stored_prompt(&prompt, &mut images)).map_err(encoding)?;
+        if let Some((bytes, limit)) = self.turn_over_limit(
+            &request_id,
+            &digest,
+            stored.len(),
+            found.record.hand.as_deref(),
+            found.record.metadata.get().len(),
+            &prompt.instruction,
+            Some(body.get().len()),
+        )? {
+            return Ok(Guarded::Ready(Replaced::TooLarge { bytes, limit }));
         }
         self.put_blobs(&images).await?;
-        edits.insert(edit_id.to_owned(), edit);
-        let line = self.line(writer, request_id, body)?;
+        edits.insert(edit_id, edit);
+        let line = writer.new_line(&request_id, body)?;
         let event = line.logged();
-        let mut change = Self::change(&found.record);
+        let mut change = Change::for_record(&found.record);
         change.digest = Some(digest);
         change.prompt = Some(Some(stored));
         change.edits = Some(Some(serde_json::to_string(&edits).map_err(encoding)?));
-        self.update(
-            writer,
-            "replace",
-            &found,
-            change,
-            vec![line],
-            Spill::default(),
-        )
-        .await?;
+        self.update(writer, "replace", &found, change, vec![line])
+            .await?;
         Ok(Guarded::Ready(Replaced::Applied(Some(event))))
     }
 
     async fn withdraw_steered(
         &self,
         writer: &mut Writer,
-        request_id: &str,
-        digest: &str,
+        request_id: String,
+        digest: String,
     ) -> Result<Option<(TurnRecord, LoggedEvent)>, StoreError> {
-        let fields = Map::from_iter([
-            ("cancelled".to_owned(), Value::Bool(true)),
-            ("steered".to_owned(), Value::Bool(true)),
-        ]);
-        let body = encoded(&Outcome {
-            kind: "result",
-            request_id,
-            status: TurnState::Cancelled.as_str(),
-            fields: &fields,
-        })?;
-        self.open(writer, true).await?;
-        let Some(found) = self.read(writer, request_id).await? else {
+        let body = outcome_body(&request_id, TurnState::Cancelled, &steered_fields())?;
+        let Some(found) = self
+            .open_turn(writer, &request_id)
+            .await?
+            .filter(|f| f.record.state == TurnState::Queued && f.record.digest == digest)
+        else {
             return Ok(None);
         };
-        if found.record.state != TurnState::Queued || found.record.digest != digest {
-            return Ok(None);
-        }
         self.close(
             writer,
             "withdraw_steered",
@@ -2246,59 +2095,46 @@ impl<H: Sql + ?Sized> Log<H> {
     async fn retry(
         &self,
         writer: &mut Writer,
-        request_id: &str,
-        error: &str,
-        kind: &str,
+        request_id: String,
+        error: String,
+        kind: String,
         retry_at: u64,
     ) -> Result<Option<(TurnRecord, Option<LoggedEvent>)>, StoreError> {
-        self.open(writer, true).await?;
-        let Some(found) = self.read(writer, request_id).await? else {
+        let Some(found) = self.open_turn(writer, &request_id).await? else {
             return Ok(None);
         };
         if found.record.state.is_terminal() {
             return Ok(Some((found.record, None)));
         }
-        let retry = TurnRetry {
-            error: error.to_owned(),
-            kind: kind.to_owned(),
-            attempts: found
-                .record
-                .retry
-                .as_ref()
-                .map_or(0, |retry| retry.attempts)
-                + 1,
-            retry_at,
-        };
         let changed = found
             .record
             .retry
             .as_ref()
             .is_none_or(|old| old.error != error || old.kind != kind);
+        let retry = TurnRetry {
+            attempts: found.record.retry.as_ref().map_or(0, |r| r.attempts) + 1,
+            error,
+            kind,
+            retry_at,
+        };
         let line = if changed {
             let body = encoded(&Retrying {
                 tag: "retrying",
-                request_id,
-                error,
-                kind,
+                request_id: &request_id,
+                error: &retry.error,
+                kind: &retry.kind,
                 attempts: retry.attempts,
                 retry_at,
             })?;
-            Some(self.line(writer, request_id, body)?)
+            Some(writer.new_line(&request_id, body)?)
         } else {
             None
         };
         let event = line.as_ref().map(Line::logged);
-        let mut change = Self::change(&found.record);
+        let mut change = Change::for_record(&found.record);
         change.retry = Some(Some(serde_json::to_string(&retry).map_err(encoding)?));
-        self.update(
-            writer,
-            "retry",
-            &found,
-            change,
-            line.into_iter().collect(),
-            Spill::default(),
-        )
-        .await?;
+        self.update(writer, "retry", &found, change, line.into_iter().collect())
+            .await?;
         let mut record = found.record;
         record.retry = Some(retry);
         Ok(Some((record, event)))
@@ -2307,27 +2143,20 @@ impl<H: Sql + ?Sized> Log<H> {
     async fn interrupted(
         &self,
         writer: &mut Writer,
-        request_id: &str,
-        note: &str,
+        request_id: String,
+        note: String,
     ) -> Result<(), StoreError> {
-        self.open(writer, true).await?;
-        let Some(found) = self.read(writer, request_id).await? else {
+        let Some(found) = self
+            .open_turn(writer, &request_id)
+            .await?
+            .filter(|found| found.record.state == TurnState::Running)
+        else {
             return Ok(());
         };
-        if found.record.state != TurnState::Running {
-            return Ok(());
-        }
-        let mut change = Self::change(&found.record);
-        change.note = Some(Some(note.to_owned()));
-        self.update(
-            writer,
-            "interrupted",
-            &found,
-            change,
-            Vec::new(),
-            Spill::default(),
-        )
-        .await
+        let mut change = Change::for_record(&found.record);
+        change.note = Some(Some(note));
+        self.update(writer, "interrupted", &found, change, Vec::new())
+            .await
     }
 
     async fn select(
@@ -2349,11 +2178,9 @@ impl<H: Sql + ?Sized> Log<H> {
         let mut batch = max_bytes
             .map_or(limit, |bytes| limit.min(bytes / SEAL_BYTES + 1))
             .clamp(1, most);
-        let mut chunk_from: Option<u64> = None;
-        let mut tail_from: Option<u64> = None;
+        let (mut chunk_from, mut tail_from): (Option<u64>, Option<u64>) = (None, None);
         let (mut chunks_done, mut tails_done) = (false, false);
-        let scope = self.scope.to_string();
-        let start = after.to_string();
+        let (scope, start) = (self.scope.to_string(), after.to_string());
         let frontier = loop {
             let size = batch.to_string();
             let mut statements = Vec::new();
@@ -2380,14 +2207,14 @@ impl<H: Sql + ?Sized> Log<H> {
                         scope.clone(),
                         start.clone(),
                         tail_from.map_or_else(|| "-1".to_owned(), |seq| seq.to_string()),
-                        size.clone(),
+                        size,
                     ],
                 });
             }
-            let results = self
+            let mut results = self
                 .execute("page", &statements, &Spill::default(), None)
-                .await?;
-            let mut results = results.into_iter();
+                .await?
+                .into_iter();
             let mut take = |rows: Vec<SqlRow>| -> Result<(usize, Option<u64>), StoreError> {
                 let mut first = None;
                 for row in &rows {
@@ -2425,10 +2252,8 @@ impl<H: Sql + ?Sized> Log<H> {
             if frontier == u64::MAX || end.is_some_and(|end| frontier >= end) {
                 break frontier;
             }
-            let mut count = 0;
-            let mut bytes = 0_usize;
-            let mut enough = false;
-            for event in found.range(..=frontier).map(|(_, event)| event) {
+            let (mut count, mut bytes, mut enough) = (0, 0_usize, false);
+            for (_, event) in found.range(..=frontier) {
                 count += 1;
                 bytes = bytes.saturating_add(decoded_bytes(event.3.get())?);
                 if count >= limit || max_bytes.is_some_and(|max| bytes > max) {
@@ -2450,8 +2275,7 @@ impl<H: Sql + ?Sized> Log<H> {
         let known = events.len();
         events.truncate(limit);
         if let Some(max) = max_bytes {
-            let mut running = 0_usize;
-            let mut fitting = 0;
+            let (mut running, mut fitting) = (0_usize, 0);
             for event in &events {
                 running = running.saturating_add(decoded_bytes(event.3.get())?);
                 if fitting > 0 && running > max {
@@ -2467,7 +2291,9 @@ impl<H: Sql + ?Sized> Log<H> {
         };
         let mut logged = Vec::with_capacity(events.len());
         for (seq, created_at, request_id, mut body) in events {
-            self.loaded(&mut body).await?;
+            if body.get().starts_with(PAYLOAD_MARK) {
+                body = raw(self.load_value(body.get()).await?)?;
+            }
             logged.push(LoggedEvent {
                 seq,
                 request_id,
@@ -2478,56 +2304,32 @@ impl<H: Sql + ?Sized> Log<H> {
         Ok((logged, has_more))
     }
 
-    async fn page(
+    async fn read_page(
         &self,
         writer: &mut Writer,
-        after: u64,
-        limit: usize,
-    ) -> Result<LogPage, StoreError> {
-        self.open(writer, false).await?;
-        let (events, has_more) = self.select(writer, after, None, None, limit, None).await?;
-        Ok(page_of(events, after, has_more))
-    }
-
-    async fn page_bounded(
-        &self,
-        writer: &mut Writer,
-        after: u64,
-        limit: usize,
-        max_bytes: usize,
-    ) -> Result<LogPage, StoreError> {
-        self.open(writer, false).await?;
-        let (events, has_more) = self
-            .select(writer, after, None, None, limit, Some(max_bytes))
-            .await?;
-        Ok(page_of(events, after, has_more))
-    }
-
-    async fn turn_events(
-        &self,
-        writer: &mut Writer,
-        request_id: &str,
+        request_id: Option<String>,
         after: u64,
         limit: usize,
         max_bytes: Option<usize>,
     ) -> Result<LogPage, StoreError> {
         self.open(writer, false).await?;
-        let Some(found) = self.read(writer, request_id).await? else {
-            return Ok(page_of(Vec::new(), after, false));
+        let (start, end) = match &request_id {
+            Some(id) => {
+                let Some(found) = self.read(writer, id).await? else {
+                    return Ok(page_of(Vec::new(), after, false));
+                };
+                (
+                    after.max(found.record.first_seq.saturating_sub(1)),
+                    found.record.last_seq,
+                )
+            }
+            None => (after, None),
         };
-        let start = after.max(found.record.first_seq.saturating_sub(1));
         if limit == 0 {
             return Ok(page_of(Vec::new(), start, true));
         }
         let (events, has_more) = self
-            .select(
-                writer,
-                start,
-                found.record.last_seq,
-                Some(request_id),
-                limit,
-                max_bytes,
-            )
+            .select(writer, start, end, request_id.as_deref(), limit, max_bytes)
             .await?;
         Ok(page_of(events, start, has_more))
     }
@@ -2535,7 +2337,7 @@ impl<H: Sql + ?Sized> Log<H> {
     async fn import(
         &self,
         writer: &mut Writer,
-        turns: &[ImportedTurn],
+        turns: Vec<ImportedTurn>,
     ) -> Result<usize, StoreError> {
         self.open(writer, true).await?;
         let ids = serde_json::to_string(
@@ -2552,9 +2354,8 @@ impl<H: Sql + ?Sized> Log<H> {
             .map(|row| text(row, 0).map(str::to_owned))
             .collect::<Result<_, _>>()?;
         let mut spill = Spill::default();
-        let mut lines = Vec::new();
-        let mut rows = Vec::new();
-        for turn in turns {
+        let (mut lines, mut rows) = (Vec::new(), Vec::new());
+        for turn in &turns {
             if existing.contains(&turn.request_id) {
                 continue;
             }
@@ -2562,18 +2363,11 @@ impl<H: Sql + ?Sized> Log<H> {
                 .result
                 .as_ref()
                 .filter(|_| turn.state.is_terminal())
-                .map(|fields| {
-                    encoded(&Outcome {
-                        kind: "result",
-                        request_id: &turn.request_id,
-                        status: turn.state.as_str(),
-                        fields,
-                    })
-                })
+                .map(|fields| outcome_body(&turn.request_id, turn.state, fields))
                 .transpose()?;
             let last_seq = match (&result, turn.last_seq) {
                 (Some(body), None) => {
-                    let line = self.line(writer, &turn.request_id, body.clone())?;
+                    let line = writer.new_line(&turn.request_id, body.clone())?;
                     let seq = line.seq;
                     lines.push(line);
                     Some(seq)
@@ -2643,13 +2437,13 @@ impl<H: Sql + ?Sized> Log<H> {
         &self,
         writer: &mut Writer,
         after: u64,
-        events: &[LoggedEvent],
+        events: Vec<LoggedEvent>,
     ) -> Result<u64, StoreError> {
         let Some(last) = events.last() else {
             return Ok(after);
         };
         let mut previous = after;
-        for event in events {
+        for event in &events {
             if event.seq <= previous {
                 return Err(StoreError::NotCommitted(format!(
                     "imported session log events must ascend after seq {previous}, but seq {} follows it",
@@ -2805,24 +2599,18 @@ impl WriterTask {
         }
     }
 
-    fn job<R, F>(job: F) -> (WriterJob, oneshot::Receiver<R>)
-    where
-        R: Send + 'static,
-        F: for<'a> FnOnce(&'a mut Writer) -> HostFuture<'a, R> + Send + 'static,
-    {
+    fn job<R: Send + 'static>(
+        job: impl for<'a> FnOnce(&'a mut Writer) -> HostFuture<'a, R> + Send + 'static,
+    ) -> (WriterJob, oneshot::Receiver<R>) {
         let (mut sender, receiver) = oneshot::channel();
         let job: WriterJob = Box::new(move |writer| {
             Box::pin(async move {
                 if sender.is_closed() {
                     return;
                 }
-                let work = job(writer);
-                let output = {
-                    let abandoned = Box::pin(sender.closed());
-                    match select(work, abandoned).await {
-                        Either::Left((output, _)) => Some(output),
-                        Either::Right(_) => None,
-                    }
+                let output = match select(job(writer), Box::pin(sender.closed())).await {
+                    Either::Left((output, _)) => Some(output),
+                    Either::Right(_) => None,
                 };
                 if let Some(output) = output {
                     drop(sender.send(output));
@@ -2964,9 +2752,10 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         }
         let held = writer.held.swap(0, Ordering::Relaxed);
         if sim::mutated(sim::Mutation::StagedDropped) {
-            return 0;
+            0
+        } else {
+            held
         }
-        held
     }
 
     fn retire_unsent(&self, writer: &Arc<WriterTask>) -> Result<(), StoreError> {
@@ -2992,11 +2781,10 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         Ok(())
     }
 
-    async fn write<R, F>(&self, job: F) -> Result<R, StoreError>
-    where
-        R: Send + 'static,
-        F: for<'a> FnOnce(&'a Log<H>, &'a mut Writer) -> Logged<'a, R> + Send + 'static,
-    {
+    async fn write<R: Send + 'static>(
+        &self,
+        job: impl for<'a> FnOnce(&'a Log<H>, &'a mut Writer) -> Logged<'a, R> + Send + 'static,
+    ) -> Result<R, StoreError> {
         let log = Arc::clone(&self.log);
         let (job, reply) =
             WriterTask::job(move |writer| Box::pin(async move { job(&log, writer).await }));
@@ -3026,7 +2814,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
             return Ok(Vec::new());
         }
         let entries = entries.to_vec();
-        self.write(move |log, writer| Box::pin(async move { log.stage(writer, &entries).await }))
+        self.write(move |log, writer| Box::pin(log.stage(writer, entries)))
             .await
     }
 
@@ -3047,9 +2835,14 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
     }
 
     pub async fn turn(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
-        let request_id = request_id.to_owned();
-        self.write(move |log, writer| Box::pin(async move { log.turn(writer, &request_id).await }))
-            .await
+        let id = request_id.to_owned();
+        self.write(move |log, writer| {
+            Box::pin(async move {
+                log.open(writer, false).await?;
+                Ok(log.read(writer, &id).await?.map(|row| row.record))
+            })
+        })
+        .await
     }
 
     pub async fn pending(&self) -> Result<Vec<TurnRecord>, StoreError> {
@@ -3067,28 +2860,16 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
             kind: "queued",
             request_id: id,
         })?;
-        let metadata = submission.metadata.get();
-        if let Some(limit) = self.log.limit {
-            let row = record_bytes(
-                TURN_TEXTS,
-                self.log.scope.len()
-                    + id.len()
-                    + digest.len()
-                    + TurnState::Running.as_str().len()
-                    + prompt.len()
-                    + submission.hand.as_deref().map_or(0, str::len)
-                    + metadata.len(),
-                TURN_INTEGERS,
-            );
-            let accepted = event_bytes(
-                &self.log.scope,
-                Some(id),
-                accepted_bytes(id, &stored.instruction).map_err(encoding)?,
-            );
-            let bytes = row.max(accepted);
-            if bytes > limit {
-                return Ok(Submitted::TooLarge { bytes, limit });
-            }
+        if let Some((bytes, limit)) = self.log.turn_over_limit(
+            id,
+            &digest,
+            prompt.len(),
+            submission.hand.as_deref(),
+            submission.metadata.get().len(),
+            &stored.instruction,
+            None,
+        )? {
+            return Ok(Submitted::TooLarge { bytes, limit });
         }
         self.log.put_blobs(&images).await?;
         let submit = Submit {
@@ -3105,8 +2886,8 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
     }
 
     pub async fn start(&self, request_id: &str) -> Result<Option<Started>, StoreError> {
-        let request_id = request_id.to_owned();
-        self.write(move |log, writer| Box::pin(async move { log.start(writer, &request_id).await }))
+        let id = request_id.to_owned();
+        self.write(move |log, writer| Box::pin(log.start(writer, id)))
             .await
     }
 
@@ -3116,11 +2897,9 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         state: TurnState,
         fields: &Map<String, Value>,
     ) -> Result<Option<(TurnRecord, LoggedEvent)>, StoreError> {
-        let (request_id, fields) = (request_id.to_owned(), fields.clone());
-        self.write(move |log, writer| {
-            Box::pin(async move { log.finish(writer, &request_id, state, &fields).await })
-        })
-        .await
+        let (id, fields) = (request_id.to_owned(), fields.clone());
+        self.write(move |log, writer| Box::pin(log.finish(writer, id, state, fields)))
+            .await
     }
 
     pub async fn cancel(
@@ -3128,11 +2907,9 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         request_id: &str,
         fields: &Map<String, Value>,
     ) -> Result<Option<(TurnRecord, Option<LoggedEvent>)>, StoreError> {
-        let (request_id, fields) = (request_id.to_owned(), fields.clone());
-        self.write(move |log, writer| {
-            Box::pin(async move { log.cancel(writer, &request_id, &fields).await })
-        })
-        .await
+        let (id, fields) = (request_id.to_owned(), fields.clone());
+        self.write(move |log, writer| Box::pin(log.cancel(writer, id, fields)))
+            .await
     }
 
     pub async fn replace_queued(
@@ -3153,13 +2930,9 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         text: &str,
         steering: bool,
     ) -> Result<Guarded<Replaced>, StoreError> {
-        let (request_id, edit_id, text) =
-            (request_id.to_owned(), edit_id.to_owned(), text.to_owned());
+        let (id, edit, text) = (request_id.to_owned(), edit_id.to_owned(), text.to_owned());
         self.write(move |log, writer| {
-            Box::pin(async move {
-                log.replace_queued(writer, &request_id, &edit_id, &text, steering)
-                    .await
-            })
+            Box::pin(log.replace_queued(writer, id, edit, text, steering))
         })
         .await
     }
@@ -3169,11 +2942,9 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         request_id: &str,
         digest: &str,
     ) -> Result<Option<(TurnRecord, LoggedEvent)>, StoreError> {
-        let (request_id, digest) = (request_id.to_owned(), digest.to_owned());
-        self.write(move |log, writer| {
-            Box::pin(async move { log.withdraw_steered(writer, &request_id, &digest).await })
-        })
-        .await
+        let (id, digest) = (request_id.to_owned(), digest.to_owned());
+        self.write(move |log, writer| Box::pin(log.withdraw_steered(writer, id, digest)))
+            .await
     }
 
     pub async fn retry(
@@ -3183,30 +2954,41 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         kind: &str,
         retry_at: u64,
     ) -> Result<Option<(TurnRecord, Option<LoggedEvent>)>, StoreError> {
-        let (request_id, error, kind) = (request_id.to_owned(), error.to_owned(), kind.to_owned());
-        self.write(move |log, writer| {
-            Box::pin(async move {
-                log.retry(writer, &request_id, &error, &kind, retry_at)
-                    .await
-            })
-        })
-        .await
+        let (id, error, kind) = (request_id.to_owned(), error.to_owned(), kind.to_owned());
+        self.write(move |log, writer| Box::pin(log.retry(writer, id, error, kind, retry_at)))
+            .await
     }
 
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
-        let (request_id, note) = (request_id.to_owned(), note.to_owned());
-        self.write(move |log, writer| {
-            Box::pin(async move { log.interrupted(writer, &request_id, &note).await })
-        })
-        .await
+        let (id, note) = (request_id.to_owned(), note.to_owned());
+        self.write(move |log, writer| Box::pin(log.interrupted(writer, id, note)))
+            .await
+    }
+
+    async fn read_page(
+        &self,
+        request_id: Option<&str>,
+        after: u64,
+        limit: usize,
+        max_bytes: Option<usize>,
+    ) -> Result<LogPage, StoreError> {
+        if limit == 0 {
+            if max_bytes.is_some() {
+                return Err(StoreError::NotCommitted(
+                    "bounded session log pages require a positive event count".into(),
+                ));
+            }
+            if request_id.is_none() {
+                return Ok(page_of(Vec::new(), after, true));
+            }
+        }
+        let id = request_id.map(str::to_owned);
+        self.write(move |log, writer| Box::pin(log.read_page(writer, id, after, limit, max_bytes)))
+            .await
     }
 
     pub async fn page(&self, after: u64, limit: usize) -> Result<LogPage, StoreError> {
-        if limit == 0 {
-            return Ok(page_of(Vec::new(), after, true));
-        }
-        self.write(move |log, writer| Box::pin(log.page(writer, after, limit)))
-            .await
+        self.read_page(None, after, limit, None).await
     }
 
     pub async fn page_bounded(
@@ -3215,13 +2997,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         limit: usize,
         max_bytes: usize,
     ) -> Result<LogPage, StoreError> {
-        if limit == 0 {
-            return Err(StoreError::NotCommitted(
-                "bounded session log pages require a positive event count".into(),
-            ));
-        }
-        self.write(move |log, writer| Box::pin(log.page_bounded(writer, after, limit, max_bytes)))
-            .await
+        self.read_page(None, after, limit, Some(max_bytes)).await
     }
 
     pub async fn turn_page(
@@ -3230,7 +3006,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         after: u64,
         limit: usize,
     ) -> Result<LogPage, StoreError> {
-        self.turn_events(request_id, after, limit, None).await
+        self.read_page(Some(request_id), after, limit, None).await
     }
 
     pub async fn turn_page_bounded(
@@ -3240,30 +3016,8 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
         limit: usize,
         max_bytes: usize,
     ) -> Result<LogPage, StoreError> {
-        if limit == 0 {
-            return Err(StoreError::NotCommitted(
-                "bounded session log pages require a positive event count".into(),
-            ));
-        }
-        self.turn_events(request_id, after, limit, Some(max_bytes))
+        self.read_page(Some(request_id), after, limit, Some(max_bytes))
             .await
-    }
-
-    async fn turn_events(
-        &self,
-        request_id: &str,
-        after: u64,
-        limit: usize,
-        max_bytes: Option<usize>,
-    ) -> Result<LogPage, StoreError> {
-        let request_id = request_id.to_owned();
-        self.write(move |log, writer| {
-            Box::pin(async move {
-                log.turn_events(writer, &request_id, after, limit, max_bytes)
-                    .await
-            })
-        })
-        .await
     }
 
     pub async fn import(&self, turns: &[ImportedTurn]) -> Result<usize, StoreError> {
@@ -3271,7 +3025,7 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
             return Ok(0);
         }
         let turns = turns.to_vec();
-        self.write(move |log, writer| Box::pin(async move { log.import(writer, &turns).await }))
+        self.write(move |log, writer| Box::pin(log.import(writer, turns)))
             .await
     }
 
@@ -3284,11 +3038,10 @@ impl<H: Sql + Send + Sync + ?Sized + 'static> SessionLog<H> {
             return Ok(after);
         }
         let events = events.to_vec();
-        self.write(move |log, writer| {
-            Box::pin(async move { log.import_events(writer, after, &events).await })
-        })
-        .await
+        self.write(move |log, writer| Box::pin(log.import_events(writer, after, events)))
+            .await
     }
+
     async fn recorded(&self, recording: Recording<'_>) -> Result<Vec<LoggedEvent>, String> {
         let unannotated = Map::new();
         let compact = self.log.compact.then_some(recording.session_id);

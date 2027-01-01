@@ -1,30 +1,31 @@
+use super::selection::{self, Shell};
+use nanocode_executor::{
+    JoinHandle,
+    process::{ChildStderr, ChildStdout, Command},
+};
+use nanocode_io::{AsyncRead, AsyncReadExt};
+use nanocode_process_contracts::{LastActivity, MIN_REDACTED_SECRET_BYTES, REDACTED, Redactor};
+use nanocode_sync::{Actor, Stopped, mpsc, oneshot};
+#[cfg(unix)]
+use nanocode_sys::libc;
+#[cfg(unix)]
+use std::os::unix::process::ExitStatusExt;
 use std::{
     env,
     ffi::{OsStr, OsString},
-    io::{self, Write},
+    io::{self, Read as _, Write as _},
     path::Path,
     process::{ExitStatus, Stdio},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
 
-use nanocode_executor::JoinHandle;
-use nanocode_executor::process::{ChildStderr, ChildStdout, Command};
-use nanocode_sync::{mpsc, oneshot};
-
-use nanocode_process_contracts::{MIN_REDACTED_SECRET_BYTES, REDACTED, Redactor};
-#[cfg(unix)]
-use nanocode_sys::libc;
-#[cfg(unix)]
-use std::os::unix::process::ExitStatusExt;
-
-use super::selection::Shell;
-
+pub(super) const READ_BUFFER_LENGTH: usize = 8 * 1024;
+const REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const SENSITIVE_ENV_PARTS: [&str; 3] = ["KEY", "SECRET", "TOKEN"];
-
 const NORMALIZED_ENVIRONMENT: [(&str, &str); 10] = [
     ("NO_COLOR", "1"),
     ("TERM", "dumb"),
@@ -36,6 +37,15 @@ const NORMALIZED_ENVIRONMENT: [(&str, &str); 10] = [
     ("GIT_PAGER", "cat"),
     ("GH_PAGER", "cat"),
     ("CODEX_CI", "1"),
+];
+#[cfg(unix)]
+const SESSION_DEFAULT_SIGNALS: [libc::c_int; 6] = [
+    libc::SIGCHLD,
+    libc::SIGHUP,
+    libc::SIGINT,
+    libc::SIGQUIT,
+    libc::SIGTERM,
+    libc::SIGALRM,
 ];
 
 pub(super) struct SpawnedProcess {
@@ -56,7 +66,7 @@ pub(super) struct ProcessChild {
 pub(super) struct Exit {
     done: AtomicBool,
     ended: nanocode_sync::Notify,
-    waiters: std::sync::OnceLock<Arc<nanocode_sync::Notify>>,
+    waiters: OnceLock<Arc<nanocode_sync::Notify>>,
 }
 
 impl Exit {
@@ -73,8 +83,7 @@ impl Exit {
     }
 
     pub(super) async fn wait(&self) {
-        let ended = self.ended.notified();
-        let mut ended = std::pin::pin!(ended);
+        let mut ended = std::pin::pin!(self.ended.notified());
         ended.as_mut().enable();
         if !self.get() {
             ended.await;
@@ -93,19 +102,15 @@ pub(super) struct Completion {
 }
 
 impl Completion {
-    fn native(status: ExitStatus, code: i32) -> Self {
+    pub(super) fn piped(status: ExitStatus) -> Self {
         #[cfg(unix)]
         let killed = status.signal() == Some(libc::SIGKILL);
         #[cfg(not(unix))]
-        let killed = {
-            let _ = status;
-            false
-        };
-        Self { code, killed }
-    }
-
-    pub(super) fn piped(status: ExitStatus) -> Self {
-        Self::native(status, exit_code(status))
+        let killed = false;
+        Self {
+            code: exit_code(status),
+            killed,
+        }
     }
 
     pub(super) const fn killed(self) -> bool {
@@ -126,49 +131,45 @@ impl ProcessChild {
     ) -> Self {
         #[cfg(not(unix))]
         let _ = io_driver_available;
-        let (commands, mut received) = mpsc::unbounded_channel();
-        let process_group = SharedProcessGroup(commands);
+        let (commands, mut received) = mpsc::unbounded_channel::<GroupCommand>();
         let mut guard = ProcessGroupGuard::new(pid);
         let exited = Arc::new(Exit::default());
         let reaped = Arc::clone(&exited);
         let wait = nanocode_platform::spawn_task(async move {
             let mut listening = true;
             #[cfg(unix)]
-            let mut exited = if io_driver_available {
-                match nanocode_executor::signal::unix::signal(
-                    nanocode_executor::signal::unix::SignalKind::child(),
-                ) {
-                    Ok(signal) => Some(signal),
-                    Err(error) => {
+            let mut sig = io_driver_available
+                .then(|| {
+                    nanocode_executor::signal::unix::signal(
+                        nanocode_executor::signal::unix::SignalKind::child(),
+                    )
+                    .inspect_err(|error| {
                         nanocode_trace::warn!(%error, "shell exit notifications unavailable; using polling");
-                        None
-                    }
-                }
-            } else {
-                None
-            };
+                    })
+                    .ok()
+                })
+                .flatten();
             loop {
-                while let Ok(command) = received.try_recv() {
-                    command.apply(&mut guard);
+                while let Ok(cmd) = received.try_recv() {
+                    cmd.apply(&mut guard);
                 }
                 match try_wait() {
                     Ok(None) => {}
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                     Ok(Some(status)) => {
                         guard.disarm();
                         reaped.mark();
                         return Ok(status);
                     }
-
-                    Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
-                    Err(error) => {
+                    Err(e) => {
                         guard.disarm();
                         reaped.mark();
-                        return Err(error);
+                        return Err(e);
                     }
                 }
                 let exit = async {
                     #[cfg(unix)]
-                    if let Some(signal) = exited.as_mut() {
+                    if let Some(signal) = sig.as_mut() {
                         return signal.recv().await.is_some();
                     }
                     nanocode_platform::sleep(REAP_POLL_INTERVAL).await;
@@ -182,7 +183,7 @@ impl ProcessChild {
                     notified = exit => {
                         #[cfg(unix)]
                         if !notified {
-                            exited = None;
+                            sig = None;
                         }
                         #[cfg(not(unix))]
                         let _ = notified;
@@ -192,7 +193,7 @@ impl ProcessChild {
         });
         Self {
             reaping: Reaping::Waiting(wait),
-            process_group,
+            process_group: SharedProcessGroup(commands),
             exited,
             group: Some(pid),
         }
@@ -203,8 +204,7 @@ impl ProcessChild {
         mut guard: ProcessGroupGuard,
         mut exit: oneshot::Receiver<io::Result<i32>>,
     ) -> Self {
-        let (commands, mut received) = mpsc::unbounded_channel();
-        let process_group = SharedProcessGroup(commands);
+        let (commands, mut received) = mpsc::unbounded_channel::<GroupCommand>();
         let exited = Arc::new(Exit::default());
         let reaped = Arc::clone(&exited);
         let wait = nanocode_platform::spawn_task(async move {
@@ -232,7 +232,7 @@ impl ProcessChild {
         });
         Self {
             reaping: Reaping::Waiting(wait),
-            process_group,
+            process_group: SharedProcessGroup(commands),
             exited,
             group: None,
         }
@@ -252,22 +252,20 @@ impl ProcessChild {
     }
 
     pub(super) async fn wait(&mut self) -> io::Result<i32> {
-        self.completion().await.map(|status| status.code)
+        self.completion().await.map(|s| s.code)
     }
 
     pub(super) async fn completion(&mut self) -> io::Result<Completion> {
-        fn copy(result: &io::Result<Completion>) -> io::Result<Completion> {
-            match result {
-                Ok(status) => Ok(*status),
-                Err(error) => Err(io::Error::new(error.kind(), error.to_string())),
-            }
-        }
+        let copy = |r: &io::Result<Completion>| match r {
+            Ok(s) => Ok(*s),
+            Err(e) => Err(io::Error::new(e.kind(), e.to_string())),
+        };
         let result = match &mut self.reaping {
-            Reaping::Reaped(result) => return copy(result),
+            Reaping::Reaped(r) => return copy(r),
             Reaping::Waiting(wait) => wait
                 .await
-                .map_err(|error| io::Error::other(format!("shell wait task failed: {error}")))
-                .and_then(|result| result),
+                .map_err(|e| io::Error::other(format!("shell wait task failed: {e}")))
+                .and_then(|r| r),
         };
         let reply = copy(&result);
         self.reaping = Reaping::Reaped(result);
@@ -280,8 +278,6 @@ impl Drop for ProcessChild {
         self.process_group.terminate_and_disarm();
     }
 }
-
-pub(super) const REAP_POLL_INTERVAL: Duration = Duration::from_millis(10);
 
 type Reply<T> = oneshot::Sender<io::Result<T>>;
 
@@ -336,9 +332,7 @@ impl SharedProcessGroup {
 
 type PtyWrite = (Vec<u8>, oneshot::Sender<io::Result<()>>);
 
-pub(super) enum ProcessStdin {
-    Pty(mpsc::UnboundedSender<PtyWrite>),
-}
+pub(super) struct ProcessStdin(mpsc::UnboundedSender<PtyWrite>);
 
 impl ProcessStdin {
     #[cfg(unix)]
@@ -349,22 +343,23 @@ impl ProcessStdin {
             while let Some((bytes, reply)) = writes.blocking_recv() {
                 drop(reply.send(writer.write_all(&bytes).and_then(|()| writer.flush())));
             }
-            end_input(&mut writer);
+            if let Ok(settings) = nanocode_sys::unix::terminal_attributes(&writer) {
+                let end = settings.end_of_file();
+                if end != 0 {
+                    drop(writer.write_all(&[b'\n', end]));
+                }
+            }
         }));
-        Self::Pty(sender)
+        Self(sender)
     }
 
     pub(super) async fn write(&mut self, bytes: &[u8]) -> io::Result<()> {
-        match self {
-            Self::Pty(writer) => {
-                let stopped = || io::Error::new(io::ErrorKind::BrokenPipe, "PTY writer stopped");
-                let (reply, written) = oneshot::channel();
-                writer
-                    .send((bytes.to_vec(), reply))
-                    .map_err(|_| stopped())?;
-                written.await.map_err(|_| stopped())?
-            }
-        }
+        let stopped = || io::Error::new(io::ErrorKind::BrokenPipe, "PTY writer stopped");
+        let (reply, written) = oneshot::channel();
+        self.0
+            .send((bytes.to_vec(), reply))
+            .map_err(|_| stopped())?;
+        written.await.map_err(|_| stopped())?
     }
 }
 
@@ -385,8 +380,7 @@ pub(super) enum ProcessOutput {
 
 pub(super) trait Ready {
     fn ready(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>>;
-
-    fn open(&self) -> super::output::Open;
+    fn open(&self) -> Open;
 }
 
 #[cfg(unix)]
@@ -394,9 +388,9 @@ fn ready(pipe: impl std::os::fd::AsFd, buffer: &mut [u8]) -> io::Result<Option<u
     loop {
         match nanocode_sys::unix::read(&pipe, &mut *buffer) {
             Ok(read) => return Ok(Some(read)),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Ok(None),
-            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
-            Err(error) => return Err(error),
+            Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(None),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
         }
     }
 }
@@ -410,9 +404,8 @@ impl Ready for ChildStdout {
     fn ready(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
         ready(&*self, buffer)
     }
-
-    fn open(&self) -> super::output::Open {
-        super::output::Open::new(self)
+    fn open(&self) -> Open {
+        Open::new(self)
     }
 }
 
@@ -420,9 +413,31 @@ impl Ready for ChildStderr {
     fn ready(&mut self, buffer: &mut [u8]) -> io::Result<Option<usize>> {
         ready(&*self, buffer)
     }
+    fn open(&self) -> Open {
+        Open::new(self)
+    }
+}
 
-    fn open(&self) -> super::output::Open {
-        super::output::Open::new(self)
+pub(super) fn with_default_shell(environment: &mut Vec<(OsString, OsString)>) {
+    let bash = OsString::from(selection::default_shell_path());
+    if !environment.iter().any(|(name, _)| name == "SHELL") {
+        environment.push((OsString::from("SHELL"), bash.clone()));
+    }
+    environment.push((OsString::from("PSH_NAME"), bash));
+}
+
+#[cfg(unix)]
+pub(super) async fn spawn_fast(
+    script: &str,
+    workdir: &Path,
+    shell: &Shell,
+    login: bool,
+    environment: &[(OsString, OsString)],
+    streams: super::embedded::Streams,
+) -> Option<SpawnedProcess> {
+    match super::embedded::spawn(script, workdir, environment, login, streams) {
+        Some(spawned) => Some(spawned),
+        None => super::warm::spawn(script, workdir, shell, login, environment).await,
     }
 }
 
@@ -443,17 +458,6 @@ pub(super) fn spawn(
             "a terminal session (tty) needs a Unix host",
         ));
     }
-
-    spawn_pipes(script, workspace, shell, login, environment)
-}
-
-fn spawn_pipes(
-    script: &str,
-    workspace: &Path,
-    shell: &Shell,
-    login: bool,
-    environment: &[(OsString, OsString)],
-) -> io::Result<SpawnedProcess> {
     let mut command = Command::new(shell.path());
     command
         .args(shell.args(script, login))
@@ -466,7 +470,6 @@ fn spawn_pipes(
         .kill_on_drop(true);
     #[cfg(unix)]
     command.process_group(0);
-
     let mut child = command.spawn()?;
     let pid = child
         .id()
@@ -476,7 +479,7 @@ fn spawn_pipes(
         stderr: child.stderr.take(),
     };
     let child = ProcessChild::new(
-        move || child.try_wait().map(|status| status.map(Completion::piped)),
+        move || child.try_wait().map(|s| s.map(Completion::piped)),
         pid,
         true,
     );
@@ -496,12 +499,12 @@ fn spawn_pty(
     login: bool,
     environment: &[(OsString, OsString)],
 ) -> io::Result<SpawnedProcess> {
-    let (controller, terminal) = open_terminal()?;
+    let (controller, terminal) = nanocode_sys::unix::open_pseudoterminal()?;
     nanocode_sys::unix::set_window_size(
         &terminal,
         nanocode_sys::unix::WindowSize {
-            rows: TERMINAL_ROWS,
-            columns: TERMINAL_COLUMNS,
+            rows: 24,
+            columns: 80,
         },
     )?;
     let mut command = std::process::Command::new(shell.path());
@@ -513,21 +516,16 @@ fn spawn_pty(
         .stdin(Stdio::from(terminal.try_clone()?))
         .stdout(Stdio::from(terminal.try_clone()?))
         .stderr(Stdio::from(terminal));
-    lead_session(&mut command);
+    nanocode_sys::unix::lead_session(&mut command, &SESSION_DEFAULT_SIGNALS);
     let mut child = command.spawn()?;
     drop(command);
     let pid = child.id();
     let reader = std::fs::File::from(controller.try_clone()?);
     let child = ProcessChild::new(
-        move || {
-            child.try_wait().map(|status| {
-                status.map(|status| Completion::native(status, exit_code(status)))
-            })
-        },
+        move || child.try_wait().map(|s| s.map(Completion::piped)),
         pid,
         false,
     );
-
     Ok(SpawnedProcess {
         process_group: child.process_group.clone(),
         child,
@@ -536,52 +534,13 @@ fn spawn_pty(
     })
 }
 
-#[cfg(unix)]
-const TERMINAL_ROWS: u16 = 24;
-#[cfg(unix)]
-const TERMINAL_COLUMNS: u16 = 80;
-
-#[cfg(unix)]
-const SESSION_DEFAULT_SIGNALS: [libc::c_int; 6] = [
-    libc::SIGCHLD,
-    libc::SIGHUP,
-    libc::SIGINT,
-    libc::SIGQUIT,
-    libc::SIGTERM,
-    libc::SIGALRM,
-];
-
-#[cfg(unix)]
-fn open_terminal() -> io::Result<(std::os::fd::OwnedFd, std::os::fd::OwnedFd)> {
-    nanocode_sys::unix::open_pseudoterminal()
-}
-
-#[cfg(unix)]
-fn lead_session(command: &mut std::process::Command) {
-    nanocode_sys::unix::lead_session(command, &SESSION_DEFAULT_SIGNALS);
-}
-
-#[cfg(unix)]
-fn end_input(writer: &mut std::fs::File) {
-    let Ok(settings) = nanocode_sys::unix::terminal_attributes(&*writer) else {
-        return;
-    };
-    let end = settings.end_of_file();
-    if end != 0 {
-        drop(writer.write_all(&[b'\n', end]));
+fn exit_code(status: ExitStatus) -> i32 {
+    #[cfg(unix)]
+    if let Some(signal) = status.signal() {
+        return status
+            .code()
+            .unwrap_or_else(|| 128_i32.saturating_add(signal));
     }
-}
-
-#[cfg(unix)]
-fn exit_code(status: ExitStatus) -> i32 {
-    status
-        .code()
-        .or_else(|| status.signal().map(|signal| 128_i32.saturating_add(signal)))
-        .unwrap_or(1)
-}
-
-#[cfg(not(unix))]
-fn exit_code(status: ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
@@ -618,13 +577,12 @@ impl ProcessGroupGuard {
     pub(super) fn interrupt(&self) -> io::Result<()> {
         match &self.guarded {
             None => Ok(()),
-            Some(Guarded::Group(process_group)) => {
-                match nanocode_platform::unix::signal_group(*process_group, libc::SIGINT) {
-                    Err(error) if error.raw_os_error() != Some(libc::ESRCH) => Err(error),
-                    Ok(()) | Err(_) => Ok(()),
+            Some(Guarded::Group(pg)) => {
+                match nanocode_platform::unix::signal_group(*pg, libc::SIGINT) {
+                    Err(e) if e.raw_os_error() != Some(libc::ESRCH) => Err(e),
+                    _ => Ok(()),
                 }
             }
-            #[cfg(unix)]
             Some(Guarded::Running(running)) => {
                 running.interrupt();
                 Ok(())
@@ -639,20 +597,19 @@ impl ProcessGroupGuard {
 
     #[cfg(unix)]
     fn terminate(&self) -> io::Result<bool> {
-        let process_group = match &self.guarded {
+        let pg = match &self.guarded {
             None => return Ok(false),
-            Some(Guarded::Group(process_group)) => *process_group,
-            #[cfg(unix)]
+            Some(Guarded::Group(pg)) => *pg,
             Some(Guarded::Running(running)) => {
                 running.stop();
                 return Ok(false);
             }
         };
         for signal in [libc::SIGSTOP, libc::SIGKILL] {
-            match nanocode_platform::unix::signal_group(process_group, signal) {
+            match nanocode_platform::unix::signal_group(pg, signal) {
                 Ok(()) => {}
-                Err(error) if error.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
-                Err(error) => return Err(error),
+                Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return Ok(false),
+                Err(e) => return Err(e),
             }
         }
         Ok(true)
@@ -660,12 +617,11 @@ impl ProcessGroupGuard {
 
     #[cfg(windows)]
     fn terminate(&self) -> io::Result<bool> {
-        let Some(Guarded::Group(process_group)) = &self.guarded else {
+        let Some(Guarded::Group(pg)) = &self.guarded else {
             return Ok(false);
         };
-
         std::process::Command::new("taskkill.exe")
-            .args(["/PID", &process_group.to_string(), "/T", "/F"])
+            .args(["/PID", &pg.to_string(), "/T", "/F"])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -705,6 +661,15 @@ pub(super) fn sanitized_environment(
 ) -> (Vec<(OsString, OsString)>, Redactor) {
     let mut environment = Vec::new();
     let mut redactor = Redactor::raw(MIN_REDACTED_SECRET_BYTES);
+    let set = |env: &mut Vec<(OsString, OsString)>, name: OsString, value: OsString| {
+        env.retain(|(c, _)| c != &name);
+        env.push((name, value));
+    };
+    let redact_if_long = |r: &mut Redactor, value: &OsStr| {
+        if let Some(v) = value.to_str().filter(|v| v.len() >= 8) {
+            r.add(v, REDACTED);
+        }
+    };
     for (name, value) in secret_overrides {
         if let Some(value) = value.to_str() {
             redactor.add(value, &format!("[secret {}]", name.to_string_lossy()));
@@ -715,39 +680,24 @@ pub(super) fn sanitized_environment(
             continue;
         }
         if is_sensitive_name(&name) {
-            if let Some(value) = value.to_str().filter(|value| value.len() >= 8) {
-                redactor.add(value, REDACTED);
-            }
+            redact_if_long(&mut redactor, &value);
         } else {
             environment.push((name, value));
         }
     }
-    normalize_environment(&mut environment);
+    for (name, value) in NORMALIZED_ENVIRONMENT {
+        set(&mut environment, name.into(), value.into());
+    }
     for (name, value) in crate::command_environment().iter().chain(overrides) {
-        environment.retain(|(candidate, _)| candidate != name);
-        environment.push((name.clone(), value.clone()));
-        if is_sensitive_name(name)
-            && let Some(value) = value.to_str().filter(|value| value.len() >= 8)
-        {
-            redactor.add(value, REDACTED);
+        set(&mut environment, name.clone(), value.clone());
+        if is_sensitive_name(name) {
+            redact_if_long(&mut redactor, value);
         }
     }
     for (name, value) in secret_overrides {
-        environment.retain(|(candidate, _)| candidate != name);
-        environment.push((name.clone(), value.clone()));
+        set(&mut environment, name.clone(), value.clone());
     }
     (environment, redactor)
-}
-
-fn normalize_environment(environment: &mut Vec<(OsString, OsString)>) {
-    environment.retain(|(candidate, _)| {
-        NORMALIZED_ENVIRONMENT
-            .iter()
-            .all(|(name, _)| candidate != name)
-    });
-    for (name, value) in NORMALIZED_ENVIRONMENT {
-        environment.push((name.into(), value.into()));
-    }
 }
 
 #[must_use]
@@ -758,11 +708,171 @@ pub fn ambient_sensitive_environment() -> Vec<(OsString, OsString)> {
 }
 
 fn is_sensitive_name(name: &OsStr) -> bool {
-    name.as_encoded_bytes()
-        .split(|byte| *byte == b'_')
-        .any(|part| {
-            SENSITIVE_ENV_PARTS
-                .iter()
-                .any(|sensitive| part.eq_ignore_ascii_case(sensitive.as_bytes()))
+    name.as_encoded_bytes().split(|&b| b == b'_').any(|part| {
+        SENSITIVE_ENV_PARTS
+            .iter()
+            .any(|s| part.eq_ignore_ascii_case(s.as_bytes()))
+    })
+}
+
+#[derive(Clone)]
+pub(super) struct OutputCapture {
+    owner: Actor<super::CapturedOutput>,
+    limit: usize,
+}
+
+impl OutputCapture {
+    pub(super) fn new(limit: usize, take_limit: usize) -> io::Result<Self> {
+        Ok(Self {
+            owner: Actor::spawn(super::CapturedOutput::new(take_limit))?,
+            limit,
         })
+    }
+
+    pub(super) async fn push(&self, bytes: Vec<u8>) -> Result<(), Stopped> {
+        let limit = self.limit;
+        self.owner
+            .run(move |captured| Box::pin(async move { captured.push(&bytes, limit) }))
+            .await
+    }
+
+    pub(super) async fn take(&self) -> Result<super::CapturedChunk, Stopped> {
+        self.owner
+            .run(|captured| Box::pin(async move { captured.take() }))
+            .await
+    }
+}
+
+#[cfg(unix)]
+static OPEN: std::sync::LazyLock<nanocode_sync::Atom<Vec<Arc<std::os::fd::OwnedFd>>>> =
+    std::sync::LazyLock::new(nanocode_sync::Atom::default);
+
+pub(super) struct Open(#[cfg(unix)] Option<Arc<std::os::fd::OwnedFd>>);
+
+impl Open {
+    #[cfg(unix)]
+    pub(super) fn new(pipe: &impl std::os::fd::AsFd) -> Self {
+        let output = pipe.as_fd().try_clone_to_owned().ok().map(Arc::new);
+        if let Some(output) = &output {
+            OPEN.update(|open| open.push(Arc::clone(output)));
+        }
+        Self(output)
+    }
+
+    #[cfg(not(unix))]
+    pub(super) const fn new<P>(_: &P) -> Self {
+        Self()
+    }
+
+    pub(super) const fn none() -> Self {
+        Self(
+            #[cfg(unix)]
+            None,
+        )
+    }
+}
+
+#[cfg(unix)]
+impl Drop for Open {
+    fn drop(&mut self) {
+        if let Some(output) = self.0.take() {
+            OPEN.update(|open| open.retain(|other| !Arc::ptr_eq(other, &output)));
+        }
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn open_outputs() -> Vec<Arc<std::os::fd::OwnedFd>> {
+    OPEN.read(Vec::clone)
+}
+
+pub(super) async fn discard(mut pipe: impl AsyncRead + Unpin, _open: Open) {
+    let _ = nanocode_io::copy(&mut pipe, &mut nanocode_io::sink()).await;
+}
+
+pub(super) fn spawn_drain<P: AsyncRead + Ready + Unpin + Send + 'static>(
+    pipe: Option<P>,
+    chunks: &OutputCapture,
+    activity: &Arc<LastActivity>,
+    exited: &Arc<Exit>,
+) -> JoinHandle<()> {
+    nanocode_platform::spawn_task(drain(
+        pipe,
+        chunks.clone(),
+        Arc::clone(activity),
+        Arc::clone(exited),
+    ))
+}
+
+async fn drain<P: AsyncRead + Ready + Unpin + Send + 'static>(
+    mut pipe: Option<P>,
+    chunks: OutputCapture,
+    activity: Arc<LastActivity>,
+    exited: Arc<Exit>,
+) {
+    let Some(mut pipe) = pipe.take() else {
+        return;
+    };
+    let open = pipe.open();
+    let mut buffer = [0_u8; READ_BUFFER_LENGTH];
+    loop {
+        let read = nanocode_sync::select! {
+            () = exited.wait() => break,
+            read = pipe.read(&mut buffer) => read,
+        };
+        match read {
+            Ok(0) => return,
+            Ok(n) => {
+                activity.touch();
+                if chunks.push(buffer[..n].to_vec()).await.is_err() {
+                    return;
+                }
+            }
+            Err(error) => {
+                let _ = chunks
+                    .push(format!("failed to read command output: {error}").into_bytes())
+                    .await;
+                return;
+            }
+        }
+    }
+    loop {
+        match pipe.ready(&mut buffer) {
+            Ok(Some(0)) | Err(_) => return,
+            Ok(Some(n)) => {
+                activity.touch();
+                if chunks.push(buffer[..n].to_vec()).await.is_err() {
+                    return;
+                }
+            }
+            Ok(None) => {
+                drop(nanocode_platform::spawn_task(discard(pipe, open)));
+                return;
+            }
+        }
+    }
+}
+
+pub(super) fn drain_blocking(
+    mut pipe: std::fs::File,
+    chunks: OutputCapture,
+    activity: Arc<LastActivity>,
+) -> JoinHandle<()> {
+    nanocode_platform::spawn_blocking(move || {
+        let _open = Open::new(&pipe);
+        let mut buffer = [0_u8; READ_BUFFER_LENGTH];
+        loop {
+            match pipe.read(&mut buffer) {
+                Ok(0) => return,
+                Ok(n) => {
+                    activity.touch();
+                    if nanocode_sync::block_on(chunks.push(buffer[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(_) => return,
+            }
+        }
+    })
 }

@@ -110,7 +110,7 @@ impl RpcResponse {
         Self {
             jsonrpc: JSONRPC_VERSION,
             id: id
-                .and_then(|value| serde_json::to_value(value).ok())
+                .and_then(|v| serde_json::to_value(v).ok())
                 .unwrap_or(Value::Null),
             result: None,
             error: Some(error),
@@ -170,12 +170,9 @@ pub fn parse_inbound(line: &str) -> InboundMessage {
             error: RpcError::invalid_request("JSON-RPC message must be an object"),
         };
     };
-    let id = match object.get("id") {
-        None => None,
-        Some(value) => match parse_request_id(value) {
-            Ok(id) => Some(id),
-            Err(error) => return InboundMessage::Invalid { id: None, error },
-        },
+    let id = match object.get("id").map(parse_request_id).transpose() {
+        Ok(id) => id,
+        Err(error) => return InboundMessage::Invalid { id: None, error },
     };
     if object.get("jsonrpc").and_then(Value::as_str) != Some(JSONRPC_VERSION) {
         return InboundMessage::Invalid {
@@ -208,7 +205,7 @@ pub fn parse_inbound(line: &str) -> InboundMessage {
 
 fn parse_request_id(value: &Value) -> Result<RequestId, RpcError> {
     match value {
-        Value::Number(number) => number.as_i64().map(RequestId::Number).ok_or_else(|| {
+        Value::Number(n) => n.as_i64().map(RequestId::Number).ok_or_else(|| {
             RpcError::invalid_request("request id must be a 64-bit integer or string")
         }),
         Value::String(text) => Ok(RequestId::String(text.clone())),
@@ -236,7 +233,7 @@ impl ClientCapabilities {
     pub fn supports_terminal_output(&self) -> bool {
         self.meta
             .as_ref()
-            .and_then(|meta| meta.get("terminal_output"))
+            .and_then(|m| m.get("terminal_output"))
             .and_then(Value::as_bool)
             == Some(true)
     }
@@ -367,79 +364,63 @@ struct RawMcpServer {
     headers: Option<Vec<HttpHeader>>,
 }
 
+fn require_field(
+    val: Option<String>,
+    kind: &str,
+    name: &str,
+    field: &str,
+) -> Result<String, RpcError> {
+    let v = val.ok_or_else(|| {
+        RpcError::invalid_params(format!("{kind} MCP server {name} requires {field}"))
+    })?;
+    if v.trim().is_empty() {
+        return Err(RpcError::invalid_params(format!(
+            "{kind} MCP server {name} {field} must not be empty"
+        )));
+    }
+    Ok(v)
+}
+
 pub fn parse_mcp_servers(raw: &[Value]) -> Result<Vec<McpServerConfig>, RpcError> {
-    let mut parsed = Vec::with_capacity(raw.len());
-    let mut names = BTreeSet::new();
+    let (mut parsed, mut names) = (Vec::with_capacity(raw.len()), BTreeSet::new());
     for entry in raw {
-        let server: RawMcpServer = serde_json::from_value(entry.clone()).map_err(|error| {
-            RpcError::invalid_params(format!("invalid mcpServers entry: {error}"))
-        })?;
-        if server.name.trim().is_empty() {
+        let s: RawMcpServer = serde_json::from_value(entry.clone())
+            .map_err(|e| RpcError::invalid_params(format!("invalid mcpServers entry: {e}")))?;
+        if s.name.trim().is_empty() {
             return Err(RpcError::invalid_params(
                 "mcpServers entry name must not be empty",
             ));
         }
-        if !names.insert(server.name.clone()) {
+        if !names.insert(s.name.clone()) {
             return Err(RpcError::invalid_params(format!(
                 "duplicate MCP server name: {}",
-                server.name
+                s.name
             )));
         }
-        let kind = server.kind.as_deref().unwrap_or("stdio");
-        match kind {
-            "stdio" => {
-                let command = server.command.ok_or_else(|| {
-                    RpcError::invalid_params(format!(
-                        "stdio MCP server {} requires command",
-                        server.name
-                    ))
-                })?;
-                if command.trim().is_empty() {
-                    return Err(RpcError::invalid_params(format!(
-                        "stdio MCP server {} command must not be empty",
-                        server.name
-                    )));
-                }
-                parsed.push(McpServerConfig::Stdio {
-                    name: server.name,
-                    command,
-                    args: server.args.unwrap_or_default(),
-                    env: server.env.unwrap_or_default(),
-                });
-            }
-            "http" => {
-                let url = server.url.ok_or_else(|| {
-                    RpcError::invalid_params(format!(
-                        "http MCP server {} requires url",
-                        server.name
-                    ))
-                })?;
-                if url.trim().is_empty() {
-                    return Err(RpcError::invalid_params(format!(
-                        "http MCP server {} url must not be empty",
-                        server.name
-                    )));
-                }
-                parsed.push(McpServerConfig::Http {
-                    name: server.name,
-                    url,
-                    headers: server.headers.unwrap_or_default(),
-                });
-            }
-            "sse" => {
-                let url = server.url.unwrap_or_default();
-                parsed.push(McpServerConfig::Sse {
-                    name: server.name,
-                    url,
-                    headers: server.headers.unwrap_or_default(),
-                });
-            }
+        let cfg = match s.kind.as_deref().unwrap_or("stdio") {
+            "stdio" => McpServerConfig::Stdio {
+                command: require_field(s.command, "stdio", &s.name, "command")?,
+                name: s.name,
+                args: s.args.unwrap_or_default(),
+                env: s.env.unwrap_or_default(),
+            },
+            "http" => McpServerConfig::Http {
+                url: require_field(s.url, "http", &s.name, "url")?,
+                name: s.name,
+                headers: s.headers.unwrap_or_default(),
+            },
+            "sse" => McpServerConfig::Sse {
+                name: s.name,
+                url: s.url.unwrap_or_default(),
+                headers: s.headers.unwrap_or_default(),
+            },
             other => {
                 return Err(RpcError::invalid_params(format!(
                     "unsupported MCP server transport: {other}"
                 )));
             }
-        }
+        };
+        parsed.push(cfg);
     }
     Ok(parsed)
 }
@@ -471,13 +452,10 @@ pub fn parse_initial_config_options(
     let Some(entries) = raw else {
         return Ok(Vec::new());
     };
-    let mut parsed = Vec::with_capacity(entries.len());
-    let mut seen = BTreeSet::new();
+    let (mut parsed, mut seen) = (Vec::with_capacity(entries.len()), BTreeSet::new());
     for entry in entries {
-        let item: RawInitialConfigOption =
-            serde_json::from_value(entry.clone()).map_err(|error| {
-                RpcError::invalid_params(format!("invalid configOptions entry: {error}"))
-            })?;
+        let item: RawInitialConfigOption = serde_json::from_value(entry.clone())
+            .map_err(|e| RpcError::invalid_params(format!("invalid configOptions entry: {e}")))?;
         if item.config_id.trim().is_empty() {
             return Err(RpcError::invalid_params("configId must not be empty"));
         }
@@ -487,10 +465,9 @@ pub fn parse_initial_config_options(
                 item.config_id
             )));
         }
-        let value = parse_config_value(item.kind.as_deref(), &item.value)?;
         parsed.push(InitialConfigOption {
             config_id: item.config_id,
-            value,
+            value: parse_config_value(item.kind.as_deref(), &item.value)?,
         });
     }
     Ok(parsed)
@@ -509,7 +486,7 @@ pub fn parse_config_value(
             }),
         _ => value
             .as_str()
-            .map(|text| ConfigOptionValue::Select(text.to_owned()))
+            .map(|t| ConfigOptionValue::Select(t.to_owned()))
             .ok_or_else(|| RpcError::invalid_params("select config option requires string value")),
     }
 }

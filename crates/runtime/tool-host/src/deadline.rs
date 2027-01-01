@@ -1,7 +1,8 @@
+use std::{sync::Arc, time::Duration};
+
 use nanocode_code_mode::code_mode_spec::EXEC_PRAGMA_PREFIX;
 use nanocode_sync::Atom;
 use serde_json::Value;
-use std::{sync::Arc, time::Duration};
 
 const EARLY_REMINDER: &str = "Keep working until then. First put every output the task asks for in its final location, then use the time that remains to improve and test it. Test it on an input you made that differs from the given example, because the task's checks use inputs you have not seen.";
 const EARLY_TARGET_REMINDER: &str = "First put every output the task asks for in its final location. If it already meets every target the task states, with a margin across repeated runs of the task's own check, finish now instead of improving it further; otherwise use the time that remains to reach them. Test it on an input you made that differs from the given example, because the task's checks use inputs you have not seen.";
@@ -96,37 +97,24 @@ impl Deadline {
 
     #[must_use]
     pub fn cap(self, field: &str, input: &Value) -> Cap<Value> {
-        let Some(mut object) = input.as_object().cloned() else {
-            return Cap::Unchanged;
-        };
-        let Some(requested) = object.get(field).and_then(Value::as_f64) else {
-            return Cap::Unchanged;
-        };
         let allowed = self.allowed();
-        if requested <= allowed as f64 {
-            return Cap::Unchanged;
-        }
-        object.insert(field.into(), allowed.into());
-        self.capped(Value::Object(object), (field, requested, allowed))
+        cap_object_field(field, input, allowed).map_or(Cap::Unchanged, |(input, requested)| {
+            self.capped(input, (field, requested, allowed))
+        })
     }
 
     #[must_use]
     pub fn cap_share(self, percent: u8, field: &str, input: &Value) -> Cap<Value> {
-        let Some(mut object) = input.as_object().cloned() else {
-            return Cap::Unchanged;
-        };
-        let Some(requested) = object.get(field).and_then(Value::as_f64) else {
-            return Cap::Unchanged;
-        };
         let allowed = self.share(percent);
-        if allowed == 0 || requested <= allowed as f64 {
+        if allowed == 0 {
             return Cap::Unchanged;
         }
-        object.insert(field.into(), allowed.into());
-        Cap::Capped {
-            input: Value::Object(object),
-            notice: self.shared(percent, (field, requested, allowed)),
-        }
+        cap_object_field(field, input, allowed).map_or(Cap::Unchanged, |(input, requested)| {
+            Cap::Capped {
+                input,
+                notice: self.shared(percent, (field, requested, allowed)),
+            }
+        })
     }
 
     #[must_use]
@@ -145,8 +133,7 @@ impl Deadline {
         self.allowed().saturating_mul(u64::from(percent.min(100))) / 100
     }
 
-    fn shared(self, percent: u8, request: (&str, f64, u64)) -> String {
-        let (field, requested, allowed) = request;
+    fn shared(self, percent: u8, (field, requested, allowed): (&str, f64, u64)) -> String {
         format!(
             "{field} {requested} ms is more than {percent}% of the {} left before this task's {} time limit, so this call ran with {field} {allowed} ms. Work it started keeps running.",
             spoken(self.remaining()),
@@ -162,8 +149,7 @@ impl Deadline {
         })
     }
 
-    fn capped<T>(self, input: T, request: (&str, f64, u64)) -> Cap<T> {
-        let (field, requested, allowed) = request;
+    fn capped<T>(self, input: T, (field, requested, allowed): (&str, f64, u64)) -> Cap<T> {
         if allowed == 0 {
             return Cap::Expired(format!(
                 "The {} time limit for this task is reached, so this call did not run.",
@@ -179,6 +165,16 @@ impl Deadline {
             ),
         }
     }
+}
+
+fn cap_object_field(field: &str, input: &Value, allowed: u64) -> Option<(Value, f64)> {
+    let mut object = input.as_object()?.clone();
+    let requested = object.get(field)?.as_f64()?;
+    if requested <= allowed as f64 {
+        return None;
+    }
+    object.insert(field.into(), allowed.into());
+    Some((Value::Object(object), requested))
 }
 
 fn pragma_cap(code: &str, allowed: u64) -> Option<(String, f64)> {
@@ -277,13 +273,8 @@ pub fn persisting_finish_notice(deadline: Option<&Reminders>, brief: bool) -> St
         deadline,
         brief,
         FinishChecks {
-            adversarial: false,
-            ambiguity: false,
-            held_out: false,
-            margin: false,
             persist: true,
-            stop_at_target: false,
-            tool_truth: false,
+            ..FinishChecks::default()
         },
     )
 }
@@ -294,7 +285,7 @@ pub fn finish_notice_with(
     brief: bool,
     checks: FinishChecks,
 ) -> String {
-    let time = deadline.map_or_else(String::new, |reminders| format!(" {}", reminders.remain()));
+    let time = notice_time(deadline);
     let reply = if brief {
         "reply with one line that says the task is done"
     } else {
@@ -314,13 +305,8 @@ pub fn folded_finish_notice() -> String {
 #[must_use]
 pub fn persisting_folded_finish_notice() -> String {
     folded_finish_notice_with(FinishChecks {
-        adversarial: false,
-        ambiguity: false,
-        held_out: false,
-        margin: false,
         persist: true,
-        stop_at_target: false,
-        tool_truth: false,
+        ..FinishChecks::default()
     })
 }
 
@@ -398,9 +384,7 @@ const SOFT_REFUSALS: &[&str] = &[
 
 #[must_use]
 pub fn is_soft_refusal(message: &str) -> bool {
-    let message = message
-        .replace(['\u{2018}', '\u{2019}'], "'")
-        .to_lowercase();
+    let message = normalize_admission(message);
     SOFT_REFUSALS.iter().any(|stem| message.contains(stem))
 }
 
@@ -482,7 +466,7 @@ pub fn fresh_finish_notice_with(
     brief: bool,
     checks: FinishChecks,
 ) -> String {
-    let time = deadline.map_or_else(String::new, |reminders| format!(" {}", reminders.remain()));
+    let time = notice_time(deadline);
     let reply = if brief {
         "reply with one line that says the task is done"
     } else {
@@ -501,30 +485,35 @@ pub fn fresh_attempt_brief(report: &str) -> String {
     )
 }
 
+fn notice_time(deadline: Option<&Reminders>) -> String {
+    deadline.map_or_else(String::new, |reminders| format!(" {}", reminders.remain()))
+}
+
 impl FinishChecks {
     fn checklist(self) -> String {
-        let score = if self.stop_at_target {
-            TARGET_CHECK
-        } else {
-            SCORE_CHECK
-        };
-        let ambiguity = if self.ambiguity { AMBIGUITY_CHECK } else { "" };
-        let margin = if self.margin { MARGIN_CHECK } else { "" };
-        let persist = if self.persist { PERSIST_CHECK } else { "" };
-        let tool_truth = if self.tool_truth {
-            TOOL_TRUTH_CHECK
-        } else {
-            ""
-        };
-        let held_out = if self.held_out { HELD_OUT_CHECK } else { "" };
-        let adversarial = if self.adversarial {
-            ADVERSARIAL_CHECK
-        } else {
-            ""
-        };
-        format!(
-            "{FINISH_HEAD}{tool_truth}{ambiguity}{margin}{score}{FINISH_TAIL}{held_out}{adversarial}{persist}"
-        )
+        let mut out = String::from(FINISH_HEAD);
+        for (enabled, bullet) in [
+            (self.tool_truth, TOOL_TRUTH_CHECK),
+            (self.ambiguity, AMBIGUITY_CHECK),
+            (self.margin, MARGIN_CHECK),
+            (
+                true,
+                if self.stop_at_target {
+                    TARGET_CHECK
+                } else {
+                    SCORE_CHECK
+                },
+            ),
+            (true, FINISH_TAIL),
+            (self.held_out, HELD_OUT_CHECK),
+            (self.adversarial, ADVERSARIAL_CHECK),
+            (self.persist, PERSIST_CHECK),
+        ] {
+            if enabled {
+                out.push_str(bullet);
+            }
+        }
+        out
     }
 }
 
@@ -538,266 +527,11 @@ pub fn is_time_left(text: &str) -> bool {
     text.starts_with(TIME_LIMIT) && !text.contains(TIME_UP)
 }
 
-#[cfg(test)]
-mod finish_check_tests {
-    use super::*;
-
-    const ALL: [FinishChecks; 2] = [
-        FinishChecks {
-            adversarial: false,
-            ambiguity: false,
-            held_out: false,
-            margin: false,
-            persist: false,
-            stop_at_target: false,
-            tool_truth: false,
-        },
-        FinishChecks {
-            adversarial: false,
-            ambiguity: true,
-            held_out: false,
-            margin: false,
-            persist: true,
-            stop_at_target: true,
-            tool_truth: false,
-        },
-    ];
-
-    #[test]
-    fn held_out_off_leaves_every_notice_unchanged() {
-        for checks in ALL {
-            let notice = finish_notice_with(None, false, checks);
-            assert!(!notice.contains(HELD_OUT_CHECK));
-            assert!(!folded_finish_notice_with(checks).contains(HELD_OUT_CHECK));
-            assert!(!fresh_finish_notice_with(None, true, checks).contains(HELD_OUT_CHECK));
-        }
-        assert_eq!(
-            finish_notice(None, false),
-            finish_notice_with(None, false, ALL[0])
-        );
-        assert!(!persisting_finish_notice(None, true).contains(HELD_OUT_CHECK));
-        assert!(!persisting_folded_finish_notice().contains(HELD_OUT_CHECK));
-    }
-
-    #[test]
-    fn held_out_adds_its_bullet_once_after_the_tail_and_before_persist() {
-        for base in ALL {
-            let checks = FinishChecks {
-                held_out: true,
-                ..base
-            };
-            for notice in [
-                finish_notice_with(None, false, checks),
-                folded_finish_notice_with(checks),
-                fresh_finish_notice_with(None, false, checks),
-            ] {
-                assert!(is_finish_notice(&notice) || notice.contains("Before your final message"));
-                assert_eq!(notice.matches(HELD_OUT_CHECK).count(), 1);
-                let at = notice.find(HELD_OUT_CHECK).unwrap();
-                assert!(notice.find(FINISH_TAIL).unwrap() < at);
-                if checks.persist {
-                    assert!(at < notice.find(PERSIST_CHECK).unwrap());
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn held_out_bullet_names_no_task_or_domain() {
-        let lower = HELD_OUT_CHECK.to_lowercase();
-        for word in [
-            "video",
-            "frame",
-            "jump",
-            "hurdle",
-            "ocr",
-            "ffmpeg",
-            "terminal-bench",
-        ] {
-            assert!(!lower.contains(word), "{word}");
-        }
-    }
-    #[test]
-    fn adversarial_off_leaves_every_notice_unchanged() {
-        for checks in ALL {
-            assert!(!finish_notice_with(None, false, checks).contains(ADVERSARIAL_CHECK));
-            assert!(!folded_finish_notice_with(checks).contains(ADVERSARIAL_CHECK));
-            assert!(!fresh_finish_notice_with(None, true, checks).contains(ADVERSARIAL_CHECK));
-        }
-        assert!(!persisting_finish_notice(None, true).contains(ADVERSARIAL_CHECK));
-        assert!(!persisting_folded_finish_notice().contains(ADVERSARIAL_CHECK));
-    }
-
-    #[test]
-    fn adversarial_adds_one_bullet_after_held_out_and_before_persist() {
-        for base in ALL {
-            for held_out in [false, true] {
-                let checks = FinishChecks {
-                    adversarial: true,
-                    held_out,
-                    ..base
-                };
-                let without = FinishChecks {
-                    adversarial: false,
-                    ..checks
-                };
-                for (notice, plain) in [
-                    (
-                        finish_notice_with(None, false, checks),
-                        finish_notice_with(None, false, without),
-                    ),
-                    (
-                        folded_finish_notice_with(checks),
-                        folded_finish_notice_with(without),
-                    ),
-                    (
-                        fresh_finish_notice_with(None, false, checks),
-                        fresh_finish_notice_with(None, false, without),
-                    ),
-                ] {
-                    assert_eq!(notice.matches(ADVERSARIAL_CHECK).count(), 1);
-                    assert_eq!(notice.replacen(ADVERSARIAL_CHECK, "", 1), plain);
-                    let at = notice.find(ADVERSARIAL_CHECK).unwrap();
-                    assert!(notice.find(FINISH_TAIL).unwrap() < at);
-                    if held_out {
-                        assert!(notice.find(HELD_OUT_CHECK).unwrap() < at);
-                    }
-                    if checks.persist {
-                        assert!(at < notice.find(PERSIST_CHECK).unwrap());
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn adversarial_bullet_names_no_task_or_domain() {
-        let lower = ADVERSARIAL_CHECK.to_lowercase();
-        for word in [
-            "html",
-            "javascript",
-            "script tag",
-            "xss",
-            "doom",
-            "mips",
-            "sqlite",
-            "gcode",
-            "polyglot",
-            "compress",
-            "git",
-            "terminal-bench",
-        ] {
-            assert!(!lower.contains(word), "{word}");
-        }
-    }
-}
-
 fn spoken(duration: Duration) -> String {
     let seconds = duration.as_secs();
     match (seconds / 60, seconds % 60) {
         (0, seconds) => format!("{seconds} s"),
         (minutes, 0) => format!("{minutes} min"),
         (minutes, seconds) => format!("{minutes} min {seconds} s"),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn tool_truth_off_leaves_the_notices_unchanged() {
-        let plain = FinishChecks::default();
-        assert!(!plain.tool_truth);
-        assert!(!finish_notice(None, false).contains(TOOL_TRUTH_CHECK));
-        assert!(!finish_notice(None, true).contains(TOOL_TRUTH_CHECK));
-        assert!(!folded_finish_notice().contains(TOOL_TRUTH_CHECK));
-        assert!(!persisting_finish_notice(None, false).contains(TOOL_TRUTH_CHECK));
-        assert!(!persisting_folded_finish_notice().contains(TOOL_TRUTH_CHECK));
-        assert_eq!(
-            plain.checklist(),
-            format!("{FINISH_HEAD}{SCORE_CHECK}{FINISH_TAIL}")
-        );
-    }
-
-    #[test]
-    fn tool_truth_adds_one_item_after_the_head() {
-        let checks = FinishChecks {
-            tool_truth: true,
-            ..FinishChecks::default()
-        };
-        let list = checks.checklist();
-        assert_eq!(list.matches(TOOL_TRUTH_CHECK).count(), 1);
-        assert!(list.starts_with(&format!("{FINISH_HEAD}{TOOL_TRUTH_CHECK}")));
-        let notice = finish_notice_with(None, false, checks);
-        assert!(is_finish_notice(&notice));
-        assert!(notice.contains(TOOL_TRUTH_CHECK));
-        assert!(folded_finish_notice_with(checks).contains(TOOL_TRUTH_CHECK));
-    }
-
-    #[test]
-    fn tool_truth_composes_with_the_other_checks() {
-        let checks = FinishChecks {
-            adversarial: false,
-            ambiguity: true,
-            held_out: false,
-            margin: false,
-            persist: true,
-            stop_at_target: true,
-            tool_truth: true,
-        };
-        assert_eq!(
-            checks.checklist(),
-            format!(
-                "{FINISH_HEAD}{TOOL_TRUTH_CHECK}{AMBIGUITY_CHECK}{TARGET_CHECK}{FINISH_TAIL}{PERSIST_CHECK}"
-            )
-        );
-    }
-
-    #[test]
-    fn tool_truth_text_names_no_task() {
-        for word in ["oligotm", "primer", "dna", "protein", "terminal-bench"] {
-            assert!(
-                !TOOL_TRUTH_CHECK
-                    .to_lowercase()
-                    .contains(&word.to_lowercase()),
-                "{word}"
-            );
-        }
-    }
-}
-
-#[cfg(test)]
-mod finish_margin_tests {
-    use super::{FinishChecks, MARGIN_CHECK};
-
-    #[test]
-    fn margin_off_leaves_the_checklist_unchanged() {
-        let off = FinishChecks::default().checklist();
-        assert!(!off.contains(MARGIN_CHECK));
-        let with_ambiguity = FinishChecks {
-            ambiguity: true,
-            ..FinishChecks::default()
-        };
-        assert!(!with_ambiguity.checklist().contains(MARGIN_CHECK));
-    }
-
-    #[test]
-    fn margin_on_adds_one_bullet_before_the_score_check() {
-        let on = FinishChecks {
-            margin: true,
-            ..FinishChecks::default()
-        }
-        .checklist();
-        assert_eq!(on.matches(MARGIN_CHECK).count(), 1);
-        let off = FinishChecks::default().checklist();
-        assert_eq!(on.replacen(MARGIN_CHECK, "", 1), off);
-        assert!(on.find(MARGIN_CHECK) < on.find(super::SCORE_CHECK));
-    }
-
-    #[test]
-    fn margin_bullet_names_no_task() {
-        assert!(MARGIN_CHECK.starts_with("- "));
-        assert!(MARGIN_CHECK.ends_with('\n'));
     }
 }

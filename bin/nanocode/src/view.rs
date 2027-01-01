@@ -1,4 +1,7 @@
-use std::time::{Duration, Instant};
+use std::{
+    borrow::Cow,
+    time::{Duration, Instant},
+};
 
 use nanocode::subagents::AgentId;
 use nanocode_observability::TUI_TARGET;
@@ -11,7 +14,7 @@ use nanocode_tui::{
     ui::{
         buffer::Buffer,
         layout::{Constraint, Layout, Position, Rect},
-        style::{Modifier, Style},
+        style::{Color, Modifier, Style},
         text::{Line, Span},
         widgets::{Block, BorderType, Borders, Clear, Paragraph, Widget},
     },
@@ -25,6 +28,23 @@ use crate::{
 };
 
 pub const STATUS_VISIBLE: Duration = Duration::from_secs(4);
+pub const FINDER_ROWS: usize = 8;
+
+fn fg(color: Color) -> Style {
+    Style::default().fg(color)
+}
+
+fn bold(color: Color) -> Style {
+    fg(color).add_modifier(Modifier::BOLD)
+}
+
+fn span(text: impl Into<Cow<'static, str>>, color: Color) -> Span<'static> {
+    Span::styled(text, fg(color))
+}
+
+fn bold_span(text: impl Into<Cow<'static, str>>, color: Color) -> Span<'static> {
+    Span::styled(text, bold(color))
+}
 
 struct Animation {
     spinner: &'static str,
@@ -77,37 +97,31 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
         let names = app
             .attachments
             .iter()
-            .map(|path| {
-                path.file_name().map_or_else(
-                    || path.display().to_string(),
-                    |name| name.to_string_lossy().into_owned(),
+            .map(|p| {
+                p.file_name().map_or_else(
+                    || p.display().to_string(),
+                    |n| n.to_string_lossy().into_owned(),
                 )
             })
             .collect::<Vec<_>>()
             .join(", ");
         queue_lines.push(Line::from(vec![
-            Span::styled("⎘ attached: ", Style::default().fg(theme.accent())),
-            Span::styled(names, Style::default().fg(theme.text())),
-            Span::styled("  · /detach removes", Style::default().fg(theme.muted())),
+            span("⎘ attached: ", theme.accent()),
+            span(names, theme.text()),
+            span("  · /detach removes", theme.muted()),
         ]));
     }
     let tree_lines = if app.show_tree && app.tree.listed() > 0 {
-        let focused = match app
+        let focused = app
             .panes
             .side
             .as_ref()
-            .and_then(|side| side.focus)
+            .and_then(|s| s.focus)
             .filter(|_| app.panes.active)
-        {
-            Some(id) => Some(Scope::Side.tree_id(id)),
-            None => app.focus.map(|id| Scope::Main.tree_id(id)),
-        };
-        let selected = focused.and_then(|key| {
-            app.tree
-                .ordered()
-                .iter()
-                .position(|(_, _, node)| node.id == key)
-        });
+            .map(|id| Scope::Side.tree_id(id))
+            .or_else(|| app.focus.map(|id| Scope::Main.tree_id(id)));
+        let selected =
+            focused.and_then(|key| app.tree.ordered().iter().position(|(_, _, n)| n.id == key));
         app.tree.lines(&theme, selected)
     } else {
         Vec::new()
@@ -121,13 +135,13 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
         .show_panel
         .then(|| app.host.config.clients.render_panel())
         .flatten();
-    app.panel_refresh = panel.as_ref().is_some_and(|panel| panel.refresh);
+    app.panel_refresh = panel.as_ref().is_some_and(|p| p.refresh);
     let panel_lines = panel
-        .map(|panel| panel_lines(app, &panel, &theme))
+        .map(|p| panel_lines(app, &p, &theme))
         .unwrap_or_default();
     let panel_height = u16::try_from(panel_lines.len()).unwrap_or(u16::MAX);
     let queue_height = u16::try_from(queue_lines.len()).unwrap_or(u16::MAX);
-    let fixed = [
+    let rows = [
         1,
         tree_height,
         panel_height,
@@ -135,10 +149,11 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
         1,
         composer_height,
         1,
-    ]
-    .into_iter()
-    .try_fold(0_u16, u16::checked_add)
-    .filter(|fixed| *fixed < area.height);
+    ];
+    let fixed = rows
+        .into_iter()
+        .try_fold(0_u16, u16::checked_add)
+        .filter(|total| *total < area.height);
     let [
         transcript_area,
         _,
@@ -182,20 +197,18 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     if tree_height > 0 {
         let finished = match app.tree.finished() {
             0 => String::new(),
-            count => format!(" · {count} finished in /agents all"),
+            n => format!(" · {n} finished in /agents all"),
         };
         let interrupted = match app.tree.listed() - app.tree.active() {
             0 => String::new(),
-            count => format!(" · {count} interrupted"),
+            n => format!(" · {n} interrupted"),
         };
         let mut lines = vec![Line::styled(
             format!(
                 "agents · {} running{interrupted}{finished} · ctrl+x switches · /stop #id · alt+t hides",
                 app.tree.active()
             ),
-            Style::default()
-                .fg(theme.muted())
-                .add_modifier(Modifier::BOLD),
+            bold(theme.muted()),
         )];
         lines.extend(
             tree_lines
@@ -224,7 +237,7 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     let block = Block::default()
         .borders(Borders::TOP | Borders::BOTTOM)
         .border_type(BorderType::Rounded)
-        .border_style(Style::default().fg(theme.border()));
+        .border_style(fg(theme.border()));
     let inner = block.inner(composer_area);
     block.render(composer_area, buffer);
     let inner = Rect {
@@ -244,24 +257,26 @@ pub fn draw(app: &mut App, frame: &mut Canvas<'_>) {
     }
     match &mut app.overlay {
         Some(Overlay::Picker(_, picker)) => picker.render(area, frame.buffer_mut(), &theme),
-        Some(Overlay::Help(section)) => keybindings::render(
-            &crate::help::SECTIONS,
-            *section,
-            area,
-            frame.buffer_mut(),
-            &theme,
-        ),
+        Some(Overlay::Help(section)) => {
+            keybindings::render(
+                &crate::help::SECTIONS,
+                *section,
+                area,
+                frame.buffer_mut(),
+                &theme,
+            );
+        }
         Some(Overlay::Dial { dial, .. }) => dial.render(area, frame.buffer_mut(), &theme),
         None => frame.selectable(inner),
     }
     let buffer = frame.buffer_mut();
-    animation.cells.retain(|position| {
+    animation.cells.retain(|pos| {
         buffer
-            .cell(*position)
+            .cell(*pos)
             .is_some_and(|cell| cell.symbol() == spinner)
     });
-    for position in animation.cells {
-        frame.spinner(position);
+    for pos in animation.cells {
+        frame.spinner(pos);
     }
     app.clock_deadline = animation.until;
 }
@@ -272,25 +287,25 @@ fn panel_lines(app: &App, panel: &crate::host::Panel, theme: &Theme) -> Vec<Line
         .config
         .clients
         .panel_command()
-        .map_or_else(String::new, |(command, _)| format!(" · {command} to hide"));
+        .map_or_else(String::new, |(cmd, _)| format!(" · {cmd} to hide"));
     let mut lines = vec![Line::styled(
         format!("{}{hide}", panel.title),
-        Style::default()
-            .fg(theme.muted())
-            .add_modifier(Modifier::BOLD),
+        bold(theme.muted()),
     )];
     lines.extend(panel.aligned().into_iter().map(|row| {
         let mut spans = vec![Span::raw("  ")];
-        for (column, cell) in row.into_iter().enumerate() {
-            if column > 0 {
+        for (col, cell) in row.into_iter().enumerate() {
+            if col > 0 {
                 spans.push(Span::raw("  "));
             }
-            let color = match column {
-                _ if panel.accent.contains(&column) => theme.accent(),
-                0 => theme.text(),
-                _ => theme.muted(),
+            let color = if panel.accent.contains(&col) {
+                theme.accent()
+            } else if col == 0 {
+                theme.text()
+            } else {
+                theme.muted()
             };
-            spans.push(Span::styled(cell, Style::default().fg(color)));
+            spans.push(span(cell, color));
         }
         Line::from(spans)
     }));
@@ -306,6 +321,19 @@ fn stack<const N: usize>(area: Rect, heights: [u16; N]) -> [Rect; N] {
     })
 }
 
+fn render_pane(
+    pane: &'static str,
+    transcript: &mut Transcript,
+    area: Rect,
+    buffer: &mut Buffer,
+    theme: &Theme,
+    animation: &mut Animation,
+) {
+    let _span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.pane.render", pane).entered();
+    transcript.render(area, buffer, theme, animation.spinner);
+    animation.transcript(transcript);
+}
+
 fn transcripts(
     app: &mut App,
     area: Rect,
@@ -314,16 +342,18 @@ fn transcripts(
     animation: &mut Animation,
 ) {
     let _span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.panes.render", side = app.panes.side.is_some(), active_side = app.panes.active, zoomed = app.panes.zoomed).entered();
-    let spinner = animation.spinner;
     app.panes.main_area = Rect::default();
     app.panes.side_area = Rect::default();
     if app.panes.side.is_none() {
-        let _pane = nanocode_trace::info_span!(target: TUI_TARGET, "nc.pane.render", pane = "main")
-            .entered();
         app.panes.main_area = area;
-        let transcript = app.visible_transcript();
-        transcript.render(area, buffer, theme, spinner);
-        animation.transcript(transcript);
+        render_pane(
+            "main",
+            app.visible_transcript(),
+            area,
+            buffer,
+            theme,
+            animation,
+        );
         return;
     }
     let tabs = area.height.min(1);
@@ -332,45 +362,54 @@ fn transcripts(
         .line(tab_line(app, theme), tabs)
         .render(tabs, buffer);
     if app.panes.zoomed {
-        let _pane = nanocode_trace::info_span!(target: TUI_TARGET, "nc.pane.render", pane = if app.panes.active { "side" } else { "main" }).entered();
-        if app.panes.active {
+        let pane = if app.panes.active {
             app.panes.side_area = body;
+            "side"
         } else {
             app.panes.main_area = body;
-        }
-        let transcript = app.active_transcript();
-        transcript.render(body, buffer, theme, spinner);
-        animation.transcript(transcript);
+            "main"
+        };
+        render_pane(
+            pane,
+            app.active_transcript(),
+            body,
+            buffer,
+            theme,
+            animation,
+        );
         return;
     }
     let divider = body.x + body.width.saturating_sub(1) / 2;
-    app.panes.main_area = Rect {
+    let main = Rect {
         width: divider - body.x,
         ..body
     };
-    app.panes.side_area = Rect {
+    let side = Rect {
         x: divider + 1,
         width: body.right().saturating_sub(divider + 1),
         ..body
     };
-    let (main, side) = (app.panes.main_area, app.panes.side_area);
-    nanocode_trace::info_span!(target: TUI_TARGET, "nc.pane.render", pane = "main").in_scope(
-        || {
-            let transcript = app.pane_transcript(false);
-            transcript.render(main, buffer, theme, spinner);
-            animation.transcript(transcript);
-        },
+    app.panes.main_area = main;
+    app.panes.side_area = side;
+    render_pane(
+        "main",
+        app.pane_transcript(false),
+        main,
+        buffer,
+        theme,
+        animation,
     );
-    nanocode_trace::info_span!(target: TUI_TARGET, "nc.pane.render", pane = "side").in_scope(
-        || {
-            let transcript = app.pane_transcript(true);
-            transcript.render(side, buffer, theme, spinner);
-            animation.transcript(transcript);
-        },
+    render_pane(
+        "side",
+        app.pane_transcript(true),
+        side,
+        buffer,
+        theme,
+        animation,
     );
     Block::default()
         .borders(Borders::LEFT)
-        .border_style(Style::default().fg(theme.border()))
+        .border_style(fg(theme.border()))
         .render(
             Rect {
                 x: divider,
@@ -382,63 +421,68 @@ fn transcripts(
 }
 
 fn tab_line(app: &App, theme: &Theme) -> Line<'static> {
-    let style = |active: bool| {
+    let style = |active| {
         if active {
-            Style::default()
-                .fg(theme.accent())
-                .add_modifier(Modifier::BOLD)
+            bold(theme.accent())
         } else {
-            Style::default().fg(theme.muted())
+            fg(theme.muted())
         }
     };
-    let marker = |active: bool| if active { " › " } else { "   " };
-    let chat = match app
-        .focus
-        .and_then(|id| app.views.get(&id).map(|view| (id, view)))
-    {
+    let marker = |active| if active { " › " } else { "   " };
+    let chat = match app.focus.and_then(|id| app.views.get(&id).map(|v| (id, v))) {
         Some((id, view)) => format!("Chat · #{id} {}", view.role),
         None => "Chat".to_owned(),
     };
     let side = app.panes.side.as_ref();
     let side_style = style(app.panes.active);
+    let side_text = side.map_or_else(String::new, |side| {
+        match side
+            .focus
+            .and_then(|id| side.views.get(&id).map(|v| (id, v)))
+        {
+            Some((id, view)) => format!("BTW · {} · #{id} {}", side.label(), view.role),
+            None => format!("BTW · {} · {}", side.label(), side.kind()),
+        }
+    });
     let mut spans = vec![
         Span::styled(
             format!("{}{chat} ", marker(!app.panes.active)),
             style(!app.panes.active),
         ),
         Span::styled(
-            format!(
-                "{}{}",
-                marker(app.panes.active),
-                side.map_or_else(String::new, |side| {
-                    match side
-                        .focus
-                        .and_then(|id| side.views.get(&id).map(|view| (id, view)))
-                    {
-                        Some((id, view)) => format!("BTW · {} · #{id} {}", side.label(), view.role),
-                        None => format!("BTW · {} · {}", side.label(), side.kind()),
-                    }
-                })
-            ),
+            format!("{}{side_text}", marker(app.panes.active)),
             side_style,
         ),
     ];
     if side.is_some_and(|side| side.busy()) {
-        spans.push(Span::styled(" ", side_style));
-        spans.push(Span::styled(SPINNER_SLOT, side_style));
+        spans.extend([
+            Span::styled(" ", side_style),
+            Span::styled(SPINNER_SLOT, side_style),
+        ]);
     }
     spans.push(Span::styled(" ", side_style));
-    spans.push(Span::styled(
+    spans.push(span(
         format!(
             "  tab/click: pane · /zoom{} · /collapse · /split · /close · ctrl+c×2 closes",
             if app.panes.zoomed { ": restore" } else { "" }
         ),
-        Style::default().fg(theme.muted()),
+        theme.muted(),
     ));
     Line::from(spans)
 }
 
-pub const FINDER_ROWS: usize = 8;
+fn render_popup(composer_area: Rect, lines: Vec<Line<'static>>, frame: &mut Canvas<'_>) {
+    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
+    let popup = Rect {
+        x: composer_area.x,
+        y: composer_area.y.saturating_sub(height),
+        width: composer_area.width,
+        height,
+    };
+    let buffer = frame.buffer_mut();
+    Clear.render(popup, buffer);
+    Paragraph::new(lines).render(popup, buffer);
+}
 
 fn finder_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &mut Canvas<'_>) {
     let Some(finder) = &app.finder else {
@@ -449,18 +493,8 @@ fn finder_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &m
     }
     let _span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.finder.render", files = finder.finder.len(), matches = finder.finder.matches()).entered();
     let rows = FINDER_ROWS.min(usize::from(transcript_area.height.saturating_sub(1)));
-    let lines = finder.finder.lines(rows, &app.theme);
-    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    let popup = Rect {
-        x: composer_area.x,
-        y: composer_area.y.saturating_sub(height + 1),
-        width: composer_area.width,
-        height: height + 1,
-    };
-    let buffer = frame.buffer_mut();
-    Clear.render(popup, buffer);
     let (kind, keys) = match finder.mention {
-        Mention::File if matches!(&app.finder_panes, crate::rex_mentions::FinderPanes::Listed(panes) if !panes.is_empty()) => {
+        Mention::File if matches!(&app.finder_panes, crate::rex_mentions::FinderPanes::Listed(p) if !p.is_empty()) => {
             ("files and Rex panes", "tab/enter insert · esc close")
         }
         Mention::File => (
@@ -477,10 +511,10 @@ fn finder_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &m
             finder.finder.matches(),
             finder.finder.len()
         ),
-        Style::default().fg(app.theme.muted()),
+        fg(app.theme.muted()),
     )];
-    all.extend(lines);
-    Paragraph::new(all).render(popup, buffer);
+    all.extend(finder.finder.lines(rows, &app.theme));
+    render_popup(composer_area, all, frame);
 }
 
 fn command_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &mut Canvas<'_>) {
@@ -496,16 +530,11 @@ fn command_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &
             about,
         } => {
             let mut line = Line::from(vec![
-                Span::styled(
-                    format!("  {command} "),
-                    Style::default()
-                        .fg(theme.accent())
-                        .add_modifier(Modifier::BOLD),
-                ),
-                Span::styled(format!("{usage}  "), Style::default().fg(theme.text())),
+                bold_span(format!("  {command} "), theme.accent()),
+                span(format!("{usage}  "), theme.text()),
             ]);
             let about = nanocode_tui::unicode::ellipsize(about, width.saturating_sub(line.width()));
-            line.push_span(Span::styled(about, Style::default().fg(theme.muted())));
+            line.push_span(span(about, theme.muted()));
             vec![line]
         }
         Popup::Choices {
@@ -516,10 +545,10 @@ fn command_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &
             let rows = candidates
                 .len()
                 .min(usize::from(transcript_area.height.saturating_sub(1)));
-            let offset = selected.map_or(0, |index| (index + 1).saturating_sub(rows));
+            let offset = selected.map_or(0, |i| (i + 1).saturating_sub(rows));
             let mut lines = vec![Line::styled(
                 "  ↑↓ or ctrl+k/j select · tab complete · enter run",
-                Style::default().fg(theme.muted()),
+                fg(theme.muted()),
             )];
             lines.extend(
                 candidates
@@ -535,35 +564,21 @@ fn command_popup(app: &App, composer_area: Rect, transcript_area: Rect, frame: &
                             width.saturating_sub(2 + nanocode_tui::unicode::width(&label)),
                         );
                         let style = if chosen {
-                            Style::default()
-                                .fg(theme.accent())
-                                .add_modifier(Modifier::BOLD)
+                            bold(theme.accent())
                         } else {
-                            Style::default().fg(theme.text())
+                            fg(theme.text())
                         };
                         Line::from(vec![
-                            Span::styled(
-                                if chosen { "› " } else { "  " },
-                                Style::default().fg(theme.accent()),
-                            ),
+                            span(if chosen { "› " } else { "  " }, theme.accent()),
                             Span::styled(label, style),
-                            Span::styled(detail, Style::default().fg(theme.muted())),
+                            span(detail, theme.muted()),
                         ])
                     }),
             );
             lines
         }
     };
-    let height = u16::try_from(lines.len()).unwrap_or(u16::MAX);
-    let popup = Rect {
-        x: composer_area.x,
-        y: composer_area.y.saturating_sub(height),
-        width: composer_area.width,
-        height,
-    };
-    let buffer = frame.buffer_mut();
-    Clear.render(popup, buffer);
-    Paragraph::new(lines).render(popup, buffer);
+    render_popup(composer_area, lines, frame);
 }
 
 fn spinning(style: Style, rest: impl IntoIterator<Item = Span<'static>>) -> Line<'static> {
@@ -583,32 +598,22 @@ fn focus_line(app: &App, scope: Scope, id: AgentId, view: &SubagentView) -> Line
         .tree
         .nodes()
         .iter()
-        .find(|node| node.id == key)
-        .map(|node| node.status.label())
+        .find(|n| n.id == key)
+        .map(|n| n.status.label())
         .unwrap_or_default();
     let prefix = scope.prefix();
+    let model = view
+        .model
+        .as_deref()
+        .map_or_else(String::new, |m| format!(" · {m}"));
+    let sep = if state.is_empty() { "" } else { " · " };
     Line::from(vec![
-        Span::styled(" ▸ ", Style::default().fg(theme.accent())),
-        Span::styled(
-            format!("{prefix}#{id} {}", view.role),
-            Style::default()
-                .fg(theme.text())
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!(
-                "{}{}{state}",
-                view.model
-                    .as_deref()
-                    .map(|model| format!(" · {model}"))
-                    .unwrap_or_default(),
-                if state.is_empty() { "" } else { " · " }
-            ),
-            Style::default().fg(theme.muted()),
-        ),
-        Span::styled(
+        span(" ▸ ", theme.accent()),
+        bold_span(format!("{prefix}#{id} {}", view.role), theme.text()),
+        span(format!("{model}{sep}{state}"), theme.muted()),
+        span(
             format!("  enter messages it · esc esc interrupts · /{prefix}agent returns"),
-            Style::default().fg(theme.muted()),
+            theme.muted(),
         ),
     ])
 }
@@ -619,17 +624,14 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
     if let Some((text, until)) = &app.status
         && now < *until
     {
-        return Line::styled(
-            format!(" {text}"),
-            Style::default().fg(theme.thinking_high()),
-        );
+        return Line::styled(format!(" {text}"), fg(theme.thinking_high()));
     }
     if app.panes.side_active()
         && let Some(side) = &app.panes.side
     {
         if let Some((id, view)) = side
             .focus
-            .and_then(|id| side.views.get(&id).map(|view| (id, view)))
+            .and_then(|id| side.views.get(&id).map(|v| (id, v)))
         {
             return focus_line(app, Scope::Side, id, view);
         }
@@ -645,24 +647,19 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
         };
         let waiting = match side.waiting() {
             0 => String::new(),
-            count => format!(" · {count} queued"),
+            n => format!(" · {n} queued"),
         };
         let rest = [
-            Span::styled(
-                format!("btw · {}", side.label()),
-                Style::default()
-                    .fg(theme.text())
-                    .add_modifier(Modifier::BOLD),
-            ),
-            Span::styled(
+            bold_span(format!("btw · {}", side.label()), theme.text()),
+            span(
                 format!(
                     " · {}{state}{waiting}  enter asks · tab returns to the chat",
                     side.kind()
                 ),
-                Style::default().fg(theme.muted()),
+                theme.muted(),
             ),
         ];
-        let style = Style::default().fg(theme.accent());
+        let style = fg(theme.accent());
         return if side.busy() {
             spinning(style, rest)
         } else {
@@ -671,18 +668,13 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
             Line::from(spans)
         };
     }
-    if let Some(id) = app.focus
-        && let Some(view) = app.views.get(&id)
-    {
+    if let Some((id, view)) = app.focus.and_then(|id| app.views.get(&id).map(|v| (id, v))) {
         return focus_line(app, Scope::Main, id, view);
     }
     if app.interrupting && !matches!(app.turn, TurnState::Idle) {
         return spinning(
-            Style::default().fg(theme.thinking_max()),
-            [Span::styled(
-                "interrupting…",
-                Style::default().fg(theme.text()),
-            )],
+            fg(theme.thinking_max()),
+            [span("interrupting…", theme.text())],
         );
     }
     match &app.turn {
@@ -703,7 +695,7 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
                 format!("Retrying in {}", elapsed_label(shown))
             };
             let attempt = match retry.attempts {
-                Some(attempts) => format!("attempt {} of {attempts}", retry.attempt),
+                Some(total) => format!("attempt {} of {total}", retry.attempt),
                 None => format!("attempt {}", retry.attempt),
             };
             let reason = match retry.reason.chars().next() {
@@ -715,22 +707,11 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
                 None => "Request failed".to_owned(),
             };
             spinning(
-                Style::default().fg(theme.thinking_high()),
+                fg(theme.thinking_high()),
                 [
-                    Span::styled(
-                        format!("{when} · {attempt} · "),
-                        Style::default().fg(theme.muted()),
-                    ),
-                    Span::styled(
-                        reason,
-                        Style::default()
-                            .fg(theme.text())
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
-                        " · esc esc to interrupt",
-                        Style::default().fg(theme.muted()),
-                    ),
+                    span(format!("{when} · {attempt} · "), theme.muted()),
+                    bold_span(reason, theme.text()),
+                    span(" · esc esc to interrupt", theme.muted()),
                 ],
             )
         }
@@ -738,44 +719,35 @@ fn status_line(app: &App, now: Instant, animation: &mut Animation) -> Line<'stat
         | TurnState::Starting(since)
         | TurnState::External(since) => {
             animation.clock(*since, now);
+            let note = if matches!(app.turn, TurnState::External(_)) {
+                "woken by a finished subagent · esc esc to interrupt"
+            } else {
+                "esc esc to interrupt"
+            };
             spinning(
-                Style::default().fg(theme.accent()),
+                fg(theme.accent()),
                 [
-                    Span::styled(
-                        "Working",
-                        Style::default()
-                            .fg(theme.text())
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                    Span::styled(
+                    bold_span("Working", theme.text()),
+                    span(
                         format!(
-                            " ({} · {} · enter steers · tab queues)",
-                            elapsed_label(now.duration_since(*since)),
-                            if matches!(app.turn, TurnState::External(_)) {
-                                "woken by a finished subagent · esc esc to interrupt"
-                            } else {
-                                "esc esc to interrupt"
-                            }
+                            " ({} · {note} · enter steers · tab queues)",
+                            elapsed_label(now.duration_since(*since))
                         ),
-                        Style::default().fg(theme.muted()),
+                        theme.muted(),
                     ),
                 ],
             )
         }
-        TurnState::Idle if app.starting => spinning(
-            Style::default().fg(theme.accent()),
-            [Span::styled(
-                "connecting…",
-                Style::default().fg(theme.muted()),
-            )],
-        ),
+        TurnState::Idle if app.starting => {
+            spinning(fg(theme.accent()), [span("connecting…", theme.muted())])
+        }
         TurnState::Idle => Line::styled(
             if app.agent_rows().is_empty() {
                 " F1 for keys · / for commands"
             } else {
                 " F1 for keys · / for commands · ↓ or ctrl+x for agents"
             },
-            Style::default().fg(theme.muted()),
+            fg(theme.muted()),
         ),
     }
 }
@@ -784,43 +756,31 @@ fn footer(app: &App, width: u16) -> Line<'static> {
     let _span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.footer.render").entered();
     let theme = &app.theme;
     let statusline = &app.slash.statusline;
-    let mut left: Vec<Span<'static>> = statusline
+    let mut left: Vec<_> = statusline
         .left
         .iter()
         .enumerate()
-        .flat_map(|(index, field)| status_field(app, *field, index == 0))
+        .flat_map(|(i, field)| status_field(app, *field, i == 0))
         .collect();
     if let Some(status) = app.host.config.clients.describe() {
-        left.push(Span::styled(
-            format!(" · {status}"),
-            Style::default().fg(theme.accent()),
-        ));
+        left.push(span(format!(" · {status}"), theme.accent()));
     }
     if app.host.config.store.is_none() {
-        left.push(Span::styled(
-            " · ephemeral",
-            Style::default().fg(theme.muted()),
-        ));
+        left.push(span(" · ephemeral", theme.muted()));
     }
     let runner_status = app.runner_status();
     if runner_status != "local tools" {
-        left.push(Span::styled(
-            format!(" · {runner_status}"),
-            Style::default().fg(theme.muted()),
-        ));
+        left.push(span(format!(" · {runner_status}"), theme.muted()));
     }
-    let mut right: Vec<Span<'static>> = statusline
+    let mut right: Vec<_> = statusline
         .right
         .iter()
         .flat_map(|field| status_field(app, *field, false))
         .collect();
     if let Some(mode) = app.composer.vim_mode() {
         let style = match mode {
-            nanocode_tui::composer::VimMode::Insert => Style::default().fg(theme.muted()),
-            _ => Style::default()
-                .fg(theme.code_background())
-                .bg(theme.accent())
-                .add_modifier(Modifier::BOLD),
+            nanocode_tui::composer::VimMode::Insert => fg(theme.muted()),
+            _ => bold(theme.code_background()).bg(theme.accent()),
         };
         if !right.is_empty() {
             right.push(Span::raw(" "));
@@ -848,56 +808,41 @@ fn footer(app: &App, width: u16) -> Line<'static> {
 fn status_field(app: &App, field: crate::slash::Field, first: bool) -> Vec<Span<'static>> {
     use crate::slash::Field;
     let theme = &app.theme;
-    let muted = |text: String| vec![Span::styled(text, Style::default().fg(theme.muted()))];
+    let muted = |text: String| vec![span(text, theme.muted())];
     match field {
         Field::Model => {
             let family = crate::app::family_label(&app.model.family());
-            let bold = Style::default()
-                .fg(theme.text())
-                .add_modifier(Modifier::BOLD);
             let mut spans = if first {
                 vec![
                     Span::styled(
                         format!(" {family} "),
-                        Style::default()
-                            .fg(theme.code_background())
-                            .bg(theme.accent())
-                            .add_modifier(Modifier::BOLD),
+                        bold(theme.code_background()).bg(theme.accent()),
                     ),
                     Span::raw(" "),
                 ]
             } else {
                 vec![
-                    Span::styled(" · ", Style::default().fg(theme.muted())),
-                    Span::styled(format!("({}) ", family.to_lowercase()), bold),
+                    span(" · ", theme.muted()),
+                    bold_span(format!("({}) ", family.to_lowercase()), theme.text()),
                 ]
             };
             spans.extend([
-                Span::styled(app.route.label(&app.model), bold),
-                Span::styled(
-                    format!(" · {}", app.thinking),
-                    Style::default().fg(theme.muted()),
-                ),
+                bold_span(app.route.label(&app.model), theme.text()),
+                span(format!(" · {}", app.thinking), theme.muted()),
             ]);
             if app.tier != nanocode::ServiceTier::Standard {
-                spans.push(Span::styled(
-                    format!(" · {}", app.tier.as_str()),
-                    Style::default().fg(theme.tier()),
-                ));
+                spans.push(span(format!(" · {}", app.tier.as_str()), theme.tier()));
             }
             if let Some(gateway) = &app.host.config.gateway
                 && app.route == crate::host::Route::Native
                 && app.model.as_codex().is_some()
             {
-                spans.push(Span::styled(
-                    format!(" · via {}", gateway.name()),
-                    Style::default().fg(theme.muted()),
-                ));
+                spans.push(span(format!(" · via {}", gateway.name()), theme.muted()));
             }
             if let Some((model, thinking, _, route)) = &app.pending_switch {
-                spans.push(Span::styled(
+                spans.push(span(
                     format!(" → {} {thinking} after turn", route.label(model)),
-                    Style::default().fg(theme.thinking_medium()),
+                    theme.thinking_medium(),
                 ));
             }
             spans
@@ -907,28 +852,27 @@ fn status_field(app: &App, field: crate::slash::Field, first: bool) -> Vec<Span<
             crate::events::tokens(app.mapper.last_usage().input)
         )),
         Field::Tokens => {
-            let usage = app.mapper.session_usage();
-            let mut text = format!(
-                " · ↑{} ↓{}",
-                crate::events::tokens(usage.input),
-                crate::events::tokens(usage.output)
-            );
-            if usage.cached > 0 {
-                text.push_str(&format!(" R{}", crate::events::tokens(usage.cached)));
-            }
-            muted(text)
+            let u = app.mapper.session_usage();
+            let cached = if u.cached > 0 {
+                format!(" R{}", crate::events::tokens(u.cached))
+            } else {
+                String::new()
+            };
+            muted(format!(
+                " · ↑{} ↓{}{cached}",
+                crate::events::tokens(u.input),
+                crate::events::tokens(u.output)
+            ))
         }
         Field::Cost => {
-            let usage = app.mapper.session_usage();
-            crate::events::cost_label(usage.cost, usage.unpriced)
+            let u = app.mapper.session_usage();
+            crate::events::cost_label(u.cost, u.unpriced)
                 .map_or_else(Vec::new, |label| muted(format!(" · {label}")))
         }
-        Field::Session => app.session_id().map_or_else(Vec::new, |session| {
+        Field::Session => app.session_id().map_or_else(Vec::new, |s| {
             muted(format!(
                 " · {}",
-                session
-                    .get(session.len().saturating_sub(8)..)
-                    .unwrap_or(&session)
+                s.get(s.len().saturating_sub(8)..).unwrap_or(&s)
             ))
         }),
         Field::Workspace => muted(format!(

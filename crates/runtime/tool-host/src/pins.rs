@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use serde::Serialize;
 
-use crate::{Tool, ToolDefinition};
+use crate::{Tool, ToolDefinition, wrap::LayeredTool};
 
 pub trait TextPins: Send + Sync + 'static {
     fn pin(&self, key: &str, contract: &str, text: &str) -> Option<Arc<str>>;
@@ -28,10 +28,7 @@ pub(crate) fn pin_tool(pins: &dyn TextPins, tool: Arc<dyn Tool>) -> Arc<dyn Tool
         definition.description(),
     ) {
         Some(description) if *description != *definition.description() => {
-            Arc::new(crate::selection::Described {
-                inner: tool,
-                description,
-            })
+            LayeredTool::described(tool, description)
         }
         _ => tool,
     }

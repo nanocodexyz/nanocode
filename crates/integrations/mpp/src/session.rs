@@ -1,19 +1,25 @@
+use std::borrow::Borrow;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Display;
+use std::hash::Hash as StdHash;
+use std::str::FromStr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use nanocode_http::Url;
-use nanocode_http::header::{HeaderMap, HeaderName, HeaderValue};
+use nanocode_http::header::{AUTHORIZATION, CONNECTION, HeaderMap, HeaderName, HeaderValue};
+use nanocode_http::{Client, RequestBuilder, Response, StatusCode, Url, decode_flate_response};
+use nanocode_platform::{Handle, timeout};
 use nanocode_sync::{Atom, Signal};
-use nanocode_tempo::{Address, Call, SignedKeyAuthorization, U256, hex, keccak256};
+use nanocode_tempo::{Address, Call, U256, hex, keccak256};
 use serde_json::{Value, json};
 
 use super::charge::{AutoswapConfig, AutoswapRoute, resolve_autoswap_route};
 use super::error::Fault;
 use super::events::{Deposit, Events, PaymentUpdate};
-use super::keys::AccessKey;
+use super::keys::{AccessKey, KeySigner, unix_now};
 use super::protocol::{
-    self, Challenge, Credential, INTENT_SESSION, METHOD_NAME, PAYMENT_RECEIPT_HEADER, Receipt,
+    self, ACCEPT_PAYMENT_HEADER, Challenge, Credential, INTENT_SESSION, METHOD_NAME,
+    PAYMENT_RECEIPT_HEADER, Receipt,
 };
 use super::provider::{ManagementTransport, PaymentContext, PaymentEventFuture, PaymentProvider};
 use super::rpc::Rpc;
@@ -21,35 +27,27 @@ use super::signing::{
     PrimitiveSigner, TempoSigningMode, resolve_key_authorization,
     sign_and_encode_fee_payer_envelope_primitive_async, sign_and_encode_primitive_async,
 };
-use super::store::{ChannelStore, StoredChannelEntry, channel_key};
+use super::sim::{Mutation, mutated};
+use super::store::{ChannelStore, StoreFault, StoredChannelEntry, channel_key};
 use super::tx::{self, TempoTransactionRequest, TempoTxOptions, build_tempo_tx};
 
 pub(crate) mod channel;
-mod closing;
-mod recovery;
 pub(crate) mod wire;
 
 use channel::{
-    Descriptor, Hash, PRECOMPILE_MAX_CUMULATIVE_AMOUNT, TIP20_CHANNEL_RESERVE_ADDRESS,
-    close_authorization_signing_hash, hash_text, is_precompile_escrow, parse_hash, random_hash,
-    read_channel_state, resolve_chain_id, resolve_escrow, voucher_signing_hash, wire_channel_id,
-};
-use recovery::{
-    RecoveryScope, can_sign_descriptor, hydrate_session_snapshot, recover_stored_channel,
+    Descriptor, Hash, OnChainChannelState, TIP20_CHANNEL_RESERVE_ADDRESS as RESERVE, hash_text,
+    is_precompile_escrow, parse_hash, precompile_amount, random_hash, read_channel_state,
+    resolve_chain_id, resolve_escrow, signing_hash, verify_voucher_signature, wire_channel_id,
 };
 use wire::{
-    ChannelDescriptor, NeedVoucherEvent, SessionCredentialPayload, SessionReceipt, SessionRequest,
-    SessionSnapshot, TRANSACTION,
+    ChannelDescriptor, NeedVoucherEvent, SessionCredentialPayload as Payload, SessionReceipt,
+    SessionRequest, SessionSnapshot, TRANSACTION,
 };
 
 const MANAGEMENT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
-const EXPIRING_NONCE_VALID_BEFORE_SECS: u64 = 25;
-const VALID_AFTER_PAST_SECS: u64 = 60;
 const SESSION_GAS_LIMIT: u64 = 2_000_000;
-const VALID_AFTER_PREFIX_BYTES: usize = 8;
 const SESSION_ACCEPT_PAYMENT: &str = "tempo/session";
-const LATEST_BLOCK: &str = "latest";
-const MANAGEMENT_DROPPED_HEADERS: [&str; 9] = [
+const DROPPED_HEADERS: [&str; 9] = [
     "connection",
     "proxy-authorization",
     "proxy-authenticate",
@@ -60,6 +58,37 @@ const MANAGEMENT_DROPPED_HEADERS: [&str; 9] = [
     "upgrade",
     "content-length",
 ];
+
+fn cfg(msg: impl Into<String>) -> Fault {
+    Fault::config(msg)
+}
+
+fn parse_cfg<T: FromStr>(label: &str, value: &str) -> Result<T, Fault>
+where
+    T::Err: Display,
+{
+    value
+        .parse()
+        .map_err(|e| cfg(format!("invalid {label}: {e}")))
+}
+
+fn map_get<K: StdHash + Eq + Borrow<Q>, Q: StdHash + Eq + ?Sized, V: Clone>(
+    atom: &Atom<HashMap<K, V>>,
+    key: &Q,
+) -> Option<V> {
+    atom.read(|m| m.get(key).cloned())
+}
+
+fn map_put<K: StdHash + Eq + Clone, V: Clone>(atom: &Atom<HashMap<K, V>>, key: K, value: V) {
+    atom.update(|m| m.insert(key.clone(), value.clone()).map(drop));
+}
+
+fn map_del<K: StdHash + Eq + Clone + Borrow<Q>, Q: StdHash + Eq + ?Sized, V: Clone>(
+    atom: &Atom<HashMap<K, V>>,
+    key: &Q,
+) -> Option<V> {
+    atom.update(|m| m.remove(key))
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SessionSpend {
@@ -83,32 +112,24 @@ impl SpendLedger {
         quoted: Option<u128>,
         fresh: bool,
     ) -> u128 {
-        if super::sim::mutated(super::sim::Mutation::SpendBooksQuoted) {
-            let cost = match self.channels.get(channel_id) {
-                Some(previous) => spent.saturating_sub(*previous),
-                None => quoted.unwrap_or_default(),
-            };
-            self.channels.insert(channel_id.to_owned(), spent);
-            self.spent += cost;
-            self.last = Some(cost);
-            return cost;
-        }
-        let cost = match self.channels.get(channel_id) {
-            Some(previous) => {
-                let cost = spent.saturating_sub(*previous);
-                let watermark = (*previous).max(spent);
-                self.channels.insert(channel_id.to_owned(), watermark);
-                cost
-            }
-            None if fresh => {
-                self.channels.insert(channel_id.to_owned(), spent);
-                spent
-            }
-            None => {
-                self.channels.insert(channel_id.to_owned(), spent);
-                quoted.map_or(spent, |quoted| quoted.min(spent))
-            }
+        let books_quoted = mutated(Mutation::SpendBooksQuoted);
+        let (next, cost) = match self.channels.get(channel_id).copied() {
+            Some(prev) => (
+                if books_quoted { spent } else { prev.max(spent) },
+                spent.saturating_sub(prev),
+            ),
+            None => (
+                spent,
+                if books_quoted {
+                    quoted.unwrap_or_default()
+                } else if fresh {
+                    spent
+                } else {
+                    quoted.map_or(spent, |q| q.min(spent))
+                },
+            ),
         };
+        self.channels.insert(channel_id.to_owned(), next);
         self.spent += cost;
         self.last = Some(cost);
         cost
@@ -123,13 +144,13 @@ impl SpendLedger {
     }
 
     fn update(&mut self, channel_id: &str, spent: u128) -> Option<i128> {
-        let previous = self.channels.insert(channel_id.to_owned(), spent)?;
-        let change = i128::try_from(spent).ok()? - i128::try_from(previous).ok()?;
+        let prev = self.channels.insert(channel_id.to_owned(), spent)?;
+        let change = i128::try_from(spent).ok()? - i128::try_from(prev).ok()?;
         if change == 0 {
             return None;
         }
         self.spent = self.spent.saturating_add_signed(change);
-        self.last = self.last.map(|last| last.saturating_add_signed(change));
+        self.last = self.last.map(|l| l.saturating_add_signed(change));
         Some(change)
     }
 }
@@ -154,7 +175,7 @@ impl ChannelEntry {
 
 #[derive(Clone, Debug)]
 struct PendingOpen {
-    payload: Option<(SessionCredentialPayload, Option<u64>)>,
+    payload: Option<(Payload, Option<u64>)>,
     challenge_id: String,
     store_key: Option<String>,
 }
@@ -167,10 +188,6 @@ struct PrepaidVoucher {
     price: u128,
 }
 
-struct IssuedPayment {
-    channel_id: Option<String>,
-}
-
 struct Funding {
     shared: Arc<Shared>,
     key: String,
@@ -179,22 +196,15 @@ struct Funding {
 
 impl Drop for Funding {
     fn drop(&mut self) {
-        self.shared
-            .funding
-            .update(|funding| match funding.get(&self.key) {
-                Some(running) if Arc::ptr_eq(running, &self.done) => {
-                    funding.remove(&self.key).map(drop)
-                }
-                _ => None,
-            });
+        self.shared.funding.update(|f| {
+            f.get(&self.key)
+                .is_some_and(|r| Arc::ptr_eq(r, &self.done))
+                .then(|| f.remove(&self.key))
+                .flatten()
+                .map(drop)
+        });
         self.done.fire();
     }
-}
-
-#[derive(Clone, Copy)]
-struct TopUpSize {
-    chunk: u128,
-    floor: u128,
 }
 
 struct PreparedTopUp {
@@ -216,7 +226,7 @@ pub(crate) enum PaymentHold {
 
 enum TopUpRoute<'a> {
     Http {
-        client: &'a nanocode_http::Client,
+        client: &'a Client,
         url: &'a str,
         headers: HeaderMap,
     },
@@ -224,6 +234,17 @@ enum TopUpRoute<'a> {
         transport: &'a dyn ManagementTransport,
         url: &'a str,
     },
+}
+
+#[derive(Clone, Copy)]
+struct RecoveryScope {
+    payer: Address,
+    authorized_signer: Address,
+    payee: Address,
+    operator: Address,
+    token: Address,
+    escrow: Address,
+    chain_id: u64,
 }
 
 #[derive(Default)]
@@ -234,7 +255,7 @@ struct Shared {
     pending_opens: Atom<HashMap<String, PendingOpen>>,
     last_challenge: Atom<Option<Challenge>>,
     funding: Atom<HashMap<String, Arc<Signal>>>,
-    issued: Atom<HashMap<String, Arc<IssuedPayment>>>,
+    issued: Atom<HashMap<String, Option<String>>>,
     prepaid: Atom<HashMap<String, PrepaidVoucher>>,
     topping_up: Atom<HashSet<String>>,
     spend: Atom<SpendLedger>,
@@ -260,87 +281,76 @@ pub struct SessionProvider {
     shared: Arc<Shared>,
 }
 
-async fn with_management_timeout<T>(
-    timeout: Duration,
-    context: &str,
-    request: impl Future<Output = Result<T, Fault>>,
-) -> Result<T, Fault> {
-    nanocode_platform::timeout(timeout, request)
-        .await
-        .unwrap_or_else(|_| {
-            Err(Fault::SessionOutcomeUnknown {
-                context: format!("{context}: session management request timed out"),
-            })
-        })
+fn http_origin(url: &str) -> Option<String> {
+    Url::parse(url)
+        .ok()
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
+        .map(|u| u.origin().ascii_serialization())
 }
 
-fn ensure_redirect_safe_credential_header(challenge: &Challenge) -> Result<(), Fault> {
-    if challenge.credential_header() != "Authorization" {
-        return Err(Fault::config(
+fn check_header(c: &Challenge) -> Result<(), Fault> {
+    if c.credential_header() != "Authorization" {
+        return Err(cfg(
             "Payment-Authorization requires a redirect-safe client; refusing to create a credential",
         ));
     }
     Ok(())
 }
 
-fn credential_header_name(challenge: &Challenge) -> HeaderName {
-    HeaderName::from_bytes(challenge.credential_header().as_bytes())
-        .unwrap_or(nanocode_http::header::AUTHORIZATION)
+fn cred_header(c: &Challenge) -> HeaderName {
+    HeaderName::from_bytes(c.credential_header().as_bytes()).unwrap_or(AUTHORIZATION)
 }
 
-fn authorization_value(credential: &Credential, context: &str) -> Result<HeaderValue, Fault> {
-    credential
-        .authorization()?
+fn auth_val(cred: &Credential, ctx: &str) -> Result<HeaderValue, Fault> {
+    cred.authorization()?
         .parse()
-        .map_err(|error| Fault::config(format!("{context}: {error}")))
+        .map_err(|e| cfg(format!("{ctx}: {e}")))
 }
 
-fn validate_for_session(challenge: &Challenge) -> Result<(), Fault> {
-    if !challenge.method.eq_ignore_ascii_case(METHOD_NAME) {
+fn validate_for_session(c: &Challenge) -> Result<(), Fault> {
+    if !c.method.eq_ignore_ascii_case(METHOD_NAME) {
         return Err(Fault::Unsupported(format!(
             "Payment method '{}' is not supported. Supported methods: {METHOD_NAME}",
-            challenge.method
+            c.method
         )));
     }
-    if challenge.intent != INTENT_SESSION {
+    if c.intent != INTENT_SESSION {
         return Err(Fault::InvalidChallenge(Some(format!(
             "Expected 'session' intent, got: {}",
-            challenge.intent
+            c.intent
         ))));
     }
-    if challenge.is_expired() {
-        return Err(Fault::Expired(challenge.expires.clone()));
+    if c.is_expired() {
+        return Err(Fault::Expired(c.expires.clone()));
     }
     Ok(())
 }
 
-fn session_request(challenge: &Challenge) -> Result<SessionRequest, Fault> {
-    challenge
-        .request
+fn sess_req(c: &Challenge) -> Result<SessionRequest, Fault> {
+    c.request
         .decode()
-        .map_err(|error| Fault::config(format!("failed to decode session request: {error}")))
+        .map_err(|e| cfg(format!("failed to decode session request: {e}")))
 }
 
-fn build_credential(
-    challenge: &Challenge,
-    payload: &SessionCredentialPayload,
+fn make_cred(
+    c: &Challenge,
+    p: &Payload,
     chain_id: u64,
     payer: Address,
 ) -> Result<Credential, Fault> {
     Ok(Credential::with_source(
-        challenge.to_echo(),
+        c.to_echo(),
         Credential::did(chain_id, &payer.to_string()),
-        serde_json::to_value(payload)?,
+        serde_json::to_value(p)?,
     ))
 }
 
-fn challenge_channel_key(challenge: &Challenge) -> Result<(String, u64), Fault> {
-    let chain_id = resolve_chain_id(challenge);
-    let escrow = resolve_escrow(challenge, chain_id)?;
-    let request = session_request(challenge)?;
-    let (payee, _, currency) = SessionProvider::payment_route(&request)?;
+fn ch_key(c: &Challenge) -> Result<(String, u64), Fault> {
+    let chain_id = resolve_chain_id(c);
+    let escrow = resolve_escrow(c, chain_id)?;
+    let (payee, _, token) = SessionProvider::payment_route(&sess_req(c)?)?;
     Ok((
-        SessionProvider::scope_key(payee, currency, escrow, chain_id),
+        SessionProvider::scope_key(payee, token, escrow, chain_id),
         chain_id,
     ))
 }
@@ -350,19 +360,18 @@ pub(crate) fn select_session_challenge(
     expected_key: &str,
     expected_chain_id: u64,
 ) -> Option<Challenge> {
-    let session_offers: Vec<&Challenge> = challenges
+    let offers: Vec<&Challenge> = challenges
         .iter()
-        .filter(|challenge| challenge.method == METHOD_NAME && challenge.intent == INTENT_SESSION)
+        .filter(|c| c.method == METHOD_NAME && c.intent == INTENT_SESSION)
         .collect();
-    if !super::sim::mutated(super::sim::Mutation::RefreshPicksFirstOffer)
-        && let Some(matched) = session_offers.iter().copied().find(|challenge| {
-            challenge_channel_key(challenge)
-                .is_ok_and(|(key, chain_id)| key == expected_key && chain_id == expected_chain_id)
+    if !mutated(Mutation::RefreshPicksFirstOffer)
+        && let Some(matched) = offers.iter().copied().find(|c| {
+            ch_key(c).is_ok_and(|(k, chain)| k == expected_key && chain == expected_chain_id)
         })
     {
         return Some(matched.clone());
     }
-    session_offers.first().copied().cloned()
+    offers.first().copied().cloned()
 }
 
 pub(crate) fn cap_deposit_amount(
@@ -370,17 +379,13 @@ pub(crate) fn cap_deposit_amount(
     max_deposit: Option<u128>,
     key_limit: Option<u128>,
 ) -> u128 {
-    if super::sim::mutated(super::sim::Mutation::DepositIgnoresCap) {
+    if mutated(Mutation::DepositIgnoresCap) {
         return amount;
     }
-    let amount = match max_deposit {
-        Some(cap) => amount.min(cap),
-        None => amount,
-    };
-    match key_limit {
-        Some(limit) => amount.min(limit),
-        None => amount,
-    }
+    [max_deposit, key_limit]
+        .into_iter()
+        .flatten()
+        .fold(amount, u128::min)
 }
 
 pub(crate) fn resolve_deposit_amount(
@@ -389,12 +394,13 @@ pub(crate) fn resolve_deposit_amount(
     max_deposit: Option<u128>,
     key_limit: Option<u128>,
 ) -> Result<u128, Fault> {
-    let suggested = suggested.and_then(|text| text.parse::<u128>().ok());
-    let chosen = suggested.or(default_deposit).or(max_deposit).ok_or_else(|| {
-        Fault::config(
-            "No deposit amount available. Set \x60default_deposit\x60, \x60max_deposit\x60, or ensure the server challenge includes \x60suggestedDeposit\x60.",
-        )
-    })?;
+    let chosen = suggested
+        .and_then(|t| t.parse::<u128>().ok())
+        .or(default_deposit)
+        .or(max_deposit)
+        .ok_or_else(|| {
+            cfg("No deposit amount available. Set `default_deposit`, `max_deposit`, or ensure the server challenge includes `suggestedDeposit`.")
+        })?;
     Ok(cap_deposit_amount(chosen, max_deposit, key_limit))
 }
 
@@ -406,109 +412,204 @@ pub(crate) fn compute_required_top_up(
     max_deposit: Option<u128>,
     key_limit: Option<u128>,
 ) -> Result<Option<(u128, u128)>, Fault> {
-    let Some(shortfall) = required
-        .checked_sub(deposit)
-        .filter(|shortfall| *shortfall > 0)
-    else {
+    let Some(shortfall) = required.checked_sub(deposit).filter(|&s| s > 0) else {
         return Ok(None);
     };
-    let suggested = suggested
-        .map(str::parse::<u128>)
-        .transpose()
-        .map_err(|error| Fault::config(format!("invalid suggestedDeposit: {error}")))?
+    let suggested: u128 = suggested
+        .map(|s| parse_cfg("suggestedDeposit", s))
+        .transpose()?
         .unwrap_or_default();
-    if !super::sim::mutated(super::sim::Mutation::DepositIgnoresCap)
+    let ignores_cap = mutated(Mutation::DepositIgnoresCap);
+    if !ignores_cap
         && let Some(max) = max_deposit
         && shortfall > max
     {
-        return Err(Fault::config(format!(
+        return Err(cfg(format!(
             "required top-up {shortfall} exceeds max_deposit {max}"
         )));
     }
-    let raw_chunk = top_up_amount
+    let raw = top_up_amount
         .unwrap_or_default()
         .max(suggested)
         .max(required)
         .max(shortfall);
-    let chunk = cap_deposit_amount(raw_chunk, max_deposit, key_limit).max(shortfall);
-    let floor = match super::sim::mutated(super::sim::Mutation::DepositIgnoresCap) {
-        true => shortfall.max(top_up_amount.unwrap_or(suggested)),
-        false => shortfall,
+    let chunk = cap_deposit_amount(raw, max_deposit, key_limit).max(shortfall);
+    let floor = if ignores_cap {
+        shortfall.max(top_up_amount.unwrap_or(suggested))
+    } else {
+        shortfall
     };
     Ok(Some((chunk, floor)))
 }
 
-fn response_receipt(response: &nanocode_http::Response) -> Option<Receipt> {
-    response
-        .headers()
-        .get(PAYMENT_RECEIPT_HEADER)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| Receipt::parse(value).ok())
+fn response_receipt(res: &Response) -> Option<Receipt> {
+    res.headers()
+        .get(PAYMENT_RECEIPT_HEADER)?
+        .to_str()
+        .ok()
+        .and_then(|v| Receipt::parse(v).ok())
 }
 
 fn management_headers(mut headers: HeaderMap) -> HeaderMap {
-    let connection: Vec<String> = headers
-        .get_all(nanocode_http::header::CONNECTION)
+    let conn: Vec<String> = headers
+        .get_all(CONNECTION)
         .iter()
-        .filter_map(|value| value.to_str().ok())
-        .flat_map(|value| value.split(',').map(|name| name.trim().to_owned()))
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(',').map(|n| n.trim().to_owned()))
         .collect();
-    for name in connection {
+    for name in conn {
         headers.remove(name.as_str());
     }
-    for name in MANAGEMENT_DROPPED_HEADERS {
+    for name in DROPPED_HEADERS {
         headers.remove(name);
     }
     headers
 }
 
-fn unix_seconds() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
-fn session_nonce_fields() -> (u64, U256, Option<u64>) {
-    (
-        0,
-        U256::MAX,
-        Some(unix_seconds().saturating_add(EXPIRING_NONCE_VALID_BEFORE_SECS)),
-    )
-}
-
 fn random_past_valid_after() -> Result<Option<u64>, Fault> {
-    let latest = unix_seconds().saturating_sub(VALID_AFTER_PAST_SECS);
+    let latest = unix_now().saturating_sub(60);
     if latest == 0 {
         return Ok(None);
     }
     let random = random_hash()?;
-    let mut prefix = [0u8; VALID_AFTER_PREFIX_BYTES];
-    prefix.copy_from_slice(&random[..VALID_AFTER_PREFIX_BYTES]);
+    let prefix: [u8; 8] = random[..8].try_into().unwrap_or([0; 8]);
     Ok(Some((u64::from_be_bytes(prefix) % latest).max(1)))
 }
 
-fn expiring_nonce_hash(transaction: &nanocode_tempo::TempoTransaction, sender: Address) -> Hash {
-    let mut preimage = transaction.encode_for_signing();
-    preimage.extend_from_slice(sender.as_bytes());
-    keccak256(preimage)
+fn can_sign_descriptor(
+    d: &ChannelDescriptor,
+    payer: Address,
+    signer: Address,
+) -> Result<bool, Fault> {
+    let d_payer: Address = parse_cfg("descriptor payer", &d.payer)?;
+    let auth: Address = parse_cfg("descriptor authorizedSigner", &d.authorized_signer)?;
+    let authority = if auth == Address::ZERO { d_payer } else { auth };
+    Ok(d_payer == payer && authority == signer)
 }
 
-fn amount(value: &str) -> Result<u128, Fault> {
-    value
-        .parse::<u128>()
-        .map_err(|error| Fault::config(format!("invalid session amount: {error}")))
+fn validate_descriptor(
+    d: &ChannelDescriptor,
+    id: &Hash,
+    s: RecoveryScope,
+) -> Result<Address, Fault> {
+    let t = Descriptor::from_wire(d)?;
+    let auth = t.authority();
+    if (t.payer, t.payee, t.operator, t.token, auth)
+        != (s.payer, s.payee, s.operator, s.token, s.authorized_signer)
+    {
+        return Err(cfg(
+            "channel descriptor identity does not match the challenge",
+        ));
+    }
+    if t.channel_id(s.escrow, s.chain_id) != *id {
+        return Err(cfg("channelId does not match its descriptor"));
+    }
+    Ok(auth)
 }
 
-fn http(context: &str) -> impl Fn(nanocode_http::Error) -> Fault + '_ {
-    move |error| Fault::http(format!("{context}: {error}"))
+fn recover_stored_channel(
+    mut entry: StoredChannelEntry,
+    scope: RecoveryScope,
+    state: OnChainChannelState,
+) -> Result<StoredChannelEntry, Fault> {
+    validate_descriptor(&entry.descriptor, &entry.channel_id, scope)?;
+    if entry.escrow != scope.escrow || entry.chain_id != scope.chain_id {
+        return Err(cfg("stored channel scope does not match the challenge"));
+    }
+    if state.deposit == 0 || state.close_requested_at != 0 {
+        return Err(cfg("stored channel is absent or closing on-chain"));
+    }
+    let cumulative = entry.cumulative_amount.max(state.settled);
+    if cumulative > state.deposit {
+        return Err(cfg(
+            "stored cumulative amount exceeds the on-chain channel deposit",
+        ));
+    }
+    if state.settled != 0 && state.settled >= entry.cumulative_amount {
+        entry.pending_open = None;
+    }
+    entry.cumulative_amount = cumulative;
+    entry.deposit = state.deposit;
+    entry.opened = true;
+    Ok(entry)
+}
+
+fn hydrate_session_snapshot(
+    snap: &SessionSnapshot,
+    scope: RecoveryScope,
+    state: OnChainChannelState,
+) -> Result<(StoredChannelEntry, u128), Fault> {
+    let id = parse_hash(&snap.channel_id)
+        .map_err(|e| cfg(format!("invalid snapshot channelId: {e}")))?;
+    let escrow: Address = parse_cfg("snapshot escrow", &snap.escrow)?;
+    if snap.chain_id != scope.chain_id || escrow != scope.escrow {
+        return Err(cfg("snapshot chain or escrow does not match the challenge"));
+    }
+    let auth = validate_descriptor(&snap.descriptor, &id, scope)?;
+    let signed = snap
+        .highest_voucher
+        .as_ref()
+        .ok_or_else(|| cfg("session snapshot is missing its highest signed voucher"))?;
+    let v_id = parse_hash(&signed.channel_id)
+        .map_err(|e| cfg(format!("invalid snapshot voucher channelId: {e}")))?;
+    if v_id != id {
+        return Err(cfg(
+            "snapshot voucher channelId does not match snapshot channelId",
+        ));
+    }
+    let accepted: u128 = parse_cfg("snapshot acceptedCumulative", &snap.accepted_cumulative)?;
+    let v_cum: u128 = parse_cfg(
+        "snapshot voucher cumulativeAmount",
+        &signed.cumulative_amount,
+    )?;
+    let required: u128 = parse_cfg("snapshot requiredCumulative", &snap.required_cumulative)?;
+    let s_dep: u128 = parse_cfg("snapshot deposit", &snap.deposit)?;
+    let s_set: u128 = parse_cfg("snapshot settled", &snap.settled)?;
+    let spent: u128 = parse_cfg("snapshot spent", &snap.spent)?;
+    if v_cum != accepted {
+        return Err(cfg(
+            "snapshot voucher amount does not match acceptedCumulative",
+        ));
+    }
+    if spent > accepted || s_set > s_dep {
+        return Err(cfg("snapshot amounts are inconsistent"));
+    }
+    if state.deposit == 0 || state.close_requested_at != 0 {
+        return Err(cfg("snapshot channel is absent or closing on-chain"));
+    }
+    let sig = hex::decode(signed.signature.trim_start_matches("0x"))
+        .map_err(|e| cfg(format!("invalid snapshot voucher signature: {e}")))?;
+    if !verify_voucher_signature(&sig, auth, &id, v_cum, escrow, snap.chain_id)? {
+        return Err(cfg("snapshot highest voucher signature is invalid"));
+    }
+    let cumulative_amount = accepted.max(required).max(state.settled);
+    if cumulative_amount > state.deposit {
+        return Err(cfg(
+            "recovered cumulative amount exceeds the on-chain channel deposit",
+        ));
+    }
+    Ok((
+        StoredChannelEntry {
+            channel_id: id,
+            cumulative_amount,
+            deposit: state.deposit,
+            descriptor: snap.descriptor.clone(),
+            settlement_route: snap.settlement_route.clone(),
+            escrow,
+            chain_id: snap.chain_id,
+            opened: true,
+            pending_open: None,
+            origin: None,
+        },
+        spent,
+    ))
 }
 
 impl SessionProvider {
     pub(crate) fn new(key: AccessKey, rpc_url: &str) -> Result<Self, Fault> {
         let url: Url = rpc_url
             .parse()
-            .map_err(|error| Fault::config(format!("invalid RPC URL: {error}")))?;
+            .map_err(|e| cfg(format!("invalid RPC URL: {e}")))?;
         Ok(Self {
             signer: PrimitiveSigner::from(key),
             rpc: Rpc::new(None, url),
@@ -532,7 +633,7 @@ impl SessionProvider {
         self
     }
 
-    pub(crate) fn with_voucher_key(mut self, key: Option<super::keys::KeySigner>) -> Self {
+    pub(crate) fn with_voucher_key(mut self, key: Option<KeySigner>) -> Self {
         self.voucher_key = key.map(PrimitiveSigner::from);
         self
     }
@@ -585,15 +686,15 @@ impl SessionProvider {
         self.voucher_key.as_ref().unwrap_or(&self.signer).address()
     }
 
+    fn mark_uncertain(&self, id: Hash) {
+        self.shared.uncertain_top_ups.update(|s| s.insert(id));
+    }
+
     pub fn spend(&self) -> SessionSpend {
         let ledger = self.shared.spend.get();
-        let remaining = self.shared.channels.read(|channels| {
-            channels
-                .values()
-                .filter_map(|entry| {
-                    let spent = ledger.channels.get(&entry.id())?;
-                    Some(entry.deposit.saturating_sub(*spent))
-                })
+        let remaining = self.shared.channels.read(|ch| {
+            ch.values()
+                .filter_map(|e| Some(e.deposit.saturating_sub(*ledger.channels.get(&e.id())?)))
                 .sum()
         });
         SessionSpend {
@@ -603,52 +704,29 @@ impl SessionProvider {
         }
     }
 
-    pub(crate) fn bind_origin(&self, url: &str) -> Result<(), Fault> {
-        let url = Url::parse(url)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-            .ok_or_else(|| Fault::config("session payments require an HTTP origin"))?;
-        let origin = url.origin().ascii_serialization();
-        self.shared.origin.modify(|bound| match bound.as_ref() {
-            Some(bound) if *bound != origin => {
-                Err(Fault::config("session payment origin mismatch"))
-            }
+    fn set_origin<E>(&self, origin: &str, mismatch: impl Fn() -> E) -> Result<(), E> {
+        self.shared.origin.modify(|b| match b.as_deref() {
+            Some(o) if o != origin => Err(mismatch()),
             Some(_) => Ok(()),
             None => {
-                *bound = Some(origin.clone());
+                *b = Some(origin.to_owned());
                 Ok(())
             }
         })
     }
 
-    pub(crate) fn bind_http_origin(&self, url: &str) -> Result<(), Fault> {
-        match Url::parse(url) {
-            Ok(parsed) if matches!(parsed.scheme(), "http" | "https") => self.bind_origin(url),
-            _ => Ok(()),
-        }
+    pub(crate) fn bind_origin(&self, url: &str) -> Result<(), Fault> {
+        let origin =
+            http_origin(url).ok_or_else(|| cfg("session payments require an HTTP origin"))?;
+        self.set_origin(&origin, || cfg("session payment origin mismatch"))
     }
 
     fn holds_channel_hex(&self, channel_id: &str) -> bool {
-        parse_hash(channel_id).is_ok_and(|id| self.knows_channel(&hash_text(&id)))
-    }
-
-    fn knows_channel(&self, channel_id: &str) -> bool {
-        self.shared
-            .channel_keys
-            .read(|keys| keys.contains_key(channel_id))
-    }
-
-    fn is_bound_to(&self, url: &str) -> bool {
-        let Some(url) = Url::parse(url)
-            .ok()
-            .filter(|url| matches!(url.scheme(), "http" | "https"))
-        else {
-            return false;
-        };
-        let origin = url.origin().ascii_serialization();
-        self.shared
-            .origin
-            .read(|bound| bound.as_deref() == Some(origin.as_str()))
+        parse_hash(channel_id).is_ok_and(|id| {
+            self.shared
+                .channel_keys
+                .read(|k| k.contains_key(&hash_text(&id)))
+        })
     }
 
     pub(crate) fn payment_hold(
@@ -656,66 +734,73 @@ impl SessionProvider {
         challenge: &Challenge,
         credential: &Credential,
     ) -> Option<PaymentHold> {
-        let channel_id = SessionCredentialPayload::channel_id(&credential.payload);
-        let knows = channel_id
+        let cid = Payload::channel_id(&credential.payload);
+        let knows = cid
             .as_deref()
-            .is_some_and(|id| self.knows_channel(id));
+            .is_some_and(|id| self.shared.channel_keys.read(|k| k.contains_key(id)));
         self.shared
             .issued
             .read(|issued| match issued.get(&challenge.id) {
-                Some(payment) => {
-                    let on_channel = match (&payment.channel_id, &channel_id) {
-                        (Some(leased), Some(paid)) => leased.eq_ignore_ascii_case(paid),
+                Some(leased) => {
+                    let on_ch = match (leased, &cid) {
+                        (Some(l), Some(p)) => l.eq_ignore_ascii_case(p),
                         (None, Some(_)) => knows,
                         _ => false,
                     };
-                    Some(match on_channel {
-                        true => PaymentHold::LeaseOnChannel,
-                        false => PaymentHold::Lease,
+                    Some(if on_ch {
+                        PaymentHold::LeaseOnChannel
+                    } else {
+                        PaymentHold::Lease
                     })
                 }
                 None => knows.then_some(PaymentHold::Channel),
             })
     }
 
-    fn hint_client() -> Result<nanocode_http::Client, Fault> {
-        nanocode_http::Client::builder()
-            .redirect(nanocode_http::redirect::Policy::none())
-            .default_headers(nanocode_http::accept_encoding(
-                nanocode_http::header::HeaderMap::new(),
-            ))
-            .build()
-            .map_err(http("failed to build the session hint client"))
+    async fn send_req(
+        &self,
+        req: RequestBuilder,
+        ctx: &str,
+        uncertain: Option<Hash>,
+    ) -> Result<Response, Fault> {
+        let err = match timeout(self.management_timeout, req.send()).await {
+            Ok(Ok(r)) => return Ok(decode_flate_response(r)),
+            Ok(Err(e)) if uncertain.is_none() || e.is_connect() => {
+                return Err(Fault::http(format!("{ctx}: {e}")));
+            }
+            Ok(Err(e)) => format!("{ctx}: {e}"),
+            Err(_) => format!("{ctx}: session management request timed out"),
+        };
+        if let Some(id) = uncertain {
+            self.mark_uncertain(id);
+        }
+        Err(Fault::SessionOutcomeUnknown { context: err })
     }
 
     pub(crate) async fn send_hint(
         &self,
-        request: impl FnOnce(&nanocode_http::Client) -> nanocode_http::RequestBuilder,
+        request: impl FnOnce(&Client) -> RequestBuilder,
         context: &str,
-    ) -> Result<nanocode_http::Response, Fault> {
-        let client = Self::hint_client()?;
-        with_management_timeout(self.management_timeout, context, async {
-            request(&client)
-                .send()
-                .await
-                .map(nanocode_http::decode_flate_response)
-                .map_err(http(context))
-        })
-        .await
+    ) -> Result<Response, Fault> {
+        let client = Client::builder()
+            .redirect(nanocode_http::redirect::Policy::none())
+            .default_headers(nanocode_http::accept_encoding(HeaderMap::new()))
+            .build()
+            .map_err(|e| Fault::http(format!("failed to build the session hint client: {e}")))?;
+        self.send_req(request(&client), context, None).await
     }
 
-    fn report_deposit(&self, url: &str, entry: &ChannelEntry, amount: u128, opened: bool) {
-        let Ok(url) = url.parse() else {
-            return;
-        };
-        self.events.deposit(&Deposit {
-            url,
-            channel_id: entry.id(),
-            currency: Some(entry.descriptor.token.clone()),
-            amount,
-            deposit: entry.deposit,
-            opened,
-        });
+    fn report_deposit(&self, url: &str, e: &ChannelEntry, amount: u128, opened: bool) {
+        if let Ok(url) = url.parse() {
+            self.events.deposit(&Deposit {
+                url,
+                channel_id: e.id(),
+                currency: Some(e.descriptor.token.clone()),
+                amount,
+                deposit: e.deposit,
+                opened,
+            });
+        }
     }
 
     async fn autoswap_calls(
@@ -736,40 +821,27 @@ impl SessionProvider {
             self.signing_mode.call_scopes(),
         )
         .await?;
-        let calls = route
-            .as_ref()
-            .map(|route| route.calls.clone())
-            .unwrap_or_default();
+        let calls = route.as_ref().map(|r| r.calls.clone()).unwrap_or_default();
         Ok((calls, route))
-    }
-
-    fn default_fee_token(&self, currency: Address, route: Option<&AutoswapRoute>) -> Address {
-        self.fee_token
-            .or_else(|| {
-                self.autoswap
-                    .as_ref()
-                    .and_then(|config| config.fee_token_for(route, currency))
-            })
-            .unwrap_or(currency)
     }
 
     fn session_fee_token(
         &self,
-        request: &SessionRequest,
+        req: &SessionRequest,
         currency: Address,
         route: Option<&AutoswapRoute>,
     ) -> Result<Address, Fault> {
-        let advertised = request
+        let adv: Option<Address> = req
             .advertised_fee_token()
-            .map(|token| token.parse::<Address>())
-            .transpose()
-            .map_err(|error| Fault::config(format!("invalid session feeToken: {error}")))?;
-        Ok(match advertised {
-            Some(token) if request.fee_payer() => token,
-            advertised => self
+            .map(|t| parse_cfg("session feeToken", &t))
+            .transpose()?;
+        Ok(match adv {
+            Some(tok) if req.fee_payer() => tok,
+            adv => self
                 .fee_token
-                .or(advertised)
-                .unwrap_or_else(|| self.default_fee_token(currency, route)),
+                .or(adv)
+                .or_else(|| self.autoswap.as_ref()?.fee_token_for(route, currency))
+                .unwrap_or(currency),
         })
     }
 
@@ -777,7 +849,7 @@ impl SessionProvider {
         &self,
         currency: Address,
         amount: u128,
-        minimum: u128,
+        min: u128,
     ) -> Result<u128, Fault> {
         if self.voucher_key.is_none()
             || !matches!(self.signing_mode, TempoSigningMode::Keychain { .. })
@@ -785,278 +857,177 @@ impl SessionProvider {
             return Ok(amount);
         }
         if currency != tx::MACH {
-            return Err(Fault::config(
-                "the passkey allows agent deposits in MACH only",
-            ));
+            return Err(cfg("the passkey allows agent deposits in MACH only"));
         }
         let left =
-            super::wallet::available(&self.rpc, self.payer(), self.signer.address(), minimum)
-                .await?;
+            super::wallet::available(&self.rpc, self.payer(), self.signer.address(), min).await?;
         Ok(amount.min(left))
     }
 
     fn key_token_limit(&self, currency: Address) -> Option<u128> {
         let TempoSigningMode::Keychain {
-            key_authorization: Some(authorization),
+            key_authorization: Some(auth),
             ..
         } = &self.signing_mode
         else {
             return None;
         };
-        authorization
-            .authorization
+        auth.authorization
             .limits
             .as_deref()?
             .iter()
-            .filter(|limit| limit.token == currency)
-            .filter_map(|limit| limit.limit.to_u128())
+            .filter(|l| l.token == currency)
+            .filter_map(|l| l.limit.to_u128())
             .min()
-    }
-
-    fn required_top_up(
-        &self,
-        required: u128,
-        deposit: u128,
-        suggested: Option<&str>,
-        currency: Address,
-    ) -> Result<Option<TopUpSize>, Fault> {
-        compute_required_top_up(
-            required,
-            deposit,
-            suggested,
-            self.top_up_amount,
-            self.max_deposit,
-            self.key_token_limit(currency),
-        )
-        .map(|sized| sized.map(|(chunk, floor)| TopUpSize { chunk, floor }))
-    }
-
-    fn top_up_chunk(&self, suggested: u128, spent: u128) -> u128 {
-        self.top_up_amount
-            .unwrap_or_default()
-            .max(suggested)
-            .max(spent)
     }
 
     async fn prepare_sized_top_up(
         &self,
         headers: HeaderMap,
-        challenge: &Challenge,
-        channel_id: &str,
-        size: TopUpSize,
+        c: &Challenge,
+        id: &str,
+        (chunk, floor): (u128, u128),
     ) -> Result<PreparedTopUp, Fault> {
-        match self
-            .prepare_top_up(headers.clone(), challenge, channel_id, size.chunk)
-            .await
-        {
-            Err(_) if size.floor < size.chunk => {
-                self.prepare_top_up(headers, challenge, channel_id, size.floor)
-                    .await
-            }
-            prepared => prepared,
+        match self.prepare_top_up(headers.clone(), c, id, chunk).await {
+            Err(_) if floor < chunk => self.prepare_top_up(headers, c, id, floor).await,
+            res => res,
         }
     }
 
-    fn stored_entry(entry: &ChannelEntry) -> StoredChannelEntry {
+    fn stored_entry(e: &ChannelEntry, pending_open: Option<String>) -> StoredChannelEntry {
         StoredChannelEntry {
-            channel_id: entry.channel_id,
-            cumulative_amount: entry.cumulative_amount,
-            deposit: entry.deposit,
-            descriptor: entry.descriptor.clone(),
-            settlement_route: entry.settlement_route.clone(),
-            escrow: entry.escrow_contract,
-            chain_id: entry.chain_id,
-            opened: entry.opened,
-            pending_open: None,
+            channel_id: e.channel_id,
+            cumulative_amount: e.cumulative_amount,
+            deposit: e.deposit,
+            descriptor: e.descriptor.clone(),
+            settlement_route: e.settlement_route.clone(),
+            escrow: e.escrow_contract,
+            chain_id: e.chain_id,
+            opened: e.opened,
+            pending_open,
             origin: None,
         }
     }
 
-    fn store_key(entry: &ChannelEntry) -> Option<String> {
-        is_precompile_escrow(entry.escrow_contract).then(|| Self::stored_entry(entry).key())
+    fn store_key(e: &ChannelEntry) -> Option<String> {
+        is_precompile_escrow(e.escrow_contract).then(|| Self::stored_entry(e, None).key())
     }
 
     async fn store_get(&self, key: &str) -> Result<Option<StoredChannelEntry>, Fault> {
         let entry = self.channel_store.get(key).await?;
-        if let Some(stored) = entry.as_ref().and_then(|entry| entry.origin.clone()) {
-            self.shared.origin.modify(|bound| match bound.as_ref() {
-                Some(bound) if *bound != stored => Err(super::store::StoreFault::InvalidEntry(
-                    "stored channel origin mismatch".into(),
-                )),
-                Some(_) => Ok(()),
-                None => {
-                    *bound = Some(stored.clone());
-                    Ok(())
-                }
+        if let Some(origin) = entry.as_ref().and_then(|e| e.origin.as_deref()) {
+            self.set_origin(origin, || {
+                StoreFault::InvalidEntry("stored channel origin mismatch".into())
             })?;
         }
         Ok(entry)
     }
 
     fn bound_entry(&self, entry: &StoredChannelEntry) -> Result<StoredChannelEntry, Fault> {
-        let bound = self.shared.origin.get();
         let mut entry = entry.clone();
-        match (&entry.origin, bound.as_ref()) {
-            (Some(origin), Some(bound)) if origin != bound => {
-                return Err(super::store::StoreFault::InvalidEntry(
-                    "stored channel origin mismatch".into(),
-                )
-                .into());
+        match (&entry.origin, self.shared.origin.get().as_ref()) {
+            (Some(o), Some(b)) if o != b => {
+                return Err(
+                    StoreFault::InvalidEntry("stored channel origin mismatch".into()).into(),
+                );
             }
-            (_, Some(bound)) => entry.origin = Some(bound.clone()),
+            (_, Some(b)) => entry.origin = Some(b.clone()),
             (_, None) => {}
         }
         Ok(entry)
     }
 
     async fn store_set(&self, entry: &StoredChannelEntry) -> Result<(), Fault> {
-        let entry = self.bound_entry(entry)?;
-        Ok(self.channel_store.set(&entry).await?)
+        Ok(self.channel_store.set(&self.bound_entry(entry)?).await?)
     }
 
-    async fn store_delete(&self, key: &str) -> Result<(), Fault> {
-        Ok(self.channel_store.delete(key).await?)
-    }
-
-    async fn merge_stored_channel(&self, key: &str, entry: &mut ChannelEntry) -> Result<(), Fault> {
-        if let Some(stored) = self
+    async fn merge_stored_channel(&self, key: &str, e: &mut ChannelEntry) -> Result<(), Fault> {
+        if let Some(s) = self
             .store_get(key)
             .await?
-            .filter(|stored| stored.channel_id == entry.channel_id)
+            .filter(|s| s.channel_id == e.channel_id)
         {
-            entry.cumulative_amount = entry.cumulative_amount.max(stored.cumulative_amount);
-            entry.deposit = entry.deposit.max(stored.deposit);
+            e.cumulative_amount = e.cumulative_amount.max(s.cumulative_amount);
+            e.deposit = e.deposit.max(s.deposit);
         }
         Ok(())
     }
 
-    fn channel(&self, key: &str) -> Option<ChannelEntry> {
-        self.shared
-            .channels
-            .read(|channels| channels.get(key).cloned())
+    fn channel_by_id(&self, id: &str) -> Option<ChannelEntry> {
+        map_get(&self.shared.channel_keys, id).and_then(|k| map_get(&self.shared.channels, &k))
     }
 
-    fn channel_key_of(&self, channel_id: &str) -> Option<String> {
-        self.shared
-            .channel_keys
-            .read(|keys| keys.get(channel_id).cloned())
+    fn track(&self, key: &str, e: &ChannelEntry) {
+        map_put(&self.shared.channel_keys, e.id(), key.to_owned());
+        map_put(&self.shared.channels, key.to_owned(), e.clone());
     }
 
-    fn channel_by_id(&self, channel_id: &str) -> Option<ChannelEntry> {
-        self.channel_key_of(channel_id)
-            .and_then(|key| self.channel(&key))
-    }
-
-    fn track(&self, key: &str, entry: &ChannelEntry) {
-        let id = entry.id();
-        self.shared
-            .channel_keys
-            .update(|keys| keys.insert(id.clone(), key.to_owned()).map(drop));
-        self.shared
-            .channels
-            .update(|channels| channels.insert(key.to_owned(), entry.clone()).map(drop));
-    }
-
-    fn track_raised(&self, key: &str, entry: &ChannelEntry) {
-        self.shared.channels.update(|channels| {
-            let mut entry = entry.clone();
-            if let Some(current) = channels
-                .get(key)
-                .filter(|current| current.channel_id == entry.channel_id)
-            {
-                entry.cumulative_amount = entry.cumulative_amount.max(current.cumulative_amount);
-                entry.deposit = entry.deposit.max(current.deposit);
+    fn track_raised(&self, key: &str, e: &ChannelEntry) {
+        self.shared.channels.update(|ch| {
+            let mut next = e.clone();
+            if let Some(cur) = ch.get(key).filter(|c| c.channel_id == next.channel_id) {
+                next.cumulative_amount = next.cumulative_amount.max(cur.cumulative_amount);
+                next.deposit = next.deposit.max(cur.deposit);
             }
-            channels.insert(key.to_owned(), entry).map(drop)
+            ch.insert(key.to_owned(), next).map(drop)
         });
     }
 
-    fn forget(&self, key: &str, channel_id: &str) {
+    fn forget(&self, key: &str, id: &str) {
+        map_del(&self.shared.pending_opens, id);
+        map_del(&self.shared.channel_keys, id);
+        map_del(&self.shared.channel_challenges, key);
+        map_del(&self.shared.channels, key);
         self.shared
-            .pending_opens
-            .update(|pending| pending.remove(channel_id).map(drop));
-        self.shared
-            .channel_keys
-            .update(|keys| keys.remove(channel_id).map(drop));
-        self.shared
-            .channel_challenges
-            .update(|challenges| challenges.remove(key).map(drop));
-        self.shared
-            .channels
-            .update(|channels| channels.remove(key).map(drop));
-        self.clear_prepaid_channel(channel_id);
+            .prepaid
+            .update(|p| p.retain(|_, v| v.channel_id != id));
     }
 
-    fn clear_prepaid_channel(&self, channel_id: &str) {
-        self.shared.prepaid.update(|prepaid| {
-            prepaid.retain(|_, voucher| voucher.channel_id != channel_id);
-        });
+    fn is_pending_open(&self, id: &str) -> bool {
+        self.shared.pending_opens.read(|p| p.contains_key(id))
     }
 
-    fn channel_challenge(&self, key: &str) -> Option<Challenge> {
-        self.shared
-            .channel_challenges
-            .read(|challenges| challenges.get(key).cloned())
-    }
-
-    fn pending_open(&self, channel_id: &str) -> Option<PendingOpen> {
-        self.shared
-            .pending_opens
-            .read(|pending| pending.get(channel_id).cloned())
-    }
-
-    fn is_pending_open(&self, channel_id: &str) -> bool {
-        self.shared
-            .pending_opens
-            .read(|pending| pending.contains_key(channel_id))
-    }
-
-    fn settle_pending_payload(&self, channel_id: &str) {
-        self.shared.pending_opens.update(|pending| {
-            if let Some(open) = pending.get_mut(channel_id) {
+    fn settle_pending_payload(&self, id: &str) {
+        self.shared.pending_opens.update(|p| {
+            if let Some(open) = p.get_mut(id) {
                 open.payload = None;
             }
         });
     }
 
-    async fn latest_block(&self) -> Result<(u64, u64), Fault> {
-        let block = self
-            .rpc
-            .call("eth_getBlockByNumber", json!([LATEST_BLOCK, false]))
-            .await
-            .map_err(|error| Fault::http(format!("failed to reconcile opening expiry: {error}")))?;
-        let field = |name: &str| {
-            block
-                .get(name)
-                .and_then(Value::as_str)
-                .and_then(|text| u64::from_str_radix(text.trim_start_matches("0x"), 16).ok())
-        };
-        match (field("timestamp"), field("number")) {
-            (Some(timestamp), Some(number)) => Ok((timestamp, number)),
-            _ => Err(Fault::http("opening expiry block unavailable")),
-        }
-    }
-
     async fn reconcile_expired_open(
         &self,
         key: &str,
-        entry: &ChannelEntry,
+        e: &ChannelEntry,
         valid_before: u64,
     ) -> Result<bool, Fault> {
         async {
-            let (timestamp, number) = self.latest_block().await?;
-            if timestamp <= valid_before {
+            let block = self
+                .rpc
+                .call("eth_getBlockByNumber", json!(["latest", false]))
+                .await
+                .map_err(|err| Fault::http(format!("failed to reconcile opening expiry: {err}")))?;
+            let hex_u64 = |name: &str| {
+                block
+                    .get(name)?
+                    .as_str()
+                    .and_then(|t| u64::from_str_radix(t.trim_start_matches("0x"), 16).ok())
+            };
+            let (Some(ts), Some(num)) = (hex_u64("timestamp"), hex_u64("number")) else {
+                return Err(Fault::http("opening expiry block unavailable"));
+            };
+            if ts <= valid_before {
                 return Ok(false);
             }
-            let state = read_channel_state(&self.rpc, &entry.channel_id, Some(number)).await?;
-            if state.deposit != 0 || state.settled != 0 || state.close_requested_at != 0 {
-                self.settle_pending_payload(&entry.id());
+            let st = read_channel_state(&self.rpc, &e.channel_id, Some(num)).await?;
+            if st.deposit != 0 || st.settled != 0 || st.close_requested_at != 0 {
+                self.settle_pending_payload(&e.id());
                 return Ok(false);
             }
-            if let Some(store_key) = Self::store_key(entry) {
-                self.store_delete(&store_key).await?;
+            if let Some(sk) = Self::store_key(e) {
+                self.channel_store.delete(&sk).await?;
             }
-            self.forget(key, &entry.id());
+            self.forget(key, &e.id());
             Ok(true)
         }
         .await
@@ -1065,180 +1036,87 @@ impl SessionProvider {
         })
     }
 
-    fn persisted_entry(&self, entry: &ChannelEntry) -> StoredChannelEntry {
-        let mut stored = Self::stored_entry(entry);
-        stored.pending_open = self
-            .pending_open(&entry.id())
-            .map(|pending| pending.challenge_id);
-        stored
+    fn persisted_entry(&self, e: &ChannelEntry) -> StoredChannelEntry {
+        Self::stored_entry(
+            e,
+            map_get(&self.shared.pending_opens, &e.id()).map(|p| p.challenge_id),
+        )
     }
 
-    async fn persist_channel(&self, entry: &ChannelEntry) -> Result<(), Fault> {
-        if !is_precompile_escrow(entry.escrow_contract) {
-            return Ok(());
-        }
-        self.store_set(&self.persisted_entry(entry)).await
-    }
-
-    async fn reserve(
-        &self,
-        key: &str,
-        entry: &mut ChannelEntry,
-        base: u128,
-    ) -> Result<bool, Fault> {
-        if is_precompile_escrow(entry.escrow_contract) {
-            let stored = self.bound_entry(&self.persisted_entry(entry))?;
-            if !self.channel_store.reserve(&stored, base).await? {
-                return Ok(false);
-            }
-        }
-        self.insert_signed_entry(key, entry);
-        Ok(true)
-    }
-
-    async fn refreshed_entry(&self, key: &str, channel_id: &Hash) -> Result<ChannelEntry, Fault> {
-        let mut entry = self
-            .channel(key)
-            .filter(|entry| entry.channel_id == *channel_id)
-            .ok_or_else(|| Fault::config("channel changed during payment"))?;
-        self.merge_stored_channel(key, &mut entry).await?;
-        Ok(entry)
-    }
-
-    fn commit_referenced_open(&self, channel_id: &str) {
-        let current = self
-            .channel_by_id(channel_id)
-            .is_some_and(|entry| entry.id() == channel_id);
-        if current {
-            self.shared
-                .pending_opens
-                .update(|pending| pending.remove(channel_id).map(drop));
-        }
-    }
-
-    async fn rollback_credential(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        let Some(channel_id) = SessionCredentialPayload::channel_id(&credential.payload) else {
-            return Ok(());
-        };
-        let pending = self
-            .pending_open(&channel_id)
-            .is_some_and(|pending| pending.challenge_id == challenge.id);
-        if !pending {
-            return Ok(());
-        }
-        self.invalidate_credential(challenge, credential).await
-    }
-
-    async fn invalidate_credential(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        let Some(channel_id) = SessionCredentialPayload::channel_id(&credential.payload) else {
-            return Ok(());
-        };
-        let entry = self.shared.channels.read(|channels| {
-            channels
-                .values()
-                .find(|entry| entry.id() == channel_id)
-                .cloned()
-        });
-        if let Some(entry) = entry.filter(|entry| is_precompile_escrow(entry.escrow_contract)) {
-            let state = read_channel_state(&self.rpc, &entry.channel_id, None).await?;
-            if state.deposit != 0 {
-                return Err(Fault::config(
-                    "server rejected a funded channel; retained descriptor for recovery",
-                ));
-            }
-        }
-        let pending = self.pending_open(&channel_id);
-        if pending
-            .as_ref()
-            .is_some_and(|pending| pending.challenge_id != challenge.id)
-        {
-            return Ok(());
-        }
-        let pending_store_key = match pending {
-            Some(_) => self
-                .shared
-                .pending_opens
-                .update(|pending| pending.remove(&channel_id))
-                .and_then(|pending| pending.store_key),
-            None => None,
-        };
-        let runtime_key = self
-            .shared
-            .channel_keys
-            .update(|keys| keys.remove(&channel_id));
-        let runtime_store_key = runtime_key.and_then(|runtime_key| {
-            self.shared
-                .channels
-                .update(|channels| {
-                    match channels
-                        .get(&runtime_key)
-                        .is_some_and(|entry| entry.id() == channel_id)
-                    {
-                        true => channels.remove(&runtime_key),
-                        false => None,
-                    }
-                })
-                .and_then(|entry| Self::store_key(&entry))
-        });
-        if let Some(store_key) = pending_store_key.or(runtime_store_key) {
-            self.store_delete(&store_key).await?;
+    async fn persist_channel(&self, e: &ChannelEntry) -> Result<(), Fault> {
+        if is_precompile_escrow(e.escrow_contract) {
+            self.store_set(&self.persisted_entry(e)).await?;
         }
         Ok(())
     }
 
-    fn channel_entry(entry: StoredChannelEntry) -> Result<ChannelEntry, Fault> {
-        parse_hash(&entry.descriptor.salt)
-            .map_err(|error| Fault::config(format!("invalid stored channel salt: {error}")))?;
+    async fn commit_or_reserve(
+        &self,
+        key: &str,
+        e: &ChannelEntry,
+        base: u128,
+        advance: bool,
+    ) -> Result<bool, Fault> {
+        if !advance {
+            self.persist_channel(e).await?;
+        } else if is_precompile_escrow(e.escrow_contract) {
+            let stored = self.bound_entry(&self.persisted_entry(e))?;
+            if !self.channel_store.reserve(&stored, base).await? {
+                return Ok(false);
+            }
+        }
+        self.track_raised(key, e);
+        Ok(true)
+    }
+
+    fn commit_referenced_open(&self, id: &str) {
+        if self.channel_by_id(id).is_some_and(|e| e.id() == id) {
+            map_del(&self.shared.pending_opens, id);
+        }
+    }
+
+    fn channel_entry(e: StoredChannelEntry) -> Result<ChannelEntry, Fault> {
+        parse_hash(&e.descriptor.salt)
+            .map_err(|err| cfg(format!("invalid stored channel salt: {err}")))?;
         Ok(ChannelEntry {
-            channel_id: entry.channel_id,
-            cumulative_amount: entry.cumulative_amount,
-            deposit: entry.deposit,
-            descriptor: entry.descriptor,
-            settlement_route: entry.settlement_route,
-            escrow_contract: entry.escrow,
-            chain_id: entry.chain_id,
-            opened: entry.opened,
+            channel_id: e.channel_id,
+            cumulative_amount: e.cumulative_amount,
+            deposit: e.deposit,
+            descriptor: e.descriptor,
+            settlement_route: e.settlement_route,
+            escrow_contract: e.escrow,
+            chain_id: e.chain_id,
+            opened: e.opened,
         })
     }
 
-    fn parse_operator(request: &SessionRequest) -> Result<Address, Fault> {
-        match request.operator() {
-            None => Ok(Address::ZERO),
-            Some(value) => {
-                let text = value
-                    .as_str()
-                    .ok_or_else(|| Fault::config("methodDetails.operator must be a string"))?;
-                text.parse()
-                    .map_err(|_| Fault::config(format!("invalid operator address: {text}")))
-            }
-        }
-    }
-
-    fn payment_route(request: &SessionRequest) -> Result<(Address, Address, Address), Fault> {
-        let merchant: Address = request
+    fn payment_route(req: &SessionRequest) -> Result<(Address, Address, Address), Fault> {
+        let merchant: Address = req
             .recipient
             .as_deref()
-            .ok_or_else(|| Fault::config("session challenge missing recipient"))?
+            .ok_or_else(|| cfg("session challenge missing recipient"))?
             .parse()
-            .map_err(|_| Fault::config("invalid recipient address"))?;
-        let target: Address = request
+            .map_err(|_| cfg("invalid recipient address"))?;
+        let target: Address = req
             .currency
             .parse()
-            .map_err(|_| Fault::config("invalid currency address"))?;
-        if request.machine_token_enabled() {
-            return Err(Fault::config(
+            .map_err(|_| cfg("invalid currency address"))?;
+        if req.machine_token_enabled() {
+            return Err(cfg(
                 "machine-token session settlement (machineTokenEnabled) is not supported by this client",
             ));
         }
-        Ok((merchant, Self::parse_operator(request)?, target))
+        let operator = match req.operator() {
+            None => Address::ZERO,
+            Some(v) => {
+                let t = v
+                    .as_str()
+                    .ok_or_else(|| cfg("methodDetails.operator must be a string"))?;
+                t.parse()
+                    .map_err(|_| cfg(format!("invalid operator address: {t}")))?
+            }
+        };
+        Ok((merchant, operator, target))
     }
 
     fn scope_key(payee: Address, token: Address, escrow: Address, chain_id: u64) -> String {
@@ -1248,10 +1126,6 @@ impl SessionProvider {
             escrow,
             chain_id,
         )
-    }
-
-    fn expected_channel_key(&self, challenge: &Challenge) -> Result<(String, u64), Fault> {
-        challenge_channel_key(challenge)
     }
 
     fn scope(
@@ -1273,67 +1147,74 @@ impl SessionProvider {
         }
     }
 
+    fn lookup_channel(
+        &self,
+        c: &Challenge,
+        id: &str,
+        require_opened: bool,
+    ) -> Result<(String, ChannelEntry), Fault> {
+        let key = map_get(&self.shared.channel_keys, id)
+            .ok_or_else(|| cfg(format!("no channel found for id {id}")))?;
+        let (exp_key, exp_chain) = ch_key(c)?;
+        if key != exp_key {
+            return Err(cfg("channel does not match active session"));
+        }
+        let entry = map_get(&self.shared.channels, &key)
+            .filter(|e| !require_opened || e.opened)
+            .ok_or_else(|| cfg("channel not found"))?;
+        if entry.chain_id != exp_chain || entry.id() != id {
+            return Err(cfg("channel does not match active session"));
+        }
+        Ok((key, entry))
+    }
+
     async fn restore_from_snapshot(
         &self,
         stored: Option<&StoredChannelEntry>,
         scope: RecoveryScope,
-        snapshot: &SessionSnapshot,
-        request_amount: u128,
+        snap: &SessionSnapshot,
+        req_amount: u128,
     ) -> Result<(ChannelEntry, bool), Fault> {
-        let snapshot_channel_id = parse_hash(&snapshot.channel_id)
-            .map_err(|error| Fault::config(format!("invalid snapshot channelId: {error}")))?;
-        if stored.is_some_and(|entry| {
-            entry.pending_open.is_some() && entry.channel_id != snapshot_channel_id
-        }) {
-            return Err(Fault::config("snapshot does not match pending channel"));
+        let snap_id = parse_hash(&snap.channel_id)
+            .map_err(|e| cfg(format!("invalid snapshot channelId: {e}")))?;
+        if stored.is_some_and(|e| e.pending_open.is_some() && e.channel_id != snap_id) {
+            return Err(cfg("snapshot does not match pending channel"));
         }
-        let state = read_channel_state(&self.rpc, &snapshot_channel_id, None).await?;
-        let mut recovered = hydrate_session_snapshot(snapshot, scope, state)?;
-        let spent = snapshot
-            .spent
-            .parse::<u128>()
-            .map_err(|error| Fault::config(format!("invalid snapshot spent: {error}")))?;
+        let state = read_channel_state(&self.rpc, &snap_id, None).await?;
+        let (mut rec, spent) = hydrate_session_snapshot(snap, scope, state)?;
         let boundary = spent
-            .checked_add(request_amount)
-            .ok_or_else(|| Fault::config("snapshot request cumulative amount overflowed"))?;
-        recovered.cumulative_amount = recovered.cumulative_amount.max(boundary);
-        let exceeds =
-            || Fault::config("recovered session cumulative amount exceeds channel deposit");
-        if recovered.cumulative_amount > recovered.deposit {
-            return Err(exceeds());
+            .checked_add(req_amount)
+            .ok_or_else(|| cfg("snapshot request cumulative amount overflowed"))?;
+        rec.cumulative_amount = rec.cumulative_amount.max(boundary);
+        if let Some(s) = stored.filter(|s| s.channel_id == rec.channel_id) {
+            rec.cumulative_amount = rec.cumulative_amount.max(s.cumulative_amount);
         }
-        if let Some(stored) = stored.filter(|stored| stored.channel_id == recovered.channel_id) {
-            recovered.cumulative_amount = recovered.cumulative_amount.max(stored.cumulative_amount);
+        if rec.cumulative_amount > rec.deposit {
+            return Err(cfg(
+                "recovered session cumulative amount exceeds channel deposit",
+            ));
         }
-        if recovered.cumulative_amount > recovered.deposit {
-            return Err(exceeds());
-        }
-        self.store_set(&recovered).await?;
-        let id = hash_text(&recovered.channel_id);
+        self.store_set(&rec).await?;
+        let id = hash_text(&rec.channel_id);
         self.shared
             .spend
-            .update(|ledger| ledger.channels.insert(id.clone(), spent).map(drop));
-        Self::channel_entry(recovered).map(|entry| (entry, true))
+            .update(|l| l.channels.insert(id.clone(), spent).map(drop));
+        Self::channel_entry(rec).map(|e| (e, true))
     }
 
     async fn restore_precompile_channel(
         &self,
         store_key: &str,
         scope: RecoveryScope,
-        snapshot: Option<&SessionSnapshot>,
-        request_amount: u128,
+        snap: Option<&SessionSnapshot>,
+        req_amount: u128,
     ) -> Result<Option<(ChannelEntry, bool)>, Fault> {
         let stored = self.store_get(store_key).await?;
-        let snapshot = match snapshot {
-            Some(snapshot) => {
-                can_sign_descriptor(&snapshot.descriptor, scope.payer, scope.authorized_signer)?
-                    .then_some(snapshot)
-            }
-            None => None,
-        };
-        if let Some(snapshot) = snapshot {
+        if let Some(snap) = snap
+            && can_sign_descriptor(&snap.descriptor, scope.payer, scope.authorized_signer)?
+        {
             return self
-                .restore_from_snapshot(stored.as_ref(), scope, snapshot, request_amount)
+                .restore_from_snapshot(stored.as_ref(), scope, snap, req_amount)
                 .await
                 .map(Some);
         }
@@ -1349,68 +1230,63 @@ impl SessionProvider {
             .await
             .ok()
             .flatten()
-            .filter(|spent| *spent <= stored.cumulative_amount);
+            .filter(|&s| s <= stored.cumulative_amount);
         let state = read_channel_state(&self.rpc, &stored.channel_id, None).await?;
         if state.close_requested_at != 0 && state.deposit != 0 {
-            return Err(Fault::config(
+            return Err(cfg(
                 "stored channel has a pending close; retained descriptor for recovery",
             ));
         }
         if state.deposit == 0 {
-            self.store_delete(store_key).await?;
+            self.channel_store.delete(store_key).await?;
             return Ok(None);
         }
-        let recovered = recover_stored_channel(stored, scope, state)?;
-        let pending = recovered.pending_open.clone();
-        let id = hash_text(&recovered.channel_id);
+        let rec = recover_stored_channel(stored, scope, state)?;
+        let pending = rec.pending_open.clone();
+        let id = hash_text(&rec.channel_id);
         if let Some(challenge_id) = &pending {
-            let open = PendingOpen {
-                payload: None,
-                challenge_id: challenge_id.clone(),
-                store_key: Some(store_key.to_owned()),
-            };
-            self.shared
-                .pending_opens
-                .update(|pending| pending.insert(id.clone(), open.clone()).map(drop));
+            map_put(
+                &self.shared.pending_opens,
+                id.clone(),
+                PendingOpen {
+                    payload: None,
+                    challenge_id: challenge_id.clone(),
+                    store_key: Some(store_key.to_owned()),
+                },
+            );
         }
-        self.store_set(&recovered).await?;
+        self.store_set(&rec).await?;
         if let Some(spent) = stored_spent {
-            self.shared.spend.update(|ledger| {
-                ledger.channels.entry(id.clone()).or_insert(spent);
+            self.shared.spend.update(|l| {
+                l.channels.entry(id.clone()).or_insert(spent);
             });
         }
-        Self::channel_entry(recovered).map(|entry| Some((entry, pending.is_some())))
+        Self::channel_entry(rec).map(|e| Some((e, pending.is_some())))
     }
 
-    fn top_up_ahead(
-        &self,
-        context: &PaymentContext,
-        challenge: &Challenge,
-        channel_id: &str,
-        price: u128,
-    ) {
-        let (Some(amount), Some(client), Ok(runtime)) = (
+    fn top_up_ahead(&self, ctx: &PaymentContext, c: &Challenge, id: &str, price: u128) {
+        let (Some(amount), Some(client), Ok(rt)) = (
             self.top_up_amount,
-            context.http_client.clone(),
-            nanocode_platform::Handle::try_current(),
+            ctx.http_client.clone(),
+            Handle::try_current(),
         ) else {
             return;
         };
-        let Some(entry) = self.channel_by_id(channel_id) else {
+        let Some(entry) = self.channel_by_id(id) else {
             return;
         };
-        let suggested = session_request(challenge)
+        let suggested = sess_req(c)
             .ok()
-            .and_then(|request| request.suggested_deposit?.parse::<u128>().ok())
+            .and_then(|r| r.suggested_deposit?.parse::<u128>().ok())
             .unwrap_or_default();
         let key_limit = entry
             .descriptor
             .token
             .parse::<Address>()
             .ok()
-            .and_then(|currency| self.key_token_limit(currency));
+            .and_then(|t| self.key_token_limit(t));
         let chunk = cap_deposit_amount(
-            self.top_up_chunk(suggested, entry.cumulative_amount),
+            amount.max(suggested).max(entry.cumulative_amount),
             self.max_deposit,
             key_limit,
         );
@@ -1418,78 +1294,63 @@ impl SessionProvider {
             return;
         }
         let floor = cap_deposit_amount(amount, self.max_deposit, key_limit).min(chunk);
-        let size = TopUpSize { chunk, floor };
         let reserve = price.saturating_mul(u128::from(self.prepaid_requests) + 1);
-        if entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve {
-            return;
-        }
-        if !self
-            .shared
-            .topping_up
-            .update(|topping| topping.insert(channel_id.to_owned()))
+        if entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve
+            || !self.shared.topping_up.update(|t| t.insert(id.to_owned()))
         {
             return;
         }
-        let provider = self.clone();
-        let url = context.url.to_string();
-        let headers = context.headers.clone();
-        let challenge = challenge.clone();
-        let channel_id = channel_id.to_owned();
-        runtime.spawn(async move {
-            let _ = provider
-                .top_up_in_background(
-                    &client,
-                    &url,
-                    headers,
-                    &challenge,
-                    &channel_id,
-                    size,
-                    reserve,
-                )
+        let (p, url, hdrs, ch, cid) = (
+            self.clone(),
+            ctx.url.to_string(),
+            ctx.headers.clone(),
+            c.clone(),
+            id.to_owned(),
+        );
+        rt.spawn(async move {
+            let _ = p
+                .top_up_in_background(&client, &url, hdrs, &ch, &cid, (chunk, floor), reserve)
                 .await;
-            provider
-                .shared
-                .topping_up
-                .update(|topping| topping.remove(&channel_id));
+            p.shared.topping_up.update(|t| t.remove(&cid));
         });
     }
 
     fn prepay(
         &self,
-        context: &PaymentContext,
-        challenge: &Challenge,
-        channel_id: String,
+        ctx: &PaymentContext,
+        c: &Challenge,
+        id: String,
         spent: u128,
         quoted: Option<u128>,
     ) {
         if self.prepaid_requests == 0 {
             return;
         }
-        let url = context.url.to_string();
-        let price = self
+        let url = ctx.url.to_string();
+        let Some(price) = self
             .shared
             .prepaid
-            .read(|prepaid| {
-                prepaid
-                    .get(&url)
-                    .filter(|previous| previous.channel_id == channel_id && spent > previous.spent)
-                    .map(|previous| spent - previous.spent)
+            .read(|p| {
+                p.get(&url)
+                    .filter(|v| v.channel_id == id && spent > v.spent)
+                    .map(|v| spent - v.spent)
             })
             .or(quoted)
-            .filter(|price| *price > 0);
-        let Some(price) = price else {
+            .filter(|&p| p > 0)
+        else {
             return;
         };
-        let voucher = PrepaidVoucher {
-            challenge: challenge.clone(),
-            channel_id: channel_id.clone(),
-            spent,
-            price,
-        };
-        self.shared
-            .prepaid
-            .update(|prepaid| prepaid.insert(url.clone(), voucher.clone()).map(drop));
-        self.top_up_ahead(context, challenge, &channel_id, price);
+        map_put(
+            &self.shared.prepaid,
+            url,
+            PrepaidVoucher {
+                challenge: c.clone(),
+                channel_id: id.clone(),
+                spent,
+                price,
+            },
+        );
+        self.top_up_ahead(ctx, c, &id, price);
     }
 
     pub(crate) async fn restore(&self, challenge: &Challenge) -> Result<bool, Fault> {
@@ -1499,21 +1360,21 @@ impl SessionProvider {
         if !is_precompile_escrow(escrow) {
             return Ok(false);
         }
-        let request = session_request(challenge)?;
-        let (payee, operator, currency) = Self::payment_route(&request)?;
-        let key = Self::scope_key(payee, currency, escrow, chain_id);
-        if self.channel(&key).is_some() {
+        let req = sess_req(challenge)?;
+        let (payee, op, tok) = Self::payment_route(&req)?;
+        let key = Self::scope_key(payee, tok, escrow, chain_id);
+        if map_get(&self.shared.channels, &key).is_some() {
             return Ok(true);
         }
-        let restored = self
+        let Some((entry, _)) = self
             .restore_precompile_channel(
                 &key,
-                self.scope(payee, operator, currency, escrow, chain_id),
-                request.session_snapshot().as_ref(),
-                request.parse_amount()?,
+                self.scope(payee, op, tok, escrow, chain_id),
+                req.session_snapshot().as_ref(),
+                req.parse_amount()?,
             )
-            .await?;
-        let Some((entry, _)) = restored else {
+            .await?
+        else {
             return Ok(false);
         };
         self.track(&key, &entry);
@@ -1521,272 +1382,197 @@ impl SessionProvider {
     }
 
     pub(crate) fn restored_channel_id(&self, challenge: &Challenge) -> Option<String> {
-        let (key, _) = self.expected_channel_key(challenge).ok()?;
-        self.channel(&key)
-            .filter(|entry| entry.opened)
-            .map(|entry| entry.id())
+        let (key, _) = ch_key(challenge).ok()?;
+        map_get(&self.shared.channels, &key)
+            .filter(|e| e.opened)
+            .map(|e| e.id())
     }
 
     pub(crate) fn prime_prepaid(&self, url: &str, challenge: &Challenge) -> bool {
         if self.prepaid_requests == 0 {
             return false;
         }
-        let Ok(request) = challenge.request.decode::<SessionRequest>() else {
+        let Ok(req) = challenge.request.decode::<SessionRequest>() else {
             return false;
         };
-        let Some(snapshot) = request.session_snapshot() else {
+        let Some(snap) = req.session_snapshot() else {
             return false;
         };
-        let (Ok(spent), Ok(price)) = (snapshot.spent.parse::<u128>(), request.parse_amount())
-        else {
+        let (Ok(spent), Ok(price), Ok(id)) = (
+            snap.spent.parse(),
+            req.parse_amount(),
+            parse_hash(&snap.channel_id),
+        ) else {
             return false;
         };
-        let Ok(channel_id) = parse_hash(&snapshot.channel_id) else {
-            return false;
-        };
-        let channel_id = hash_text(&channel_id);
-        if self.restored_channel_id(challenge).as_deref() != Some(channel_id.as_str()) {
-            return false;
-        }
-        if self.bind_origin(url).is_err() {
+        let cid = hash_text(&id);
+        if self.restored_channel_id(challenge).as_deref() != Some(cid.as_str())
+            || self.bind_origin(url).is_err()
+        {
             return false;
         }
         self.shared
             .spend
-            .update(|ledger| ledger.channels.insert(channel_id.clone(), spent).map(drop));
-        let voucher = PrepaidVoucher {
-            challenge: challenge.clone(),
-            channel_id,
-            spent,
-            price,
-        };
-        self.shared
-            .prepaid
-            .update(|prepaid| prepaid.insert(url.to_owned(), voucher.clone()).map(drop));
+            .update(|l| l.channels.insert(cid.clone(), spent).map(drop));
+        map_put(
+            &self.shared.prepaid,
+            url.to_owned(),
+            PrepaidVoucher {
+                challenge: challenge.clone(),
+                channel_id: cid,
+                spent,
+                price,
+            },
+        );
         true
     }
 
-    fn sign(&self, hash: &Hash, label: &str) -> Result<String, Fault> {
-        let signature = self
+    fn sign_voucher(
+        &self,
+        close: bool,
+        id: &Hash,
+        amount: u128,
+        chain_id: u64,
+    ) -> Result<String, Fault> {
+        let hash = signing_hash(close, id, amount, RESERVE, chain_id)?;
+        let label = if close {
+            "close authorization"
+        } else {
+            "precompile voucher"
+        };
+        let sig = self
             .voucher_key
             .as_ref()
             .unwrap_or(&self.signer)
-            .sign_hash(hash)
-            .map_err(|error| Fault::Internal(format!("failed to sign {label}: {error}")))?;
-        Ok(hex::encode_prefixed(signature.to_bytes()))
+            .sign_hash(&hash)
+            .map_err(|e| Fault::Internal(format!("failed to sign {label}: {e}")))?;
+        Ok(hex::encode_prefixed(sig.to_bytes()))
     }
 
     fn voucher_payload(
         &self,
-        descriptor: ChannelDescriptor,
-        cumulative_amount: u128,
+        d: ChannelDescriptor,
+        amount: u128,
         chain_id: u64,
-    ) -> Result<SessionCredentialPayload, Fault> {
-        let channel_id = wire_channel_id(&descriptor, TIP20_CHANNEL_RESERVE_ADDRESS, chain_id)?;
-        let hash = voucher_signing_hash(
-            &channel_id,
-            cumulative_amount,
-            TIP20_CHANNEL_RESERVE_ADDRESS,
-            chain_id,
-        )?;
-        Ok(SessionCredentialPayload::Voucher {
-            channel_id: hash_text(&channel_id),
-            descriptor: Some(descriptor),
-            cumulative_amount: cumulative_amount.to_string(),
-            signature: self.sign(&hash, "precompile voucher")?,
+    ) -> Result<Payload, Fault> {
+        let id = wire_channel_id(&d, RESERVE, chain_id)?;
+        Ok(Payload::Voucher {
+            channel_id: hash_text(&id),
+            descriptor: Some(d),
+            cumulative_amount: amount.to_string(),
+            signature: self.sign_voucher(false, &id, amount, chain_id)?,
         })
-    }
-
-    fn close_payload(
-        &self,
-        channel_id: Hash,
-        descriptor: ChannelDescriptor,
-        cumulative_amount: u128,
-        chain_id: u64,
-    ) -> Result<SessionCredentialPayload, Fault> {
-        if wire_channel_id(&descriptor, TIP20_CHANNEL_RESERVE_ADDRESS, chain_id)? != channel_id {
-            return Err(Fault::config(
-                "TIP-1034 close descriptor does not match channel_id",
-            ));
-        }
-        let voucher = voucher_signing_hash(
-            &channel_id,
-            cumulative_amount,
-            TIP20_CHANNEL_RESERVE_ADDRESS,
-            chain_id,
-        )?;
-        let signature = self.sign(&voucher, "precompile voucher")?;
-        let close = close_authorization_signing_hash(
-            &channel_id,
-            cumulative_amount,
-            TIP20_CHANNEL_RESERVE_ADDRESS,
-            chain_id,
-        )?;
-        Ok(SessionCredentialPayload::Close {
-            channel_id: hash_text(&channel_id),
-            descriptor: Some(descriptor),
-            cumulative_amount: cumulative_amount.to_string(),
-            signature,
-            close_signature: Some(self.sign(&close, "close authorization")?),
-        })
-    }
-
-    fn legacy_unsupported() -> Fault {
-        Fault::config("Tempo access keys require the native TIP-1034 precompile")
-    }
-
-    fn insert_signed_entry(&self, key: &str, entry: &mut ChannelEntry) {
-        let current = self.channel(key);
-        if let Some(current) = current.filter(|current| current.channel_id == entry.channel_id) {
-            entry.deposit = entry.deposit.max(current.deposit);
-        }
-        let stored = entry.clone();
-        self.shared.channels.update(|channels| {
-            let mut stored = stored.clone();
-            if let Some(current) = channels
-                .get(key)
-                .filter(|current| current.channel_id == stored.channel_id)
-            {
-                stored.deposit = stored.deposit.max(current.deposit);
-                stored.cumulative_amount = stored.cumulative_amount.max(current.cumulative_amount);
-            }
-            channels.insert(key.to_owned(), stored);
-        });
     }
 
     async fn voucher_credential_for_challenge(
         &self,
-        challenge: &Challenge,
-        channel_id: &str,
+        c: &Challenge,
+        id: &str,
         required: impl Fn(u128) -> Option<u128>,
     ) -> Result<Credential, Fault> {
-        let key = self
-            .channel_key_of(channel_id)
-            .ok_or_else(|| Fault::config(format!("no channel found for id {channel_id}")))?;
-        let (expected_key, expected_chain_id) = self.expected_channel_key(challenge)?;
-        if key != expected_key {
-            return Err(Fault::config("channel does not match active session"));
-        }
         loop {
-            let mut entry = self
-                .channel(&key)
-                .ok_or_else(|| Fault::config("channel not found"))?;
-            if entry.chain_id != expected_chain_id || entry.id() != channel_id {
-                return Err(Fault::config("channel does not match active session"));
-            }
-            self.merge_stored_channel(&key, &mut entry).await?;
-            let base = entry.cumulative_amount;
-            let required = required(base)
-                .ok_or_else(|| Fault::config("session cumulative amount overflowed"))?;
-            if required > base && self.is_pending_open(channel_id) {
-                return Err(Fault::config(
+            let (key, mut e) = self.lookup_channel(c, id, false)?;
+            self.merge_stored_channel(&key, &mut e).await?;
+            let base = e.cumulative_amount;
+            let req = required(base).ok_or_else(|| cfg("session cumulative amount overflowed"))?;
+            if req > base && self.is_pending_open(id) {
+                return Err(cfg(
                     "pending channel open requires settlement reconciliation before another payment",
                 ));
             }
-            entry.cumulative_amount = base.max(required);
-            if entry.cumulative_amount > entry.deposit {
-                return Err(Fault::config(
-                    "voucher cumulative amount exceeds channel deposit",
+            e.cumulative_amount = base.max(req);
+            if e.cumulative_amount > e.deposit {
+                return Err(cfg("voucher cumulative amount exceeds channel deposit"));
+            }
+            if !is_precompile_escrow(e.escrow_contract) {
+                return Err(cfg(
+                    "Tempo access keys require the native TIP-1034 precompile",
                 ));
             }
-            if !is_precompile_escrow(entry.escrow_contract) {
-                return Err(Self::legacy_unsupported());
-            }
-            let payload = self.voucher_payload(
-                entry.descriptor.clone(),
-                entry.cumulative_amount,
-                entry.chain_id,
-            )?;
-            if entry.cumulative_amount == base {
-                self.persist_channel(&entry).await?;
-                self.insert_signed_entry(&key, &mut entry);
-            } else if !self.reserve(&key, &mut entry, base).await? {
+            let payload =
+                self.voucher_payload(e.descriptor.clone(), e.cumulative_amount, e.chain_id)?;
+            if !self
+                .commit_or_reserve(&key, &e, base, e.cumulative_amount != base)
+                .await?
+            {
                 continue;
             }
-            return build_credential(challenge, &payload, entry.chain_id, self.payer());
+            return make_cred(c, &payload, e.chain_id, self.payer());
         }
     }
 
-    async fn sign_transaction(
+    async fn build_signed_tx(
         &self,
-        transaction: nanocode_tempo::TempoTransaction,
-        fee_payer: bool,
-    ) -> Result<String, Fault> {
-        let bytes = match fee_payer {
-            true => {
-                sign_and_encode_fee_payer_envelope_primitive_async(
-                    transaction,
-                    &self.signer,
-                    &self.signing_mode,
-                )
-                .await?
-            }
-            false => {
-                sign_and_encode_primitive_async(transaction, &self.signer, &self.signing_mode)
-                    .await?
-            }
-        };
-        Ok(hex::encode_prefixed(bytes))
-    }
-
-    async fn transaction_options(
-        &self,
-        calls: Vec<Call>,
+        mut calls: Vec<Call>,
+        input: Vec<u8>,
         chain_id: u64,
         fee_token: Address,
         fee_payer: bool,
-    ) -> Result<TempoTxOptions, Fault> {
+        valid_after: Option<u64>,
+    ) -> Result<(Hash, String, Option<u64>), Fault> {
+        calls.push(Call {
+            to: RESERVE,
+            value: U256::ZERO,
+            input,
+        });
         let gas_price = tx::gas_price(&self.rpc)
             .await
-            .map_err(|error| Fault::http(format!("failed to get gas price: {error}")))?;
-        let (nonce, nonce_key, valid_before) = session_nonce_fields();
-        let key_authorization: Option<SignedKeyAuthorization> =
+            .map_err(|e| Fault::http(format!("failed to get gas price: {e}")))?;
+        let valid_before = Some(unix_now().saturating_add(25));
+        let key_authorization =
             resolve_key_authorization(&self.rpc, &self.signing_mode, self.signer.address()).await?;
-        Ok(TempoTxOptions {
+        let mut opts = TempoTxOptions {
             calls,
             chain_id,
             fee_token,
-            nonce,
-            nonce_key,
+            nonce: 0,
+            nonce_key: U256::MAX,
             gas_limit: SESSION_GAS_LIMIT,
             max_fee_per_gas: gas_price,
             max_priority_fee_per_gas: gas_price,
             fee_payer,
             valid_before,
             key_authorization,
-        })
-    }
-
-    async fn estimate(
-        &self,
-        options: &mut TempoTxOptions,
-        valid_after: Option<u64>,
-        payer: Address,
-    ) -> Result<(), Fault> {
-        if options.fee_payer {
-            return Ok(());
-        }
-        let request = TempoTransactionRequest {
-            from: Some(payer),
-            max_fee_per_gas: Some(options.max_fee_per_gas),
-            max_priority_fee_per_gas: Some(options.max_priority_fee_per_gas),
-            nonce: Some(options.nonce),
-            chain_id: Some(options.chain_id),
-            fee_token: Some(options.fee_token),
-            nonce_key: Some(options.nonce_key),
-            calls: options.calls.clone(),
-            key_type: Some(self.signer.signature_type()),
-            key_id: matches!(self.signing_mode, TempoSigningMode::Keychain { .. })
-                .then(|| self.signer.address()),
-            key_authorization: options.key_authorization.clone(),
-            valid_before: options
-                .valid_before
-                .filter(|valid_before| *valid_before != 0),
-            valid_after,
-            ..TempoTransactionRequest::default()
         };
-        options.gas_limit = tx::estimate_gas(&self.rpc, request).await?;
-        Ok(())
+        let payer = self.payer();
+        if !fee_payer {
+            let req = TempoTransactionRequest {
+                from: Some(payer),
+                max_fee_per_gas: Some(gas_price),
+                max_priority_fee_per_gas: Some(gas_price),
+                nonce: Some(0),
+                chain_id: Some(chain_id),
+                fee_token: Some(fee_token),
+                nonce_key: Some(U256::MAX),
+                calls: opts.calls.clone(),
+                key_type: Some(self.signer.signature_type()),
+                key_id: matches!(self.signing_mode, TempoSigningMode::Keychain { .. })
+                    .then(|| self.signer.address()),
+                key_authorization: opts.key_authorization.clone(),
+                valid_before: valid_before.filter(|&v| v != 0),
+                valid_after,
+                ..TempoTransactionRequest::default()
+            };
+            opts.gas_limit = tx::estimate_gas(&self.rpc, req).await?;
+        }
+        let mut unsigned = build_tempo_tx(opts);
+        if valid_after.is_some() {
+            unsigned.valid_after = valid_after;
+        }
+        let mut preimage = unsigned.encode_for_signing();
+        preimage.extend_from_slice(payer.as_bytes());
+        let nonce_hash = keccak256(preimage);
+        let bytes = if fee_payer {
+            sign_and_encode_fee_payer_envelope_primitive_async(
+                unsigned,
+                &self.signer,
+                &self.signing_mode,
+            )
+            .await?
+        } else {
+            sign_and_encode_primitive_async(unsigned, &self.signer, &self.signing_mode).await?
+        };
+        Ok((nonce_hash, hex::encode_prefixed(bytes), valid_before))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1801,327 +1587,187 @@ impl SessionProvider {
         initial_amount: u128,
         chain_id: u64,
         fee_payer: bool,
-    ) -> Result<(ChannelEntry, SessionCredentialPayload, Option<u64>), Fault> {
-        if deposit > PRECOMPILE_MAX_CUMULATIVE_AMOUNT {
-            return Err(Fault::config(format!(
-                "deposit {deposit} exceeds precompile uint96 max"
-            )));
-        }
-        if initial_amount > PRECOMPILE_MAX_CUMULATIVE_AMOUNT {
-            return Err(Fault::config(format!(
-                "initial_amount {initial_amount} exceeds precompile uint96 max"
-            )));
-        }
-        let payer = self.payer();
-        let authorized_signer = self.voucher_signer();
+    ) -> Result<(ChannelEntry, Payload, Option<u64>), Fault> {
+        precompile_amount(deposit, "deposit")?;
+        precompile_amount(initial_amount, "initial_amount")?;
+        let (payer, auth) = (self.payer(), self.voucher_signer());
         let salt = random_hash()?;
-        let mut calls = prefix_calls;
-        calls.push(Call {
-            to: TIP20_CHANNEL_RESERVE_ADDRESS,
-            value: U256::ZERO,
-            input: channel::open_call(payee, operator, currency, deposit, salt, authorized_signer)?,
-        });
-        let mut options = self
-            .transaction_options(calls, chain_id, fee_token, fee_payer)
+        let input = channel::open_call(payee, operator, currency, deposit, salt, auth)?;
+        let (expiring_nonce_hash, transaction, valid_before) = self
+            .build_signed_tx(prefix_calls, input, chain_id, fee_token, fee_payer, None)
             .await?;
-        self.estimate(&mut options, None, payer).await?;
-        let valid_before = options.valid_before;
-        let unsigned = build_tempo_tx(options);
-        let expiring_nonce_hash = expiring_nonce_hash(&unsigned, payer);
-        let descriptor = Descriptor {
+        let desc = Descriptor {
             payer,
             payee,
             operator,
             token: currency,
             salt,
-            authorized_signer,
+            authorized_signer: auth,
             expiring_nonce_hash,
         };
-        let channel_id = descriptor.channel_id(TIP20_CHANNEL_RESERVE_ADDRESS, chain_id);
-        let transaction = self.sign_transaction(unsigned, fee_payer).await?;
-        let voucher = voucher_signing_hash(
-            &channel_id,
-            initial_amount,
-            TIP20_CHANNEL_RESERVE_ADDRESS,
-            chain_id,
-        )?;
-        let signature = self.sign(&voucher, "precompile voucher")?;
-        let descriptor = descriptor.to_wire();
+        let channel_id = desc.channel_id(RESERVE, chain_id);
+        let signature = self.sign_voucher(false, &channel_id, initial_amount, chain_id)?;
+        let descriptor = desc.to_wire();
         let entry = ChannelEntry {
             channel_id,
             cumulative_amount: initial_amount,
             deposit,
             descriptor: descriptor.clone(),
             settlement_route: None,
-            escrow_contract: TIP20_CHANNEL_RESERVE_ADDRESS,
+            escrow_contract: RESERVE,
             chain_id,
             opened: true,
         };
-        let payload = SessionCredentialPayload::Open {
+        let payload = Payload::Open {
             payload_type: TRANSACTION.to_owned(),
             channel_id: hash_text(&channel_id),
             transaction,
             descriptor: Some(descriptor),
-            authorized_signer: Some(authorized_signer.to_string()),
+            authorized_signer: Some(auth.to_string()),
             cumulative_amount: initial_amount.to_string(),
             signature,
         };
         Ok((entry, payload, valid_before))
     }
 
-    async fn top_up_payload(
+    async fn acquire_funding_unless(
         &self,
-        prefix_calls: Vec<Call>,
-        descriptor: &ChannelDescriptor,
-        fee_token: Address,
-        additional_deposit: u128,
-        chain_id: u64,
-        fee_payer: bool,
-    ) -> Result<SessionCredentialPayload, Fault> {
-        if additional_deposit > PRECOMPILE_MAX_CUMULATIVE_AMOUNT {
-            return Err(Fault::config(format!(
-                "additional_deposit {additional_deposit} exceeds precompile uint96 max"
-            )));
-        }
-        if additional_deposit == 0 {
-            return Err(Fault::config("top-up amount must be greater than zero"));
-        }
-        let typed = Descriptor::from_wire(descriptor)?;
-        let mut calls = prefix_calls;
-        calls.push(Call {
-            to: TIP20_CHANNEL_RESERVE_ADDRESS,
-            value: U256::ZERO,
-            input: channel::top_up_call(typed, additional_deposit)?,
-        });
-        let mut options = self
-            .transaction_options(calls, chain_id, fee_token, fee_payer)
-            .await?;
-        let valid_after = random_past_valid_after()?;
-        self.estimate(&mut options, valid_after, self.payer())
-            .await?;
-        let mut unsigned = build_tempo_tx(options);
-        unsigned.valid_after = valid_after;
-        let transaction = self.sign_transaction(unsigned, fee_payer).await?;
-        let channel_id = typed.channel_id(TIP20_CHANNEL_RESERVE_ADDRESS, chain_id);
-        Ok(SessionCredentialPayload::TopUp {
-            payload_type: TRANSACTION.to_owned(),
-            channel_id: hash_text(&channel_id),
-            transaction,
-            descriptor: Some(descriptor.clone()),
-            additional_deposit: additional_deposit.to_string(),
-        })
-    }
-
-    async fn top_up_credential_for_challenge(
-        &self,
-        challenge: &Challenge,
-        entry: &ChannelEntry,
-        additional: u128,
-    ) -> Result<Credential, Fault> {
-        let request = session_request(challenge)?;
-        let payer = self.payer();
-        let currency: Address = entry.descriptor.token.parse().map_err(|error| {
-            Fault::config(format!("invalid TIP-1034 descriptor token: {error}"))
-        })?;
-        self.wallet_deposit(currency, additional, additional)
-            .await?;
-        let (prefix_calls, route) = self.autoswap_calls(payer, currency, additional).await?;
-        let fee_token = self.session_fee_token(&request, currency, route.as_ref())?;
-        let payload = self
-            .top_up_payload(
-                prefix_calls,
-                &entry.descriptor,
-                fee_token,
-                additional,
-                entry.chain_id,
-                request.fee_payer(),
-            )
-            .await?;
-        build_credential(challenge, &payload, entry.chain_id, payer)
-    }
-
-    async fn top_up_over_http(
-        &self,
-        client: &nanocode_http::Client,
-        url: &str,
-        headers: HeaderMap,
-        challenge: &Challenge,
-        channel_id: &str,
-        size: TopUpSize,
-    ) -> Result<Option<Receipt>, Fault> {
-        let prepared = self
-            .prepare_sized_top_up(headers, challenge, channel_id, size)
-            .await?;
-        let receipt = self
-            .submit_top_up(client, url, challenge, &prepared)
-            .await?;
-        self.record_top_up(url, &prepared, None).await?;
-        Ok(receipt)
-    }
-
-    async fn top_up_with_management(
-        &self,
-        transport: &dyn ManagementTransport,
-        url: &str,
-        challenge: &Challenge,
-        channel_id: &str,
-        size: TopUpSize,
-    ) -> Result<Option<Receipt>, Fault> {
-        let prepared = self
-            .prepare_sized_top_up(HeaderMap::new(), challenge, channel_id, size)
-            .await?;
-        let uncertain = || {
-            let id = prepared.channel_id;
-            self.shared
-                .uncertain_top_ups
-                .update(|uncertain| uncertain.insert(id));
-        };
-        let Ok(receipt) = nanocode_platform::timeout(
-            self.management_timeout,
-            transport.send(challenge, &prepared.credential),
-        )
-        .await
-        else {
-            uncertain();
-            return Err(Fault::SessionOutcomeUnknown {
-                context: "top-up request failed: session management request timed out".into(),
-            });
-        };
-        let receipt = receipt.map_err(|error| match error {
-            Fault::Http(_) => {
-                uncertain();
-                Fault::SessionOutcomeUnknown {
-                    context: "top-up management call failed".into(),
-                }
+        key: &str,
+        c: &Challenge,
+        mut done: impl FnMut() -> bool,
+    ) -> Result<Option<Funding>, Fault> {
+        loop {
+            if done() {
+                return Ok(None);
             }
-            error => error,
-        })?;
-        self.record_top_up(url, &prepared, None).await?;
-        Ok(receipt)
+            if let Some(f) = self.fund(key, c).await? {
+                return Ok((!done()).then_some(f));
+            }
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
     async fn top_up_in_background(
         &self,
-        client: &nanocode_http::Client,
+        client: &Client,
         url: &str,
         headers: HeaderMap,
-        challenge: &Challenge,
-        channel_id: &str,
-        size: TopUpSize,
+        c: &Challenge,
+        id: &str,
+        size: (u128, u128),
         reserve: u128,
     ) -> Result<(), Fault> {
-        let Some(key) = self.channel_key_of(channel_id) else {
+        let Some(key) = map_get(&self.shared.channel_keys, id) else {
             return Ok(());
         };
-        let covered = || {
-            self.channel(&key)
-                .filter(|entry| entry.id() == channel_id)
-                .is_none_or(|entry| {
-                    entry.deposit.saturating_sub(entry.cumulative_amount) >= reserve
-                })
-        };
-        let funding = loop {
-            if covered() {
-                return Ok(());
-            }
-            if let Some(funding) = self.fund(&key, challenge).await? {
-                break funding;
-            }
-        };
-        if covered() {
+        let Some(funding) = self
+            .acquire_funding_unless(&key, c, || {
+                map_get(&self.shared.channels, &key)
+                    .filter(|e| e.id() == id)
+                    .is_none_or(|e| e.deposit.saturating_sub(e.cumulative_amount) >= reserve)
+            })
+            .await?
+        else {
             return Ok(());
-        }
-        let prepared = self
-            .prepare_sized_top_up(headers, challenge, channel_id, size)
-            .await?;
-        self.submit_top_up(client, url, challenge, &prepared)
-            .await?;
-        let previous = self.raise_local_deposit(&prepared, channel_id);
+        };
+        let prepared = self.prepare_sized_top_up(headers, c, id, size).await?;
+        self.submit_top_up(client, url, c, &prepared).await?;
+        let previous = self.shared.channels.update(|ch| {
+            let e = ch.get_mut(&prepared.key).filter(|e| e.id() == id)?;
+            let prev = e.deposit;
+            e.deposit = e.deposit.max(prepared.new_deposit);
+            Some(prev)
+        });
         drop(funding);
         self.record_top_up(url, &prepared, previous).await
-    }
-
-    fn raise_local_deposit(&self, prepared: &PreparedTopUp, channel_id: &str) -> Option<u128> {
-        self.shared.channels.update(|channels| {
-            let entry = channels
-                .get_mut(&prepared.key)
-                .filter(|entry| entry.id() == channel_id)?;
-            let previous = entry.deposit;
-            entry.deposit = entry.deposit.max(prepared.new_deposit);
-            Some(previous)
-        })
     }
 
     async fn prepare_top_up(
         &self,
         headers: HeaderMap,
-        challenge: &Challenge,
-        channel_id: &str,
+        c: &Challenge,
+        id: &str,
         additional: u128,
     ) -> Result<PreparedTopUp, Fault> {
-        ensure_redirect_safe_credential_header(challenge)?;
+        check_header(c)?;
         if additional == 0 {
-            return Err(Fault::config("top-up amount must be greater than zero"));
+            return Err(cfg("top-up amount must be greater than zero"));
         }
-        let key = self
-            .channel_key_of(channel_id)
-            .ok_or_else(|| Fault::config(format!("no channel found for id {channel_id}")))?;
-        let (expected_key, expected_chain_id) = self.expected_channel_key(challenge)?;
-        if key != expected_key {
-            return Err(Fault::config("channel does not match active session"));
-        }
-        let mut entry = self
-            .channel(&key)
-            .ok_or_else(|| Fault::config("channel not found"))?;
-        if entry.chain_id != expected_chain_id || entry.id() != channel_id {
-            return Err(Fault::config("channel does not match active session"));
-        }
-        if !is_precompile_escrow(entry.escrow_contract) {
-            return Err(Fault::config(
+        let (key, mut e) = self.lookup_channel(c, id, false)?;
+        if !is_precompile_escrow(e.escrow_contract) {
+            return Err(cfg(
                 "automatic top-up requires the native TIP-1034 precompile",
             ));
         }
         if self
             .shared
             .uncertain_top_ups
-            .read(|uncertain| uncertain.contains(&entry.channel_id))
+            .read(|u| u.contains(&e.channel_id))
         {
-            return Err(Fault::config(
+            return Err(cfg(
                 "session funding outcome is unknown; reconcile the pending payment before another top-up",
             ));
         }
-        if let Some(stored) = self.store_get(&key).await? {
-            if stored.channel_id != entry.channel_id {
-                return Err(Fault::config("stored channel no longer matches top-up"));
+        if let Some(s) = self.store_get(&key).await? {
+            if s.channel_id != e.channel_id {
+                return Err(cfg("stored channel no longer matches top-up"));
             }
-            entry.deposit = entry.deposit.max(stored.deposit);
-            entry.cumulative_amount = entry.cumulative_amount.max(stored.cumulative_amount);
+            e.deposit = e.deposit.max(s.deposit);
+            e.cumulative_amount = e.cumulative_amount.max(s.cumulative_amount);
         }
-        let state = read_channel_state(&self.rpc, &entry.channel_id, None).await?;
-        entry.deposit = entry.deposit.max(state.deposit);
-        let mut headers = management_headers(headers);
-        if !headers.contains_key(protocol::ACCEPT_PAYMENT_HEADER)
-            && let Ok(value) = HeaderValue::from_str(SESSION_ACCEPT_PAYMENT)
-        {
-            headers.insert(protocol::ACCEPT_PAYMENT_HEADER, value);
-        }
-        let new_deposit = entry
+        e.deposit = e.deposit.max(
+            read_channel_state(&self.rpc, &e.channel_id, None)
+                .await?
+                .deposit,
+        );
+        let new_deposit = e
             .deposit
             .checked_add(additional)
-            .ok_or_else(|| Fault::config("channel deposit overflowed"))?;
-        let credential = self
-            .top_up_credential_for_challenge(challenge, &entry, additional)
+            .ok_or_else(|| cfg("channel deposit overflowed"))?;
+        let req = sess_req(c)?;
+        let payer = self.payer();
+        let currency: Address = parse_cfg("TIP-1034 descriptor token", &e.descriptor.token)?;
+        self.wallet_deposit(currency, additional, additional)
             .await?;
+        let (prefix_calls, route) = self.autoswap_calls(payer, currency, additional).await?;
+        let fee_token = self.session_fee_token(&req, currency, route.as_ref())?;
+        precompile_amount(additional, "additional_deposit")?;
+        let typed = Descriptor::from_wire(&e.descriptor)?;
+        let input = channel::top_up_call(typed, additional)?;
+        let (_, transaction, _) = self
+            .build_signed_tx(
+                prefix_calls,
+                input,
+                e.chain_id,
+                fee_token,
+                req.fee_payer(),
+                random_past_valid_after()?,
+            )
+            .await?;
+        let cid = typed.channel_id(RESERVE, e.chain_id);
+        let payload = Payload::TopUp {
+            payload_type: TRANSACTION.to_owned(),
+            channel_id: hash_text(&cid),
+            transaction,
+            descriptor: Some(e.descriptor.clone()),
+            additional_deposit: additional.to_string(),
+        };
+        let credential = make_cred(c, &payload, e.chain_id, payer)?;
+        let mut headers = management_headers(headers);
+        if !headers.contains_key(ACCEPT_PAYMENT_HEADER)
+            && let Ok(v) = HeaderValue::from_str(SESSION_ACCEPT_PAYMENT)
+        {
+            headers.insert(ACCEPT_PAYMENT_HEADER, v);
+        }
         headers.insert(
-            credential_header_name(challenge),
-            authorization_value(&credential, "invalid top-up authorization header")?,
+            cred_header(c),
+            auth_val(&credential, "invalid top-up authorization header")?,
         );
         Ok(PreparedTopUp {
             key,
-            channel_id: entry.channel_id,
-            chain_id: entry.chain_id,
-            cumulative_amount: entry.cumulative_amount,
+            channel_id: e.channel_id,
+            chain_id: e.chain_id,
+            cumulative_amount: e.cumulative_amount,
             credential,
             headers,
             new_deposit,
@@ -2130,63 +1776,53 @@ impl SessionProvider {
 
     async fn submit_top_up(
         &self,
-        client: &nanocode_http::Client,
+        client: &Client,
         url: &str,
-        challenge: &Challenge,
-        prepared: &PreparedTopUp,
+        c: &Challenge,
+        p: &PreparedTopUp,
     ) -> Result<Option<Receipt>, Fault> {
-        let mut headers = prepared.headers.clone();
-        let mut response = self
-            .send_top_up(
+        let mut headers = p.headers.clone();
+        let mut res = self
+            .send_req(
                 client.post(url).headers(headers.clone()),
                 "top-up POST failed",
-                prepared.channel_id,
+                Some(p.channel_id),
             )
             .await?;
-        if response.status() == nanocode_http::StatusCode::PAYMENT_REQUIRED
-            && let Some(fresh) =
-                self.session_challenge_for(&response, &prepared.key, prepared.chain_id)
-        {
-            let (fresh_key, fresh_chain_id) = self.expected_channel_key(&fresh)?;
-            if fresh_key != prepared.key || fresh_chain_id != prepared.chain_id {
-                return Err(Fault::config(
-                    "top-up route challenge does not match active session",
-                ));
+        if let Some(fresh) = self.refreshed_challenge_for(&res, &p.key, p.chain_id) {
+            let (fk, fc) = ch_key(&fresh)?;
+            if fk != p.key || fc != p.chain_id {
+                return Err(cfg("top-up route challenge does not match active session"));
             }
-            let original = session_request(challenge)?;
-            let refreshed = fresh.request.decode::<SessionRequest>().map_err(|error| {
-                Fault::config(format!(
-                    "failed to decode refreshed session request: {error}"
-                ))
-            })?;
-            if original.fee_payer() != refreshed.fee_payer() {
-                return Err(Fault::config("top-up route changed fee-payer signing mode"));
+            let refreshed = fresh
+                .request
+                .decode::<SessionRequest>()
+                .map_err(|e| cfg(format!("failed to decode refreshed session request: {e}")))?;
+            if sess_req(c)?.fee_payer() != refreshed.fee_payer() {
+                return Err(cfg("top-up route changed fee-payer signing mode"));
             }
-            ensure_redirect_safe_credential_header(&fresh)?;
-            let mut credential = prepared.credential.clone();
-            credential.challenge = fresh.to_echo();
-            headers.remove(credential_header_name(challenge));
+            check_header(&fresh)?;
+            let mut cred = p.credential.clone();
+            cred.challenge = fresh.to_echo();
+            headers.remove(cred_header(c));
             headers.insert(
-                credential_header_name(&fresh),
-                authorization_value(&credential, "invalid refreshed top-up authorization header")?,
+                cred_header(&fresh),
+                auth_val(&cred, "invalid refreshed top-up authorization header")?,
             );
-            response = self
-                .send_top_up(
+            res = self
+                .send_req(
                     client.post(url).headers(headers),
                     "refreshed top-up POST failed",
-                    prepared.channel_id,
+                    Some(p.channel_id),
                 )
                 .await?;
         }
-        let status = response.status();
-        let receipt = response_receipt(&response);
+        let status = res.status();
+        let receipt = response_receipt(&res);
         if !status.is_success() {
-            let body = self.management_body(response).await;
+            let body = self.management_body(res).await;
             if status.is_server_error() {
-                let id = prepared.channel_id;
-                self.shared
-                    .uncertain_top_ups
-                    .update(|uncertain| uncertain.insert(id));
+                self.mark_uncertain(p.channel_id);
                 return Err(Fault::SessionOutcomeUnknown {
                     context: format!("top-up POST returned {status}: {body}"),
                 });
@@ -2201,80 +1837,26 @@ impl SessionProvider {
     async fn record_top_up(
         &self,
         url: &str,
-        prepared: &PreparedTopUp,
-        previous: Option<u128>,
+        p: &PreparedTopUp,
+        prev: Option<u128>,
     ) -> Result<(), Fault> {
-        let mut entry = self
-            .channel(&prepared.key)
-            .ok_or_else(|| Fault::config("channel not found"))?;
-        let previous = previous.unwrap_or(entry.deposit).min(entry.deposit);
-        entry.deposit = entry.deposit.max(prepared.new_deposit);
-        let amount = prepared.new_deposit.saturating_sub(previous);
-        entry.cumulative_amount = entry.cumulative_amount.max(prepared.cumulative_amount);
-        entry.opened = true;
-        self.persist_channel(&entry).await?;
-        self.track_raised(&prepared.key, &entry);
+        let mut e =
+            map_get(&self.shared.channels, &p.key).ok_or_else(|| cfg("channel not found"))?;
+        let prev = prev.unwrap_or(e.deposit).min(e.deposit);
+        e.deposit = e.deposit.max(p.new_deposit);
+        let amount = p.new_deposit.saturating_sub(prev);
+        e.cumulative_amount = e.cumulative_amount.max(p.cumulative_amount);
+        e.opened = true;
+        self.persist_channel(&e).await?;
+        self.track_raised(&p.key, &e);
         if amount > 0 {
-            self.report_deposit(url, &entry, amount, false);
+            self.report_deposit(url, &e, amount, false);
         }
         Ok(())
     }
 
-    async fn close_credential_for_challenge(
-        &self,
-        challenge: &Challenge,
-        channel_id: &str,
-    ) -> Result<Credential, Fault> {
-        let key = self
-            .channel_key_of(channel_id)
-            .ok_or_else(|| Fault::config(format!("no channel found for id {channel_id}")))?;
-        let (expected_key, expected_chain_id) = self.expected_channel_key(challenge)?;
-        if key != expected_key {
-            return Err(Fault::config("channel does not match active session"));
-        }
-        let mut entry = self
-            .channel(&key)
-            .filter(|entry| entry.opened)
-            .ok_or_else(|| Fault::config("channel not found"))?;
-        if entry.chain_id != expected_chain_id || entry.id() != channel_id {
-            return Err(Fault::config("channel does not match active session"));
-        }
-        self.merge_stored_channel(&key, &mut entry).await?;
-        if !is_precompile_escrow(entry.escrow_contract) {
-            return Err(Self::legacy_unsupported());
-        }
-        let payload = self.close_payload(
-            entry.channel_id,
-            entry.descriptor,
-            entry.cumulative_amount,
-            entry.chain_id,
-        )?;
-        build_credential(challenge, &payload, entry.chain_id, self.payer())
-    }
-
-    async fn send_top_up(
-        &self,
-        request: nanocode_http::RequestBuilder,
-        context: &str,
-        channel_id: Hash,
-    ) -> Result<nanocode_http::Response, Fault> {
-        let error = match nanocode_platform::timeout(self.management_timeout, request.send()).await
-        {
-            Ok(Ok(response)) => return Ok(nanocode_http::decode_flate_response(response)),
-            Ok(Err(error)) if error.is_connect() => {
-                return Err(Fault::http(format!("{context}: {error}")));
-            }
-            Ok(Err(error)) => format!("{context}: {error}"),
-            Err(_) => format!("{context}: session management request timed out"),
-        };
-        self.shared
-            .uncertain_top_ups
-            .update(|uncertain| uncertain.insert(channel_id));
-        Err(Fault::SessionOutcomeUnknown { context: error })
-    }
-
-    async fn management_body(&self, response: nanocode_http::Response) -> String {
-        nanocode_platform::timeout(self.management_timeout, response.text())
+    async fn management_body(&self, res: Response) -> String {
+        timeout(self.management_timeout, res.text())
             .await
             .ok()
             .and_then(Result::ok)
@@ -2283,129 +1865,99 @@ impl SessionProvider {
 
     async fn post_credential(
         &self,
-        client: &nanocode_http::Client,
+        client: &Client,
         url: &str,
-        challenge: &Challenge,
-        credential: &Credential,
-        context: &str,
-    ) -> Result<nanocode_http::Response, Fault> {
-        ensure_redirect_safe_credential_header(challenge)?;
-        let request = client
+        c: &Challenge,
+        cred: &Credential,
+        ctx: &str,
+    ) -> Result<Response, Fault> {
+        check_header(c)?;
+        let req = client
             .post(url)
-            .header(protocol::ACCEPT_PAYMENT_HEADER, SESSION_ACCEPT_PAYMENT)
-            .header(
-                credential_header_name(challenge),
-                credential.authorization()?,
-            );
-        with_management_timeout(self.management_timeout, context, async {
-            request
-                .send()
-                .await
-                .map(nanocode_http::decode_flate_response)
-                .map_err(http(context))
-        })
-        .await
-    }
-
-    fn session_challenge_for(
-        &self,
-        response: &nanocode_http::Response,
-        expected_key: &str,
-        expected_chain_id: u64,
-    ) -> Option<Challenge> {
-        let challenges = protocol::response_challenges(response.headers());
-        select_session_challenge(&challenges, expected_key, expected_chain_id)
+            .header(ACCEPT_PAYMENT_HEADER, SESSION_ACCEPT_PAYMENT)
+            .header(cred_header(c), cred.authorization()?);
+        self.send_req(req, ctx, None).await
     }
 
     fn refreshed_challenge_for(
         &self,
-        response: &nanocode_http::Response,
-        expected_key: &str,
-        expected_chain_id: u64,
+        res: &Response,
+        key: &str,
+        chain_id: u64,
     ) -> Option<Challenge> {
-        (response.status() == nanocode_http::StatusCode::PAYMENT_REQUIRED)
-            .then(|| self.session_challenge_for(response, expected_key, expected_chain_id))
+        (res.status() == StatusCode::PAYMENT_REQUIRED)
+            .then(|| {
+                select_session_challenge(
+                    &protocol::response_challenges(res.headers()),
+                    key,
+                    chain_id,
+                )
+            })
             .flatten()
     }
 
-    fn last_challenge(&self, purpose: &str) -> Result<Challenge, Fault> {
-        self.shared
-            .last_challenge
-            .read(Clone::clone)
-            .ok_or_else(|| Fault::config(format!("no challenge available for {purpose}")))
+    async fn post_voucher(
+        &self,
+        client: &Client,
+        url: &str,
+        c: &Challenge,
+        id: &str,
+        req: u128,
+    ) -> Result<Response, Fault> {
+        check_header(c)?;
+        let cred = self
+            .voucher_credential_for_challenge(c, id, |_| Some(req))
+            .await?;
+        self.post_credential(client, url, c, &cred, "voucher POST failed")
+            .await
     }
 
     pub(crate) async fn send_voucher(
         &self,
-        client: &nanocode_http::Client,
+        client: &Client,
         url: &str,
         channel_id: &str,
         required: u128,
     ) -> Result<(), Fault> {
         self.bind_origin(url)?;
-        let challenge = self.last_challenge("voucher")?;
-        ensure_redirect_safe_credential_header(&challenge)?;
-        let credential = self
-            .voucher_credential_for_challenge(&challenge, channel_id, |_| Some(required))
+        let c = self
+            .shared
+            .last_challenge
+            .read(Clone::clone)
+            .ok_or_else(|| cfg("no challenge available for voucher"))?;
+        let mut res = self
+            .post_voucher(client, url, &c, channel_id, required)
             .await?;
-        let mut response = self
-            .post_credential(client, url, &challenge, &credential, "voucher POST failed")
-            .await?;
-        let (expected_key, expected_chain_id) = self.expected_channel_key(&challenge)?;
-        let refreshed = self.refreshed_challenge_for(&response, &expected_key, expected_chain_id);
-        if let Some(refreshed) = &refreshed {
-            ensure_redirect_safe_credential_header(refreshed)?;
-            let credential = self
-                .voucher_credential_for_challenge(refreshed, channel_id, |_| Some(required))
-                .await?;
-            response = self
-                .post_credential(client, url, refreshed, &credential, "voucher POST failed")
+        let (exp_key, exp_chain) = ch_key(&c)?;
+        let refreshed = self.refreshed_challenge_for(&res, &exp_key, exp_chain);
+        if let Some(r) = &refreshed {
+            res = self
+                .post_voucher(client, url, r, channel_id, required)
                 .await?;
         }
-        if !response.status().is_success() {
+        if !res.status().is_success() {
             return Err(Fault::http(format!(
                 "voucher POST returned status {}",
-                response.status()
+                res.status()
             )));
         }
-        if let Some(refreshed) = refreshed {
-            self.shared.last_challenge.set(Some(refreshed.clone()));
-            self.shared.channel_challenges.update(|challenges| {
-                challenges
-                    .insert(expected_key.clone(), refreshed.clone())
-                    .map(drop)
-            });
+        if let Some(r) = refreshed {
+            self.shared.last_challenge.set(Some(r.clone()));
+            map_put(&self.shared.channel_challenges, exp_key, r);
         }
         Ok(())
     }
 
-    async fn record_stream_receipt(&self, url: Option<Url>, channel_id: &str, spent: u128) {
-        let Ok(channel_id) = parse_hash(channel_id) else {
+    async fn save_server_spent(&self, id: &str) {
+        let (Ok(hash), Some(key)) = (parse_hash(id), map_get(&self.shared.channel_keys, id)) else {
             return;
         };
-        let channel_id = hash_text(&channel_id);
-        let change = self
-            .shared
-            .spend
-            .update(|ledger| ledger.update(&channel_id, spent));
-        if let (Some(change), Some(url)) = (change, url) {
-            self.events.payment_update(&PaymentUpdate { url, change });
+        if let Some(spent) = self.shared.spend.read(|l| l.channels.get(id).copied()) {
+            let _ = self
+                .channel_store
+                .set_server_spent(&key, &hash, spent)
+                .await;
         }
-        self.save_server_spent(&channel_id).await;
-    }
-
-    async fn save_server_spent(&self, channel_id: &str) {
-        let (Ok(id), Some(key)) = (parse_hash(channel_id), self.channel_key_of(channel_id)) else {
-            return;
-        };
-        let Some(spent) = self
-            .shared
-            .spend
-            .read(|ledger| ledger.channels.get(channel_id).copied())
-        else {
-            return;
-        };
-        let _ = self.channel_store.set_server_spent(&key, &id, spent).await;
     }
 
     pub(crate) async fn acknowledge_accepted(
@@ -2413,76 +1965,169 @@ impl SessionProvider {
         channel_id: &str,
         accepted: u128,
     ) -> Result<bool, Fault> {
-        let channel_id = parse_hash(channel_id)
-            .map(|id| hash_text(&id))
-            .map_err(|_| Fault::config("invalid session channel ID"))?;
-        if !self.is_pending_open(&channel_id) {
+        let id = parse_hash(channel_id)
+            .map(|h| hash_text(&h))
+            .map_err(|_| cfg("invalid session channel ID"))?;
+        if !self.is_pending_open(&id) {
             return Ok(false);
         }
         let Some(entry) = self
-            .channel_by_id(&channel_id)
-            .filter(|entry| accepted >= entry.cumulative_amount)
+            .channel_by_id(&id)
+            .filter(|e| accepted >= e.cumulative_amount)
         else {
             return Ok(false);
         };
-        self.commit_referenced_open(&channel_id);
+        self.commit_referenced_open(&id);
         self.persist_channel(&entry).await?;
         Ok(true)
     }
 
-    pub async fn close(
+    async fn probe_session_challenge(
         &self,
-        client: &nanocode_http::Client,
+        client: &Client,
         url: &str,
-    ) -> Result<Option<Receipt>, Fault> {
-        closing::close(self, client, url).await
+        key: &str,
+        chain_id: u64,
+    ) -> Result<Option<Challenge>, Fault> {
+        let req = client
+            .post(url)
+            .header(ACCEPT_PAYMENT_HEADER, SESSION_ACCEPT_PAYMENT);
+        let res = self.send_req(req, "close probe failed", None).await?;
+        Ok(self.refreshed_challenge_for(&res, key, chain_id))
     }
 
-    async fn forget_closed_channel(&self, entry: &ChannelEntry, key: &str) -> Result<(), Fault> {
-        let id = entry.id();
-        self.clear_prepaid_channel(&id);
-        if !is_precompile_escrow(entry.escrow_contract) {
-            return Ok(());
+    async fn post_close(
+        &self,
+        client: &Client,
+        url: &str,
+        c: &Challenge,
+        id: &str,
+    ) -> Result<Response, Fault> {
+        check_header(c)?;
+        let (key, mut e) = self.lookup_channel(c, id, true)?;
+        self.merge_stored_channel(&key, &mut e).await?;
+        if !is_precompile_escrow(e.escrow_contract) {
+            return Err(cfg(
+                "Tempo access keys require the native TIP-1034 precompile",
+            ));
         }
-        let Ok(state) = read_channel_state(&self.rpc, &entry.channel_id, None).await else {
-            return Ok(());
+        if wire_channel_id(&e.descriptor, RESERVE, e.chain_id)? != e.channel_id {
+            return Err(cfg("TIP-1034 close descriptor does not match channel_id"));
+        }
+        let payload = Payload::Close {
+            channel_id: e.id(),
+            descriptor: Some(e.descriptor),
+            cumulative_amount: e.cumulative_amount.to_string(),
+            signature: self.sign_voucher(false, &e.channel_id, e.cumulative_amount, e.chain_id)?,
+            close_signature: Some(self.sign_voucher(
+                true,
+                &e.channel_id,
+                e.cumulative_amount,
+                e.chain_id,
+            )?),
         };
-        if state.deposit != 0 {
-            return Ok(());
+        let cred = make_cred(c, &payload, e.chain_id, self.payer())?;
+        self.post_credential(client, url, c, &cred, "close request failed")
+            .await
+    }
+
+    async fn close_entry(
+        &self,
+        client: &Client,
+        url: &str,
+        key: &str,
+        e: &ChannelEntry,
+    ) -> Result<Option<Receipt>, Fault> {
+        let cached = map_get(&self.shared.channel_challenges, key).or_else(|| {
+            self.shared
+                .last_challenge
+                .read(Clone::clone)
+                .filter(|c| ch_key(c).is_ok_and(|(k, chain)| k == key && chain == e.chain_id))
+        });
+        let Some(c) = (match cached {
+            Some(c) => Some(c),
+            None => {
+                self.probe_session_challenge(client, url, key, e.chain_id)
+                    .await?
+            }
+        }) else {
+            return Ok(None);
+        };
+        let cid = e.id();
+        let mut res = self.post_close(client, url, &c, &cid).await?;
+        let refreshed = match self.refreshed_challenge_for(&res, key, e.chain_id) {
+            Some(r) => Some(r),
+            None if res.status() == StatusCode::BAD_REQUEST && c.digest.is_some() => {
+                self.probe_session_challenge(client, url, key, e.chain_id)
+                    .await?
+            }
+            None => None,
+        };
+        if let Some(r) = refreshed {
+            res = self.post_close(client, url, &r, &cid).await?;
         }
-        self.store_delete(&Self::stored_entry(entry).key()).await?;
-        self.forget(key, &id);
-        let channel_id = entry.channel_id;
+        let status = res.status();
+        let receipt = response_receipt(&res);
+        if !status.is_success()
+            && !(status == StatusCode::GONE && is_precompile_escrow(e.escrow_contract))
+        {
+            let body = self.management_body(res).await;
+            return Err(Fault::http(format!(
+                "close request returned {status}: {body}"
+            )));
+        }
         self.shared
-            .uncertain_top_ups
-            .update(|uncertain| uncertain.remove(&channel_id));
-        self.shared
-            .spend
-            .update(|ledger| ledger.channels.remove(&id).map(drop));
-        Ok(())
+            .prepaid
+            .update(|p| p.retain(|_, v| v.channel_id != cid));
+        if is_precompile_escrow(e.escrow_contract)
+            && read_channel_state(&self.rpc, &e.channel_id, None)
+                .await
+                .is_ok_and(|s| s.deposit == 0)
+        {
+            self.channel_store
+                .delete(&Self::stored_entry(e, None).key())
+                .await?;
+            self.forget(key, &cid);
+            self.shared
+                .uncertain_top_ups
+                .update(|u| u.remove(&e.channel_id));
+            self.shared
+                .spend
+                .update(|l| l.channels.remove(&cid).map(drop));
+        }
+        Ok(receipt)
     }
 
-    fn resolve_deposit(&self, suggested: Option<&str>, currency: Address) -> Result<u128, Fault> {
-        resolve_deposit_amount(
-            suggested,
-            self.default_deposit,
-            self.max_deposit,
-            self.key_token_limit(currency),
-        )
-    }
-
-    async fn fund(&self, key: &str, challenge: &Challenge) -> Result<Option<Funding>, Fault> {
-        let done = Arc::new(Signal::new());
-        let running = self
-            .shared
-            .funding
-            .update(|funding| match funding.get(key) {
-                Some(running) => Some(running.clone()),
-                None => {
-                    funding.insert(key.to_owned(), done.clone());
-                    None
-                }
+    pub async fn close(&self, client: &Client, url: &str) -> Result<Option<Receipt>, Fault> {
+        Box::pin(async move {
+            self.bind_origin(url)?;
+            let mut opened: Vec<(String, ChannelEntry)> = self.shared.channels.read(|ch| {
+                ch.iter()
+                    .filter(|(_, e)| e.opened)
+                    .map(|(k, e)| (k.clone(), e.clone()))
+                    .collect()
             });
+            opened.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let mut last = None;
+            for (key, entry) in opened {
+                if let Some(r) = self.close_entry(client, url, &key, &entry).await? {
+                    last = Some(r);
+                }
+            }
+            Ok(last)
+        })
+        .await
+    }
+
+    async fn fund(&self, key: &str, c: &Challenge) -> Result<Option<Funding>, Fault> {
+        let done = Arc::new(Signal::new());
+        let running = self.shared.funding.update(|f| match f.get(key) {
+            Some(r) => Some(r.clone()),
+            None => {
+                f.insert(key.to_owned(), done.clone());
+                None
+            }
+        });
         let Some(running) = running else {
             return Ok(Some(Funding {
                 shared: self.shared.clone(),
@@ -2490,15 +2135,15 @@ impl SessionProvider {
                 done,
             }));
         };
-        let Some(expires) = challenge.expires_at() else {
+        let Some(expires) = c.expires_at() else {
             running.wait().await;
             return Ok(None);
         };
-        let remaining = u64::try_from(expires - protocol::now_seconds()).unwrap_or(0);
-        match nanocode_platform::timeout(Duration::from_secs(remaining), running.wait()).await {
-            Ok(()) => Ok(None),
-            Err(_) => Err(Fault::Expired(challenge.expires.clone())),
-        }
+        let rem = u64::try_from(expires - protocol::now_seconds()).unwrap_or(0);
+        timeout(Duration::from_secs(rem), running.wait())
+            .await
+            .map(|()| None)
+            .map_err(|_| Fault::Expired(c.expires.clone()))
     }
 
     pub(crate) async fn pay(&self, challenge: &Challenge) -> Result<Credential, Fault> {
@@ -2507,94 +2152,69 @@ impl SessionProvider {
 
     async fn payment_credential(
         &self,
-        challenge: &Challenge,
+        c: &Challenge,
         top_up: Option<TopUpRoute<'_>>,
     ) -> Result<Credential, Fault> {
-        validate_for_session(challenge)?;
-        let (key, _) = self.expected_channel_key(challenge)?;
-        let credential = self.payment_credential_inner(challenge, top_up).await?;
-        self.shared.last_challenge.set(Some(challenge.clone()));
-        self.shared
-            .channel_challenges
-            .update(|challenges| challenges.insert(key.clone(), challenge.clone()).map(drop));
-        let payment = Arc::new(IssuedPayment {
-            channel_id: SessionCredentialPayload::channel_id(&credential.payload),
-        });
-        let id = challenge.id.clone();
-        self.shared
-            .issued
-            .update(|issued| issued.insert(id.clone(), payment.clone()).map(drop));
-        Ok(credential)
-    }
-
-    async fn reconcile_pending_expiry(
-        &self,
-        key: &str,
-        entry: &ChannelEntry,
-    ) -> Result<bool, Fault> {
-        let valid_before = self
-            .pending_open(&entry.id())
-            .and_then(|pending| pending.payload)
-            .and_then(|(_, valid_before)| valid_before);
-        let Some(valid_before) = valid_before else {
-            return Ok(false);
-        };
-        let now = unix_seconds();
-        Ok(now > valid_before
-            && self
-                .reconcile_expired_open(key, entry, valid_before)
-                .await?)
+        validate_for_session(c)?;
+        let (key, _) = ch_key(c)?;
+        let cred = self.payment_credential_inner(c, top_up).await?;
+        self.shared.last_challenge.set(Some(c.clone()));
+        map_put(&self.shared.channel_challenges, key, c.clone());
+        map_put(
+            &self.shared.issued,
+            c.id.clone(),
+            Payload::channel_id(&cred.payload),
+        );
+        Ok(cred)
     }
 
     async fn existing_channel(
         &self,
         key: &str,
         scope: RecoveryScope,
-        request: &SessionRequest,
-        request_amount: u128,
+        req: &SessionRequest,
+        req_amount: u128,
     ) -> Result<Option<(ChannelEntry, bool)>, Fault> {
-        let mut existing = self.channel(key).map(|entry| (entry, false));
-        if let Some((entry, _)) = existing.as_mut() {
-            self.merge_stored_channel(key, entry).await?;
+        let mut existing = map_get(&self.shared.channels, key).map(|e| (e, false));
+        if let Some((e, _)) = existing.as_mut() {
+            self.merge_stored_channel(key, e).await?;
         }
-        if let Some((entry, _)) = &existing
-            && self.reconcile_pending_expiry(key, entry).await?
+        if let Some((e, _)) = &existing
+            && let Some(vb) = map_get(&self.shared.pending_opens, &e.id())
+                .and_then(|p| p.payload)
+                .and_then(|(_, vb)| vb)
+            && unix_now() > vb
+            && self.reconcile_expired_open(key, e, vb).await?
         {
             existing = None;
         }
-        let snapshot = request.session_snapshot();
-        let reconcile_pending = snapshot.is_some()
+        let snap = req.session_snapshot();
+        let rec_pending = snap.is_some()
             && existing
                 .as_ref()
-                .is_some_and(|(entry, _)| self.is_pending_open(&entry.id()));
-        if let (true, Some(snapshot), Some((entry, _))) =
-            (reconcile_pending, snapshot.as_ref(), existing.as_ref())
-        {
-            if parse_hash(&snapshot.channel_id).ok() != Some(entry.channel_id) {
-                return Err(Fault::config("snapshot does not match pending channel"));
+                .is_some_and(|(e, _)| self.is_pending_open(&e.id()));
+        if let (true, Some(snap), Some((e, _))) = (rec_pending, snap.as_ref(), existing.as_ref()) {
+            if parse_hash(&snap.channel_id).ok() != Some(e.channel_id) {
+                return Err(cfg("snapshot does not match pending channel"));
             }
-            if !can_sign_descriptor(&snapshot.descriptor, scope.payer, scope.authorized_signer)? {
-                return Err(Fault::config(
-                    "pending channel snapshot does not match the signer",
-                ));
+            if !can_sign_descriptor(&snap.descriptor, scope.payer, scope.authorized_signer)? {
+                return Err(cfg("pending channel snapshot does not match the signer"));
             }
             existing = None;
         }
         if existing.is_none() {
             existing = self
-                .restore_precompile_channel(key, scope, snapshot.as_ref(), request_amount)
+                .restore_precompile_channel(key, scope, snap.as_ref(), req_amount)
                 .await?;
-            if let Some((entry, _)) = &existing {
-                self.track(key, entry);
-                if reconcile_pending {
-                    self.commit_referenced_open(&entry.id());
+            if let Some((e, _)) = &existing {
+                self.track(key, e);
+                if rec_pending {
+                    self.commit_referenced_open(&e.id());
                 }
             }
         }
-        if reconcile_pending && existing.is_none() {
-            return Err(Fault::config(
-                "pending channel open could not be reconciled",
-            ));
+        if rec_pending && existing.is_none() {
+            return Err(cfg("pending channel open could not be reconciled"));
         }
         Ok(existing)
     }
@@ -2602,60 +2222,53 @@ impl SessionProvider {
     async fn pending_retry(
         &self,
         key: &str,
-        entry: &mut ChannelEntry,
+        e: &mut ChannelEntry,
         includes_request: bool,
         amount: u128,
-    ) -> Result<Option<SessionCredentialPayload>, Fault> {
-        let id = entry.id();
+    ) -> Result<Option<Payload>, Fault> {
+        let id = e.id();
         let mut pending = self.is_pending_open(&id);
         if pending && !includes_request {
-            let state = read_channel_state(&self.rpc, &entry.channel_id, None)
+            let st = read_channel_state(&self.rpc, &e.channel_id, None)
                 .await
                 .map_err(|_| Fault::SessionOutcomeUnknown {
                     context: "pending opening funding could not be reconciled".into(),
                 })?;
-            if state.deposit != 0 || state.settled != 0 || state.close_requested_at != 0 {
+            if st.deposit != 0 || st.settled != 0 || st.close_requested_at != 0 {
                 self.settle_pending_payload(&id);
             }
-            if state.settled != 0 && state.settled >= entry.cumulative_amount {
+            if st.settled != 0 && st.settled >= e.cumulative_amount {
                 self.commit_referenced_open(&id);
-                self.persist_channel(entry).await?;
+                self.persist_channel(e).await?;
                 pending = false;
             }
         }
         if !pending {
             return Ok(None);
         }
-        let Some(mut payload) = self
-            .pending_open(&id)
-            .and_then(|pending| pending.payload)
-            .map(|(payload, _)| payload)
+        let Some(mut payload) = map_get(&self.shared.pending_opens, &id)
+            .and_then(|p| p.payload)
+            .map(|(p, _)| p)
         else {
             return Ok(None);
         };
-        if amount > entry.cumulative_amount {
-            if amount > entry.deposit {
+        if amount > e.cumulative_amount {
+            if amount > e.deposit {
                 return Err(Fault::SessionOutcomeUnknown {
                     context: "pending channel open deposit is below request amount".into(),
                 });
             }
-            if let SessionCredentialPayload::Open {
+            if let Payload::Open {
                 cumulative_amount,
                 signature,
                 ..
             } = &mut payload
             {
-                let voucher = voucher_signing_hash(
-                    &entry.channel_id,
-                    amount,
-                    TIP20_CHANNEL_RESERVE_ADDRESS,
-                    entry.chain_id,
-                )?;
                 *cumulative_amount = amount.to_string();
-                *signature = self.sign(&voucher, "precompile voucher")?;
-                entry.cumulative_amount = amount;
-                self.persist_channel(entry).await?;
-                self.insert_signed_entry(key, entry);
+                *signature = self.sign_voucher(false, &e.channel_id, amount, e.chain_id)?;
+                e.cumulative_amount = amount;
+                self.persist_channel(e).await?;
+                self.track_raised(key, e);
                 self.shared.pending_opens.update(|opens| {
                     if let Some(open) = opens.get_mut(&id)
                         && let Some((stored, _)) = open.payload.as_mut()
@@ -2671,457 +2284,247 @@ impl SessionProvider {
     #[allow(clippy::too_many_arguments)]
     async fn pay_existing(
         &self,
-        challenge: &Challenge,
+        c: &Challenge,
         key: &str,
-        mut entry: ChannelEntry,
+        mut e: ChannelEntry,
         includes_request: bool,
-        request: &SessionRequest,
+        req: &SessionRequest,
         amount: u128,
         chain_id: u64,
         top_up: Option<TopUpRoute<'_>>,
     ) -> Result<Credential, Fault> {
         let payer = self.payer();
-        if let Some(payload) = self
-            .pending_retry(key, &mut entry, includes_request, amount)
+        if let Some(p) = self
+            .pending_retry(key, &mut e, includes_request, amount)
             .await?
         {
-            return build_credential(challenge, &payload, chain_id, payer);
+            return make_cred(c, &p, chain_id, payer);
         }
-        let pending = self.is_pending_open(&entry.id());
-        let advances = !includes_request && !pending;
+        let advances = !includes_request && !self.is_pending_open(&e.id());
         loop {
-            let base = entry.cumulative_amount;
+            let base = e.cumulative_amount;
             if advances {
-                entry.cumulative_amount = base
+                e.cumulative_amount = base
                     .checked_add(amount)
-                    .ok_or_else(|| Fault::config("session cumulative amount overflowed"))?;
+                    .ok_or_else(|| cfg("session cumulative amount overflowed"))?;
             }
-            if entry.cumulative_amount > entry.deposit {
-                let Some(top_up) = top_up.as_ref() else {
-                    return Err(Fault::config(
-                        "session cumulative amount exceeds channel deposit",
-                    ));
-                };
-                self.cover(challenge, key, &mut entry, request, top_up)
-                    .await?;
+            if e.cumulative_amount > e.deposit {
+                let top_up = top_up
+                    .as_ref()
+                    .ok_or_else(|| cfg("session cumulative amount exceeds channel deposit"))?;
+                self.cover(c, key, &mut e, req, top_up).await?;
             }
             let payload =
-                self.voucher_payload(entry.descriptor.clone(), entry.cumulative_amount, chain_id)?;
-            if !advances {
-                self.persist_channel(&entry).await?;
-                self.insert_signed_entry(key, &mut entry);
-            } else if !self.reserve(key, &mut entry, base).await? {
-                entry = self.refreshed_entry(key, &entry.channel_id).await?;
+                self.voucher_payload(e.descriptor.clone(), e.cumulative_amount, chain_id)?;
+            if !self.commit_or_reserve(key, &e, base, advances).await? {
+                e = map_get(&self.shared.channels, key)
+                    .filter(|cur| cur.channel_id == e.channel_id)
+                    .ok_or_else(|| cfg("channel changed during payment"))?;
+                self.merge_stored_channel(key, &mut e).await?;
                 continue;
             }
-            return build_credential(challenge, &payload, chain_id, payer);
+            return make_cred(c, &payload, chain_id, payer);
         }
     }
 
     async fn cover(
         &self,
-        challenge: &Challenge,
+        c: &Challenge,
         key: &str,
-        entry: &mut ChannelEntry,
-        request: &SessionRequest,
+        e: &mut ChannelEntry,
+        req: &SessionRequest,
         top_up: &TopUpRoute<'_>,
     ) -> Result<(), Fault> {
-        let raise = |entry: &mut ChannelEntry| {
-            if let Some(current) = self
-                .channel(key)
-                .filter(|current| current.channel_id == entry.channel_id)
-            {
-                entry.deposit = entry.deposit.max(current.deposit);
-            }
-            entry.cumulative_amount > entry.deposit
-        };
-        let _funding = loop {
-            if !raise(entry) {
-                return Ok(());
-            }
-            if let Some(funding) = self.fund(key, challenge).await? {
-                break funding;
-            }
-        };
-        if !raise(entry) {
+        let Some(_funding) = self
+            .acquire_funding_unless(key, c, || {
+                if let Some(cur) =
+                    map_get(&self.shared.channels, key).filter(|x| x.channel_id == e.channel_id)
+                {
+                    e.deposit = e.deposit.max(cur.deposit);
+                }
+                e.cumulative_amount <= e.deposit
+            })
+            .await?
+        else {
             return Ok(());
-        }
-        let size = self
-            .required_top_up(
-                entry.cumulative_amount,
-                entry.deposit,
-                request.suggested_deposit.as_deref(),
-                entry
-                    .descriptor
-                    .token
-                    .parse::<Address>()
-                    .map_err(|error| Fault::config(format!("invalid descriptor token: {error}")))?,
-            )?
-            .ok_or_else(|| Fault::config("session top-up amount underflowed"))?;
-        let channel_id = entry.id();
-        match top_up {
+        };
+        let currency: Address = parse_cfg("descriptor token", &e.descriptor.token)?;
+        let size = compute_required_top_up(
+            e.cumulative_amount,
+            e.deposit,
+            req.suggested_deposit.as_deref(),
+            self.top_up_amount,
+            self.max_deposit,
+            self.key_token_limit(currency),
+        )?
+        .ok_or_else(|| cfg("session top-up amount underflowed"))?;
+        let cid = e.id();
+        let (url, prepared) = match top_up {
             TopUpRoute::Http {
                 client,
                 url,
                 headers,
             } => {
-                self.top_up_over_http(client, url, headers.clone(), challenge, &channel_id, size)
+                let p = self
+                    .prepare_sized_top_up(headers.clone(), c, &cid, size)
                     .await?;
+                self.submit_top_up(client, url, c, &p).await?;
+                (*url, p)
             }
             TopUpRoute::Management { transport, url } => {
-                self.top_up_with_management(*transport, url, challenge, &channel_id, size)
+                let p = self
+                    .prepare_sized_top_up(HeaderMap::new(), c, &cid, size)
                     .await?;
+                let Ok(res) =
+                    timeout(self.management_timeout, transport.send(c, &p.credential)).await
+                else {
+                    self.mark_uncertain(p.channel_id);
+                    return Err(Fault::SessionOutcomeUnknown {
+                        context: "top-up request failed: session management request timed out"
+                            .into(),
+                    });
+                };
+                res.map_err(|err| match err {
+                    Fault::Http(_) => {
+                        self.mark_uncertain(p.channel_id);
+                        Fault::SessionOutcomeUnknown {
+                            context: "top-up management call failed".into(),
+                        }
+                    }
+                    other => other,
+                })?;
+                (*url, p)
             }
-        }
-        entry.deposit = self
-            .channel(key)
-            .ok_or_else(|| Fault::config("channel disappeared after top-up"))?
+        };
+        self.record_top_up(url, &prepared, None).await?;
+        e.deposit = map_get(&self.shared.channels, key)
+            .ok_or_else(|| cfg("channel disappeared after top-up"))?
             .deposit;
         Ok(())
     }
 
     async fn payment_credential_inner(
         &self,
-        challenge: &Challenge,
+        c: &Challenge,
         top_up: Option<TopUpRoute<'_>>,
     ) -> Result<Credential, Fault> {
-        validate_for_session(challenge)?;
-        let chain_id = resolve_chain_id(challenge);
-        let escrow = resolve_escrow(challenge, chain_id)?;
-        let request = session_request(challenge)?;
-        let (payee, operator, currency) = Self::payment_route(&request)?;
-        let amount = request.parse_amount()?;
+        validate_for_session(c)?;
+        let chain_id = resolve_chain_id(c);
+        let escrow = resolve_escrow(c, chain_id)?;
+        let req = sess_req(c)?;
+        let (payee, op, currency) = Self::payment_route(&req)?;
+        let amount = req.parse_amount()?;
         if !is_precompile_escrow(escrow) {
-            return Err(Self::legacy_unsupported());
+            return Err(cfg(
+                "Tempo access keys require the native TIP-1034 precompile",
+            ));
         }
         let key = Self::scope_key(payee, currency, escrow, chain_id);
-        let scope = self.scope(payee, operator, currency, escrow, chain_id);
-        let funding = loop {
-            let existing = self.existing_channel(&key, scope, &request, amount).await?;
-            if let Some((entry, includes_request)) = existing.filter(|(entry, _)| entry.opened) {
+        let scope = self.scope(payee, op, currency, escrow, chain_id);
+        let mut funding = None;
+        loop {
+            if let Some((e, inc)) = self
+                .existing_channel(&key, scope, &req, amount)
+                .await?
+                .filter(|(e, _)| e.opened)
+            {
+                drop(funding);
                 return self
-                    .pay_existing(
-                        challenge,
-                        &key,
-                        entry,
-                        includes_request,
-                        &request,
-                        amount,
-                        chain_id,
-                        top_up,
-                    )
+                    .pay_existing(c, &key, e, inc, &req, amount, chain_id, top_up)
                     .await;
             }
-            if let Some(funding) = self.fund(&key, challenge).await? {
-                break funding;
+            if funding.is_some() {
+                break;
             }
-        };
-        let existing = self.existing_channel(&key, scope, &request, amount).await?;
-        if let Some((entry, includes_request)) = existing.filter(|(entry, _)| entry.opened) {
-            drop(funding);
-            return self
-                .pay_existing(
-                    challenge,
-                    &key,
-                    entry,
-                    includes_request,
-                    &request,
-                    amount,
-                    chain_id,
-                    top_up,
-                )
-                .await;
+            funding = self.fund(&key, c).await?;
         }
-        let deposit = self.resolve_deposit(request.suggested_deposit.as_deref(), currency)?;
+        let deposit = resolve_deposit_amount(
+            req.suggested_deposit.as_deref(),
+            self.default_deposit,
+            self.max_deposit,
+            self.key_token_limit(currency),
+        )?;
         let deposit = self.wallet_deposit(currency, deposit, amount).await?;
         if deposit < amount {
-            return Err(Fault::config(format!(
+            return Err(cfg(format!(
                 "opening deposit {deposit} below request amount {amount}"
             )));
         }
         let payer = self.payer();
         let (prefix_calls, route) = self.autoswap_calls(payer, currency, deposit).await?;
-        let fee_token = self.session_fee_token(&request, currency, route.as_ref())?;
+        let fee_token = self.session_fee_token(&req, currency, route.as_ref())?;
         let (entry, payload, valid_before) = self
             .open_payload(
                 prefix_calls,
-                operator,
+                op,
                 payee,
                 currency,
                 fee_token,
                 deposit,
                 amount,
                 chain_id,
-                request.fee_payer(),
+                req.fee_payer(),
             )
             .await?;
         let id = entry.id();
-        let pending = PendingOpen {
-            payload: Some((payload.clone(), valid_before)),
-            challenge_id: challenge.id.clone(),
-            store_key: Self::store_key(&entry),
-        };
-        self.shared
-            .pending_opens
-            .update(|pending_opens| pending_opens.insert(id.clone(), pending.clone()).map(drop));
-        if let Err(error) = self.persist_channel(&entry).await {
-            self.shared
-                .pending_opens
-                .update(|pending_opens| pending_opens.remove(&id).map(drop));
-            return Err(error);
+        map_put(
+            &self.shared.pending_opens,
+            id.clone(),
+            PendingOpen {
+                payload: Some((payload.clone(), valid_before)),
+                challenge_id: c.id.clone(),
+                store_key: Self::store_key(&entry),
+            },
+        );
+        if let Err(err) = self.persist_channel(&entry).await {
+            map_del(&self.shared.pending_opens, &id);
+            return Err(err);
         }
         self.track(&key, &entry);
         drop(funding);
-        build_credential(challenge, &payload, chain_id, payer)
+        make_cred(c, &payload, chain_id, payer)
     }
 
-    pub(crate) async fn pay_with_context(
-        &self,
-        challenge: &Challenge,
-        context: PaymentContext,
-    ) -> Result<Credential, Fault> {
-        let Some(client) = context.http_client else {
-            self.bind_http_origin(context.url.as_str())?;
-            return self.pay(challenge).await;
+    async fn invalidate_credential(&self, c: &Challenge, cred: &Credential) -> Result<(), Fault> {
+        let Some(cid) = Payload::channel_id(&cred.payload) else {
+            return Ok(());
         };
-        let url = context.url.to_string();
-        self.bind_origin(&url)?;
-        self.payment_credential(
-            challenge,
-            Some(TopUpRoute::Http {
-                client: &client,
-                url: &url,
-                headers: context.headers,
-            }),
-        )
-        .await
-    }
-
-    pub(crate) async fn pay_with_management(
-        &self,
-        challenge: &Challenge,
-        context: PaymentContext,
-        management: &dyn ManagementTransport,
-    ) -> Result<Credential, Fault> {
-        self.bind_http_origin(context.url.as_str())?;
-        let url = context.url.to_string();
-        self.payment_credential(
-            challenge,
-            Some(TopUpRoute::Management {
-                transport: management,
-                url: &url,
-            }),
-        )
-        .await
-    }
-
-    fn take_issued(&self, challenge: &Challenge) -> Option<Arc<IssuedPayment>> {
-        self.shared
-            .issued
-            .update(|issued| issued.remove(&challenge.id))
-    }
-
-    pub(crate) async fn commit_payment(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        self.take_issued(challenge);
-        if let Some(id) = SessionCredentialPayload::channel_id(&credential.payload)
-            && let Some(entry) = self
-                .channel_by_id(&id)
-                .filter(|entry| is_precompile_escrow(entry.escrow_contract))
+        let entry = self
+            .shared
+            .channels
+            .read(|ch| ch.values().find(|e| e.id() == cid).cloned());
+        if let Some(e) = entry.filter(|e| is_precompile_escrow(e.escrow_contract))
+            && read_channel_state(&self.rpc, &e.channel_id, None)
+                .await?
+                .deposit
+                != 0
         {
-            self.store_set(&Self::stored_entry(&entry)).await?;
-            self.save_server_spent(&id).await;
+            return Err(cfg(
+                "server rejected a funded channel; retained descriptor for recovery",
+            ));
         }
-        if let Some(id) = SessionCredentialPayload::channel_id(&credential.payload) {
-            self.commit_referenced_open(&id);
+        let pending = map_get(&self.shared.pending_opens, &cid);
+        if pending.as_ref().is_some_and(|p| p.challenge_id != c.id) {
+            return Ok(());
+        }
+        let p_key = pending
+            .and_then(|_| map_del(&self.shared.pending_opens, &cid))
+            .and_then(|p| p.store_key);
+        let r_key = map_del(&self.shared.channel_keys, &cid).and_then(|rk| {
+            self.shared
+                .channels
+                .update(|ch| {
+                    ch.get(&rk)
+                        .is_some_and(|e| e.id() == cid)
+                        .then(|| ch.remove(&rk))
+                        .flatten()
+                })
+                .and_then(|e| Self::store_key(&e))
+        });
+        if let Some(sk) = p_key.or(r_key) {
+            self.channel_store.delete(&sk).await?;
         }
         Ok(())
-    }
-
-    pub(crate) async fn rollback_payment(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        self.take_issued(challenge);
-        self.rollback_credential(challenge, credential).await
-    }
-
-    pub(crate) async fn invalidate_payment(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        self.take_issued(challenge);
-        self.invalidate_credential(challenge, credential).await
-    }
-
-    pub(crate) fn abandon_payment(&self, challenge: &Challenge, _credential: &Credential) {
-        self.take_issued(challenge);
-    }
-
-    pub(crate) async fn prepaid_credential(
-        &self,
-        context: PaymentContext,
-    ) -> Option<(Challenge, Credential)> {
-        if self.prepaid_requests == 0 {
-            return None;
-        }
-        let url = context.url.to_string();
-        let state = self
-            .shared
-            .prepaid
-            .read(|prepaid| prepaid.get(&url).cloned())?;
-        if !self.is_bound_to(&url) {
-            return None;
-        }
-        if state
-            .challenge
-            .expires_at()
-            .is_some_and(|expires| expires <= protocol::now_seconds())
-        {
-            self.shared
-                .prepaid
-                .update(|prepaid| prepaid.remove(&url).map(drop));
-            return None;
-        }
-        if let Some(header) = context.headers.get(protocol::ACCEPT_PAYMENT_HEADER) {
-            let preferences = protocol::preferences(header.to_str().ok()?)?;
-            if protocol::rank(&[&state.challenge], &preferences).is_empty() {
-                return None;
-            }
-        }
-        let target = state
-            .price
-            .checked_mul(u128::from(self.prepaid_requests))
-            .and_then(|headroom| state.spent.checked_add(headroom))?;
-        let credential = self
-            .voucher_credential_for_challenge(&state.challenge, &state.channel_id, |base| {
-                Some(target.max(base.checked_add(1)?))
-            })
-            .await
-            .ok()?;
-        self.shared
-            .last_challenge
-            .set(Some(state.challenge.clone()));
-        Some((state.challenge, credential))
-    }
-
-    pub(crate) fn record_receipt(
-        &self,
-        context: &PaymentContext,
-        challenge: &Challenge,
-        receipt: &Receipt,
-    ) -> Option<u128> {
-        if challenge.intent != INTENT_SESSION {
-            return None;
-        }
-        let spent = receipt
-            .extensions
-            .get("spent")
-            .and_then(Value::as_str)
-            .and_then(|value| value.parse::<u128>().ok())?;
-        let channel_id = hash_text(&parse_hash(&receipt.reference).ok()?);
-        let quoted = challenge
-            .request
-            .decode::<SessionRequest>()
-            .ok()
-            .and_then(|request| request.parse_amount().ok());
-        let fresh = self.is_pending_open(&channel_id);
-        let cost = self
-            .shared
-            .spend
-            .update(|ledger| ledger.record(&channel_id, spent, quoted, fresh));
-        if let Ok(runtime) = nanocode_platform::Handle::try_current() {
-            let provider = self.clone();
-            let id = channel_id.clone();
-            runtime.spawn(async move { provider.save_server_spent(&id).await });
-        }
-        if fresh && let Some(entry) = self.channel_by_id(&channel_id) {
-            self.report_deposit(context.url.as_str(), &entry, entry.deposit, true);
-        }
-        self.prepay(context, challenge, channel_id, spent, quoted);
-        Some(cost)
-    }
-
-    pub(crate) fn stream_event(
-        &self,
-        client: &nanocode_http::Client,
-        url: &str,
-        name: &str,
-        data: &str,
-    ) -> Option<PaymentEventFuture> {
-        let session = self.clone();
-        match name {
-            "payment-need-voucher" => {
-                let parsed = serde_json::from_str::<NeedVoucherEvent>(data).map_err(|error| {
-                    Fault::config(format!("invalid payment-need-voucher event: {error}"))
-                });
-                let bound = match &parsed {
-                    Ok(event) if self.holds_channel_hex(&event.channel_id) => self.bind_origin(url),
-                    Ok(_) => Err(Fault::config(
-                        "payment-need-voucher event for an unknown session channel",
-                    )),
-                    Err(_) => Ok(()),
-                };
-                let (client, url) = (client.clone(), url.to_owned());
-                Some(Box::pin(async move {
-                    let event = parsed?;
-                    bound?;
-                    session
-                        .acknowledge_accepted(
-                            &event.channel_id,
-                            amount(&event.accepted_cumulative)?,
-                        )
-                        .await?;
-                    session
-                        .send_voucher(
-                            &client,
-                            &url,
-                            &event.channel_id,
-                            amount(&event.required_cumulative)?,
-                        )
-                        .await
-                }))
-            }
-            "payment-receipt" => {
-                let parsed = serde_json::from_str::<SessionReceipt>(data).map_err(|error| {
-                    Fault::config(format!("invalid payment-receipt event: {error}"))
-                });
-                let known =
-                    matches!(&parsed, Ok(receipt) if self.holds_channel_hex(&receipt.channel_id));
-                let bound = match known {
-                    true => self.bind_origin(url),
-                    false => Ok(()),
-                };
-                let url = url.parse::<Url>().ok();
-                Some(Box::pin(async move {
-                    let receipt = parsed?;
-                    bound?;
-                    if !known {
-                        return Ok(());
-                    }
-                    session
-                        .acknowledge_accepted(
-                            &receipt.channel_id,
-                            amount(&receipt.accepted_cumulative)?,
-                        )
-                        .await?;
-                    session
-                        .record_stream_receipt(url, &receipt.channel_id, amount(&receipt.spent)?)
-                        .await;
-                    Ok(())
-                }))
-            }
-            _ => None,
-        }
-    }
-
-    pub(crate) fn accept_payment_header(&self) -> Option<String> {
-        Some(SESSION_ACCEPT_PAYMENT.to_owned())
     }
 }
 
@@ -3137,59 +2540,158 @@ impl PaymentProvider for SessionProvider {
     async fn pay_with_context(
         &self,
         challenge: &Challenge,
-        context: PaymentContext,
+        ctx: PaymentContext,
     ) -> Result<Credential, Fault> {
-        Self::pay_with_context(self, challenge, context).await
+        let url = ctx.url.to_string();
+        let Some(client) = ctx.http_client else {
+            if http_origin(&url).is_some() {
+                self.bind_origin(&url)?;
+            }
+            return self.pay(challenge).await;
+        };
+        self.bind_origin(&url)?;
+        self.payment_credential(
+            challenge,
+            Some(TopUpRoute::Http {
+                client: &client,
+                url: &url,
+                headers: ctx.headers,
+            }),
+        )
+        .await
     }
 
     async fn pay_with_management(
         &self,
         challenge: &Challenge,
-        context: PaymentContext,
-        management: &dyn ManagementTransport,
+        ctx: PaymentContext,
+        transport: &dyn ManagementTransport,
     ) -> Result<Credential, Fault> {
-        Self::pay_with_management(self, challenge, context, management).await
+        let url = ctx.url.to_string();
+        if http_origin(&url).is_some() {
+            self.bind_origin(&url)?;
+        }
+        self.payment_credential(
+            challenge,
+            Some(TopUpRoute::Management {
+                transport,
+                url: &url,
+            }),
+        )
+        .await
     }
 
-    async fn commit_payment(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        Self::commit_payment(self, challenge, credential).await
+    async fn commit_payment(&self, c: &Challenge, cred: &Credential) -> Result<(), Fault> {
+        map_del(&self.shared.issued, &c.id);
+        if let Some(id) = Payload::channel_id(&cred.payload) {
+            if let Some(e) = self
+                .channel_by_id(&id)
+                .filter(|e| is_precompile_escrow(e.escrow_contract))
+            {
+                self.store_set(&Self::stored_entry(&e, None)).await?;
+                self.save_server_spent(&id).await;
+            }
+            self.commit_referenced_open(&id);
+        }
+        Ok(())
     }
 
-    async fn rollback_payment(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        Self::rollback_payment(self, challenge, credential).await
+    async fn rollback_payment(&self, c: &Challenge, cred: &Credential) -> Result<(), Fault> {
+        map_del(&self.shared.issued, &c.id);
+        if let Some(id) = Payload::channel_id(&cred.payload)
+            && map_get(&self.shared.pending_opens, &id).is_some_and(|p| p.challenge_id == c.id)
+        {
+            self.invalidate_credential(c, cred).await?;
+        }
+        Ok(())
     }
 
-    async fn invalidate_payment(
-        &self,
-        challenge: &Challenge,
-        credential: &Credential,
-    ) -> Result<(), Fault> {
-        Self::invalidate_payment(self, challenge, credential).await
+    async fn invalidate_payment(&self, c: &Challenge, cred: &Credential) -> Result<(), Fault> {
+        map_del(&self.shared.issued, &c.id);
+        self.invalidate_credential(c, cred).await
     }
 
-    fn abandon_payment(&self, challenge: &Challenge, credential: &Credential) {
-        Self::abandon_payment(self, challenge, credential);
+    fn abandon_payment(&self, c: &Challenge, _cred: &Credential) {
+        map_del(&self.shared.issued, &c.id);
     }
 
-    async fn prepaid_credential(&self, context: PaymentContext) -> Option<(Challenge, Credential)> {
-        Self::prepaid_credential(self, context).await
+    async fn prepaid_credential(&self, ctx: PaymentContext) -> Option<(Challenge, Credential)> {
+        if self.prepaid_requests == 0 {
+            return None;
+        }
+        let url = ctx.url.to_string();
+        let st = map_get(&self.shared.prepaid, &url)?;
+        let origin = http_origin(&url)?;
+        if self
+            .shared
+            .origin
+            .read(|b| b.as_deref() != Some(origin.as_str()))
+        {
+            return None;
+        }
+        if st
+            .challenge
+            .expires_at()
+            .is_some_and(|exp| exp <= protocol::now_seconds())
+        {
+            map_del(&self.shared.prepaid, &url);
+            return None;
+        }
+        if let Some(h) = ctx.headers.get(ACCEPT_PAYMENT_HEADER) {
+            let prefs = protocol::preferences(h.to_str().ok()?)?;
+            if protocol::rank(&[&st.challenge], &prefs).is_empty() {
+                return None;
+            }
+        }
+        let target = st
+            .price
+            .checked_mul(u128::from(self.prepaid_requests))
+            .and_then(|hr| st.spent.checked_add(hr))?;
+        let cred = self
+            .voucher_credential_for_challenge(&st.challenge, &st.channel_id, |b| {
+                Some(target.max(b.checked_add(1)?))
+            })
+            .await
+            .ok()?;
+        self.shared.last_challenge.set(Some(st.challenge.clone()));
+        Some((st.challenge, cred))
     }
 
     fn record_receipt(
         &self,
-        context: &PaymentContext,
-        challenge: &Challenge,
+        ctx: &PaymentContext,
+        c: &Challenge,
         receipt: &Receipt,
     ) -> Option<u128> {
-        Self::record_receipt(self, context, challenge, receipt)
+        if c.intent != INTENT_SESSION {
+            return None;
+        }
+        let spent: u128 = receipt
+            .extensions
+            .get("spent")
+            .and_then(Value::as_str)?
+            .parse()
+            .ok()?;
+        let cid = hash_text(&parse_hash(&receipt.reference).ok()?);
+        let quoted = c
+            .request
+            .decode::<SessionRequest>()
+            .ok()
+            .and_then(|r| r.parse_amount().ok());
+        let fresh = self.is_pending_open(&cid);
+        let cost = self
+            .shared
+            .spend
+            .update(|l| l.record(&cid, spent, quoted, fresh));
+        if let Ok(rt) = Handle::try_current() {
+            let (p, id) = (self.clone(), cid.clone());
+            rt.spawn(async move { p.save_server_spent(&id).await });
+        }
+        if fresh && let Some(e) = self.channel_by_id(&cid) {
+            self.report_deposit(ctx.url.as_str(), &e, e.deposit, true);
+        }
+        self.prepay(ctx, c, cid, spent, quoted);
+        Some(cost)
     }
 
     fn funding_currency(&self, _challenge: &Challenge) -> Option<String> {
@@ -3198,15 +2700,76 @@ impl PaymentProvider for SessionProvider {
 
     fn stream_event(
         &self,
-        client: &nanocode_http::Client,
+        client: &Client,
         url: &str,
         name: &str,
         data: &str,
     ) -> Option<PaymentEventFuture> {
-        Self::stream_event(self, client, url, name, data)
+        let s = self.clone();
+        match name {
+            "payment-need-voucher" => {
+                let parsed = serde_json::from_str::<NeedVoucherEvent>(data)
+                    .map_err(|e| cfg(format!("invalid payment-need-voucher event: {e}")));
+                let bound = match &parsed {
+                    Ok(ev) if self.holds_channel_hex(&ev.channel_id) => self.bind_origin(url),
+                    Ok(_) => Err(cfg(
+                        "payment-need-voucher event for an unknown session channel",
+                    )),
+                    Err(_) => Ok(()),
+                };
+                let (client, url) = (client.clone(), url.to_owned());
+                Some(Box::pin(async move {
+                    let ev = parsed?;
+                    bound?;
+                    s.acknowledge_accepted(
+                        &ev.channel_id,
+                        parse_cfg("session amount", &ev.accepted_cumulative)?,
+                    )
+                    .await?;
+                    s.send_voucher(
+                        &client,
+                        &url,
+                        &ev.channel_id,
+                        parse_cfg("session amount", &ev.required_cumulative)?,
+                    )
+                    .await
+                }))
+            }
+            "payment-receipt" => {
+                let parsed = serde_json::from_str::<SessionReceipt>(data)
+                    .map_err(|e| cfg(format!("invalid payment-receipt event: {e}")));
+                let known = matches!(&parsed, Ok(r) if self.holds_channel_hex(&r.channel_id));
+                let bound = if known { self.bind_origin(url) } else { Ok(()) };
+                let url = url.parse::<Url>().ok();
+                Some(Box::pin(async move {
+                    let r = parsed?;
+                    bound?;
+                    if !known {
+                        return Ok(());
+                    }
+                    s.acknowledge_accepted(
+                        &r.channel_id,
+                        parse_cfg("session amount", &r.accepted_cumulative)?,
+                    )
+                    .await?;
+                    let spent: u128 = parse_cfg("session amount", &r.spent)?;
+                    if let Ok(id) = parse_hash(&r.channel_id) {
+                        let id = hash_text(&id);
+                        if let (Some(change), Some(url)) =
+                            (s.shared.spend.update(|l| l.update(&id, spent)), url)
+                        {
+                            s.events.payment_update(&PaymentUpdate { url, change });
+                        }
+                        s.save_server_spent(&id).await;
+                    }
+                    Ok(())
+                }))
+            }
+            _ => None,
+        }
     }
 
     fn accept_payment_header(&self) -> Option<String> {
-        Self::accept_payment_header(self)
+        Some(SESSION_ACCEPT_PAYMENT.to_owned())
     }
 }

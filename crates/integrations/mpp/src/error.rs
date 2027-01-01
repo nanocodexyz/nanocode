@@ -59,57 +59,42 @@ impl Fault {
     }
 }
 
-fn reasoned(
-    f: &mut fmt::Formatter<'_>,
-    label: &str,
-    reason: Option<&String>,
-    bare: &str,
-) -> fmt::Result {
+fn reasoned(f: &mut fmt::Formatter<'_>, label: &str, reason: Option<&str>) -> fmt::Result {
     match reason {
-        Some(reason) => write!(f, "{label}: {reason}."),
-        None => f.write_str(bare),
+        Some(r) => write!(f, "{label}: {r}."),
+        None => write!(f, "{label}."),
     }
 }
 
 impl fmt::Display for Fault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Config(message) => write!(f, "Invalid configuration: {message}"),
-            Self::Http(message) => write!(f, "HTTP error: {message}"),
-            Self::Json(message) => write!(f, "JSON error: {message}"),
-            Self::Io(message) => write!(f, "IO error: {message}"),
-            Self::Unsupported(message) => write!(f, "Unsupported payment method: {message}"),
-            Self::Expired(Some(expires)) => write!(f, "Payment expired at {expires}."),
+            Self::Config(m) => write!(f, "Invalid configuration: {m}"),
+            Self::Http(m) => write!(f, "HTTP error: {m}"),
+            Self::Json(m) => write!(f, "JSON error: {m}"),
+            Self::Io(m) => write!(f, "IO error: {m}"),
+            Self::Unsupported(m) => write!(f, "Unsupported payment method: {m}"),
+            Self::Expired(Some(e)) => write!(f, "Payment expired at {e}."),
             Self::Expired(None) => f.write_str("Payment has expired."),
-            Self::InvalidChallenge(reason) => match reason {
-                Some(reason) => write!(f, "Challenge is invalid: {reason}."),
-                None => f.write_str("Challenge is invalid."),
-            },
+            Self::InvalidChallenge(r) => reasoned(f, "Challenge is invalid", r.as_deref()),
             Self::ChallengeRejected { id, reason } => {
                 write!(f, "Challenge \"{id}\" is invalid: {reason}.")
             }
-            Self::BadRequest(reason) => write!(f, "Bad request: {reason}."),
-            Self::InvalidReceipt(message) => write!(f, "Receipt is invalid: {message}."),
-            Self::InvalidAmount(message) => write!(f, "Invalid amount: {message}"),
+            Self::BadRequest(r) => write!(f, "Bad request: {r}."),
+            Self::InvalidReceipt(m) => write!(f, "Receipt is invalid: {m}."),
+            Self::InvalidAmount(m) => write!(f, "Invalid amount: {m}"),
             Self::ChainIdMismatch { expected, got } => {
                 write!(f, "Chain ID mismatch: expected {expected}, got {got}")
             }
-            Self::InsufficientBalance(reason) => reasoned(
-                f,
-                "Insufficient balance",
-                reason.as_ref(),
-                "Insufficient balance.",
-            ),
+            Self::InsufficientBalance(r) => reasoned(f, "Insufficient balance", r.as_deref()),
             Self::OutcomeUnknown { transaction_hash } => write!(
                 f,
                 "push payment outcome unknown (tx {transaction_hash}); reconcile before retrying"
             ),
-            Self::SessionOutcomeUnknown { context } => {
-                write!(
-                    f,
-                    "session payment outcome unknown: {context}; reconcile before retrying"
-                )
-            }
+            Self::SessionOutcomeUnknown { context } => write!(
+                f,
+                "session payment outcome unknown: {context}; reconcile before retrying"
+            ),
             Self::AccessKeyNotProvisioned => f.write_str("Access key not provisioned on wallet"),
             Self::SpendingLimitExceeded {
                 token,
@@ -123,14 +108,12 @@ impl fmt::Display for Fault {
                 token,
                 available,
                 required,
-            } => {
-                write!(
-                    f,
-                    "Insufficient {token} balance: have {available}, need {required}"
-                )
-            }
-            Self::Reverted(message) => write!(f, "Transaction reverted: {message}"),
-            Self::Internal(message) => write!(f, "Internal payment error: {message}"),
+            } => write!(
+                f,
+                "Insufficient {token} balance: have {available}, need {required}"
+            ),
+            Self::Reverted(m) => write!(f, "Transaction reverted: {m}"),
+            Self::Internal(m) => write!(f, "Internal payment error: {m}"),
         }
     }
 }

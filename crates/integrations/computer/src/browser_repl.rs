@@ -88,18 +88,18 @@ impl BrowserTool {
                     "or await tab.markDeliverable()."
                 ),
                 json_schema!({
-                    "type":"object", "required":["code"],
-                    "properties":{
-                        "code":{"type":"string","minLength":1},
-                        "timeout_ms":{"type":"integer","minimum":1,"description":"Defaults to 30000 ms"},
-                        "title":{"type":"string"}
+                    "type": "object", "required": ["code"],
+                    "properties": {
+                        "code": {"type": "string", "minLength": 1},
+                        "timeout_ms": {"type": "integer", "minimum": 1, "description": "Defaults to 30000 ms"},
+                        "title": {"type": "string"}
                     }
                 }),
             ),
             Action::Reset => ToolDefinition::function(
                 "mcp__cua_repl__js_reset",
                 "Discard this session's browser JavaScript bindings or recover after an interrupted call.",
-                json_schema!({"type":"object","properties":{}}),
+                json_schema!({"type": "object", "properties": {}}),
             ),
         }
     }
@@ -108,10 +108,7 @@ impl BrowserTool {
         let args = input.decode_json::<Value>()?;
         let name = match self.action {
             Action::Js => {
-                if args["code"]
-                    .as_str()
-                    .is_none_or(|code| code.trim().is_empty())
-                {
+                if args["code"].as_str().is_none_or(|c| c.trim().is_empty()) {
                     return Err("Expected non-empty browser JavaScript".into());
                 }
                 "js"
@@ -119,10 +116,9 @@ impl BrowserTool {
             Action::Reset => "js_reset",
         };
         let timeout = match args.get("timeout_ms") {
-            Some(value) => Duration::from_millis(
-                value
-                    .as_u64()
-                    .filter(|ms| *ms > 0)
+            Some(v) => Duration::from_millis(
+                v.as_u64()
+                    .filter(|&ms| ms > 0)
                     .ok_or("Expected a positive timeout_ms")?,
             ),
             None => DEFAULT_TIMEOUT,
@@ -131,9 +127,12 @@ impl BrowserTool {
         let turn = context
             .turn_id()
             .ok_or("Browser control requires a turn id")?;
-        let request = json!({"identity":{"session":session,"turn":turn},"name":name,"args":args});
-        let script = self.browsers.script.clone();
-        let directory = self.browsers.directory.clone();
+        let request =
+            json!({"identity": {"session": session, "turn": turn}, "name": name, "args": args});
+        let (script, directory) = (
+            self.browsers.script.clone(),
+            self.browsers.directory.clone(),
+        );
         self.browsers
             .session(session)?
             .run(move |kernel| {
@@ -157,7 +156,7 @@ impl BrowserTool {
         let Some(actor) = self.browsers.sessions.read(|all| all.get(session).cloned()) else {
             return Ok(());
         };
-        let request = json!({"identity":{"session":session,"turn":turn},"name":"turn_ended"});
+        let request = json!({"identity": {"session": session, "turn": turn}, "name": "turn_ended"});
         actor
             .run(move |kernel| {
                 Box::pin(async move {
@@ -186,8 +185,8 @@ impl Kernel {
         };
         let reply = nanocode_platform::timeout(timeout, provider.call(request))
             .await
-            .map_err(|error| format!("{error}. {INTERRUPTED}"))?
-            .map_err(|error| format!("{error}. {INTERRUPTED}"))?;
+            .map_err(|e| format!("{e}. {INTERRUPTED}"))?
+            .map_err(|e| format!("{e}. {INTERRUPTED}"))?;
         *self = Self::Running(provider);
         Ok(DesktopTool::convert_result(&reply, ImageDetail::Original))
     }
@@ -201,15 +200,14 @@ struct Provider {
 
 impl Provider {
     fn start(script: PathBuf, directory: PathBuf) -> Result<Self, ToolError> {
-        let mut command =
-            Command::new(env::var_os("CUA_REPL_NODE").unwrap_or_else(|| "node".into()));
-        command.env_clear();
+        let mut cmd = Command::new(env::var_os("CUA_REPL_NODE").unwrap_or_else(|| "node".into()));
+        cmd.env_clear();
         for name in ["HOME", "PATH", "TMPDIR", "LANG", "CUA_REPL_BROWSER_WAIT_MS"] {
             if let Some(value) = env::var_os(name) {
-                command.env(name, value);
+                cmd.env(name, value);
             }
         }
-        let mut child = command
+        let mut child = cmd
             .arg("--expose-internals")
             .arg(script)
             .env("CUA_REPL_BROWSER_DIR", directory)
@@ -218,10 +216,8 @@ impl Provider {
             .stderr(Stdio::null())
             .kill_on_drop(true)
             .spawn()
-            .map_err(|error| {
-                format!(
-                    "Cannot start browser CUA. Install Node.js 22+ or set CUA_REPL_NODE. {error}"
-                )
+            .map_err(|e| {
+                format!("Cannot start browser CUA. Install Node.js 22+ or set CUA_REPL_NODE. {e}")
             })?;
         Ok(Self {
             input: child.stdin.take().ok_or("Missing browser stdin")?,

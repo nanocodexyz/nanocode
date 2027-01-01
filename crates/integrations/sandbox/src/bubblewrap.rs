@@ -30,24 +30,27 @@ impl Bubblewrap {
         for system in SYSTEM {
             arguments.extend(["--ro-bind-try", system, system].map(OsString::from));
         }
-        arguments.extend([OsString::from("--bind"), work.into(), inside.into()]);
-        Self {
+        let mut this = Self {
             bwrap: bwrap.into(),
             arguments,
             work: inside.into(),
-        }
+        };
+        this.bind(work, inside);
+        this
+    }
+
+    fn push(&mut self, flag: &str, source: &Path, target: &Path) -> &mut Self {
+        self.arguments
+            .extend([OsString::from(flag), source.into(), target.into()]);
+        self
     }
 
     pub fn read(&mut self, source: &Path, target: &Path) -> &mut Self {
-        self.arguments
-            .extend([OsString::from("--ro-bind"), source.into(), target.into()]);
-        self
+        self.push("--ro-bind", source, target)
     }
 
     pub fn bind(&mut self, source: &Path, target: &Path) -> &mut Self {
-        self.arguments
-            .extend([OsString::from("--bind"), source.into(), target.into()]);
-        self
+        self.push("--bind", source, target)
     }
 
     pub fn command(&self, program: impl AsRef<OsStr>) -> Command {

@@ -28,32 +28,31 @@ enum Command {
 
 fn cents(text: &str) -> Option<u128> {
     let text = text.strip_prefix('$').unwrap_or(text);
-    let (whole, fraction) = text.split_once('.').unwrap_or((text, "0"));
+    let (whole, frac) = text.split_once('.').unwrap_or((text, "0"));
     if whole.is_empty()
-        || fraction.is_empty()
-        || fraction.len() > 2
+        || frac.is_empty()
+        || frac.len() > 2
         || !whole
             .bytes()
-            .chain(fraction.bytes())
-            .all(|byte| byte.is_ascii_digit())
+            .chain(frac.bytes())
+            .all(|b| b.is_ascii_digit())
     {
         return None;
     }
     let base = whole.parse::<u128>().ok()?.checked_mul(100)?;
-    let part = fraction.parse::<u128>().ok()? * if fraction.len() == 1 { 10 } else { 1 };
-    base.checked_add(part).filter(|amount| *amount > 0)
+    let part = frac.parse::<u128>().ok()? * if frac.len() == 1 { 10 } else { 1 };
+    base.checked_add(part).filter(|a| *a > 0)
 }
 
-fn parse(argument: &str) -> Option<Command> {
-    let parts: Vec<_> = argument.split_whitespace().collect();
-    match parts.as_slice() {
+fn parse(arg: &str) -> Option<Command> {
+    match arg.split_whitespace().collect::<Vec<_>>().as_slice() {
         [] | ["limit"] => Some(Command::Show),
         ["fund"] => Some(Command::Fund(None)),
         ["fund", amount] => {
-            let count = cents(amount)?;
+            let c = cents(amount)?;
             (500..=10_000)
-                .contains(&count)
-                .then(|| Command::Fund(Some(format!("{}.{:02}", count / 100, count % 100))))
+                .contains(&c)
+                .then(|| Command::Fund(Some(format!("{}.{:02}", c / 100, c % 100))))
         }
         ["2fa"] => Some(Command::Protect),
         ["limit", amount] => Some(Command::Limit(cents(amount)?.checked_mul(UNIT / 100)?)),
@@ -63,10 +62,9 @@ fn parse(argument: &str) -> Option<Command> {
 
 impl App {
     pub(crate) fn wallet(&mut self, argument: &str) {
-        if let Some(command) = parse(argument) {
-            start(self.tx.clone(), command);
-        } else {
-            self.notice(NoticeLevel::Info, HELP);
+        match parse(argument) {
+            Some(cmd) => start(self.tx.clone(), cmd),
+            None => self.notice(NoticeLevel::Info, HELP),
         }
     }
 
@@ -77,19 +75,19 @@ impl App {
     }
 }
 
-fn start(tx: Notices, command: Command) {
+fn start(tx: Notices, cmd: Command) {
     nanocode_platform::spawn_task(async move {
-        if let Err(error) = run(&tx, command).await {
+        if let Err(e) = run(&tx, cmd).await {
             drop(tx.send(AppEvent::Notice(
                 NoticeLevel::Error,
-                format!("Wallet error: {error}"),
+                format!("Wallet error: {e}"),
             )));
         }
     });
 }
 
-fn notice(tx: &Notices, message: String) {
-    drop(tx.send(AppEvent::Notice(NoticeLevel::Info, message)));
+fn notice(tx: &Notices, msg: String) {
+    drop(tx.send(AppEvent::Notice(NoticeLevel::Info, msg)));
 }
 
 fn approve(tx: &Notices, title: &str, code: &Approval) {
@@ -103,14 +101,14 @@ fn approve(tx: &Notices, title: &str, code: &Approval) {
     );
 }
 
-async fn run(tx: &Notices, command: Command) -> Result<(), Fault> {
+async fn run(tx: &Notices, cmd: Command) -> Result<(), Fault> {
     let (mut wallet, created) = nanocode_platform::spawn_blocking(Wallet::open)
         .await
-        .map_err(|error| Fault::Io(error.to_string()))??;
-    let account = wallet.account();
-    match command {
+        .map_err(|e| Fault::Io(e.to_string()))??;
+    let acct = wallet.account();
+    match cmd {
         Command::Welcome if created => {
-            notice(tx, format!("New Tempo wallet {account}\n{FUND}\n{BACKUP}"))
+            notice(tx, format!("New Tempo wallet {acct}\n{FUND}\n{BACKUP}"))
         }
         Command::Welcome if wallet.pending() => notice(
             tx,
@@ -123,7 +121,7 @@ async fn run(tx: &Notices, command: Command) -> Result<(), Fault> {
             notice(
                 tx,
                 format!(
-                    "{}\nCheck the recipient is {account}. Use /wallet to check the balance.",
+                    "{}\nCheck the recipient is {acct}. Use /wallet to check the balance.",
                     browse("Buy MACH", &url)
                 ),
             );
@@ -133,7 +131,7 @@ async fn run(tx: &Notices, command: Command) -> Result<(), Fault> {
             notice(
                 tx,
                 format!(
-                    "Move {account} to a passkey and retire the local owner key. Nanocode will have $100 of MACH every 30 days for one year."
+                    "Move {acct} to a passkey and retire the local owner key. Nanocode will have $100 of MACH every 30 days for one year."
                 ),
             );
             wallet
@@ -141,9 +139,7 @@ async fn run(tx: &Notices, command: Command) -> Result<(), Fault> {
                 .await?;
             notice(
                 tx,
-                format!(
-                    "Passkey now owns {account}. The local owner key has been retired.\n{LIMIT}"
-                ),
+                format!("Passkey now owns {acct}. The local owner key has been retired.\n{LIMIT}"),
             );
         }
         Command::Limit(_) if !wallet.protected() => {
@@ -156,7 +152,7 @@ async fn run(tx: &Notices, command: Command) -> Result<(), Fault> {
             notice(
                 tx,
                 format!(
-                    "Set ${} available now and each 30-day period for {key} on {account}. This resets the remaining allowance.",
+                    "Set ${} available now and each 30-day period for {key} on {acct}. This resets the remaining allowance.",
                     crate::tempo::mach(amount)
                 ),
             );
@@ -172,11 +168,11 @@ async fn run(tx: &Notices, command: Command) -> Result<(), Fault> {
 }
 
 async fn show(tx: &Notices, wallet: &Wallet) -> Result<(), Fault> {
-    let account = wallet.account();
+    let acct = wallet.account();
     if wallet.pending() {
         notice(
             tx,
-            format!("Tempo wallet {account}\nUpgrade pending. Run /wallet 2fa to check ownership."),
+            format!("Tempo wallet {acct}\nUpgrade pending. Run /wallet 2fa to check ownership."),
         );
         return Ok(());
     }
@@ -185,7 +181,7 @@ async fn show(tx: &Notices, wallet: &Wallet) -> Result<(), Fault> {
     } else {
         format!("Local owner · no spending cap\n{BACKUP}")
     };
-    notice(tx, format!("Tempo wallet {account}\n{owner}"));
+    notice(tx, format!("Tempo wallet {acct}\n{owner}"));
     let (balance, allowance) = nanocode_sync::join!(wallet.balance(), wallet.allowance());
     let amount = balance?
         .to_u128()
@@ -194,16 +190,16 @@ async fn show(tx: &Notices, wallet: &Wallet) -> Result<(), Fault> {
         "{} MACH · /wallet fund to add funds",
         crate::tempo::mach(amount)
     );
-    if let Some(allowance) = allowance? {
-        let remaining = allowance
+    if let Some(a) = allowance? {
+        let rem = a
             .remaining
             .to_u128()
             .ok_or_else(|| Fault::Config("MACH allowance exceeds display range".into()))?;
-        let days = allowance.days_until_reset();
+        let days = a.days_until_reset();
         let unit = if days == 1 { "day" } else { "days" };
         details.push_str(&format!(
             "\n${} left · resets within {days} {unit}. {LIMIT}",
-            crate::tempo::mach(remaining)
+            crate::tempo::mach(rem)
         ));
     }
     notice(tx, details);

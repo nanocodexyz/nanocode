@@ -17,8 +17,6 @@ pub mod stream;
 mod tools;
 pub mod transceiver;
 pub mod usage;
-#[cfg(target_os = "macos")]
-mod worker;
 
 pub use backend::{App, Button, Direction};
 pub use keys::{Chord, Key, Modifiers};

@@ -8,19 +8,18 @@ use std::{
 
 use nanocode_platform::Instant;
 #[cfg(feature = "full")]
-use nanocode_subagents::{AgentUpdate, ScopedAgentUpdate};
-use nanocode_sync::future::select;
-use nanocode_sync::{mpsc, oneshot};
+use nanocode_subagents::{AgentId, AgentUpdate, ScopedAgentUpdate};
+use nanocode_sync::{future::select, mpsc, oneshot};
 use nanocode_tool_host::embedded::HostFuture;
 use serde::{Serialize, Serializer, ser::SerializeMap};
 use serde_json::{Map, Value};
 
+#[cfg(feature = "full")]
+use crate::SubagentUpdates;
 use crate::{
     AgentEvents,
     events::{AgentEvent, AgentEventKind, AgentEventTiming, monotonic_now_ns},
 };
-#[cfg(feature = "full")]
-use crate::SubagentUpdates;
 
 const MERGED_FIELDS: [&str; 6] = [
     "item_id",
@@ -91,19 +90,7 @@ const fn is_delta(kind: AgentEventKind) -> bool {
 }
 
 impl SessionEvent {
-    const fn delta(&self) -> Option<&AgentEvent> {
-        match self {
-            Self::Agent { event, .. } if is_delta(event.kind) => Some(event),
-            #[cfg(feature = "full")]
-            Self::Subagent(ScopedAgentUpdate {
-                update: AgentUpdate::Event { event, .. },
-                ..
-            }) if is_delta(event.kind) => Some(event),
-            _ => None,
-        }
-    }
-
-    const fn delta_mut(&mut self) -> Option<&mut AgentEvent> {
+    pub(crate) const fn agent_event(&self) -> Option<&AgentEvent> {
         match self {
             Self::Agent { event, .. } => Some(event),
             #[cfg(feature = "full")]
@@ -116,24 +103,45 @@ impl SessionEvent {
         }
     }
 
+    pub(crate) const fn agent_event_mut(&mut self) -> Option<&mut AgentEvent> {
+        match self {
+            Self::Agent { event, .. } => Some(event),
+            #[cfg(feature = "full")]
+            Self::Subagent(ScopedAgentUpdate {
+                update: AgentUpdate::Event { event, .. },
+                ..
+            }) => Some(event),
+            #[cfg(feature = "full")]
+            Self::Subagent(_) => None,
+        }
+    }
+
+    #[cfg(feature = "full")]
+    pub(crate) fn subagent_scope(&self) -> Option<(&str, AgentId)> {
+        match self {
+            Self::Subagent(ScopedAgentUpdate {
+                root_session_id,
+                update: AgentUpdate::Event { id, .. },
+                ..
+            }) => Some((root_session_id.as_str(), *id)),
+            _ => None,
+        }
+    }
+
+    const fn delta(&self) -> Option<&AgentEvent> {
+        match self.agent_event() {
+            Some(event) if is_delta(event.kind) => Some(event),
+            _ => None,
+        }
+    }
+
     fn same_source(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Agent { .. }, Self::Agent { .. }) => true,
             #[cfg(feature = "full")]
-            (
-                Self::Subagent(ScopedAgentUpdate {
-                    root_session_id: left_root,
-                    update: AgentUpdate::Event { id: left, .. },
-                    ..
-                }),
-                Self::Subagent(ScopedAgentUpdate {
-                    root_session_id: right_root,
-                    update: AgentUpdate::Event { id: right, .. },
-                    ..
-                }),
-            ) => left_root == right_root && left == right,
-            #[cfg(feature = "full")]
-            _ => false,
+            (left, right) => {
+                left.subagent_scope().is_some() && left.subagent_scope() == right.subagent_scope()
+            }
         }
     }
 }
@@ -283,16 +291,14 @@ impl Open {
     }
 
     fn close(self, event: &mut SessionEvent) {
-        if !self.appended {
-            return;
+        if self.appended
+            && let (Ok(raw), Some(delta)) = (
+                serde_json::value::to_raw_value(&self.fields),
+                event.agent_event_mut(),
+            )
+        {
+            delta.payload = raw.into();
         }
-        let (Ok(raw), Some(delta)) = (
-            serde_json::value::to_raw_value(&self.fields),
-            event.delta_mut(),
-        ) else {
-            return;
-        };
-        delta.payload = raw.into();
     }
 }
 
@@ -318,11 +324,15 @@ fn coalesce(batch: Vec<SessionEvent>) -> Vec<SessionEvent> {
 }
 
 impl Sources {
-    fn subagents_done(&self) -> bool {
+    fn done(&self) -> bool {
         #[cfg(feature = "full")]
-        { self.subagents.is_none() }
+        {
+            self.agent.is_none() && self.subagents.is_none()
+        }
         #[cfg(not(feature = "full"))]
-        { true }
+        {
+            self.agent.is_none()
+        }
     }
 
     fn poll_batch(&mut self, context: &mut Context<'_>) -> Poll<Option<Vec<SessionEvent>>> {
@@ -360,7 +370,7 @@ impl Sources {
         }
         if !batch.is_empty() {
             Poll::Ready(Some(batch))
-        } else if self.agent.is_none() && self.subagents_done() {
+        } else if self.done() {
             Poll::Ready(None)
         } else {
             Poll::Pending
@@ -369,6 +379,17 @@ impl Sources {
 }
 
 impl SessionEvents {
+    fn start_inner(
+        sources: Sources,
+        window: Duration,
+        sink: impl EventSink,
+    ) -> (Self, HostFuture<'static, ()>) {
+        let (requests, drains) = mpsc::unbounded_channel();
+        let outcome = Arc::new(OnceLock::new());
+        let pump = Box::pin(run(sources, drains, Arc::clone(&outcome), window, sink));
+        (Self { requests, outcome }, pump)
+    }
+
     #[cfg(feature = "full")]
     pub fn start(
         agent: AgentEvents,
@@ -376,14 +397,14 @@ impl SessionEvents {
         window: Duration,
         sink: impl EventSink,
     ) -> (Self, HostFuture<'static, ()>) {
-        let (requests, drains) = mpsc::unbounded_channel();
-        let outcome = Arc::new(OnceLock::new());
-        let sources = Sources {
-            agent: Some(agent),
-            subagents,
-        };
-        let pump = Box::pin(run(sources, drains, Arc::clone(&outcome), window, sink));
-        (Self { requests, outcome }, pump)
+        Self::start_inner(
+            Sources {
+                agent: Some(agent),
+                subagents,
+            },
+            window,
+            sink,
+        )
     }
 
     #[cfg(not(feature = "full"))]
@@ -392,13 +413,7 @@ impl SessionEvents {
         window: Duration,
         sink: impl EventSink,
     ) -> (Self, HostFuture<'static, ()>) {
-        let (requests, drains) = mpsc::unbounded_channel();
-        let outcome = Arc::new(OnceLock::new());
-        let sources = Sources {
-            agent: Some(agent),
-        };
-        let pump = Box::pin(run(sources, drains, Arc::clone(&outcome), window, sink));
-        (Self { requests, outcome }, pump)
+        Self::start_inner(Sources { agent: Some(agent) }, window, sink)
     }
 
     pub async fn drained(&self) -> Result<(), String> {
@@ -417,10 +432,7 @@ impl SessionEvents {
         if self.requests.send(Drain { answer, flush }).is_err() {
             return self.stopped();
         }
-        match receiver.await {
-            Ok(outcome) => outcome,
-            Err(_) => self.stopped(),
-        }
+        receiver.await.unwrap_or_else(|_| self.stopped())
     }
 
     fn stopped(&self) -> Result<(), String> {
@@ -449,10 +461,9 @@ async fn run(
     let mut tick = None;
     let result = loop {
         let period = sink.tick();
-        if period.is_none() {
-            tick = None;
-        } else if let Some((armed, _)) = &tick
-            && Some(*armed) != period
+        if tick
+            .as_ref()
+            .is_some_and(|(armed, _)| Some(*armed) != period)
         {
             tick = None;
         }
@@ -467,7 +478,8 @@ async fn run(
                 Poll::Pending => {}
             }
             if let Some(period) = period {
-                let (_, timer) = tick.get_or_insert_with(|| (period, Box::pin(nanocode_platform::sleep(period))));
+                let (_, timer) = tick
+                    .get_or_insert_with(|| (period, Box::pin(nanocode_platform::sleep(period))));
                 if timer.as_mut().poll(context).is_ready() {
                     tick = None;
                     return Poll::Ready(Polled::Tick);

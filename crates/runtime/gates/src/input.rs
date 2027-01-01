@@ -2,6 +2,8 @@ use nanocode_durability_core::{AgentMessageInput, Input, InputKind};
 use nanocode_gatelog::{ClientId, ID_BYTES, InputClass, VARINT_MAX, hash, put_var};
 use serde_json::value::RawValue;
 
+use crate::sim::{Mutation, mutated};
+
 const VARINT_PAYLOAD_BITS: u32 = 7;
 const VARINT_MORE: u8 = 1 << VARINT_PAYLOAD_BITS;
 const VARINT_LOW: u8 = VARINT_MORE - 1;
@@ -70,7 +72,7 @@ pub(crate) fn keyed_id(kind: &InputKind) -> Option<ClientId> {
     match kind {
         InputKind::Steer {
             message_id: Some(message),
-        } => Some(client_id(InputClass::Steer, &[message.as_bytes()])),
+        } => Some(steer_id(message)),
         InputKind::Edit { edit_id } => Some(client_id(InputClass::Edit, &[edit_id.as_bytes()])),
         InputKind::AgentMessage(message) => {
             let AgentMessageInput { from, message_id } = &**message;
@@ -97,16 +99,12 @@ pub(crate) fn framed(input: &Input<Box<RawValue>>, unkeyed: u64) -> Framed {
         InputKind::Steer { message_id } => {
             put_maybe(&mut bytes, message_id.as_deref());
             match message_id {
-                Some(message) if nanocode_durability_core::pending_after(&input.metadata).is_some() => (
-                    InputClass::Steer,
-                    pending_steer_id(message),
-                    true,
-                ),
-                Some(message) => (
-                    InputClass::Steer,
-                    client_id(InputClass::Steer, &[message.as_bytes()]),
-                    true,
-                ),
+                Some(message)
+                    if nanocode_durability_core::pending_after(&input.metadata).is_some() =>
+                {
+                    (InputClass::Steer, pending_steer_id(message), true)
+                }
+                Some(message) => (InputClass::Steer, steer_id(message), true),
                 None => (
                     InputClass::Steer,
                     client_id(InputClass::Steer, &[turn, &ordinal]),
@@ -122,28 +120,25 @@ pub(crate) fn framed(input: &Input<Box<RawValue>>, unkeyed: u64) -> Framed {
                 true,
             )
         }
-        InputKind::Harness => (
-            InputClass::Harness,
-            if crate::sim::mutated(crate::sim::Mutation::HarnessDeduplicated) {
-                client_id(InputClass::Harness, &[turn, &ordinal])
+        InputKind::Harness => {
+            let dedup = mutated(Mutation::HarnessDeduplicated);
+            let second = if dedup {
+                ordinal.as_slice()
             } else {
-                client_id(InputClass::Harness, &[turn, input.value.get().as_bytes()])
-            },
-            !crate::sim::mutated(crate::sim::Mutation::HarnessDeduplicated),
-        ),
+                input.value.get().as_bytes()
+            };
+            (
+                InputClass::Harness,
+                client_id(InputClass::Harness, &[turn, second]),
+                !dedup,
+            )
+        }
         InputKind::AgentMessage(message) => {
             let AgentMessageInput { from, message_id } = &**message;
             put_text(&mut bytes, from);
             put_maybe(&mut bytes, message_id.as_deref());
-            match message_id {
-                Some(message) => (
-                    InputClass::AgentMessage,
-                    client_id(
-                        InputClass::AgentMessage,
-                        &[from.as_bytes(), message.as_bytes()],
-                    ),
-                    true,
-                ),
+            match keyed_id(&input.kind) {
+                Some(id) => (InputClass::AgentMessage, id, true),
                 None => (
                     InputClass::AgentMessage,
                     client_id(InputClass::AgentMessage, &[turn, &ordinal]),
@@ -196,39 +191,26 @@ impl<'a> Reader<'a> {
         Ok(taken)
     }
 
-    fn text(&mut self) -> Result<String, String> {
-        let len = self.var()?;
-        let bytes = self.take(len)?;
-        String::from_utf8(bytes.to_vec()).map_err(|error| error.to_string())
-    }
-
     fn text_slice(&mut self) -> Result<&'a str, String> {
         let len = self.var()?;
-        let bytes = self.take(len)?;
-        std::str::from_utf8(bytes).map_err(|error| error.to_string())
+        std::str::from_utf8(self.take(len)?).map_err(|error| error.to_string())
     }
 
-    fn skip_maybe(&mut self) -> Result<(), String> {
+    fn text(&mut self) -> Result<String, String> {
+        self.text_slice().map(str::to_owned)
+    }
+
+    fn maybe_slice(&mut self) -> Result<Option<&'a str>, String> {
         match self.var()? {
-            ABSENT => Ok(()),
-            len => {
-                let bytes = self.take(len - 1)?;
-                std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-                Ok(())
-            }
+            ABSENT => Ok(None),
+            len => std::str::from_utf8(self.take(len - 1)?)
+                .map(Some)
+                .map_err(|error| error.to_string()),
         }
     }
 
     fn maybe(&mut self) -> Result<Option<String>, String> {
-        match self.var()? {
-            ABSENT => Ok(None),
-            len => {
-                let bytes = self.take(len - 1)?;
-                String::from_utf8(bytes.to_vec())
-                    .map(Some)
-                    .map_err(|error| error.to_string())
-            }
-        }
+        self.maybe_slice().map(|s| s.map(str::to_owned))
     }
 
     fn rest(&self) -> &'a [u8] {
@@ -248,17 +230,19 @@ pub fn framed_turn(bytes: &[u8]) -> Result<String, String> {
 pub fn unframed_slices(class: InputClass, bytes: &[u8]) -> Result<(&str, &[u8]), String> {
     let mut reader = Reader { bytes, at: 0 };
     let turn = reader.text_slice()?;
-    reader.skip_maybe()?;
+    let _ = reader.maybe_slice()?;
     let _ = reader.var()?;
     match class {
         InputClass::Prompt | InputClass::Harness => {}
-        InputClass::Steer => reader.skip_maybe()?,
+        InputClass::Steer => {
+            let _ = reader.maybe_slice()?;
+        }
         InputClass::Edit => {
             let _ = reader.text_slice()?;
         }
         InputClass::AgentMessage => {
             let _ = reader.text_slice()?;
-            reader.skip_maybe()?;
+            let _ = reader.maybe_slice()?;
         }
     }
     let _ = reader.text_slice()?;
@@ -283,10 +267,7 @@ pub fn unframed(class: InputClass, bytes: &[u8]) -> Result<(Input<Box<RawValue>>
             },
             true,
         ),
-        InputClass::Harness => (
-            InputKind::Harness,
-            !crate::sim::mutated(crate::sim::Mutation::HarnessDeduplicated),
-        ),
+        InputClass::Harness => (InputKind::Harness, !mutated(Mutation::HarnessDeduplicated)),
         InputClass::AgentMessage => {
             let from = reader.text()?;
             let message_id = reader.maybe()?;

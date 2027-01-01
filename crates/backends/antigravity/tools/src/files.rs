@@ -1,12 +1,12 @@
 use nanocode_process_contracts::{FileHost, ProcessFuture};
+use std::fmt::Write as _;
 use std::io::Write;
 use std::path::Path;
 
-pub const MAX_LINES: usize = 800;
-pub const MAX_BYTES: usize = 46_080;
+const MAX_LINES: usize = 800;
+const MAX_BYTES: usize = 46_080;
 pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 pub const MAX_PDF_BYTES: usize = 20 * 1024 * 1024;
-const BMP_HEADER_BYTES: usize = 14;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum FileContent {
@@ -15,86 +15,40 @@ pub(crate) enum FileContent {
     Pdf(Vec<u8>),
 }
 
-enum Classified {
-    Image(FileContent),
-    Text(Vec<u8>),
+fn image_mime(b: &[u8]) -> Option<&'static str> {
+    if b.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if b.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some("image/jpeg")
+    } else if b.starts_with(b"GIF87a") || b.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if b.get(..4) == Some(b"RIFF".as_slice()) && b.get(8..12) == Some(b"WEBP".as_slice()) {
+        Some("image/webp")
+    } else if b.len() >= 14 && b.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
+    }
 }
 
-fn is_binary(bytes: &[u8]) -> bool {
-    bytes.contains(&0) || std::str::from_utf8(bytes).is_err()
-}
-
-fn image_mime(bytes: &[u8]) -> Option<&'static str> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return Some("image/png");
+fn check_size(path: &Path, len: usize, limit: usize, kind: &str) -> Result<(), String> {
+    if len <= limit {
+        return Ok(());
     }
-    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
-        return Some("image/jpeg");
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return Some("image/gif");
-    }
-    if bytes.get(..4) == Some(b"RIFF".as_slice()) && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
-        return Some("image/webp");
-    }
-    if bytes.len() >= BMP_HEADER_BYTES && bytes.starts_with(b"BM") {
-        return Some("image/bmp");
-    }
-    None
-}
-
-fn has_extension(path: &Path, candidates: &[&str]) -> bool {
-    let Some(extension) = path.extension().and_then(|ext| ext.to_str()) else {
-        return false;
-    };
-    candidates
-        .iter()
-        .any(|candidate| extension.eq_ignore_ascii_case(candidate))
-}
-
-fn classify_image(path: &Path, bytes: Vec<u8>) -> Result<Classified, String> {
-    assert!(!bytes.is_empty());
-    if !is_binary(&bytes) {
-        return Ok(Classified::Text(bytes));
-    }
-    let Some(mime) = image_mime(&bytes) else {
-        if has_extension(path, &["png", "jpg", "jpeg", "gif", "webp", "bmp"]) {
-            return Err(format!(
-                "file {:?} ({} bytes) cannot be read: unsupported or corrupt image",
-                path.display(),
-                bytes.len()
-            ));
-        }
-        return Ok(Classified::Text(bytes));
-    };
-    if bytes.len() > MAX_IMAGE_BYTES {
-        return Err(format!(
-            "cannot read {:?}: file size ({} bytes) exceeds the {MAX_IMAGE_BYTES}-byte image limit",
-            path.display(),
-            bytes.len()
-        ));
-    }
-    Ok(Classified::Image(FileContent::Image { mime, bytes }))
-}
-
-fn pdf(path: &Path, bytes: Vec<u8>) -> Result<FileContent, String> {
-    if bytes.len() > MAX_PDF_BYTES {
-        return Err(format!(
-            "cannot read {:?}: file size ({} bytes) exceeds the {MAX_PDF_BYTES}-byte PDF limit",
-            path.display(),
-            bytes.len()
-        ));
-    }
-    Ok(FileContent::Pdf(bytes))
+    Err(format!(
+        "cannot read {:?}: file size ({len} bytes) exceeds the {limit}-byte {kind} limit",
+        path.display()
+    ))
 }
 
 fn absolute(path: &str) -> Result<&Path, String> {
-    let candidate = Path::new(path);
-    match candidate.has_root() {
-        true => Ok(candidate),
-        false => Err(format!(
+    let p = Path::new(path);
+    if p.has_root() {
+        Ok(p)
+    } else {
+        Err(format!(
             "declaring permissions: failed to parse path: {path} must be an absolute path: path is not absolute"
-        )),
+        ))
     }
 }
 
@@ -108,49 +62,64 @@ pub(crate) async fn read_file(
 ) -> Result<FileContent, String> {
     let resolved = workspace.join(path);
     let file = resolved.as_path();
-    if let Some(start) = start
-        && start < 1
+    if let Some(s) = start
+        && s < 1
     {
-        return Err(format!("invalid StartLine {start}: must be at least 1"));
+        return Err(format!("invalid StartLine {s}: must be at least 1"));
     }
-    if let Some(end) = end
-        && end < 1
+    if let Some(e) = end
+        && e < 1
     {
-        return Err(format!("invalid EndLine {end}: must be at least 1"));
+        return Err(format!("invalid EndLine {e}: must be at least 1"));
     }
-    if let (Some(start), Some(end)) = (start, end)
-        && start > end
+    if let (Some(s), Some(e)) = (start, end)
+        && s > e
     {
         return Err(format!(
-            "invalid line range: StartLine {start} is greater than EndLine {end}"
+            "invalid line range: StartLine {s} is greater than EndLine {e}"
         ));
     }
-    if let Some(offset) = offset
-        && offset < 0
+    if let Some(o) = offset
+        && o < 0
     {
-        return Err(format!("invalid ByteOffset {offset}: must be non-negative"));
+        return Err(format!("invalid ByteOffset {o}: must be non-negative"));
     }
-    let bytes = files
-        .read_bytes(file)
-        .await?
-        .ok_or_else(|| "file does not exist".to_owned())?;
+    let bytes = files.read_bytes(file).await?.ok_or("file does not exist")?;
     if bytes.is_empty() {
         return Ok(FileContent::Text("File is empty".to_owned()));
     }
     if bytes.starts_with(b"%PDF-") {
-        return pdf(file, bytes);
+        check_size(file, bytes.len(), MAX_PDF_BYTES, "PDF")?;
+        return Ok(FileContent::Pdf(bytes));
     }
-    let bytes = match classify_image(file, bytes)? {
-        Classified::Image(image) => return Ok(image),
-        Classified::Text(bytes) => bytes,
-    };
+    if bytes.contains(&0) || std::str::from_utf8(&bytes).is_err() {
+        if let Some(mime) = image_mime(&bytes) {
+            check_size(file, bytes.len(), MAX_IMAGE_BYTES, "image")?;
+            return Ok(FileContent::Image { mime, bytes });
+        }
+        let img_ext = file
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| {
+                ["png", "jpg", "jpeg", "gif", "webp", "bmp"]
+                    .iter()
+                    .any(|c| ext.eq_ignore_ascii_case(c))
+            });
+        if img_ext {
+            return Err(format!(
+                "file {:?} ({} bytes) cannot be read: unsupported or corrupt image",
+                file.display(),
+                bytes.len()
+            ));
+        }
+    }
     Ok(FileContent::Text(render_text(&bytes, start, end, offset)))
 }
 
 fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Option<i64>) -> String {
     let text = String::from_utf8_lossy(bytes);
     let trailing = text.ends_with('\n');
-    let mut lines = text.split('\n').collect::<Vec<_>>();
+    let mut lines: Vec<_> = text.split('\n').collect();
     if trailing {
         lines.pop();
     }
@@ -158,11 +127,14 @@ fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Optio
     let first = usize::try_from(start.unwrap_or(1))
         .unwrap_or(1)
         .clamp(1, total);
-    let requested = end.map_or(total, |end| usize::try_from(end).unwrap_or(total));
-    let last = requested.min(total).min(first + MAX_LINES - 1).max(first);
+    let last = end
+        .map_or(total, |e| usize::try_from(e).unwrap_or(total))
+        .min(total)
+        .min(first + MAX_LINES - 1)
+        .max(first);
     let mut rendered = String::new();
-    for (index, line) in lines.iter().enumerate().take(last).skip(first - 1) {
-        rendered.push_str(&format!("{}: {}\n", index + 1, line.trim_end_matches('\r')));
+    for (i, line) in lines.iter().enumerate().take(last).skip(first - 1) {
+        let _ = writeln!(rendered, "{}: {}", i + 1, line.trim_end_matches('\r'));
     }
     let skip = usize::try_from(offset.unwrap_or(0)).unwrap_or(0);
     if skip == 0 && rendered.len() <= MAX_BYTES {
@@ -174,29 +146,22 @@ fn render_text(bytes: &[u8], start: Option<i64>, end: Option<i64>, offset: Optio
         return out;
     }
     let size = rendered.len();
-    let from = floor(&rendered, skip.min(size));
-    let to = floor(&rendered, (from + MAX_BYTES).min(size));
+    let from = rendered.floor_char_boundary(skip.min(size));
+    let to = rendered.floor_char_boundary((from + MAX_BYTES).min(size));
     let mut out = format!(
         "Partial read (lines {first}-{last} of {total}). Showing bytes {from}-{to} of {size} in this line range"
     );
     if to < size {
-        out.push_str(&format!(
+        let _ = write!(
+            out,
             ", truncated at the {MAX_BYTES}-byte limit. To read the rest of this line range, call this tool again with the same StartLine and EndLine and ByteOffset={to}"
-        ));
+        );
     }
-    out.push_str(".\n");
-    out.push_str(&rendered[from..to]);
+    let _ = write!(out, ".\n{}", &rendered[from..to]);
     out
 }
 
-const fn floor(text: &str, mut index: usize) -> usize {
-    while index > 0 && !text.is_char_boundary(index) {
-        index -= 1;
-    }
-    index
-}
-
-pub async fn write_file(
+pub(crate) async fn write_file(
     files: &dyn FileHost,
     path: &str,
     content: &str,
@@ -218,13 +183,13 @@ pub async fn write_file(
             bytes.extend_from_slice(content.as_bytes());
             files.write_bytes(file, &bytes).await?;
         }
-        (true, Err(error)) => return Err(error),
+        (true, Err(e)) => return Err(e),
         _ => files.write(file, content).await?,
     }
     Ok("Created file.".to_owned())
 }
 
-pub async fn edit_file(
+pub(crate) async fn edit_file(
     files: &dyn FileHost,
     path: &str,
     target: &str,
@@ -236,9 +201,10 @@ pub async fn edit_file(
             "{path} does not exist; the file may have been moved, renamed, or deleted"
         ));
     };
-    let count = match target.is_empty() {
-        true => 0,
-        false => text.matches(target).count(),
+    let count = if target.is_empty() {
+        0
+    } else {
+        text.matches(target).count()
     };
     let Some(first) = text.find(target).filter(|_| count > 0) else {
         return Err("target content not found in the file; the Target must exactly match existing file text, including whitespace".to_owned());
@@ -247,9 +213,10 @@ pub async fn edit_file(
     files
         .write(file, &text.replace(target, replacement))
         .await?;
-    let noun = match count {
-        1 => "replacement",
-        _ => "replacements",
+    let noun = if count == 1 {
+        "replacement"
+    } else {
+        "replacements"
     };
     Ok(format!(
         "Made {count} {noun} in {path} starting at line {line} (+{}/-{} lines).",
@@ -262,39 +229,29 @@ pub struct LocalFiles;
 
 fn local(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match std::fs::metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.to_string()),
-        Ok(metadata) if metadata.is_dir() => Err("path is a directory, not a file".to_owned()),
-        Ok(_) => std::fs::read(path)
-            .map(Some)
-            .map_err(|error| error.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.to_string()),
+        Ok(m) if m.is_dir() => Err("path is a directory, not a file".to_owned()),
+        Ok(_) => std::fs::read(path).map(Some).map_err(|e| e.to_string()),
     }
+}
+
+fn ensure_parent(path: &Path) -> Result<(), String> {
+    path.parent().map_or(Ok(()), |p| {
+        std::fs::create_dir_all(p).map_err(|e| e.to_string())
+    })
 }
 
 fn store(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    std::fs::write(path, bytes).map_err(|error| error.to_string())
-}
-
-fn extend(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(path)
-        .and_then(|mut file| file.write_all(bytes))
-        .map_err(|error| error.to_string())
+    ensure_parent(path)?;
+    std::fs::write(path, bytes).map_err(|e| e.to_string())
 }
 
 impl FileHost for LocalFiles {
     fn read<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<Option<String>, String>> {
         Box::pin(async move {
             local(path)?
-                .map(|bytes| String::from_utf8(bytes).map_err(|error| error.to_string()))
+                .map(|b| String::from_utf8(b).map_err(|e| e.to_string()))
                 .transpose()
         })
     }
@@ -308,7 +265,7 @@ impl FileHost for LocalFiles {
     }
 
     fn remove<'a>(&'a self, path: &'a Path) -> ProcessFuture<'a, Result<(), String>> {
-        Box::pin(async move { std::fs::remove_file(path).map_err(|error| error.to_string()) })
+        Box::pin(async move { std::fs::remove_file(path).map_err(|e| e.to_string()) })
     }
 
     fn append<'a>(
@@ -316,7 +273,15 @@ impl FileHost for LocalFiles {
         path: &'a Path,
         contents: &'a str,
     ) -> ProcessFuture<'a, Result<(), String>> {
-        Box::pin(async move { extend(path, contents.as_bytes()) })
+        Box::pin(async move {
+            ensure_parent(path)?;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut f| f.write_all(contents.as_bytes()))
+                .map_err(|e| e.to_string())
+        })
     }
 
     fn read_bytes<'a>(

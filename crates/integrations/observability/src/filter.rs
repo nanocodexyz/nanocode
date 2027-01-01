@@ -9,9 +9,7 @@ use nanocode_trace::{
 use crate::{env_filter::EnvFilter, subscriber::Filter};
 
 #[derive(Debug)]
-pub struct ParseError {
-    kind: ParseErrorKind,
-}
+pub struct ParseError(ParseErrorKind);
 
 #[derive(Debug)]
 enum ParseErrorKind {
@@ -22,58 +20,45 @@ enum ParseErrorKind {
 
 impl ParseError {
     pub(crate) const fn new() -> Self {
-        Self {
-            kind: ParseErrorKind::Other(None),
-        }
+        Self(ParseErrorKind::Other(None))
     }
-
-    pub(crate) const fn message(message: &'static str) -> Self {
-        Self {
-            kind: ParseErrorKind::Other(Some(message)),
-        }
+    pub(crate) const fn message(msg: &'static str) -> Self {
+        Self(ParseErrorKind::Other(Some(msg)))
     }
-
-    pub(crate) fn field(source: Box<dyn Error + Send + Sync>) -> Self {
-        Self {
-            kind: ParseErrorKind::Field(source),
-        }
+    pub(crate) fn field(src: Box<dyn Error + Send + Sync>) -> Self {
+        Self(ParseErrorKind::Field(src))
     }
 }
 
 impl fmt::Display for ParseError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match &self.kind {
-            ParseErrorKind::Other(None) => formatter.pad("invalid filter directive"),
-            ParseErrorKind::Other(Some(message)) => {
-                write!(formatter, "invalid filter directive: {message}")
-            }
-            ParseErrorKind::Level(level) => fmt::Display::fmt(level, formatter),
-            ParseErrorKind::Field(field) => write!(formatter, "invalid field filter: {field}"),
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match &self.0 {
+            ParseErrorKind::Other(None) => f.pad("invalid filter directive"),
+            ParseErrorKind::Other(Some(m)) => write!(f, "invalid filter directive: {m}"),
+            ParseErrorKind::Level(l) => fmt::Display::fmt(l, f),
+            ParseErrorKind::Field(e) => write!(f, "invalid field filter: {e}"),
         }
     }
 }
 
 impl Error for ParseError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match &self.kind {
+        match &self.0 {
             ParseErrorKind::Other(_) => None,
-            ParseErrorKind::Level(level) => Some(level),
-            ParseErrorKind::Field(field) => Some(field.as_ref()),
+            ParseErrorKind::Level(l) => Some(l),
+            ParseErrorKind::Field(e) => Some(e.as_ref()),
         }
     }
 }
 
 impl From<ParseLevelFilterError> for ParseError {
     fn from(level: ParseLevelFilterError) -> Self {
-        Self {
-            kind: ParseErrorKind::Level(level),
-        }
+        Self(ParseErrorKind::Level(level))
     }
 }
 
 pub(crate) trait Match {
-    fn cares_about(&self, metadata: &Metadata<'_>) -> bool;
-
+    fn cares_about(&self, meta: &Metadata<'_>) -> bool;
     fn level(&self) -> LevelFilter;
 }
 
@@ -96,47 +81,37 @@ impl<T: Match + Ord> DirectiveSet<T> {
     pub(crate) fn directives(&self) -> std::slice::Iter<'_, T> {
         self.directives.iter()
     }
-
     pub(crate) const fn is_empty(&self) -> bool {
         self.directives.is_empty()
     }
-
     pub(crate) fn directives_for<'a>(
         &'a self,
-        metadata: &'a Metadata<'a>,
+        meta: &'a Metadata<'a>,
     ) -> impl Iterator<Item = &'a T> + 'a {
-        self.directives()
-            .filter(move |directive| directive.cares_about(metadata))
+        self.directives().filter(move |d| d.cares_about(meta))
     }
-
     pub(crate) fn add(&mut self, directive: T) {
-        let level = directive.level();
-        if level > self.max_level {
-            self.max_level = level;
-        }
+        self.max_level = self.max_level.max(directive.level());
         match self.directives.binary_search(&directive) {
-            Ok(index) => self.directives[index] = directive,
-            Err(index) => self.directives.insert(index, directive),
+            Ok(i) => self.directives[i] = directive,
+            Err(i) => self.directives.insert(i, directive),
         }
     }
 }
 
 impl<T: Match + Ord> FromIterator<T> for DirectiveSet<T> {
-    fn from_iter<I: IntoIterator<Item = T>>(iterator: I) -> Self {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
         let mut set = Self::default();
-        for directive in iterator {
-            set.add(directive);
-        }
+        iter.into_iter().for_each(|d| set.add(d));
         set
     }
 }
 
 impl DirectiveSet<StaticDirective> {
-    pub(crate) fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        let level = metadata.level();
-        self.directives_for(metadata)
+    pub(crate) fn enabled(&self, meta: &Metadata<'_>) -> bool {
+        self.directives_for(meta)
             .next()
-            .is_some_and(|directive| directive.level >= *level)
+            .is_some_and(|d| d.level >= *meta.level())
     }
 }
 
@@ -170,25 +145,18 @@ impl PartialOrd for StaticDirective {
 }
 
 impl Match for StaticDirective {
-    fn cares_about(&self, metadata: &Metadata<'_>) -> bool {
-        if let Some(target) = &self.target
-            && !metadata.target().starts_with(target.as_str())
+    fn cares_about(&self, meta: &Metadata<'_>) -> bool {
+        if let Some(t) = &self.target
+            && !meta.target().starts_with(t.as_str())
         {
             return false;
         }
-        if metadata.is_event() && !self.field_names.is_empty() {
-            let fields = metadata.fields();
-            if self
-                .field_names
-                .iter()
-                .any(|name| fields.field(name).is_none())
-            {
-                return false;
-            }
+        if meta.is_event() && !self.field_names.is_empty() {
+            let fields = meta.fields();
+            return self.field_names.iter().all(|n| fields.field(n).is_some());
         }
         true
     }
-
     fn level(&self) -> LevelFilter {
         self.level
     }
@@ -198,12 +166,12 @@ impl FromStr for StaticDirective {
     type Err = ParseError;
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
-        let mut split = text.split('=');
-        let part0 = split
+        let mut parts = text.split('=');
+        let part0 = parts
             .next()
             .ok_or_else(|| ParseError::message("string must not be empty"))?;
-        if let Some(part1) = split.next() {
-            if split.next().is_some() {
+        if let Some(part1) = parts.next() {
+            if parts.next().is_some() {
                 return Err(ParseError::message(
                     "too many '=' in filter directive, expected 0 or 1",
                 ));
@@ -211,28 +179,21 @@ impl FromStr for StaticDirective {
             let mut split = part0.split("[{");
             let target = split.next().map(String::from);
             let mut field_names = Vec::new();
-            if let Some(maybe_fields) = split.next() {
+            if let Some(fields) = split.next() {
                 if split.next().is_some() {
                     return Err(ParseError::message(
                         "too many '[{' in filter directive, expected 0 or 1",
                     ));
                 }
-                if !maybe_fields.ends_with("}]") {
+                let Some(inner) = fields.strip_suffix("}]") else {
                     return Err(ParseError::message("expected fields list to end with '}]'"));
-                }
-                field_names.extend(
-                    maybe_fields
-                        .trim_end_matches("}]")
-                        .split(',')
-                        .filter(|name| !name.is_empty())
-                        .map(String::from),
-                );
+                };
+                field_names.extend(inner.split(',').filter(|n| !n.is_empty()).map(String::from));
             }
-            let level = part1.parse::<LevelFilter>()?;
             return Ok(Self {
                 target,
                 field_names,
-                level,
+                level: part1.parse()?,
             });
         }
         Ok(match part0.parse::<LevelFilter>() {
@@ -242,7 +203,7 @@ impl FromStr for StaticDirective {
                 level,
             },
             Err(_) => Self {
-                target: Some(String::from(part0)),
+                target: Some(part0.to_owned()),
                 field_names: Vec::new(),
                 level: LevelFilter::TRACE,
             },
@@ -265,18 +226,16 @@ impl FromStr for Targets {
 }
 
 impl Filter for Targets {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.0.enabled(metadata)
+    fn enabled(&self, meta: &Metadata<'_>) -> bool {
+        self.0.enabled(meta)
     }
-
-    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
-        if self.0.enabled(metadata) {
+    fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
+        if self.0.enabled(meta) {
             Interest::always()
         } else {
             Interest::never()
         }
     }
-
     fn max_level_hint(&self) -> Option<LevelFilter> {
         Some(self.0.max_level)
     }
@@ -285,12 +244,11 @@ impl Filter for Targets {
 pub struct FilterFn<F>(pub F);
 
 impl<F: Fn(&Metadata<'_>) -> bool + Send + Sync + 'static> Filter for FilterFn<F> {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        (self.0)(metadata)
+    fn enabled(&self, meta: &Metadata<'_>) -> bool {
+        (self.0)(meta)
     }
-
-    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
-        if (self.0)(metadata) {
+    fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
+        if (self.0)(meta) {
             Interest::always()
         } else {
             Interest::never()
@@ -301,46 +259,36 @@ impl<F: Fn(&Metadata<'_>) -> bool + Send + Sync + 'static> Filter for FilterFn<F
 pub struct And<A, B>(pub A, pub B);
 
 impl<A: Filter, B: Filter> Filter for And<A, B> {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        self.0.enabled(metadata) && self.1.enabled(metadata)
+    fn enabled(&self, meta: &Metadata<'_>) -> bool {
+        self.0.enabled(meta) && self.1.enabled(meta)
     }
-
-    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
-        let first = self.0.callsite_enabled(metadata);
+    fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
+        let first = self.0.callsite_enabled(meta);
         if first.is_never() {
             return first;
         }
-        let second = self.1.callsite_enabled(metadata);
-        if !second.is_always() {
-            return second;
-        }
-        first
+        let second = self.1.callsite_enabled(meta);
+        if !second.is_always() { second } else { first }
     }
-
     fn max_level_hint(&self) -> Option<LevelFilter> {
-        std::cmp::min(self.0.max_level_hint(), self.1.max_level_hint())
+        self.0.max_level_hint().min(self.1.max_level_hint())
     }
-
-    fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id) {
-        self.0.on_new_span(attributes, id);
-        self.1.on_new_span(attributes, id);
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id) {
+        self.0.on_new_span(attrs, id);
+        self.1.on_new_span(attrs, id);
     }
-
     fn on_record(&self, id: &Id, values: &Record<'_>) {
         self.0.on_record(id, values);
         self.1.on_record(id, values);
     }
-
     fn on_enter(&self, id: &Id) {
         self.0.on_enter(id);
         self.1.on_enter(id);
     }
-
     fn on_exit(&self, id: &Id) {
         self.0.on_exit(id);
         self.1.on_exit(id);
     }
-
     fn on_close(&self, id: &Id) {
         self.0.on_close(id);
         self.1.on_close(id);
@@ -349,11 +297,11 @@ impl<A: Filter, B: Filter> Filter for And<A, B> {
 
 pub fn scope(directives: &str) -> Result<Box<dyn Filter>, ParseError> {
     let filter = EnvFilter::try_new(directives)?;
-    let targets = directives
+    let targets: Vec<_> = directives
         .split(',')
         .map(str::trim)
-        .filter(|directive| !directive.is_empty())
-        .collect::<Vec<_>>();
+        .filter(|d| !d.is_empty())
+        .collect();
     if targets.is_empty() || directives.contains('[') {
         return Ok(Box::new(filter));
     }

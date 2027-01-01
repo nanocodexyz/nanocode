@@ -1,230 +1,129 @@
+use std::cell::Cell;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
 use nanocode_workspace_fs::Digest;
 
 use crate::effects::Workspace;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Mutation {
-    None,
-    ReplyBeforeGate,
-    RedispatchOnResume,
-    RecoverSkipped,
-    CompactionIgnored,
-    ViewInline,
-    ViewCurrent,
-    ViewUnverified,
-    RootsIgnored,
-    RootsKept,
-    SeenIgnored,
-    CompactionFlushed,
-    SeenUnaged,
-    CompactionPromptsDropped,
-    AckSkipped,
-    RebuildUnbased,
-    CompactionBuffered,
-    LiveErrorMasked,
-    CompactionRouteDropped,
-    SessionUnindexed,
-    PreviewForgotten,
-    HistoryRepliesDropped,
-    NativeResultDropped,
-    NativeUsesUnreconciled,
-    BoundaryUnpinned,
-    ResumableReread,
-    ClaimUnchecked,
-    ToolTableDropped,
-    SnapshotUnvalidated,
-    SnapshotUnchecked,
-    SnapshotUnpriced,
-    SnapshotReadsTip,
-    SnapshotDuePriced,
-    CellsUnreplayed,
-    CellsRedispatched,
-    SteerReadFromOperations,
-    TakeoverUnclaimed,
-    BlobsCopied,
-    WaypointSkipped,
-    PendingTemplateUnread,
-    TurnStartPast,
-    CloseByPrompt,
-    TurnIndexStale,
-    TurnOutputSkipped,
-    SnapshotHeadMisread,
-    StaleClaimed,
-    SteerOpenUnread,
-    AnswersUnread,
-    ReplayedUntipped,
-    TurnCostUnread,
-    ExecNamedCell,
-    HarnessDeduplicated,
-    CellSlotsReadEach,
-    CellPrefixRewritten,
-    ReplyWhenOpen,
-    CompactionContextNoticeDropped,
-    PreloadedToolsUnbound,
-    HistoryPendingSteersShown,
-    CancelLeavesExecuting,
-    FamilyResolvePinsBound,
-    FamilyDescribedBypassesReplace,
-    FamilyResolveRereadsLive,
-    FamilyResolveLocksBeforeOpen,
-    FamilyBindMutatesInsideCas,
-    RenderedLeavesExecuting,
-    EventAnchorDropped,
-    EventsRenumbered,
-    EventsPlacedWritten,
+pub use crate::waypoints::WAYPOINTS;
+
+macro_rules! mutations {
+    ($($variant:ident => $name:literal),* $(,)?) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[repr(u8)]
+        pub enum Mutation {
+            $($variant,)*
+        }
+
+        impl Mutation {
+            pub const ALL: [Self; 68] = [$(Self::$variant,)*];
+
+            pub const fn name(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    };
 }
 
-impl Mutation {
-    pub const ALL: [Self; 68] = [
-        Self::None,
-        Self::ReplyBeforeGate,
-        Self::RedispatchOnResume,
-        Self::RecoverSkipped,
-        Self::CompactionIgnored,
-        Self::ViewInline,
-        Self::ViewCurrent,
-        Self::ViewUnverified,
-        Self::RootsIgnored,
-        Self::RootsKept,
-        Self::SeenIgnored,
-        Self::CompactionFlushed,
-        Self::SeenUnaged,
-        Self::CompactionPromptsDropped,
-        Self::AckSkipped,
-        Self::RebuildUnbased,
-        Self::CompactionBuffered,
-        Self::LiveErrorMasked,
-        Self::CompactionRouteDropped,
-        Self::SessionUnindexed,
-        Self::PreviewForgotten,
-        Self::HistoryRepliesDropped,
-        Self::NativeResultDropped,
-        Self::NativeUsesUnreconciled,
-        Self::BoundaryUnpinned,
-        Self::ResumableReread,
-        Self::ClaimUnchecked,
-        Self::ToolTableDropped,
-        Self::SnapshotUnvalidated,
-        Self::SnapshotUnchecked,
-        Self::SnapshotUnpriced,
-        Self::SnapshotReadsTip,
-        Self::SnapshotDuePriced,
-        Self::CellsUnreplayed,
-        Self::CellsRedispatched,
-        Self::SteerReadFromOperations,
-        Self::TakeoverUnclaimed,
-        Self::BlobsCopied,
-        Self::WaypointSkipped,
-        Self::PendingTemplateUnread,
-        Self::TurnStartPast,
-        Self::CloseByPrompt,
-        Self::TurnIndexStale,
-        Self::TurnOutputSkipped,
-        Self::SnapshotHeadMisread,
-        Self::StaleClaimed,
-        Self::SteerOpenUnread,
-        Self::AnswersUnread,
-        Self::ReplayedUntipped,
-        Self::TurnCostUnread,
-        Self::ExecNamedCell,
-        Self::HarnessDeduplicated,
-        Self::CellSlotsReadEach,
-        Self::CellPrefixRewritten,
-        Self::ReplyWhenOpen,
-        Self::CompactionContextNoticeDropped,
-        Self::PreloadedToolsUnbound,
-        Self::HistoryPendingSteersShown,
-        Self::CancelLeavesExecuting,
-        Self::FamilyResolvePinsBound,
-        Self::FamilyDescribedBypassesReplace,
-        Self::FamilyResolveRereadsLive,
-        Self::FamilyResolveLocksBeforeOpen,
-        Self::FamilyBindMutatesInsideCas,
-        Self::RenderedLeavesExecuting,
-        Self::EventAnchorDropped,
-        Self::EventsRenumbered,
-        Self::EventsPlacedWritten,
-    ];
+mutations! {
+    None => "none",
+    ReplyBeforeGate => "runtime_reply_before_gate",
+    RedispatchOnResume => "runtime_redispatch_on_resume",
+    RecoverSkipped => "runtime_recover_skipped",
+    CompactionIgnored => "runtime_compaction_ignored",
+    ViewInline => "workspace_view_inline",
+    ViewCurrent => "workspace_view_current",
+    ViewUnverified => "workspace_view_unverified",
+    RootsIgnored => "workspace_roots_ignored",
+    RootsKept => "workspace_roots_kept",
+    SeenIgnored => "gates_seen_ignored",
+    CompactionFlushed => "runtime_compaction_flushed",
+    SeenUnaged => "runtime_seen_unaged",
+    CompactionPromptsDropped => "runtime_compaction_prompts_dropped",
+    AckSkipped => "runtime_ack_skipped",
+    RebuildUnbased => "gates_rebuild_unbased",
+    CompactionBuffered => "gates_compaction_buffered",
+    LiveErrorMasked => "gates_live_error_masked",
+    CompactionRouteDropped => "gates_compaction_route_dropped",
+    SessionUnindexed => "gates_session_unindexed",
+    PreviewForgotten => "gates_preview_forgotten",
+    HistoryRepliesDropped => "gates_history_replies_dropped",
+    NativeResultDropped => "gates_native_result_dropped",
+    NativeUsesUnreconciled => "gates_native_uses_unreconciled",
+    BoundaryUnpinned => "gates_boundary_unpinned",
+    ResumableReread => "gates_resumable_reread",
+    ClaimUnchecked => "gates_claim_unchecked",
+    ToolTableDropped => "tool_table_dropped",
+    SnapshotUnvalidated => "gates_snapshot_unvalidated",
+    SnapshotUnchecked => "gates_snapshot_unchecked",
+    SnapshotUnpriced => "gates_snapshot_unpriced",
+    SnapshotReadsTip => "gates_snapshot_reads_tip",
+    SnapshotDuePriced => "gates_snapshot_due_priced",
+    CellsUnreplayed => "gates_cells_unreplayed",
+    CellsRedispatched => "gates_cells_redispatched",
+    SteerReadFromOperations => "gates_steer_read_from_operations",
+    TakeoverUnclaimed => "gates_takeover_unclaimed",
+    BlobsCopied => "gates_blobs_copied",
+    WaypointSkipped => "gates_waypoint_skipped",
+    PendingTemplateUnread => "gates_pending_template_unread",
+    TurnStartPast => "gates_turn_start_past",
+    CloseByPrompt => "gates_close_by_prompt",
+    TurnIndexStale => "gates_turn_index_stale",
+    TurnOutputSkipped => "gates_turn_output_skipped",
+    SnapshotHeadMisread => "gates_snapshot_head_misread",
+    StaleClaimed => "gates_stale_claimed",
+    SteerOpenUnread => "gates_steer_open_unread",
+    AnswersUnread => "gates_answers_unread",
+    ReplayedUntipped => "gates_replayed_untipped",
+    TurnCostUnread => "gates_turn_cost_unread",
+    ExecNamedCell => "gates_exec_named_cell",
+    HarnessDeduplicated => "gates_harness_deduplicated",
+    CellPrefixRewritten => "rewrites_journal",
+    CellSlotsReadEach => "gates_cell_slots_read_each",
+    ReplyWhenOpen => "gates_reply_when_open",
+    CompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
+    PreloadedToolsUnbound => "gates_preloaded_tools_unbound",
+    HistoryPendingSteersShown => "gates_history_pending_steers_shown",
+    CancelLeavesExecuting => "gates_cancel_leaves_executing",
+    FamilyResolvePinsBound => "gates_family_resolve_pins_bound",
+    FamilyDescribedBypassesReplace => "gates_family_described_bypasses_replace",
+    FamilyResolveRereadsLive => "gates_family_resolve_rereads_live",
+    FamilyResolveLocksBeforeOpen => "gates_family_resolve_locks_before_open",
+    FamilyBindMutatesInsideCas => "gates_family_bind_mutates_inside_cas",
+    RenderedLeavesExecuting => "gates_rendered_leaves_executing",
+    EventAnchorDropped => "gates_event_anchor_dropped",
+    EventsRenumbered => "gates_events_renumbered",
+    EventsPlacedWritten => "gates_events_placed_written",
+}
 
-    pub const fn name(self) -> &'static str {
-        match self {
-            Self::None => "none",
-            Self::ReplyBeforeGate => "runtime_reply_before_gate",
-            Self::RedispatchOnResume => "runtime_redispatch_on_resume",
-            Self::RecoverSkipped => "runtime_recover_skipped",
-            Self::CompactionIgnored => "runtime_compaction_ignored",
-            Self::ViewInline => "workspace_view_inline",
-            Self::ViewCurrent => "workspace_view_current",
-            Self::ViewUnverified => "workspace_view_unverified",
-            Self::RootsIgnored => "workspace_roots_ignored",
-            Self::RootsKept => "workspace_roots_kept",
-            Self::SeenIgnored => "gates_seen_ignored",
-            Self::CompactionFlushed => "runtime_compaction_flushed",
-            Self::SeenUnaged => "runtime_seen_unaged",
-            Self::CompactionPromptsDropped => "runtime_compaction_prompts_dropped",
-            Self::AckSkipped => "runtime_ack_skipped",
-            Self::RebuildUnbased => "gates_rebuild_unbased",
-            Self::CompactionBuffered => "gates_compaction_buffered",
-            Self::LiveErrorMasked => "gates_live_error_masked",
-            Self::CompactionRouteDropped => "gates_compaction_route_dropped",
-            Self::SessionUnindexed => "gates_session_unindexed",
-            Self::PreviewForgotten => "gates_preview_forgotten",
-            Self::HistoryRepliesDropped => "gates_history_replies_dropped",
-            Self::NativeResultDropped => "gates_native_result_dropped",
-            Self::NativeUsesUnreconciled => "gates_native_uses_unreconciled",
-            Self::BoundaryUnpinned => "gates_boundary_unpinned",
-            Self::ResumableReread => "gates_resumable_reread",
-            Self::ClaimUnchecked => "gates_claim_unchecked",
-            Self::ToolTableDropped => "tool_table_dropped",
-            Self::SnapshotUnvalidated => "gates_snapshot_unvalidated",
-            Self::SnapshotUnchecked => "gates_snapshot_unchecked",
-            Self::SnapshotUnpriced => "gates_snapshot_unpriced",
-            Self::SnapshotReadsTip => "gates_snapshot_reads_tip",
-            Self::SnapshotDuePriced => "gates_snapshot_due_priced",
-            Self::CellsUnreplayed => "gates_cells_unreplayed",
-            Self::CellsRedispatched => "gates_cells_redispatched",
-            Self::SteerReadFromOperations => "gates_steer_read_from_operations",
-            Self::TakeoverUnclaimed => "gates_takeover_unclaimed",
-            Self::BlobsCopied => "gates_blobs_copied",
-            Self::WaypointSkipped => "gates_waypoint_skipped",
-            Self::PendingTemplateUnread => "gates_pending_template_unread",
-            Self::TurnStartPast => "gates_turn_start_past",
-            Self::CloseByPrompt => "gates_close_by_prompt",
-            Self::TurnIndexStale => "gates_turn_index_stale",
-            Self::TurnOutputSkipped => "gates_turn_output_skipped",
-            Self::SnapshotHeadMisread => "gates_snapshot_head_misread",
-            Self::StaleClaimed => "gates_stale_claimed",
-            Self::SteerOpenUnread => "gates_steer_open_unread",
-            Self::AnswersUnread => "gates_answers_unread",
-            Self::ReplayedUntipped => "gates_replayed_untipped",
-            Self::TurnCostUnread => "gates_turn_cost_unread",
-            Self::ExecNamedCell => "gates_exec_named_cell",
-            Self::HarnessDeduplicated => "gates_harness_deduplicated",
-            Self::CellPrefixRewritten => "rewrites_journal",
-            Self::CellSlotsReadEach => "gates_cell_slots_read_each",
-            Self::ReplyWhenOpen => "gates_reply_when_open",
-            Self::CompactionContextNoticeDropped => "gates_compaction_context_notice_dropped",
-            Self::PreloadedToolsUnbound => "gates_preloaded_tools_unbound",
-            Self::HistoryPendingSteersShown => "gates_history_pending_steers_shown",
-            Self::CancelLeavesExecuting => "gates_cancel_leaves_executing",
-            Self::FamilyResolvePinsBound => "gates_family_resolve_pins_bound",
-            Self::FamilyDescribedBypassesReplace => "gates_family_described_bypasses_replace",
-            Self::FamilyResolveRereadsLive => "gates_family_resolve_rereads_live",
-            Self::FamilyResolveLocksBeforeOpen => "gates_family_resolve_locks_before_open",
-            Self::FamilyBindMutatesInsideCas => "gates_family_bind_mutates_inside_cas",
-            Self::RenderedLeavesExecuting => "gates_rendered_leaves_executing",
-            Self::EventAnchorDropped => "gates_event_anchor_dropped",
-            Self::EventsRenumbered => "gates_events_renumbered",
-            Self::EventsPlacedWritten => "gates_events_placed_written",
-        }
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    Version,
+    Broken,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Strict {
+    Off,
+    Current,
 }
 
 static MUTATION: AtomicU8 = AtomicU8::new(Mutation::None as u8);
 static CONTEND_LOG_UPDATE: AtomicBool = AtomicBool::new(false);
+static TURN_INDEX_VERIFIED: AtomicBool = AtomicBool::new(false);
+static STRICT: AtomicU8 = AtomicU8::new(Strict::Off as u8);
+
+std::thread_local! {
+    static TURN_INDEX_USES: Cell<u64> = const { Cell::new(0) };
+    static WAYPOINT_CAP: Cell<u64> = const { Cell::new(WAYPOINTS) };
+    static RELEASED_WALKS: Cell<u64> = const { Cell::new(0) };
+    static SECTIONS_REFUSED: Cell<u64> = const { Cell::new(0) };
+    static VERSIONS_REFUSED: Cell<u64> = const { Cell::new(0) };
+    static STRICT_HERE: Cell<Option<Strict>> = const { Cell::new(None) };
+}
 
 pub fn mutate(mutation: Mutation) {
     MUTATION.store(mutation as u8, Ordering::SeqCst);
@@ -245,15 +144,6 @@ pub fn mutated(mutation: Mutation) -> bool {
     MUTATION.load(Ordering::Relaxed) == mutation as u8
 }
 
-pub use crate::waypoints::WAYPOINTS;
-
-static TURN_INDEX_VERIFIED: AtomicBool = AtomicBool::new(false);
-std::thread_local! {
-    static TURN_INDEX_USES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
-/// Makes every session that reads its turns from a fold snapshot's turn index also fold every
-/// turn fact and fail when the two differ.
 pub fn verify_turn_index(verified: bool) {
     TURN_INDEX_VERIFIED.store(verified, Ordering::SeqCst);
 }
@@ -262,7 +152,6 @@ pub(crate) fn turn_index_verified() -> bool {
     TURN_INDEX_VERIFIED.load(Ordering::Relaxed)
 }
 
-/// How many times a session read its turns from a fold snapshot's turn index.
 pub fn turn_index_uses() -> u64 {
     TURN_INDEX_USES.get()
 }
@@ -271,43 +160,10 @@ pub(crate) fn turn_index_used() {
     TURN_INDEX_USES.set(TURN_INDEX_USES.get() + 1);
 }
 
-std::thread_local! {
-    static WAYPOINT_CAP: std::cell::Cell<u64> = const { std::cell::Cell::new(WAYPOINTS) };
-}
-std::thread_local! {
-    static RELEASED_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-std::thread_local! {
-    static SECTIONS_REFUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-std::thread_local! {
-    static VERSIONS_REFUSED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-static STRICT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(Strict::Off as u8);
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    Version,
-    Broken,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[repr(u8)]
-pub enum Strict {
-    Off,
-    Current,
-}
-
-std::thread_local! {
-    static STRICT_HERE: std::cell::Cell<Option<Strict>> = const { std::cell::Cell::new(None) };
-}
-
-/// Sets how every thread that holds no setting of its own treats a refused snapshot.
 pub fn strict_by_default(strict: Strict) {
     STRICT.store(strict as u8, Ordering::SeqCst);
 }
 
-/// Sets how this thread treats a refused snapshot and returns what it was.
 pub fn strict_snapshots(strict: Strict) -> Strict {
     let was = self::strict();
     STRICT_HERE.set(Some(strict));
@@ -336,11 +192,10 @@ pub(crate) fn refused_sections(refusal: Refusal) {
     if refusal == Refusal::Version {
         VERSIONS_REFUSED.set(VERSIONS_REFUSED.get() + 1);
     }
-    match (strict(), refusal) {
-        (Strict::Off, _) => {}
-        (_, refusal) => panic!(
+    if strict() != Strict::Off {
+        panic!(
             "gates_snapshot_refused: a resume refused a stored snapshot ({refusal:?}) and folded the gate log instead"
-        ),
+        );
     }
 }
 

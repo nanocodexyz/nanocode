@@ -1,144 +1,74 @@
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
 
 use nanocode_platform::Instant;
 use nanocode_sync::{mpsc, oneshot};
-use nanocode_trace::Instrument;
+use nanocode_trace::field::Empty;
+use nanocode_trace::{Instrument, Span, info_span};
 
 use crate::{
     BriefFilter, BriefState, Committed, EventHits, EventPage, EventQuery, EventRange, KnownSummary,
     ListedState, OwnedCommit, OwnedState, OwnerId, OwnerToken, Settle, StateCommit, StatePage,
-    StateQuery, StateReader, StateStore, StoreError, StoreEvent, StoreFuture, StoredState,
-    SummaryFilter, SummaryUpdate,
+    StateQuery, StateReader, StateStore, StateSummary, StoreError, StoreFuture, StoreRecord,
+    StoredState, SummaryFilter, SummaryUpdate,
 };
 #[cfg(not(target_family = "wasm"))]
 use crate::{Error, StoreUpdate};
 
 const COMMAND_CAPACITY: usize = 64;
 
+type StoreResult<T> = Result<T, StoreError>;
+type Res<'a, T> = StoreFuture<'a, StoreResult<T>>;
+type ReplyTx<T> = oneshot::Sender<StoreResult<T>>;
+type Grouped = (Work, Span, Instant);
+
+pub(crate) type DeferredContent =
+    Pin<Box<dyn Future<Output = StoreResult<(String, Vec<StoreRecord>)>> + Send>>;
+
 enum Command {
-    DeleteSession {
-        state_id: String,
-        result: oneshot::Sender<Result<bool, StoreError>>,
-    },
-    ReadRecords {
-        state_id: String,
-        keys: Vec<String>,
-        result: oneshot::Sender<Result<Vec<Option<std::sync::Arc<str>>>, StoreError>>,
-    },
-    Acquire {
-        state_id: String,
-        owner_id: OwnerId,
-        result: oneshot::Sender<Result<OwnedState, StoreError>>,
-    },
+    Work(Work),
+    DeleteSession(String, ReplyTx<bool>),
+    ReadRecords(String, Vec<String>, ReplyTx<Vec<Option<Arc<str>>>>),
     #[cfg(not(target_family = "wasm"))]
-    AcquireWith {
-        state_id: String,
-        owner_id: OwnerId,
-        update: StoreUpdate,
-        settle: Settle,
-        result: oneshot::Sender<Result<OwnedState, StoreError>>,
-    },
-    #[cfg(not(target_family = "wasm"))]
-    AcquireWithCompanion {
-        state_id: String,
-        owner_id: OwnerId,
-        update: StoreUpdate,
-        companion_id: String,
-        companion_owner: OwnerId,
-        result: oneshot::Sender<Result<(OwnedState, OwnedState), StoreError>>,
-    },
-    Replace {
-        state_id: String,
-        owner: OwnerToken,
-        expected_revision: u64,
-        payload: String,
-        records: Vec<crate::StoreRecord>,
-        result: oneshot::Sender<Result<u64, StoreError>>,
-    },
-    ReplaceLatest {
-        state_id: String,
-        owner: OwnerToken,
-        expected_revision: u64,
-        write: std::sync::Arc<LatestWrite>,
-        result: oneshot::Sender<Result<u64, StoreError>>,
-    },
-    ReplaceDeferred {
-        state_id: String,
-        owner: OwnerToken,
-        expected_revision: u64,
-        content: DeferredContent,
-        result: oneshot::Sender<Result<u64, StoreError>>,
-    },
-    Commit {
-        state_id: String,
-        owner: OwnerToken,
-        expected_revision: u64,
-        payload: String,
-        records: Vec<crate::StoreRecord>,
-        events: Vec<StoreEvent>,
-        summary: SummaryUpdate,
-        settle: Settle,
-        result: oneshot::Sender<Result<Committed, StoreError>>,
-    },
-    Peek {
-        state_id: String,
-        result: oneshot::Sender<Result<crate::StoredState, StoreError>>,
-    },
-    Owner {
-        state_id: String,
-        result: oneshot::Sender<Result<Option<OwnerToken>, StoreError>>,
-    },
-    CollectUnreachable {
-        state_id: String,
-        result: oneshot::Sender<Result<(), StoreError>>,
-    },
-    PutRecords {
-        state_id: String,
-        records: Vec<crate::StoreRecord>,
-        result: oneshot::Sender<Result<bool, StoreError>>,
-    },
-    ListStates {
-        limit: usize,
-        result: oneshot::Sender<Result<Vec<String>, StoreError>>,
-    },
-    ListRecords {
-        state_id: String,
-        result: oneshot::Sender<Result<Vec<String>, StoreError>>,
-    },
-    ListSummaries {
-        limit: usize,
-        result: oneshot::Sender<Result<Option<Vec<ListedState>>, StoreError>>,
-    },
-    NewestSummaries {
-        scope: String,
-        limit: usize,
-        keep: SummaryFilter,
-        result: oneshot::Sender<Result<Option<Vec<ListedState>>, StoreError>>,
-    },
-    ListBriefs {
-        scope: Option<String>,
-        limit: usize,
-        keep: BriefFilter,
-        result: oneshot::Sender<Result<Option<Vec<BriefState>>, StoreError>>,
-    },
-    RememberSummaries {
-        summaries: Vec<KnownSummary>,
-        result: oneshot::Sender<Result<(), StoreError>>,
-    },
-    ReadSummary {
-        state_id: String,
-        result: oneshot::Sender<Result<Option<crate::StateSummary>, StoreError>>,
-    },
-    Flush {
-        result: oneshot::Sender<Result<(), StoreError>>,
-    },
+    AcquireWithCompanion(
+        String,
+        OwnerId,
+        StoreUpdate,
+        String,
+        OwnerId,
+        ReplyTx<(OwnedState, OwnedState)>,
+    ),
+    Peek(String, ReplyTx<StoredState>),
+    Owner(String, ReplyTx<Option<OwnerToken>>),
+    CollectUnreachable(String, ReplyTx<()>),
+    PutRecords(String, Vec<StoreRecord>, ReplyTx<bool>),
+    ListStates(usize, ReplyTx<Vec<String>>),
+    ListRecords(String, ReplyTx<Vec<String>>),
+    ListSummaries(usize, ReplyTx<Option<Vec<ListedState>>>),
+    NewestSummaries(
+        String,
+        usize,
+        SummaryFilter,
+        ReplyTx<Option<Vec<ListedState>>>,
+    ),
+    ListBriefs(
+        Option<String>,
+        usize,
+        BriefFilter,
+        ReplyTx<Option<Vec<BriefState>>>,
+    ),
+    RememberSummaries(Vec<KnownSummary>, ReplyTx<()>),
+    ReadSummary(String, ReplyTx<Option<StateSummary>>),
+    Flush(ReplyTx<()>),
 }
 
 #[derive(Clone)]
 enum Latest {
     Open {
-        payload: std::sync::Arc<str>,
-        records: nanocode_sync::Vector<crate::StoreRecord>,
+        payload: Arc<str>,
+        records: nanocode_sync::Vector<StoreRecord>,
         keys: nanocode_sync::Set<String>,
     },
     Taken,
@@ -147,8 +77,8 @@ enum Latest {
 pub(crate) struct LatestWrite(nanocode_sync::Atom<Latest>);
 
 impl LatestWrite {
-    pub(crate) fn update(&self, payload: &str, records: &[crate::StoreRecord]) -> bool {
-        let payload: std::sync::Arc<str> = std::sync::Arc::from(payload);
+    pub(crate) fn update(&self, payload: &str, records: &[StoreRecord]) -> bool {
+        let payload: Arc<str> = Arc::from(payload);
         self.0
             .modify(|latest| match latest {
                 Latest::Open {
@@ -156,7 +86,7 @@ impl LatestWrite {
                     records: staged,
                     keys,
                 } => {
-                    *current = std::sync::Arc::clone(&payload);
+                    *current = Arc::clone(&payload);
                     for record in records {
                         if keys.insert(record.key.clone()) {
                             staged.push_back(record.clone());
@@ -174,7 +104,7 @@ impl LatestWrite {
             .is_ok()
     }
 
-    fn take(&self) -> (String, Vec<crate::StoreRecord>) {
+    fn take(&self) -> (String, Vec<StoreRecord>) {
         match self
             .0
             .update(|latest| std::mem::replace(latest, Latest::Taken))
@@ -187,18 +117,26 @@ impl LatestWrite {
     }
 }
 
+pub(crate) fn latest_write(payload: String, records: Vec<StoreRecord>) -> LatestWrite {
+    LatestWrite(nanocode_sync::Atom::new(Latest::Open {
+        payload: Arc::from(payload),
+        keys: records.iter().map(|record| record.key.clone()).collect(),
+        records: records.into_iter().collect(),
+    }))
+}
+
 struct StoreRequest {
     command: Command,
-    span: nanocode_trace::Span,
+    span: Span,
     queued: Instant,
 }
 
 #[derive(Clone)]
 pub struct SharedStore {
     commands: mpsc::UnboundedSender<StoreRequest>,
-    colocation: Option<std::sync::Arc<dyn crate::Colocation>>,
-    children: Option<std::sync::Arc<dyn crate::ChildScopes>>,
-    facts: Option<std::sync::Arc<dyn crate::FactLogs>>,
+    colocation: Option<Arc<dyn crate::Colocation>>,
+    children: Option<Arc<dyn crate::ChildScopes>>,
+    facts: Option<Arc<dyn crate::FactLogs>>,
     facts_only: bool,
     owned_by_caller: bool,
     batches_companion_acquisition: bool,
@@ -207,12 +145,12 @@ pub struct SharedStore {
     pub(crate) terminal_receipt_limit: Option<usize>,
     pub(crate) logged_prompts: bool,
     pub(crate) deferred_start: bool,
-    pub(crate) payload_memo: Option<std::sync::Arc<crate::payload_memo::PayloadMemo>>,
-    pub(crate) kept_checkpoints: Option<std::sync::Arc<crate::kept_checkpoints::KeptCheckpoints>>,
-    pools: std::sync::Arc<crate::pool::Pools>,
-    pub(crate) sessions: std::sync::Arc<crate::session::Sessions>,
-    readers: Option<std::sync::Arc<dyn crate::StoreHandles>>,
-    budgeted: Option<std::sync::Arc<dyn crate::MemoryBudgeted>>,
+    pub(crate) payload_memo: Option<Arc<crate::payload_memo::PayloadMemo>>,
+    pub(crate) kept_checkpoints: Option<Arc<crate::kept_checkpoints::KeptCheckpoints>>,
+    pools: Arc<crate::pool::Pools>,
+    pub(crate) sessions: Arc<crate::session::Sessions>,
+    readers: Option<Arc<dyn crate::StoreHandles>>,
+    budgeted: Option<Arc<dyn crate::MemoryBudgeted>>,
     pub(crate) memory_budget: nanocode_sync::Budget,
 }
 
@@ -244,62 +182,138 @@ impl SharedStore {
         let batches_companion_acquisition = store.batches_companion_acquisition();
         #[cfg(target_family = "wasm")]
         let batches_companion_acquisition = false;
-        let supports_events = store.supports_events();
-        let supports_summaries = store.supports_summaries();
-        let colocation = store.colocation();
-        let children = store.child_scopes();
-        let facts = store.facts();
-        let facts_only = store.facts_only();
-        let owned_by_caller = store.owned_by_caller();
-        let readers = store.handles();
-        let budgeted = store.memory_budgeted();
         let (commands, receiver) = mpsc::unbounded_channel();
-        if facts_only {
-            let payloads = crate::MemoryStore::new_bounded(64, 128)?;
-            spawn_driver(drive_grouped(
-                FactsOnly {
-                    facts: store,
-                    payloads,
-                    checked: std::collections::HashSet::new(),
-                },
-                receiver,
-            ))?;
-        } else if store.concurrent_handle().is_some() {
-            spawn_driver(drive_concurrently(store, receiver))?;
-        } else if owned_by_caller {
-            spawn_owned(drive_grouped(store, receiver))?;
-        } else {
-            spawn_driver(drive_grouped(store, receiver))?;
-        }
-        Ok(Self {
+        let shared = Self {
             commands,
-            colocation,
-            children,
-            facts,
-            facts_only,
-            owned_by_caller,
+            colocation: store.colocation(),
+            children: store.child_scopes(),
+            facts: store.facts(),
+            facts_only: store.facts_only(),
+            owned_by_caller: store.owned_by_caller(),
             batches_companion_acquisition,
-            supports_events,
-            supports_summaries,
+            supports_events: store.supports_events(),
+            supports_summaries: store.supports_summaries(),
             terminal_receipt_limit: None,
             logged_prompts: false,
             deferred_start: false,
             payload_memo: None,
             kept_checkpoints: None,
-            pools: std::sync::Arc::default(),
-            sessions: std::sync::Arc::default(),
-            readers,
-            budgeted,
+            pools: Arc::default(),
+            sessions: Arc::default(),
+            readers: store.handles(),
+            budgeted: store.memory_budgeted(),
             memory_budget: nanocode_sync::Budget::unbounded(),
+        };
+        if shared.facts_only {
+            let payloads = crate::MemoryStore::new_bounded(64, 128)?;
+            let facts = FactsOnly {
+                facts: store,
+                payloads,
+                checked: HashSet::new(),
+            };
+            spawn_driver(drive_grouped(facts, receiver))?;
+        } else if store.concurrent_handle().is_some() {
+            spawn_driver(drive_concurrently(store, receiver))?;
+        } else if shared.owned_by_caller {
+            spawn_owned(drive_grouped(store, receiver))?;
+        } else {
+            spawn_driver(drive_grouped(store, receiver))?;
+        }
+        Ok(shared)
+    }
+
+    fn enqueue<T>(
+        &self,
+        span: Span,
+        cmd: impl FnOnce(ReplyTx<T>) -> Command,
+    ) -> StoreResult<oneshot::Receiver<StoreResult<T>>> {
+        let (tx, rx) = oneshot::channel();
+        let req = StoreRequest {
+            command: cmd(tx),
+            span,
+            queued: nanocode_platform::now(),
+        };
+        self.commands.send(req).map_err(|_| stopped())?;
+        Ok(rx)
+    }
+
+    async fn request<T>(
+        &self,
+        span: Span,
+        cmd: impl FnOnce(ReplyTx<T>) -> Command,
+    ) -> StoreResult<T> {
+        self.enqueue(span, cmd)?.await.map_err(|_| stopped())?
+    }
+
+    fn call<'a, T: Send + 'a>(
+        &'a self,
+        span: Span,
+        cmd: impl FnOnce(ReplyTx<T>) -> Command + Send + 'a,
+    ) -> Res<'a, T> {
+        Box::pin(self.request(span, cmd))
+    }
+
+    async fn acquire_op(
+        &self,
+        span: Span,
+        id: &str,
+        owner_id: OwnerId,
+        #[cfg(not(target_family = "wasm"))] update: Option<(StoreUpdate, Settle)>,
+    ) -> StoreResult<OwnedState> {
+        let acquired = self
+            .request(span, |result| {
+                Command::Work(Work::Acquire(AcquireOp {
+                    state_id: id.to_owned(),
+                    owner_id,
+                    #[cfg(not(target_family = "wasm"))]
+                    update,
+                    result,
+                }))
+            })
+            .await?;
+        self.pools.observe(id, acquired.state.payload.as_deref());
+        Ok(acquired)
+    }
+
+    fn enqueue_replace(
+        &self,
+        op: &'static str,
+        id: &str,
+        owner: &OwnerToken,
+        rev: u64,
+        body: PendingBody,
+    ) -> StoreResult<oneshot::Receiver<StoreResult<u64>>> {
+        self.enqueue(state_span(op, id), |tx| {
+            replace_op(id, owner, rev, String::new(), Vec::new(), body, tx)
         })
+    }
+
+    pub(crate) fn replace_latest(
+        &self,
+        state_id: &str,
+        owner: &OwnerToken,
+        expected_revision: u64,
+        write: Arc<LatestWrite>,
+    ) -> Result<oneshot::Receiver<Result<u64, StoreError>>, StoreError> {
+        let body = PendingBody::Latest(write);
+        self.enqueue_replace("replace_latest", state_id, owner, expected_revision, body)
+    }
+
+    pub(crate) fn replace_deferred(
+        &self,
+        state_id: &str,
+        owner: &OwnerToken,
+        expected_revision: u64,
+        content: DeferredContent,
+    ) -> Result<oneshot::Receiver<Result<u64, StoreError>>, StoreError> {
+        let body = PendingBody::Deferred(content);
+        self.enqueue_replace("replace_deferred", state_id, owner, expected_revision, body)
     }
 
     pub(crate) fn loading(&self, state_id: &str) -> crate::Loading {
         self.budgeted
             .as_ref()
-            .map_or_else(crate::Loading::default, |budgeted| {
-                budgeted.loading(state_id)
-            })
+            .map_or_else(crate::Loading::default, |b| b.loading(state_id))
     }
 
     pub(crate) async fn loaded(&self, state_id: &str) {
@@ -350,11 +364,7 @@ impl SharedStore {
         self.pools.adopt(state_id, root);
     }
 
-    pub async fn pool(
-        &self,
-        state_id: &str,
-        records: Vec<crate::StoreRecord>,
-    ) -> Result<(), StoreError> {
+    pub async fn pool(&self, state_id: &str, records: Vec<StoreRecord>) -> Result<(), StoreError> {
         match self.pools.of(state_id) {
             Some(pool) => pool.ensure(self, records).await,
             None => Err(StoreError::NotCommitted(format!(
@@ -365,57 +375,47 @@ impl SharedStore {
 
     async fn stored_records(
         &self,
-        state_id: &str,
+        id: &str,
         keys: &[String],
-    ) -> Result<Vec<Option<std::sync::Arc<str>>>, StoreError> {
-        let span = nanocode_trace::info_span!(
+    ) -> StoreResult<Vec<Option<Arc<str>>>> {
+        let span = info_span!(
             "durability.store",
             operation = "read_records",
-            state.id = state_id,
+            state.id = id,
             record.count = keys.len(),
-            queue.duration_ms = nanocode_trace::field::Empty
+            queue.duration_ms = Empty
         );
         if let Some(readers) = &self.readers {
             return readers
                 .handle()
-                .read_shared_records(state_id, keys)
+                .read_shared_records(id, keys)
                 .instrument(span)
                 .await;
         }
-        let (result, receiver) = oneshot::channel();
-        self.commands
-            .send(StoreRequest {
-                command: Command::ReadRecords {
-                    state_id: state_id.to_owned(),
-                    keys: keys.to_vec(),
-                    result,
-                },
-                span,
-                queued: nanocode_platform::now(),
-            })
-            .map_err(|_| stopped())?;
-        receiver.await.map_err(|_| stopped())?
+        self.request(span, |tx| {
+            Command::ReadRecords(id.to_owned(), keys.to_vec(), tx)
+        })
+        .await
     }
 
     async fn pooled_records(
         &self,
-        state_id: &str,
+        id: &str,
         keys: &[String],
-    ) -> Result<Vec<Option<std::sync::Arc<str>>>, StoreError> {
-        let Some(pool) = self.pools.of(state_id) else {
-            return self.stored_records(state_id, keys).await;
+    ) -> StoreResult<Vec<Option<Arc<str>>>> {
+        let Some(pool) = self.pools.of(id) else {
+            return self.stored_records(id, keys).await;
         };
         let mut values = pool.held(keys);
-        let wanted = keys
+        let wanted: Vec<_> = keys
             .iter()
             .zip(&values)
-            .filter(|(_, value)| value.is_none())
-            .map(|(key, _)| key.clone())
-            .collect::<Vec<_>>();
+            .filter_map(|(key, value)| value.is_none().then(|| key.clone()))
+            .collect();
         if wanted.is_empty() {
             return Ok(values);
         }
-        let mut stored = self.stored_records(state_id, &wanted).await?.into_iter();
+        let mut stored = self.stored_records(id, &wanted).await?.into_iter();
         for value in values.iter_mut().filter(|value| value.is_none()) {
             *value = stored.next().flatten();
         }
@@ -424,23 +424,77 @@ impl SharedStore {
     }
 }
 
+fn op_span(operation: &'static str) -> Span {
+    info_span!(
+        "durability.store",
+        operation = operation,
+        queue.duration_ms = Empty
+    )
+}
+
+fn state_span(operation: &'static str, id: &str) -> Span {
+    info_span!(
+        "durability.store",
+        operation = operation,
+        state.id = id,
+        queue.duration_ms = Empty
+    )
+}
+
+fn limit_span(operation: &'static str, limit: usize) -> Span {
+    info_span!(
+        "durability.store",
+        operation = operation,
+        state.limit = limit,
+        queue.duration_ms = Empty
+    )
+}
+
+fn record_queue_delay(span: &Span, queued: Instant) {
+    let ms = nanocode_platform::now()
+        .saturating_duration_since(queued)
+        .as_secs_f64()
+        * 1_000.0;
+    span.record("queue.duration_ms", ms);
+}
+
+fn owned_records(values: Vec<Option<Arc<str>>>) -> Vec<Option<String>> {
+    values
+        .into_iter()
+        .map(|v| v.map(|v| v.to_string()))
+        .collect()
+}
+
+fn short_group(kind: &str, got: usize, expected: usize) -> StoreError {
+    StoreError::Backend(format!(
+        "durability store answered {got} of {expected} grouped {kind}"
+    ))
+}
+
+fn spawn_run(
+    mut handle: Box<dyn StateStore>,
+    request: StoreRequest,
+    finished: &mpsc::UnboundedSender<Vec<String>>,
+    states: Vec<String>,
+) {
+    let completion = Completion(finished.clone(), states);
+    spawn_operation(async move {
+        run(&mut *handle, request).await;
+        drop(completion);
+    });
+}
+
 async fn drive_grouped<S: StateStore>(
     mut store: S,
     mut receiver: mpsc::UnboundedReceiver<StoreRequest>,
 ) {
     let (finished, mut completions) = mpsc::unbounded_channel();
-    let mut operations = 0_usize;
-    let mut groups = 0_usize;
-    let mut queued = std::collections::VecDeque::<StoreRequest>::new();
-    let mut barriers = 0_usize;
-    let mut open = true;
+    let (mut operations, mut groups, mut barriers, mut scanned) =
+        (0_usize, 0_usize, 0_usize, 0_usize);
+    let (mut queued, mut forming, mut open) = (VecDeque::<StoreRequest>::new(), Vec::new(), true);
+    let (mut states, mut in_flight, mut skipped) = (HashSet::new(), HashSet::new(), HashSet::new());
+    let mut held = HashMap::<String, Grouped>::new();
     let writers = store.group_writers().max(1);
-    let mut forming = Vec::new();
-    let mut states = std::collections::HashSet::new();
-    let mut in_flight = std::collections::HashSet::<String>::new();
-    let mut scanned = 0_usize;
-    let mut skipped = std::collections::HashSet::<String>::new();
-    let mut held = std::collections::HashMap::<String, Grouped>::new();
     loop {
         while let Some(request) = queued.get(scanned) {
             let Some(state) = command_state(&request.command) else {
@@ -454,22 +508,20 @@ async fn drive_grouped<S: StateStore>(
             let Some(request) = queued.remove(scanned) else {
                 break;
             };
-            match Grouped::from_request(request) {
-                Ok(mut grouped) => {
-                    if groups > 0 {
-                        grouped.prefetch();
-                    }
-                    if in_flight.contains(grouped.state_id()) {
-                        held.insert(grouped.state_id().to_owned(), grouped);
-                    } else {
-                        states.insert(grouped.state_id().to_owned());
-                        forming.push(grouped);
-                    }
-                }
-                Err(request) => {
-                    queued.insert(scanned, request);
-                    break;
-                }
+            let Command::Work(mut work) = request.command else {
+                unreachable!();
+            };
+            work.materialize_latest();
+            if groups > 0 {
+                work.prefetch();
+            }
+            let state = work.state_id().to_owned();
+            let grouped = (work, request.span, request.queued);
+            if in_flight.contains(&state) {
+                held.insert(state, grouped);
+            } else {
+                states.insert(state);
+                forming.push(grouped);
             }
         }
         if groups < writers && !forming.is_empty() {
@@ -477,35 +529,32 @@ async fn drive_grouped<S: StateStore>(
             let group: Vec<Grouped> = forming.drain(..take).collect();
             let group_states: Vec<String> = group
                 .iter()
-                .map(|grouped| grouped.state_id().to_owned())
+                .map(|(w, _, _)| w.state_id().to_owned())
                 .collect();
             for state in &group_states {
                 states.remove(state);
             }
-            match store.pipeline_handle() {
-                Some(mut handle) => {
-                    groups += 1;
+            if let Some(mut handle) = store.pipeline_handle() {
+                groups += 1;
+                assert!(
+                    groups <= writers,
+                    "grouped writers never exceed the store's"
+                );
+                for state in &group_states {
                     assert!(
-                        groups <= writers,
-                        "grouped writers never exceed the store's"
+                        in_flight.insert(state.clone()),
+                        "two in-flight groups never write one state"
                     );
-                    for state in &group_states {
-                        assert!(
-                            in_flight.insert(state.clone()),
-                            "two in-flight groups never write one state"
-                        );
-                    }
-                    let completion = Completion(finished.clone(), group_states);
-                    spawn_operation(async move {
-                        run_grouped(&mut *handle, group).await;
-                        drop(completion);
-                    });
                 }
-                None => {
-                    run_grouped(&mut store, group).await;
-                    scanned = 0;
-                    skipped.clear();
-                }
+                let completion = Completion(finished.clone(), group_states);
+                spawn_operation(async move {
+                    run_grouped(&mut *handle, group).await;
+                    drop(completion);
+                });
+            } else {
+                run_grouped(&mut store, group).await;
+                scanned = 0;
+                skipped.clear();
             }
             continue;
         }
@@ -514,7 +563,7 @@ async fn drive_grouped<S: StateStore>(
             && operations == 0
             && queued
                 .front()
-                .is_some_and(|request| command_state(&request.command).is_none())
+                .is_some_and(|r| command_state(&r.command).is_none())
             && let Some(request) = queued.pop_front()
         {
             assert!(barriers > 0, "a queued read is counted as a barrier");
@@ -548,10 +597,7 @@ async fn drive_grouped<S: StateStore>(
                     assert!(groups > 0, "a finished group was counted as running");
                     groups -= 1;
                     for state in completed {
-                        assert!(
-                            in_flight.remove(&state),
-                            "a finished group's states were in flight"
-                        );
+                        assert!(in_flight.remove(&state), "a finished group's states were in flight");
                         if let Some(grouped) = held.remove(&state) {
                             states.insert(state);
                             forming.push(grouped);
@@ -562,32 +608,23 @@ async fn drive_grouped<S: StateStore>(
                 }
             }
             request = receiver.recv(), if open => match request {
-                Some(request) => {
-                    let mut next = Some(request);
-                    while let Some(request) = next.take() {
-                        let write = command_state(&request.command).is_some();
-                        let pipelined = !write
-                            && barriers == 0
-                            && !matches!(request.command, Command::Flush { .. });
-                        match pipelined.then(|| store.pipeline_handle()).flatten() {
-                            Some(mut handle) => {
-                                operations += 1;
-                                let completion = Completion(finished.clone(), Vec::new());
-                                spawn_operation(async move {
-                                    run(&mut *handle, request).await;
-                                    drop(completion);
-                                });
-                            }
-                            None => {
-                                if !write {
-                                    barriers += 1;
-                                }
-                                queued.push_back(request);
-                            }
-                        }
-                        next = receiver.try_recv().ok();
+                Some(mut request) => loop {
+                    let write = command_state(&request.command).is_some();
+                    let pipelined = !write
+                        && barriers == 0
+                        && !matches!(request.command, Command::Flush(_));
+                    if let Some(handle) = pipelined.then(|| store.pipeline_handle()).flatten() {
+                        operations += 1;
+                        spawn_run(handle, request, &finished, Vec::new());
+                    } else {
+                        barriers += usize::from(!write);
+                        queued.push_back(request);
                     }
-                }
+                    let Ok(next) = receiver.try_recv() else {
+                        break;
+                    };
+                    request = next;
+                },
                 None => open = false,
             },
         }
@@ -596,13 +633,7 @@ async fn drive_grouped<S: StateStore>(
 
 fn command_state(command: &Command) -> Option<&str> {
     match command {
-        Command::Replace { state_id, .. }
-        | Command::ReplaceLatest { state_id, .. }
-        | Command::ReplaceDeferred { state_id, .. }
-        | Command::Commit { state_id, .. }
-        | Command::Acquire { state_id, .. } => Some(state_id),
-        #[cfg(not(target_family = "wasm"))]
-        Command::AcquireWith { state_id, .. } => Some(state_id),
+        Command::Work(work) => Some(work.state_id()),
         _ => None,
     }
 }
@@ -613,13 +644,17 @@ fn run_grouped<'a>(
     mut group: Vec<Grouped>,
 ) -> crate::format::FormatFuture<'a, ()> {
     Box::pin(async move {
-        match group.pop() {
-            Some(single) if group.is_empty() => run(store, single.into_request()).await,
-            Some(last) => {
-                group.push(last);
-                run_group(store, group).await;
+        if group.len() == 1 {
+            if let Some((work, span, queued)) = group.pop() {
+                let req = StoreRequest {
+                    command: Command::Work(work),
+                    span,
+                    queued,
+                };
+                run(store, req).await;
             }
-            None => {}
+        } else if !group.is_empty() {
+            run_group(store, group).await;
         }
     })
 }
@@ -636,15 +671,16 @@ async fn drive_concurrently<S: StateStore>(
     store: S,
     mut receiver: mpsc::UnboundedReceiver<StoreRequest>,
 ) {
+    let (finished, mut completions) = mpsc::unbounded_channel();
     let mut driver = Concurrent {
         store,
-        finished: mpsc::unbounded_channel(),
+        finished,
         in_flight: 0,
-        held: std::collections::BTreeMap::new(),
+        held: BTreeMap::new(),
     };
     loop {
         let request = nanocode_sync::select! {
-            Some(completed) = driver.finished.1.recv(), if driver.in_flight > 0 => {
+            Some(completed) = completions.recv(), if driver.in_flight > 0 => {
                 driver.completed(completed);
                 continue;
             }
@@ -653,16 +689,14 @@ async fn drive_concurrently<S: StateStore>(
                 None => break,
             },
         };
-        let handle = match &request.command {
-            Command::Flush { .. } => None,
-            _ => driver.store.concurrent_handle(),
-        };
+        let handle = (!matches!(request.command, Command::Flush(_)))
+            .then(|| driver.store.concurrent_handle())
+            .flatten();
         let Some(handle) = handle else {
-            while driver.in_flight > 0 {
-                let Some(completed) = driver.finished.1.recv().await else {
-                    break;
-                };
-                driver.completed(completed);
+            while driver.in_flight > 0
+                && let Some(done) = completions.recv().await
+            {
+                driver.completed(done);
             }
             run(&mut driver.store, request).await;
             continue;
@@ -672,9 +706,7 @@ async fn drive_concurrently<S: StateStore>(
                 waiting.push_back(request);
                 continue;
             }
-            driver
-                .held
-                .insert(state_id.to_owned(), std::collections::VecDeque::new());
+            driver.held.insert(state_id.to_owned(), VecDeque::new());
         }
         driver.start(handle, request);
     }
@@ -682,26 +714,19 @@ async fn drive_concurrently<S: StateStore>(
 
 struct Concurrent<S> {
     store: S,
-    finished: (
-        mpsc::UnboundedSender<Vec<String>>,
-        mpsc::UnboundedReceiver<Vec<String>>,
-    ),
+    finished: mpsc::UnboundedSender<Vec<String>>,
     in_flight: usize,
-    held: std::collections::BTreeMap<String, std::collections::VecDeque<StoreRequest>>,
+    held: BTreeMap<String, VecDeque<StoreRequest>>,
 }
 
 impl<S: StateStore> Concurrent<S> {
-    fn start(&mut self, mut handle: Box<dyn StateStore>, request: StoreRequest) {
+    fn start(&mut self, handle: Box<dyn StateStore>, request: StoreRequest) {
         let states = command_state(&request.command)
             .map(str::to_owned)
             .into_iter()
             .collect();
-        let completion = Completion(self.finished.0.clone(), states);
         self.in_flight += 1;
-        spawn_operation(async move {
-            run(&mut *handle, request).await;
-            drop(completion);
-        });
+        spawn_run(handle, request, &self.finished, states);
     }
 
     fn completed(&mut self, states: Vec<String>) {
@@ -729,75 +754,38 @@ impl<S: StateStore> Concurrent<S> {
 }
 
 enum Reply {
-    Replace(oneshot::Sender<Result<u64, StoreError>>),
-    Commit(oneshot::Sender<Result<Committed, StoreError>>),
-}
-
-impl Reply {
-    fn send(self, result: Result<Committed, StoreError>) {
-        match self {
-            Self::Replace(sender) => drop(sender.send(result.map(|committed| committed.revision))),
-            Self::Commit(sender) => drop(sender.send(result)),
-        }
-    }
-}
-
-pub(crate) type DeferredContent = std::pin::Pin<
-    Box<dyn Future<Output = Result<(String, Vec<crate::StoreRecord>), StoreError>> + Send>,
->;
-
-struct Grouped {
-    work: Work,
-    span: nanocode_trace::Span,
-    queued: Instant,
-}
-
-enum Work {
-    Commit {
-        commit: OwnedCommit,
-        reply: Reply,
-        content: Option<DeferredContent>,
-    },
-    Acquire {
-        state_id: String,
-        owner_id: OwnerId,
-        #[cfg(not(target_family = "wasm"))]
-        update: Option<StoreUpdate>,
-        #[cfg(not(target_family = "wasm"))]
-        settle: Settle,
-        result: oneshot::Sender<Result<OwnedState, StoreError>>,
-    },
-}
-
-enum Answer {
-    Write(Reply),
+    Replace(ReplyTx<u64>),
+    Commit(ReplyTx<Committed>),
     #[cfg(not(target_family = "wasm"))]
     Acquired {
-        result: oneshot::Sender<Result<OwnedState, StoreError>>,
+        result: ReplyTx<OwnedState>,
         owned: OwnedState,
         payload: String,
     },
 }
 
-impl Answer {
-    fn send(self, result: Result<Committed, StoreError>) {
+impl Reply {
+    fn send(self, result: StoreResult<Committed>) {
         match self {
-            Self::Write(reply) => reply.send(result),
+            Self::Replace(tx) => _ = tx.send(result.map(|c| c.revision)),
+            Self::Commit(tx) => _ = tx.send(result),
             #[cfg(not(target_family = "wasm"))]
             Self::Acquired {
-                result: sender,
+                result: tx,
                 mut owned,
                 payload,
-            } => drop(sender.send(match result {
-                Ok(committed) => {
-                    owned.state = StoredState {
-                        revision: committed.revision,
-                        payload: Some(payload),
-                    };
-                    Ok(owned)
-                }
-                Err(error) => Err(updated_after_acquiring(error)),
-            })),
+            } => {
+                _ = tx.send(match result {
+                    Ok(committed) => {
+                        owned.state = StoredState {
+                            revision: committed.revision,
+                            payload: Some(payload),
+                        };
+                        Ok(owned)
+                    }
+                    Err(error) => Err(updated_after_acquiring(error)),
+                });
+            }
         }
     }
 }
@@ -809,266 +797,125 @@ fn updated_after_acquiring(error: StoreError) -> StoreError {
     ))
 }
 
-impl Grouped {
-    fn prefetch(&mut self) {
-        if let Work::Commit { content, .. } = &mut self.work
-            && let Some(deferred) = content.take()
-        {
-            let (sender, receiver) = oneshot::channel();
-            spawn_operation(async move {
-                drop(sender.send(deferred.await));
-            });
-            *content = Some(Box::pin(
-                async move { receiver.await.map_err(|_| stopped())? },
-            ));
-        }
-    }
+enum PendingBody {
+    Ready,
+    Latest(Arc<LatestWrite>),
+    Deferred(DeferredContent),
+}
 
-    fn state_id(&self) -> &str {
-        match &self.work {
-            Work::Commit { commit, .. } => &commit.state_id,
-            Work::Acquire { state_id, .. } => state_id,
-        }
-    }
+struct WriteOp {
+    commit: OwnedCommit,
+    body: PendingBody,
+    reply: Reply,
+}
 
-    fn from_request(request: StoreRequest) -> Result<Self, StoreRequest> {
-        let StoreRequest {
-            command,
-            span,
-            queued,
-        } = request;
-        let mut content = None;
-        let (commit, reply) = match command {
-            Command::Acquire {
-                state_id,
-                owner_id,
-                result,
-            } => {
-                return Ok(Self {
-                    work: Work::Acquire {
-                        state_id,
-                        owner_id,
-                        #[cfg(not(target_family = "wasm"))]
-                        update: None,
-                        #[cfg(not(target_family = "wasm"))]
-                        settle: Settle::Durable,
-                        result,
-                    },
-                    span,
-                    queued,
-                });
+impl WriteOp {
+    fn take_deferred(&mut self) -> Option<DeferredContent> {
+        match std::mem::replace(&mut self.body, PendingBody::Ready) {
+            PendingBody::Deferred(content) => Some(content),
+            PendingBody::Latest(write) => {
+                (self.commit.payload, self.commit.records) = write.take();
+                None
             }
-            #[cfg(not(target_family = "wasm"))]
-            Command::AcquireWith {
-                state_id,
-                owner_id,
-                update,
-                settle,
-                result,
-            } => {
-                return Ok(Self {
-                    work: Work::Acquire {
-                        state_id,
-                        owner_id,
-                        update: Some(update),
-                        settle,
-                        result,
-                    },
-                    span,
-                    queued,
-                });
-            }
-            Command::ReplaceDeferred {
-                state_id,
-                owner,
-                expected_revision,
-                content: deferred,
-                result,
-            } => {
-                content = Some(deferred);
-                (
-                    OwnedCommit {
-                        state_id,
-                        owner,
-                        expected_revision,
-                        payload: String::new(),
-                        records: Vec::new(),
-                        events: Vec::new(),
-                        summary: SummaryUpdate::Unchanged,
-                        settle: Settle::Durable,
-                    },
-                    Reply::Replace(result),
-                )
-            }
-            Command::Replace {
-                state_id,
-                owner,
-                expected_revision,
-                payload,
-                records,
-                result,
-            } => (
-                OwnedCommit {
-                    state_id,
-                    owner,
-                    expected_revision,
-                    payload,
-                    records,
-                    events: Vec::new(),
-                    summary: SummaryUpdate::Unchanged,
-                    settle: Settle::Durable,
-                },
-                Reply::Replace(result),
-            ),
-            Command::ReplaceLatest {
-                state_id,
-                owner,
-                expected_revision,
-                write,
-                result,
-            } => {
-                let (payload, records) = write.take();
-                (
-                    OwnedCommit {
-                        state_id,
-                        owner,
-                        expected_revision,
-                        payload,
-                        records,
-                        events: Vec::new(),
-                        summary: SummaryUpdate::Unchanged,
-                        settle: Settle::Durable,
-                    },
-                    Reply::Replace(result),
-                )
-            }
-            Command::Commit {
-                state_id,
-                owner,
-                expected_revision,
-                payload,
-                records,
-                events,
-                summary,
-                settle,
-                result,
-            } => (
-                OwnedCommit {
-                    state_id,
-                    owner,
-                    expected_revision,
-                    payload,
-                    records,
-                    events,
-                    summary,
-                    settle,
-                },
-                Reply::Commit(result),
-            ),
-            command => {
-                return Err(StoreRequest {
-                    command,
-                    span,
-                    queued,
-                });
-            }
-        };
-        Ok(Self {
-            work: Work::Commit {
-                commit,
-                reply,
-                content,
-            },
-            span,
-            queued,
-        })
-    }
-
-    fn into_request(self) -> StoreRequest {
-        let command = match self.work {
-            #[cfg(not(target_family = "wasm"))]
-            Work::Acquire {
-                state_id,
-                owner_id,
-                update: Some(update),
-                settle,
-                result,
-            } => Command::AcquireWith {
-                state_id,
-                owner_id,
-                update,
-                settle,
-                result,
-            },
-            Work::Acquire {
-                state_id,
-                owner_id,
-                result,
-                ..
-            } => Command::Acquire {
-                state_id,
-                owner_id,
-                result,
-            },
-            Work::Commit {
-                commit:
-                    OwnedCommit {
-                        state_id,
-                        owner,
-                        expected_revision,
-                        payload,
-                        records,
-                        events,
-                        summary,
-                        settle,
-                    },
-                reply,
-                content,
-            } => match (reply, content) {
-                (Reply::Replace(result), Some(content)) => Command::ReplaceDeferred {
-                    state_id,
-                    owner,
-                    expected_revision,
-                    content,
-                    result,
-                },
-                (Reply::Replace(result), None) => Command::Replace {
-                    state_id,
-                    owner,
-                    expected_revision,
-                    payload,
-                    records,
-                    result,
-                },
-                (Reply::Commit(result), _) => Command::Commit {
-                    state_id,
-                    owner,
-                    expected_revision,
-                    payload,
-                    records,
-                    events,
-                    summary,
-                    settle,
-                    result,
-                },
-            },
-        };
-        StoreRequest {
-            command,
-            span: self.span,
-            queued: self.queued,
+            PendingBody::Ready => None,
         }
     }
 }
 
-struct Acquisition {
-    #[cfg(not(target_family = "wasm"))]
+fn plain_commit(
     state_id: String,
-    #[cfg(not(target_family = "wasm"))]
-    update: Option<StoreUpdate>,
-    #[cfg(not(target_family = "wasm"))]
+    owner: OwnerToken,
+    expected_revision: u64,
+    payload: String,
+    records: Vec<StoreRecord>,
     settle: Settle,
-    result: oneshot::Sender<Result<OwnedState, StoreError>>,
+) -> OwnedCommit {
+    OwnedCommit {
+        state_id,
+        owner,
+        expected_revision,
+        payload,
+        records,
+        events: Vec::new(),
+        summary: SummaryUpdate::Unchanged,
+        settle,
+    }
+}
+
+fn replace_op(
+    id: &str,
+    owner: &OwnerToken,
+    rev: u64,
+    payload: String,
+    records: Vec<StoreRecord>,
+    body: PendingBody,
+    tx: ReplyTx<u64>,
+) -> Command {
+    let commit = plain_commit(
+        id.to_owned(),
+        owner.clone(),
+        rev,
+        payload,
+        records,
+        Settle::Durable,
+    );
+    Command::Work(Work::Write(WriteOp {
+        commit,
+        body,
+        reply: Reply::Replace(tx),
+    }))
+}
+
+struct AcquireOp {
+    state_id: String,
+    owner_id: OwnerId,
+    #[cfg(not(target_family = "wasm"))]
+    update: Option<(StoreUpdate, Settle)>,
+    result: ReplyTx<OwnedState>,
+}
+
+enum Work {
+    Write(WriteOp),
+    Acquire(AcquireOp),
+}
+
+impl Work {
+    fn state_id(&self) -> &str {
+        match self {
+            Self::Write(op) => &op.commit.state_id,
+            Self::Acquire(op) => &op.state_id,
+        }
+    }
+
+    fn materialize_latest(&mut self) {
+        if let Self::Write(op) = self
+            && let PendingBody::Latest(write) = &op.body
+        {
+            (op.commit.payload, op.commit.records) = write.take();
+            op.body = PendingBody::Ready;
+        }
+    }
+
+    fn prefetch(&mut self) {
+        if let Self::Write(op) = self
+            && matches!(op.body, PendingBody::Deferred(_))
+            && let Some(deferred) = op.take_deferred()
+        {
+            let (tx, rx) = oneshot::channel();
+            spawn_operation(async move { _ = tx.send(deferred.await) });
+            op.body =
+                PendingBody::Deferred(Box::pin(async move { rx.await.map_err(|_| stopped())? }));
+        }
+    }
+}
+
+async fn resolve_deferred(
+    content: Option<DeferredContent>,
+) -> Option<Result<(String, Vec<StoreRecord>), StoreError>> {
+    match content {
+        Some(content) => Some(content.await),
+        None => None,
+    }
 }
 
 #[inline(never)]
@@ -1078,160 +925,105 @@ fn run_group<'a>(
 ) -> crate::format::FormatFuture<'a, ()> {
     Box::pin(async move {
         let mut writes = Vec::with_capacity(group.len());
-        let mut acquisitions = Vec::new();
-        let mut owners = Vec::new();
-        for grouped in group {
-            grouped.span.record(
-                "queue.duration_ms",
-                nanocode_platform::now()
-                    .saturating_duration_since(grouped.queued)
-                    .as_secs_f64()
-                    * 1_000.0,
-            );
-            match grouped.work {
-                Work::Commit {
-                    commit,
-                    reply,
-                    content,
-                } => writes.push((commit, reply, content)),
-                Work::Acquire {
-                    state_id,
-                    owner_id,
-                    #[cfg(not(target_family = "wasm"))]
-                    update,
-                    #[cfg(not(target_family = "wasm"))]
-                    settle,
-                    result,
-                } => {
-                    acquisitions.push(Acquisition {
-                        #[cfg(not(target_family = "wasm"))]
-                        state_id: state_id.clone(),
-                        #[cfg(not(target_family = "wasm"))]
-                        update,
-                        #[cfg(not(target_family = "wasm"))]
-                        settle,
-                        result,
-                    });
-                    owners.push((state_id, owner_id));
+        let (mut acquisitions, mut owners) = (Vec::new(), Vec::new());
+        for (work, span, queued) in group {
+            record_queue_delay(&span, queued);
+            match work {
+                Work::Write(op) => writes.push(op),
+                Work::Acquire(op) => {
+                    owners.push((op.state_id.clone(), op.owner_id.clone()));
+                    acquisitions.push(op);
                 }
             }
         }
-        let contents = nanocode_sync::join_in_order(
-            writes
-                .iter_mut()
-                .map(|(_, _, content)| content.take())
-                .collect::<Vec<_>>()
-                .into_iter()
-                .map(|content| async move {
-                    match content {
-                        Some(content) => Some(content.await),
-                        None => None,
-                    }
-                }),
-        );
+        let deferred: Vec<_> = writes.iter_mut().map(WriteOp::take_deferred).collect();
+        let mut futs = Vec::with_capacity(deferred.len());
+        for content in deferred {
+            futs.push(resolve_deferred(content));
+        }
+        let contents = nanocode_sync::join_in_order(futs);
         let count = owners.len();
         let acquired = async {
             if owners.is_empty() {
                 return Vec::new();
             }
-            store
-                .acquire_many(owners)
-                .instrument(nanocode_trace::info_span!(
-                    "durability.store.acquire_group",
-                    acquire.count = count
-                ))
-                .await
+            let span = info_span!("durability.store.acquire_group", acquire.count = count);
+            store.acquire_many(owners).instrument(span).await
         };
         let (contents, mut acquired) = nanocode_sync::future::join(contents, acquired).await;
         if acquired.len() != count {
-            let error = StoreError::Backend(format!(
-                "durability store answered {} of {count} grouped acquisitions",
-                acquired.len()
-            ));
-            acquired = (0..count).map(|_| Err(error.clone())).collect();
+            let err = short_group("acquisitions", acquired.len(), count);
+            acquired = (0..count).map(|_| Err(err.clone())).collect();
         }
-        let mut commits = Vec::with_capacity(writes.len());
-        let mut answers = Vec::with_capacity(writes.len());
-        for ((mut commit, reply, _), content) in writes.into_iter().zip(contents) {
+        let (mut commits, mut replies) = (
+            Vec::with_capacity(writes.len()),
+            Vec::with_capacity(writes.len()),
+        );
+        for (mut op, content) in writes.into_iter().zip(contents) {
             match content {
                 Some(Ok((payload, records))) => {
-                    commit.payload = payload;
-                    commit.records = records;
+                    (op.commit.payload, op.commit.records) = (payload, records);
                 }
-                Some(Err(error)) => {
-                    reply.send(Err(error));
+                Some(Err(err)) => {
+                    op.reply.send(Err(err));
                     continue;
                 }
                 None => {}
             }
-            commits.push(commit);
-            answers.push(Answer::Write(reply));
+            commits.push(op.commit);
+            replies.push(op.reply);
         }
-        for (acquisition, owned) in acquisitions.into_iter().zip(acquired) {
+        for (acq, owned) in acquisitions.into_iter().zip(acquired) {
             let owned = match owned {
                 Ok(owned) => owned,
-                Err(error) => {
-                    drop(acquisition.result.send(Err(error)));
+                Err(err) => {
+                    _ = acq.result.send(Err(err));
                     continue;
                 }
             };
             #[cfg(not(target_family = "wasm"))]
-            if let Some(update) = acquisition.update {
+            if let Some((update, settle)) = acq.update {
                 match update(&owned.state) {
-                    Ok(Some(replacement)) => {
-                        commits.push(OwnedCommit {
-                            state_id: acquisition.state_id,
-                            owner: owned.owner.clone(),
-                            expected_revision: owned.state.revision,
-                            payload: replacement.payload.clone(),
-                            records: replacement.records,
-                            events: Vec::new(),
-                            summary: SummaryUpdate::Unchanged,
-                            settle: acquisition.settle,
-                        });
-                        answers.push(Answer::Acquired {
-                            result: acquisition.result,
+                    Ok(Some(rep)) => {
+                        commits.push(plain_commit(
+                            acq.state_id,
+                            owned.owner.clone(),
+                            owned.state.revision,
+                            rep.payload.clone(),
+                            rep.records,
+                            settle,
+                        ));
+                        replies.push(Reply::Acquired {
+                            result: acq.result,
                             owned,
-                            payload: replacement.payload,
+                            payload: rep.payload,
                         });
                     }
-                    Ok(None) => drop(acquisition.result.send(Ok(owned))),
-                    Err(error) => {
-                        drop(acquisition.result.send(Err(updated_after_acquiring(error))))
-                    }
+                    Ok(None) => _ = acq.result.send(Ok(owned)),
+                    Err(err) => _ = acq.result.send(Err(updated_after_acquiring(err))),
                 }
                 continue;
             }
-            drop(acquisition.result.send(Ok(owned)));
+            _ = acq.result.send(Ok(owned));
         }
         let count = commits.len();
         assert_eq!(
-            answers.len(),
+            replies.len(),
             count,
             "every grouped commit has one answer waiting"
         );
         if count == 0 {
             return;
         }
-        let results = store
-            .commit_many(commits)
-            .instrument(nanocode_trace::info_span!(
-                "durability.store.group",
-                commit.count = count
-            ))
-            .await;
+        let span = info_span!("durability.store.group", commit.count = count);
+        let results = store.commit_many(commits).instrument(span).await;
         if results.len() != count {
-            let error = StoreError::Backend(format!(
-                "durability store answered {} of {count} grouped commits",
-                results.len()
-            ));
-            for answer in answers {
-                answer.send(Err(error.clone()));
-            }
+            let err = short_group("commits", results.len(), count);
+            replies.into_iter().for_each(|r| r.send(Err(err.clone())));
             return;
         }
-        for (answer, result) in answers.into_iter().zip(results) {
-            answer.send(result);
+        for (reply, result) in replies.into_iter().zip(results) {
+            reply.send(result);
         }
     })
 }
@@ -1247,219 +1039,80 @@ fn run<'a>(
             span,
             queued,
         } = request;
-        span.record(
-            "queue.duration_ms",
-            nanocode_platform::now()
-                .saturating_duration_since(queued)
-                .as_secs_f64()
-                * 1_000.0,
-        );
+        record_queue_delay(&span, queued);
         async {
             match command {
-                Command::ReadRecords {
-                    state_id,
-                    keys,
-                    result,
-                } => {
-                    drop(result.send(store.read_shared_records(&state_id, &keys).await));
-                }
-
-                Command::Acquire {
-                    state_id,
-                    owner_id,
-                    result,
-                } => {
-                    drop(result.send(store.acquire(&state_id, owner_id).await));
-                }
-                Command::Replace {
-                    state_id,
-                    owner,
-                    expected_revision,
-                    payload,
-                    records: new_records,
-                    result,
-                } => {
-                    drop(
-                        result.send(
-                            store
+                Command::Work(Work::Write(mut op)) => {
+                    match op.body {
+                        PendingBody::Ready => {}
+                        PendingBody::Latest(w) => (op.commit.payload, op.commit.records) = w.take(),
+                        PendingBody::Deferred(content) => match content.await {
+                            Ok((p, r)) => (op.commit.payload, op.commit.records) = (p, r),
+                            Err(err) => return op.reply.send(Err(err)),
+                        },
+                    }
+                    let c = &op.commit;
+                    match op.reply {
+                        Reply::Replace(tx) => {
+                            let r = store
                                 .replace(
-                                    &state_id,
-                                    &owner,
-                                    expected_revision,
-                                    &payload,
-                                    &new_records,
+                                    &c.state_id,
+                                    &c.owner,
+                                    c.expected_revision,
+                                    &c.payload,
+                                    &c.records,
                                 )
-                                .await,
-                        ),
-                    );
+                                .await;
+                            _ = tx.send(r);
+                        }
+                        Reply::Commit(tx) => {
+                            let r = store
+                                .commit(&c.state_id, &c.owner, c.expected_revision, c.commit())
+                                .await;
+                            _ = tx.send(r);
+                        }
+                        #[cfg(not(target_family = "wasm"))]
+                        Reply::Acquired { .. } => unreachable!(),
+                    }
                 }
-                Command::ReplaceLatest {
-                    state_id,
-                    owner,
-                    expected_revision,
-                    write,
-                    result,
-                } => {
-                    let (payload, new_records) = write.take();
-                    drop(
-                        result.send(
+                Command::Work(Work::Acquire(op)) => {
+                    #[cfg(not(target_family = "wasm"))]
+                    let acquired = match op.update {
+                        Some((u, s)) => {
                             store
-                                .replace(
-                                    &state_id,
-                                    &owner,
-                                    expected_revision,
-                                    &payload,
-                                    &new_records,
-                                )
-                                .await,
-                        ),
-                    );
-                }
-                Command::ReplaceDeferred {
-                    state_id,
-                    owner,
-                    expected_revision,
-                    content,
-                    result,
-                } => {
-                    let replaced = match content.await {
-                        Ok((payload, new_records)) => {
-                            store
-                                .replace(
-                                    &state_id,
-                                    &owner,
-                                    expected_revision,
-                                    &payload,
-                                    &new_records,
-                                )
+                                .acquire_with_settle(&op.state_id, op.owner_id, u, s)
                                 .await
                         }
-                        Err(error) => Err(error),
+                        None => store.acquire(&op.state_id, op.owner_id).await,
                     };
-                    drop(result.send(replaced));
+                    #[cfg(target_family = "wasm")]
+                    let acquired = store.acquire(&op.state_id, op.owner_id).await;
+                    _ = op.result.send(acquired);
                 }
-                Command::Commit {
-                    state_id,
-                    owner,
-                    expected_revision,
-                    payload,
-                    records: new_records,
-                    events,
-                    summary,
-                    settle,
-                    result,
-                } => {
-                    drop(
-                        result.send(
-                            store
-                                .commit(
-                                    &state_id,
-                                    &owner,
-                                    expected_revision,
-                                    StateCommit {
-                                        payload: &payload,
-                                        records: &new_records,
-                                        events: &events,
-                                        summary: &summary,
-                                        settle,
-                                    },
-                                )
-                                .await,
-                        ),
-                    );
+                Command::ReadRecords(id, k, tx) => {
+                    _ = tx.send(store.read_shared_records(&id, &k).await)
                 }
                 #[cfg(not(target_family = "wasm"))]
-                Command::AcquireWith {
-                    state_id,
-                    owner_id,
-                    update,
-                    settle,
-                    result,
-                } => {
-                    drop(
-                        result.send(
-                            store
-                                .acquire_with_settle(&state_id, owner_id, update, settle)
-                                .await,
-                        ),
-                    );
+                Command::AcquireWithCompanion(id, o, u, cid, co, tx) => {
+                    _ = tx.send(store.acquire_with_companion(&id, o, u, &cid, co).await);
                 }
-                #[cfg(not(target_family = "wasm"))]
-                Command::AcquireWithCompanion {
-                    state_id,
-                    owner_id,
-                    update,
-                    companion_id,
-                    companion_owner,
-                    result,
-                } => {
-                    drop(
-                        result.send(
-                            store
-                                .acquire_with_companion(
-                                    &state_id,
-                                    owner_id,
-                                    update,
-                                    &companion_id,
-                                    companion_owner,
-                                )
-                                .await,
-                        ),
-                    );
+                Command::Peek(id, tx) => _ = tx.send(store.peek(&id).await),
+                Command::Owner(id, tx) => _ = tx.send(store.owner(&id).await),
+                Command::CollectUnreachable(id, tx) => {
+                    _ = tx.send(store.collect_unreachable(&id).await)
                 }
-                Command::Peek { state_id, result } => {
-                    drop(result.send(store.peek(&state_id).await));
+                Command::PutRecords(id, r, tx) => _ = tx.send(store.put_records(&id, &r).await),
+                Command::ListStates(n, tx) => _ = tx.send(store.list_states(n).await),
+                Command::ListRecords(id, tx) => _ = tx.send(store.list_records(&id).await),
+                Command::ListSummaries(n, tx) => _ = tx.send(store.list_summaries(n).await),
+                Command::NewestSummaries(s, n, k, tx) => {
+                    _ = tx.send(store.newest_summaries(s, n, k).await)
                 }
-                Command::Owner { state_id, result } => {
-                    drop(result.send(store.owner(&state_id).await));
-                }
-                Command::CollectUnreachable { state_id, result } => {
-                    drop(result.send(store.collect_unreachable(&state_id).await));
-                }
-                Command::PutRecords {
-                    state_id,
-                    records,
-                    result,
-                } => {
-                    drop(result.send(store.put_records(&state_id, &records).await));
-                }
-                Command::ListStates { limit, result } => {
-                    drop(result.send(store.list_states(limit).await));
-                }
-                Command::ListRecords { state_id, result } => {
-                    drop(result.send(store.list_records(&state_id).await));
-                }
-                Command::ListSummaries { limit, result } => {
-                    drop(result.send(store.list_summaries(limit).await));
-                }
-                Command::NewestSummaries {
-                    scope,
-                    limit,
-                    keep,
-                    result,
-                } => {
-                    drop(result.send(store.newest_summaries(scope, limit, keep).await));
-                }
-                Command::ListBriefs {
-                    scope,
-                    limit,
-                    keep,
-                    result,
-                } => {
-                    drop(result.send(store.list_briefs(scope, limit, keep).await));
-                }
-                Command::RememberSummaries { summaries, result } => {
-                    drop(result.send(store.remember_summaries(summaries).await));
-                }
-                Command::DeleteSession { state_id, result } => {
-                    drop(result.send(store.delete_session(&state_id).await));
-                }
-                Command::ReadSummary { state_id, result } => {
-                    drop(result.send(store.read_summary(&state_id).await));
-                }
-                Command::Flush { result } => {
-                    drop(result.send(store.flush().await));
-                }
+                Command::ListBriefs(s, n, k, tx) => _ = tx.send(store.list_briefs(s, n, k).await),
+                Command::RememberSummaries(s, tx) => _ = tx.send(store.remember_summaries(s).await),
+                Command::DeleteSession(id, tx) => _ = tx.send(store.delete_session(&id).await),
+                Command::ReadSummary(id, tx) => _ = tx.send(store.read_summary(&id).await),
+                Command::Flush(tx) => _ = tx.send(store.flush().await),
             }
         }
         .instrument(span)
@@ -1467,135 +1120,34 @@ fn run<'a>(
     })
 }
 
-impl SharedStore {
-    pub(crate) fn replace_latest(
-        &self,
-        state_id: &str,
-        owner: &OwnerToken,
-        expected_revision: u64,
-        write: std::sync::Arc<LatestWrite>,
-    ) -> Result<oneshot::Receiver<Result<u64, StoreError>>, StoreError> {
-        let (result, receiver) = oneshot::channel();
-        self.commands
-            .send(StoreRequest {
-                command: Command::ReplaceLatest {
-                    state_id: state_id.to_owned(),
-                    owner: owner.clone(),
-                    expected_revision,
-                    write,
-                    result,
-                },
-                span: nanocode_trace::info_span!(
-                    "durability.store",
-                    operation = "replace_latest",
-                    state.id = state_id,
-                    queue.duration_ms = nanocode_trace::field::Empty
-                ),
-                queued: nanocode_platform::now(),
-            })
-            .map_err(|_| stopped())?;
-        Ok(receiver)
-    }
-}
-
-impl SharedStore {
-    pub(crate) fn replace_deferred(
-        &self,
-        state_id: &str,
-        owner: &OwnerToken,
-        expected_revision: u64,
-        content: DeferredContent,
-    ) -> Result<oneshot::Receiver<Result<u64, StoreError>>, StoreError> {
-        let (result, receiver) = oneshot::channel();
-        self.commands
-            .send(StoreRequest {
-                command: Command::ReplaceDeferred {
-                    state_id: state_id.to_owned(),
-                    owner: owner.clone(),
-                    expected_revision,
-                    content,
-                    result,
-                },
-                span: nanocode_trace::info_span!(
-                    "durability.store",
-                    operation = "replace_deferred",
-                    state.id = state_id,
-                    queue.duration_ms = nanocode_trace::field::Empty
-                ),
-                queued: nanocode_platform::now(),
-            })
-            .map_err(|_| stopped())?;
-        Ok(receiver)
-    }
-}
-
-pub(crate) fn latest_write(payload: String, records: Vec<crate::StoreRecord>) -> LatestWrite {
-    LatestWrite(nanocode_sync::Atom::new(Latest::Open {
-        payload: std::sync::Arc::from(payload),
-        keys: records.iter().map(|record| record.key.clone()).collect(),
-        records: records.into_iter().collect(),
-    }))
-}
-
 impl StateStore for SharedStore {
-    fn delete_session<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "delete_session",
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
+    fn delete_session<'a>(&'a mut self, id: &'a str) -> Res<'a, bool> {
+        let span = op_span("delete_session");
         Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::DeleteSession {
-                        state_id: state_id.to_owned(),
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            let deleted = receiver.await.map_err(|_| stopped())??;
-            self.sessions.remove_if(state_id, |_| true);
+            let deleted = self
+                .request(span, |tx| Command::DeleteSession(id.to_owned(), tx))
+                .await?;
+            self.sessions.remove_if(id, |_| true);
             if let Some(kept) = &self.kept_checkpoints {
-                let _ = kept.take(state_id);
+                let _ = kept.take(id);
             }
             Ok(deleted)
         })
     }
 
-    fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "flush",
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::Flush { result },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
-        })
+    fn flush(&mut self) -> Res<'_, ()> {
+        self.call(op_span("flush"), Command::Flush)
     }
 
-    fn colocation(&self) -> Option<std::sync::Arc<dyn crate::Colocation>> {
+    fn colocation(&self) -> Option<Arc<dyn crate::Colocation>> {
         self.colocation.clone()
     }
 
-    fn child_scopes(&self) -> Option<std::sync::Arc<dyn crate::ChildScopes>> {
+    fn child_scopes(&self) -> Option<Arc<dyn crate::ChildScopes>> {
         self.children.clone()
     }
 
-    fn facts(&self) -> Option<std::sync::Arc<dyn crate::FactLogs>> {
+    fn facts(&self) -> Option<Arc<dyn crate::FactLogs>> {
         self.facts.clone()
     }
 
@@ -1621,415 +1173,199 @@ impl StateStore for SharedStore {
 
     fn commit<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner: &'a OwnerToken,
-        expected_revision: u64,
+        rev: u64,
         commit: StateCommit<'a>,
-    ) -> StoreFuture<'a, Result<Committed, StoreError>> {
-        let span = nanocode_trace::info_span!(
+    ) -> Res<'a, Committed> {
+        let span = info_span!(
             "durability.store",
             operation = "commit",
-            state.id = state_id,
+            state.id = id,
             payload.bytes = commit.payload.len(),
             record.count = commit.records.len(),
             event.count = commit.events.len(),
-            queue.duration_ms = nanocode_trace::field::Empty
+            queue.duration_ms = Empty
         );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::Commit {
-                        state_id: state_id.to_owned(),
-                        owner: owner.clone(),
-                        expected_revision,
-                        payload: commit.payload.to_owned(),
-                        records: commit.records.to_vec(),
-                        events: commit.events.to_vec(),
-                        summary: commit.summary.clone(),
-                        settle: commit.settle,
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+        self.call(span, move |tx| {
+            Command::Work(Work::Write(WriteOp {
+                commit: OwnedCommit {
+                    state_id: id.to_owned(),
+                    owner: owner.clone(),
+                    expected_revision: rev,
+                    payload: commit.payload.to_owned(),
+                    records: commit.records.to_vec(),
+                    events: commit.events.to_vec(),
+                    summary: commit.summary.clone(),
+                    settle: commit.settle,
+                },
+                body: PendingBody::Ready,
+                reply: Reply::Commit(tx),
+            }))
         })
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn acquire_with<'a>(
         &'a mut self,
-        state_id: &'a str,
-        owner_id: OwnerId,
-        update: StoreUpdate,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        self.acquire_with_settle(state_id, owner_id, update, Settle::Durable)
+        id: &'a str,
+        o: OwnerId,
+        u: StoreUpdate,
+    ) -> Res<'a, OwnedState> {
+        self.acquire_with_settle(id, o, u, Settle::Durable)
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn acquire_with_settle<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner_id: OwnerId,
         update: StoreUpdate,
         settle: Settle,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "acquire_with",
-            state.id = state_id,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::AcquireWith {
-                        state_id: state_id.to_owned(),
-                        owner_id,
-                        update,
-                        settle,
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            let acquired = receiver.await.map_err(|_| stopped())??;
-            self.pools
-                .observe(state_id, acquired.state.payload.as_deref());
-            Ok(acquired)
-        })
+    ) -> Res<'a, OwnedState> {
+        let span = state_span("acquire_with", id);
+        Box::pin(self.acquire_op(span, id, owner_id, Some((update, settle))))
     }
 
     #[cfg(not(target_family = "wasm"))]
     fn acquire_with_companion<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner_id: OwnerId,
         update: StoreUpdate,
-        companion_id: &'a str,
-        companion_owner: OwnerId,
-    ) -> StoreFuture<'a, Result<(OwnedState, OwnedState), StoreError>> {
-        let span = nanocode_trace::info_span!(
+        cid: &'a str,
+        cowner: OwnerId,
+    ) -> Res<'a, (OwnedState, OwnedState)> {
+        let span = info_span!(
             "durability.store",
             operation = "acquire_with_companion",
-            state.id = state_id,
-            companion.id = companion_id,
-            queue.duration_ms = nanocode_trace::field::Empty
+            state.id = id,
+            companion.id = cid,
+            queue.duration_ms = Empty
         );
         Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::AcquireWithCompanion {
-                        state_id: state_id.to_owned(),
+            let (acquired, companion) = self
+                .request(span, |tx| {
+                    Command::AcquireWithCompanion(
+                        id.to_owned(),
                         owner_id,
                         update,
-                        companion_id: companion_id.to_owned(),
-                        companion_owner,
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
+                        cid.to_owned(),
+                        cowner,
+                        tx,
+                    )
                 })
-                .map_err(|_| stopped())?;
-            let (acquired, companion) = receiver.await.map_err(|_| stopped())??;
-            self.pools
-                .observe(state_id, acquired.state.payload.as_deref());
+                .await?;
+            self.pools.observe(id, acquired.state.payload.as_deref());
             Ok((acquired, companion))
         })
     }
 
     fn read_records<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         keys: &'a [String],
-    ) -> StoreFuture<'a, Result<Vec<Option<String>>, StoreError>> {
-        Box::pin(async move {
-            Ok(self
-                .pooled_records(state_id, keys)
-                .await?
-                .into_iter()
-                .map(|value| value.map(|value| value.to_string()))
-                .collect())
-        })
+    ) -> Res<'a, Vec<Option<String>>> {
+        Box::pin(async move { Ok(owned_records(self.pooled_records(id, keys).await?)) })
     }
 
     fn read_shared_records<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         keys: &'a [String],
-    ) -> StoreFuture<'a, Result<Vec<Option<std::sync::Arc<str>>>, StoreError>> {
-        Box::pin(self.pooled_records(state_id, keys))
+    ) -> Res<'a, Vec<Option<Arc<str>>>> {
+        Box::pin(self.pooled_records(id, keys))
     }
 
-    fn read_record<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        key: &'a str,
-    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
+    fn read_record<'a>(&'a mut self, id: &'a str, key: &'a str) -> Res<'a, Option<String>> {
         Box::pin(async move {
             Ok(self
-                .pooled_records(state_id, std::slice::from_ref(&key.to_owned()))
+                .pooled_records(id, &[key.to_owned()])
                 .await?
                 .pop()
                 .flatten()
-                .map(|value| value.to_string()))
+                .map(|v| v.to_string()))
         })
     }
 
-    fn acquire<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        owner_id: OwnerId,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "acquire",
-            state.id = state_id,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::Acquire {
-                        state_id: state_id.to_owned(),
-                        owner_id,
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            let acquired = receiver.await.map_err(|_| stopped())??;
-            self.pools
-                .observe(state_id, acquired.state.payload.as_deref());
-            Ok(acquired)
-        })
+    fn acquire<'a>(&'a mut self, id: &'a str, owner_id: OwnerId) -> Res<'a, OwnedState> {
+        let span = state_span("acquire", id);
+        #[cfg(not(target_family = "wasm"))]
+        return Box::pin(self.acquire_op(span, id, owner_id, None));
+        #[cfg(target_family = "wasm")]
+        Box::pin(self.acquire_op(span, id, owner_id))
     }
 
     fn replace<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner: &'a OwnerToken,
-        expected_revision: u64,
+        rev: u64,
         payload: &'a str,
-        records: &'a [crate::StoreRecord],
-    ) -> StoreFuture<'a, Result<u64, StoreError>> {
-        let span = nanocode_trace::info_span!(
+        records: &'a [StoreRecord],
+    ) -> Res<'a, u64> {
+        let span = info_span!(
             "durability.store",
             operation = "replace",
-            state.id = state_id,
+            state.id = id,
             payload.bytes = payload.len(),
             record.count = records.len(),
-            queue.duration_ms = nanocode_trace::field::Empty
+            queue.duration_ms = Empty
         );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::Replace {
-                        state_id: state_id.to_owned(),
-                        owner: owner.clone(),
-                        expected_revision,
-                        payload: payload.to_owned(),
-                        records: records.to_vec(),
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+        self.call(span, move |tx| {
+            let (p, r) = (payload.to_owned(), records.to_vec());
+            replace_op(id, owner, rev, p, r, PendingBody::Ready, tx)
         })
     }
 
-    fn peek<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<crate::StoredState, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "peek",
-            state.id = state_id,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
+    fn peek<'a>(&'a mut self, id: &'a str) -> Res<'a, StoredState> {
+        let span = state_span("peek", id);
         Box::pin(async move {
             let stored = match &self.readers {
-                Some(readers) => readers.handle().peek(state_id).instrument(span).await?,
+                Some(readers) => readers.handle().peek(id).instrument(span).await?,
                 None => {
-                    let (result, receiver) = oneshot::channel();
-                    self.commands
-                        .send(StoreRequest {
-                            command: Command::Peek {
-                                state_id: state_id.to_owned(),
-                                result,
-                            },
-                            span,
-                            queued: nanocode_platform::now(),
-                        })
-                        .map_err(|_| stopped())?;
-                    receiver.await.map_err(|_| stopped())??
+                    self.request(span, |tx| Command::Peek(id.to_owned(), tx))
+                        .await?
                 }
             };
-            self.pools.observe(state_id, stored.payload.as_deref());
+            self.pools.observe(id, stored.payload.as_deref());
             Ok(stored)
         })
     }
 
-    fn put_records<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        records: &'a [crate::StoreRecord],
-    ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "put_records",
-            state.id = state_id,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::PutRecords {
-                        state_id: state_id.to_owned(),
-                        records: records.to_vec(),
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+    fn put_records<'a>(&'a mut self, id: &'a str, records: &'a [StoreRecord]) -> Res<'a, bool> {
+        self.call(state_span("put_records", id), move |tx| {
+            Command::PutRecords(id.to_owned(), records.to_vec(), tx)
         })
     }
 
-    fn collect_unreachable<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<(), StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "collect_unreachable",
-            state.id = state_id,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::CollectUnreachable {
-                        state_id: state_id.to_owned(),
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+    fn collect_unreachable<'a>(&'a mut self, id: &'a str) -> Res<'a, ()> {
+        self.call(state_span("collect_unreachable", id), move |tx| {
+            Command::CollectUnreachable(id.to_owned(), tx)
         })
     }
 
-    fn owner<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<Option<OwnerToken>, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "owner",
-            state.id = state_id,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::Owner {
-                        state_id: state_id.to_owned(),
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+    fn owner<'a>(&'a mut self, id: &'a str) -> Res<'a, Option<OwnerToken>> {
+        self.call(state_span("owner", id), move |tx| {
+            Command::Owner(id.to_owned(), tx)
         })
     }
 
-    fn list_states<'a>(
-        &'a mut self,
-        limit: usize,
-    ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "list_states",
-            state.limit = limit,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::ListStates { limit, result },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+    fn list_states<'a>(&'a mut self, limit: usize) -> Res<'a, Vec<String>> {
+        self.call(limit_span("list_states", limit), move |tx| {
+            Command::ListStates(limit, tx)
         })
     }
 
-    fn list_records<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "list_records",
-            state.id = state_id,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::ListRecords {
-                        state_id: state_id.to_owned(),
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+    fn list_records<'a>(&'a mut self, id: &'a str) -> Res<'a, Vec<String>> {
+        self.call(state_span("list_records", id), move |tx| {
+            Command::ListRecords(id.to_owned(), tx)
         })
     }
 
-    fn list_summaries<'a>(
-        &'a mut self,
-        limit: usize,
-    ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "list_summaries",
-            state.limit = limit,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::ListSummaries { limit, result },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+    fn list_summaries<'a>(&'a mut self, limit: usize) -> Res<'a, Option<Vec<ListedState>>> {
+        self.call(limit_span("list_summaries", limit), move |tx| {
+            Command::ListSummaries(limit, tx)
         })
     }
 
@@ -2038,28 +1374,9 @@ impl StateStore for SharedStore {
         scope: String,
         limit: usize,
         keep: SummaryFilter,
-    ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "newest_summaries",
-            state.limit = limit,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::NewestSummaries {
-                        scope,
-                        limit,
-                        keep,
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+    ) -> Res<'a, Option<Vec<ListedState>>> {
+        self.call(limit_span("newest_summaries", limit), move |tx| {
+            Command::NewestSummaries(scope, limit, keep, tx)
         })
     }
 
@@ -2068,103 +1385,35 @@ impl StateStore for SharedStore {
         scope: Option<String>,
         limit: usize,
         keep: BriefFilter,
-    ) -> StoreFuture<'a, Result<Option<Vec<BriefState>>, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "list_briefs",
-            state.limit = limit,
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::ListBriefs {
-                        scope,
-                        limit,
-                        keep,
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+    ) -> Res<'a, Option<Vec<BriefState>>> {
+        self.call(limit_span("list_briefs", limit), move |tx| {
+            Command::ListBriefs(scope, limit, keep, tx)
         })
     }
 
-    fn remember_summaries<'a>(
-        &'a mut self,
-        summaries: Vec<KnownSummary>,
-    ) -> StoreFuture<'a, Result<(), StoreError>> {
-        let span = nanocode_trace::info_span!(
+    fn remember_summaries<'a>(&'a mut self, summaries: Vec<KnownSummary>) -> Res<'a, ()> {
+        let span = info_span!(
             "durability.store",
             operation = "remember_summaries",
             state.count = summaries.len(),
-            queue.duration_ms = nanocode_trace::field::Empty
+            queue.duration_ms = Empty
         );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::RememberSummaries { summaries, result },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
-        })
+        self.call(span, move |tx| Command::RememberSummaries(summaries, tx))
     }
 
-    fn read_summary<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<Option<crate::StateSummary>, StoreError>> {
-        let span = nanocode_trace::info_span!(
-            "durability.store",
-            operation = "read_summary",
-            queue.duration_ms = nanocode_trace::field::Empty
-        );
-        Box::pin(async move {
-            let (result, receiver) = oneshot::channel();
-            self.commands
-                .send(StoreRequest {
-                    command: Command::ReadSummary {
-                        state_id: state_id.to_owned(),
-                        result,
-                    },
-                    span,
-                    queued: nanocode_platform::now(),
-                })
-                .map_err(|_| stopped())?;
-            receiver.await.map_err(|_| stopped())?
+    fn read_summary<'a>(&'a mut self, id: &'a str) -> Res<'a, Option<StateSummary>> {
+        self.call(op_span("read_summary"), move |tx| {
+            Command::ReadSummary(id.to_owned(), tx)
         })
     }
 }
 
 enum ReadCommand {
-    State {
-        state_id: String,
-        result: oneshot::Sender<Result<StoredState, StoreError>>,
-    },
-    Records {
-        state_id: String,
-        keys: Vec<String>,
-        result: oneshot::Sender<Result<Vec<Option<std::sync::Arc<str>>>, StoreError>>,
-    },
-    Events {
-        state_id: String,
-        range: EventRange,
-        result: oneshot::Sender<Result<EventPage, StoreError>>,
-    },
-    States {
-        query: StateQuery,
-        result: oneshot::Sender<Result<StatePage, StoreError>>,
-    },
-    Hits {
-        query: EventQuery,
-        result: oneshot::Sender<Result<EventHits, StoreError>>,
-    },
+    State(String, ReplyTx<StoredState>),
+    Records(String, Vec<String>, ReplyTx<Vec<Option<Arc<str>>>>),
+    Events(String, EventRange, ReplyTx<EventPage>),
+    States(StateQuery, ReplyTx<StatePage>),
+    Hits(EventQuery, ReplyTx<EventHits>),
 }
 
 #[derive(Clone)]
@@ -2181,116 +1430,64 @@ impl SharedReader {
         spawn_driver(async move {
             while let Some(command) = receiver.recv().await {
                 match command {
-                    ReadCommand::State { state_id, result } => {
-                        drop(result.send(reader.read_state(&state_id).await));
+                    ReadCommand::State(id, tx) => _ = tx.send(reader.read_state(&id).await),
+                    ReadCommand::Records(id, k, tx) => {
+                        _ = tx.send(reader.read_shared_records(&id, &k).await);
                     }
-                    ReadCommand::Records {
-                        state_id,
-                        keys,
-                        result,
-                    } => {
-                        drop(result.send(reader.read_shared_records(&state_id, &keys).await));
+                    ReadCommand::Events(id, r, tx) => {
+                        _ = tx.send(reader.read_events(&id, &r).await)
                     }
-                    ReadCommand::Events {
-                        state_id,
-                        range,
-                        result,
-                    } => {
-                        drop(result.send(reader.read_events(&state_id, &range).await));
-                    }
-                    ReadCommand::States { query, result } => {
-                        drop(result.send(reader.query_states(&query).await));
-                    }
-                    ReadCommand::Hits { query, result } => {
-                        drop(result.send(reader.query_events(&query).await));
-                    }
+                    ReadCommand::States(q, tx) => _ = tx.send(reader.query_states(&q).await),
+                    ReadCommand::Hits(q, tx) => _ = tx.send(reader.query_events(&q).await),
                 }
             }
         })?;
         Ok(Self { commands })
     }
 
-    async fn request<T>(
-        &self,
-        command: impl FnOnce(oneshot::Sender<Result<T, StoreError>>) -> ReadCommand,
-    ) -> Result<T, StoreError> {
-        let (result, receiver) = oneshot::channel();
-        self.commands
-            .send(command(result))
-            .await
-            .map_err(|_| stopped())?;
-        receiver.await.map_err(|_| stopped())?
+    fn call<'a, T: Send + 'a>(
+        &'a self,
+        cmd: impl FnOnce(ReplyTx<T>) -> ReadCommand + Send + 'a,
+    ) -> Res<'a, T> {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            self.commands.send(cmd(tx)).await.map_err(|_| stopped())?;
+            rx.await.map_err(|_| stopped())?
+        })
     }
 }
 
 impl StateReader for SharedReader {
-    fn read_state<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
-        Box::pin(self.request(|result| ReadCommand::State {
-            state_id: state_id.to_owned(),
-            result,
-        }))
+    fn read_state<'a>(&'a mut self, id: &'a str) -> Res<'a, StoredState> {
+        self.call(move |tx| ReadCommand::State(id.to_owned(), tx))
     }
 
     fn read_records<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         keys: &'a [String],
-    ) -> StoreFuture<'a, Result<Vec<Option<String>>, StoreError>> {
-        Box::pin(async move {
-            Ok(self
-                .read_shared_records(state_id, keys)
-                .await?
-                .into_iter()
-                .map(|value| value.map(|value| value.to_string()))
-                .collect())
-        })
+    ) -> Res<'a, Vec<Option<String>>> {
+        Box::pin(async move { Ok(owned_records(self.read_shared_records(id, keys).await?)) })
     }
 
     fn read_shared_records<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         keys: &'a [String],
-    ) -> StoreFuture<'a, Result<Vec<Option<std::sync::Arc<str>>>, StoreError>> {
-        Box::pin(self.request(|result| ReadCommand::Records {
-            state_id: state_id.to_owned(),
-            keys: keys.to_vec(),
-            result,
-        }))
+    ) -> Res<'a, Vec<Option<Arc<str>>>> {
+        self.call(move |tx| ReadCommand::Records(id.to_owned(), keys.to_vec(), tx))
     }
 
-    fn read_events<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        range: &'a EventRange,
-    ) -> StoreFuture<'a, Result<EventPage, StoreError>> {
-        Box::pin(self.request(|result| ReadCommand::Events {
-            state_id: state_id.to_owned(),
-            range: range.clone(),
-            result,
-        }))
+    fn read_events<'a>(&'a mut self, id: &'a str, range: &'a EventRange) -> Res<'a, EventPage> {
+        self.call(move |tx| ReadCommand::Events(id.to_owned(), range.clone(), tx))
     }
 
-    fn query_states<'a>(
-        &'a mut self,
-        query: &'a StateQuery,
-    ) -> StoreFuture<'a, Result<StatePage, StoreError>> {
-        Box::pin(self.request(|result| ReadCommand::States {
-            query: query.clone(),
-            result,
-        }))
+    fn query_states<'a>(&'a mut self, query: &'a StateQuery) -> Res<'a, StatePage> {
+        self.call(move |tx| ReadCommand::States(query.clone(), tx))
     }
 
-    fn query_events<'a>(
-        &'a mut self,
-        query: &'a EventQuery,
-    ) -> StoreFuture<'a, Result<EventHits, StoreError>> {
-        Box::pin(self.request(|result| ReadCommand::Hits {
-            query: query.clone(),
-            result,
-        }))
+    fn query_events<'a>(&'a mut self, query: &'a EventQuery) -> Res<'a, EventHits> {
+        self.call(move |tx| ReadCommand::Hits(query.clone(), tx))
     }
 }
 
@@ -2378,7 +1575,7 @@ pub(crate) fn spawn_operation(operation: impl Future<Output = ()> + 'static) {
 struct FactsOnly<S> {
     facts: S,
     payloads: crate::MemoryStore,
-    checked: std::collections::HashSet<String>,
+    checked: HashSet<String>,
 }
 
 fn restore_error(error: crate::Error) -> StoreError {
@@ -2389,88 +1586,69 @@ fn restore_error(error: crate::Error) -> StoreError {
 }
 
 impl<S: StateStore> FactsOnly<S> {
-    async fn restored(&mut self, state_id: &str) -> Result<(), StoreError> {
-        if self.checked.contains(state_id) {
+    async fn restored(&mut self, id: &str) -> StoreResult<()> {
+        if self.checked.contains(id) {
             return Ok(());
         }
-        if self.payloads.peek(state_id).await?.payload.is_some() {
-            self.checked.insert(state_id.to_owned());
+        if self.payloads.peek(id).await?.payload.is_some() {
+            self.checked.insert(id.to_owned());
             return Ok(());
         }
-        if let Some(summary) = self.facts.read_summary(state_id).await? {
-            let record: crate::SessionRecord = serde_json::from_str(&summary.value)
-                .map_err(|error| StoreError::Backend(format!("a session record is invalid: {error}")))?;
-            let mut state = crate::DurableState::default();
-            state.advance_revision(1).map_err(restore_error)?;
-            state.set_session(Some(record));
-            let payload = state.checkpoint_payload().map_err(restore_error)?;
-            let records = state.stage_records();
-            let owned = self.payloads.acquire(state_id, OwnerId::new()).await?;
-            self.payloads
-                .commit(
-                    state_id,
-                    &owned.owner,
-                    0,
-                    StateCommit {
-                        payload: &payload,
-                        records: &records,
-                        events: &[],
-                        summary: &SummaryUpdate::Set(summary),
-                        settle: Settle::Durable,
-                    },
-                )
-                .await?;
-            self.payloads.release(state_id, &owned.owner).await?;
-            self.checked.insert(state_id.to_owned());
-        }
+        let Some(summary) = self.facts.read_summary(id).await? else {
+            return Ok(());
+        };
+        let record: crate::SessionRecord = serde_json::from_str(&summary.value)
+            .map_err(|err| StoreError::Backend(format!("a session record is invalid: {err}")))?;
+        let mut state = crate::DurableState::default();
+        state.advance_revision(1).map_err(restore_error)?;
+        state.set_session(Some(record));
+        let payload = state.checkpoint_payload().map_err(restore_error)?;
+        let records = state.stage_records();
+        let owned = self.payloads.acquire(id, OwnerId::new()).await?;
+        let commit = StateCommit {
+            payload: &payload,
+            records: &records,
+            events: &[],
+            summary: &SummaryUpdate::Set(summary),
+            settle: Settle::Durable,
+        };
+        self.payloads.commit(id, &owned.owner, 0, commit).await?;
+        self.payloads.release(id, &owned.owner).await?;
+        self.checked.insert(id.to_owned());
         Ok(())
     }
 
-    async fn remembered(&mut self, state_id: &str, summary: &SummaryUpdate) -> Result<(), StoreError> {
+    async fn prepare_acquire(&mut self, id: &str) -> StoreResult<()> {
+        self.facts.flush().await?;
+        self.restored(id).await
+    }
+
+    async fn remembered(&mut self, id: &str, summary: &SummaryUpdate) -> StoreResult<()> {
         let summary = match summary {
             SummaryUpdate::Unchanged => return Ok(()),
             SummaryUpdate::Set(summary) => Some(summary.clone()),
             SummaryUpdate::Remove => None,
         };
-        self.facts
-            .remember_summaries(vec![KnownSummary {
-                state_id: state_id.to_owned(),
-                revision: 0,
-                summary,
-            }])
-            .await
+        let known = KnownSummary {
+            state_id: id.to_owned(),
+            revision: 0,
+            summary,
+        };
+        self.facts.remember_summaries(vec![known]).await
     }
 }
 
 impl<S: StateStore> StateStore for FactsOnly<S> {
-    fn delete_session<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+    fn delete_session<'a>(&'a mut self, id: &'a str) -> Res<'a, bool> {
         Box::pin(async move {
-            let deleted = self.facts.delete_session(state_id).await?;
-            self.checked.remove(state_id);
-            self.payloads.forget_session(state_id).await?;
+            let deleted = self.facts.delete_session(id).await?;
+            self.checked.remove(id);
+            self.payloads.forget_session(id).await?;
             Ok(deleted)
         })
     }
 
-    fn facts(&self) -> Option<std::sync::Arc<dyn crate::FactLogs>> {
-        self.facts.facts()
-    }
-
-    fn facts_only(&self) -> bool {
-        true
-    }
-
-    fn supports_summaries(&self) -> bool {
-        self.facts.supports_summaries()
-    }
-
-    fn list_summaries<'a>(
-        &'a mut self,
-        limit: usize,
-    ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
+    fn list_summaries<'a>(&'a mut self, limit: usize) -> Res<'a, Option<Vec<ListedState>>> {
         self.facts.list_summaries(limit)
     }
 
@@ -2479,7 +1657,7 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         scope: String,
         limit: usize,
         keep: SummaryFilter,
-    ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
+    ) -> Res<'a, Option<Vec<ListedState>>> {
         self.facts.newest_summaries(scope, limit, keep)
     }
 
@@ -2488,168 +1666,119 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
         scope: Option<String>,
         limit: usize,
         keep: BriefFilter,
-    ) -> StoreFuture<'a, Result<Option<Vec<BriefState>>, StoreError>> {
+    ) -> Res<'a, Option<Vec<BriefState>>> {
         self.facts.list_briefs(scope, limit, keep)
     }
 
-    fn remember_summaries<'a>(
-        &'a mut self,
-        summaries: Vec<KnownSummary>,
-    ) -> StoreFuture<'a, Result<(), StoreError>> {
+    fn remember_summaries<'a>(&'a mut self, summaries: Vec<KnownSummary>) -> Res<'a, ()> {
         self.facts.remember_summaries(summaries)
     }
 
-    fn read_summary<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<Option<crate::StateSummary>, StoreError>> {
-        self.facts.read_summary(state_id)
+    fn read_summary<'a>(&'a mut self, id: &'a str) -> Res<'a, Option<StateSummary>> {
+        self.facts.read_summary(id)
     }
 
-    fn read_record<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        key: &'a str,
-    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
+    fn read_record<'a>(&'a mut self, id: &'a str, key: &'a str) -> Res<'a, Option<String>> {
         Box::pin(async move {
-            self.restored(state_id).await?;
-            self.payloads.read_record(state_id, key).await
+            self.restored(id).await?;
+            self.payloads.read_record(id, key).await
         })
     }
 
-    fn peek<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
+    fn peek<'a>(&'a mut self, id: &'a str) -> Res<'a, StoredState> {
         Box::pin(async move {
-            self.restored(state_id).await?;
-            self.payloads.peek(state_id).await
+            self.restored(id).await?;
+            self.payloads.peek(id).await
         })
     }
 
-    fn owner<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<Option<OwnerToken>, StoreError>> {
+    fn owner<'a>(&'a mut self, id: &'a str) -> Res<'a, Option<OwnerToken>> {
         Box::pin(async move {
-            self.restored(state_id).await?;
-            self.payloads.owner(state_id).await
+            self.restored(id).await?;
+            self.payloads.owner(id).await
         })
     }
 
-    fn acquire<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        owner_id: OwnerId,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+    fn acquire<'a>(&'a mut self, id: &'a str, owner_id: OwnerId) -> Res<'a, OwnedState> {
         Box::pin(async move {
-            self.facts.flush().await?;
-            self.restored(state_id).await?;
-            self.payloads.acquire(state_id, owner_id).await
+            self.prepare_acquire(id).await?;
+            self.payloads.acquire(id, owner_id).await
         })
     }
 
-    fn release<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        owner: &'a OwnerToken,
-    ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        self.payloads.release(state_id, owner)
-    }
-
-    fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
+    fn flush(&mut self) -> Res<'_, ()> {
         self.facts.flush()
     }
 
-    fn acquire_with<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        owner_id: OwnerId,
-        update: crate::StoreUpdate,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        Box::pin(async move {
-            self.facts.flush().await?;
-            self.restored(state_id).await?;
-            self.payloads.acquire_with(state_id, owner_id, update).await
-        })
-    }
-
+    #[cfg(not(target_family = "wasm"))]
     fn acquire_with_settle<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner_id: OwnerId,
-        update: crate::StoreUpdate,
+        update: StoreUpdate,
         settle: Settle,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
+    ) -> Res<'a, OwnedState> {
         Box::pin(async move {
-            self.facts.flush().await?;
-            self.restored(state_id).await?;
+            self.prepare_acquire(id).await?;
             self.payloads
-                .acquire_with_settle(state_id, owner_id, update, settle)
+                .acquire_with_settle(id, owner_id, update, settle)
                 .await
         })
     }
 
+    #[cfg(not(target_family = "wasm"))]
     fn acquire_with_companion<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner_id: OwnerId,
-        update: crate::StoreUpdate,
-        companion_id: &'a str,
-        companion_owner: OwnerId,
-    ) -> StoreFuture<'a, Result<(OwnedState, OwnedState), StoreError>> {
+        update: StoreUpdate,
+        cid: &'a str,
+        cowner: OwnerId,
+    ) -> Res<'a, (OwnedState, OwnedState)> {
         Box::pin(async move {
-            self.facts.flush().await?;
-            self.restored(state_id).await?;
-            self.restored(companion_id).await?;
+            self.prepare_acquire(id).await?;
+            self.restored(cid).await?;
             self.payloads
-                .acquire_with_companion(state_id, owner_id, update, companion_id, companion_owner)
+                .acquire_with_companion(id, owner_id, update, cid, cowner)
                 .await
         })
     }
 
     fn replace<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner: &'a OwnerToken,
-        expected_revision: u64,
+        rev: u64,
         payload: &'a str,
-        records: &'a [crate::StoreRecord],
-    ) -> StoreFuture<'a, Result<u64, StoreError>> {
-        self.facts.payload_kept(state_id);
-        self.payloads
-            .replace(state_id, owner, expected_revision, payload, records)
+        records: &'a [StoreRecord],
+    ) -> Res<'a, u64> {
+        self.facts.payload_kept(id);
+        self.payloads.replace(id, owner, rev, payload, records)
     }
 
-    fn put_records<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        records: &'a [crate::StoreRecord],
-    ) -> StoreFuture<'a, Result<bool, StoreError>> {
-        self.facts.payload_kept(state_id);
-        self.payloads.put_records(state_id, records)
+    fn put_records<'a>(&'a mut self, id: &'a str, records: &'a [StoreRecord]) -> Res<'a, bool> {
+        self.facts.payload_kept(id);
+        self.payloads.put_records(id, records)
     }
 
     fn commit<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner: &'a OwnerToken,
-        expected_revision: u64,
+        rev: u64,
         commit: StateCommit<'a>,
-    ) -> StoreFuture<'a, Result<Committed, StoreError>> {
-        self.facts.payload_kept(state_id);
+    ) -> Res<'a, Committed> {
+        self.facts.payload_kept(id);
         Box::pin(async move {
-            self.remembered(state_id, commit.summary).await?;
-            self.payloads
-                .commit(state_id, owner, expected_revision, commit)
-                .await
+            self.remembered(id, commit.summary).await?;
+            self.payloads.commit(id, owner, rev, commit).await
         })
     }
 
     fn commit_many(
         &mut self,
         commits: Vec<OwnedCommit>,
-    ) -> StoreFuture<'_, Vec<Result<Committed, StoreError>>> {
+    ) -> StoreFuture<'_, Vec<StoreResult<Committed>>> {
         for commit in &commits {
             self.facts.payload_kept(&commit.state_id);
         }
@@ -2665,17 +1794,15 @@ impl<S: StateStore> StateStore for FactsOnly<S> {
                     Err(error) => failed.push(Some(error)),
                 }
             }
-            let mut committed = self.payloads.commit_many(kept).await.into_iter();
+            let mut done = self.payloads.commit_many(kept).await.into_iter();
+            let missing = || {
+                Err(StoreError::Backend(
+                    "the payload store answered fewer commits than it was sent".to_owned(),
+                ))
+            };
             failed
                 .into_iter()
-                .map(|failed| match failed {
-                    Some(error) => Err(error),
-                    None => committed.next().unwrap_or_else(|| {
-                        Err(StoreError::Backend(
-                            "the payload store answered fewer commits than it was sent".to_owned(),
-                        ))
-                    }),
-                })
+                .map(|err| err.map_or_else(|| done.next().unwrap_or_else(missing), Err))
                 .collect()
         })
     }

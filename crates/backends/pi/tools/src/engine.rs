@@ -27,7 +27,6 @@ pub struct Engine {
 }
 
 impl Engine {
-    #[must_use]
     pub fn new(
         shell: Arc<dyn ShellExecutor>,
         files: Arc<dyn FileHost>,
@@ -40,56 +39,45 @@ impl Engine {
         }
     }
 
-    #[must_use]
     pub const fn workspace(&self) -> &PathBuf {
         &self.workspace
     }
 
     pub async fn run(
         &self,
-        environment: Option<&SessionEnvironment>,
+        env: Option<&SessionEnvironment>,
         caller: &str,
         name: &str,
         args: &Value,
     ) -> Result<ToolRunOutput, String> {
+        let (f, w) = (self.files.as_ref(), &self.workspace);
         match name {
-            "read" => match crate::read::run(self.files.as_ref(), &self.workspace, args).await? {
-                ReadOutput::Text(text) => Ok(ToolRunOutput::Text(text)),
+            "read" => Ok(match crate::read::run(f, w, args).await? {
+                ReadOutput::Text(t) => ToolRunOutput::Text(t),
                 ReadOutput::Image {
                     text,
                     mime,
                     data_base64,
-                } => Ok(ToolRunOutput::Image {
+                } => ToolRunOutput::Image {
                     text,
                     mime,
                     data_base64,
-                }),
+                },
                 ReadOutput::Pdf {
                     text,
                     data_base64,
                     filename,
-                } => Ok(ToolRunOutput::Pdf {
+                } => ToolRunOutput::Pdf {
                     text,
                     data_base64,
                     filename,
-                }),
-            },
-            "write" => crate::write::run(self.files.as_ref(), &self.workspace, args)
+                },
+            }),
+            "write" => crate::write::run(f, w, args).await.map(ToolRunOutput::Text),
+            "edit" => crate::edit::run(f, w, args).await.map(ToolRunOutput::Text),
+            "bash" => crate::bash::run(self.shell.as_ref(), f, w, env, caller, args)
                 .await
                 .map(ToolRunOutput::Text),
-            "edit" => crate::edit::run(self.files.as_ref(), &self.workspace, args)
-                .await
-                .map(ToolRunOutput::Text),
-            "bash" => crate::bash::run(
-                self.shell.as_ref(),
-                self.files.as_ref(),
-                &self.workspace,
-                environment,
-                caller,
-                args,
-            )
-            .await
-            .map(ToolRunOutput::Text),
             other => Err(format!("Unknown Pi tool: {other}")),
         }
     }

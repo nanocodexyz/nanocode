@@ -16,25 +16,9 @@ pub(crate) const TIP20_CHANNEL_RESERVE_ADDRESS: Address = Address([
 ]);
 pub(crate) const PRECOMPILE_MAX_CUMULATIVE_AMOUNT: u128 = (1 << 96) - 1;
 pub(crate) const DEFAULT_CHAIN_ID: u64 = 4217;
-const TESTNET_CHAIN_ID: u64 = 42431;
-const MAINNET_LEGACY_ESCROW: &str = "0x33b901018174DDabE4841042ab76ba85D4e24f25";
-const TESTNET_LEGACY_ESCROW: &str = "0xe1c4d3dce17bc111181ddf716f75bae49e61a336";
-const DOMAIN_NAME: &str = "TIP20 Channel Reserve";
-const DOMAIN_VERSION: &str = "1";
-const DOMAIN_TYPE: &str =
-    "EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)";
-const VOUCHER_TYPE: &str = "Voucher(bytes32 channelId,uint96 cumulativeAmount)";
-const CLOSE_AUTHORIZATION_TYPE: &str =
-    "CloseAuthorization(bytes32 channelId,uint96 cumulativeAmount)";
-const EIP712_PREFIX: [u8; 2] = [0x19, 0x01];
 pub(crate) const OPEN_SIGNATURE: &str = "open(address,address,address,uint96,bytes32,address)";
 pub(crate) const TOP_UP_SIGNATURE: &str =
     "topUp((address,address,address,address,bytes32,address,bytes32),uint96)";
-const GET_CHANNEL_STATE_SIGNATURE: &str = "getChannelState(bytes32)";
-const UINT96_BYTES: usize = 12;
-const UINT32_BYTES: usize = 4;
-const STATE_WORDS: usize = 3;
-const PENDING_BLOCK: &str = "pending";
 
 pub(crate) fn hash_text(hash: &Hash) -> String {
     hex::encode_prefixed(hash)
@@ -47,7 +31,7 @@ pub(crate) fn parse_hash(text: &str) -> Result<Hash, nanocode_tempo::Error> {
 pub(crate) fn random_hash() -> Result<Hash, Fault> {
     let mut hash = [0u8; 32];
     nanocode_platform::fill_random(&mut hash)
-        .map_err(|error| Fault::Internal(format!("randomness unavailable: {error}")))?;
+        .map_err(|e| Fault::Internal(format!("randomness unavailable: {e}")))?;
     Ok(hash)
 }
 
@@ -60,22 +44,14 @@ pub(crate) fn resolve_chain_id(challenge: &Challenge) -> u64 {
         .request
         .decode::<SessionRequest>()
         .ok()
-        .and_then(|request| request.chain_id())
+        .and_then(|r| r.chain_id())
         .unwrap_or(DEFAULT_CHAIN_ID)
 }
 
-fn default_escrow_contract(chain_id: u64) -> Option<Address> {
-    match chain_id {
-        DEFAULT_CHAIN_ID => MAINNET_LEGACY_ESCROW.parse().ok(),
-        TESTNET_CHAIN_ID => TESTNET_LEGACY_ESCROW.parse().ok(),
-        _ => None,
-    }
-}
-
 pub(crate) fn resolve_escrow(challenge: &Challenge, chain_id: u64) -> Result<Address, Fault> {
-    let request = challenge.request.decode::<SessionRequest>().ok();
-    let advertised = request.as_ref().and_then(SessionRequest::escrow);
-    let tip1034 = match request.as_ref().and_then(SessionRequest::session_protocol) {
+    let req = challenge.request.decode::<SessionRequest>().ok();
+    let adv = req.as_ref().and_then(SessionRequest::escrow);
+    let tip1034 = match req.as_ref().and_then(SessionRequest::session_protocol) {
         Some(SESSION_PROTOCOL_TIP1034) => true,
         Some(SESSION_PROTOCOL_LEGACY) => false,
         Some(other) => {
@@ -83,18 +59,22 @@ pub(crate) fn resolve_escrow(challenge: &Challenge, chain_id: u64) -> Result<Add
                 "unsupported Tempo session protocol {other:?}"
             )));
         }
-        None => advertised == Some(TIP20_CHANNEL_RESERVE_ADDRESS),
+        None => adv == Some(TIP20_CHANNEL_RESERVE_ADDRESS),
     };
-    let trusted = match tip1034 {
-        true => Some(TIP20_CHANNEL_RESERVE_ADDRESS),
-        false => default_escrow_contract(chain_id),
+    let trusted = if tip1034 {
+        Some(TIP20_CHANNEL_RESERVE_ADDRESS)
+    } else {
+        match chain_id {
+            DEFAULT_CHAIN_ID => "0x33b901018174DDabE4841042ab76ba85D4e24f25".parse().ok(),
+            42431 => "0xe1c4d3dce17bc111181ddf716f75bae49e61a336".parse().ok(),
+            _ => None,
+        }
     };
-    match (advertised, trusted) {
-        (Some(advertised), Some(trusted)) if advertised == trusted => Ok(trusted),
-        (Some(advertised), Some(trusted)) => Err(Fault::config(format!(
-            "Tempo session escrow {advertised} does not match client escrow {trusted}"
+    match (adv, trusted) {
+        (Some(a), Some(t)) if a != t => Err(Fault::config(format!(
+            "Tempo session escrow {a} does not match client escrow {t}"
         ))),
-        (None, Some(trusted)) => Ok(trusted),
+        (_, Some(t)) => Ok(t),
         (_, None) => Err(Fault::config(
             "No trusted escrowContract available. Provide it in parameters or use a supported chain.",
         )),
@@ -112,26 +92,19 @@ pub(crate) struct Descriptor {
     pub(crate) expiring_nonce_hash: Hash,
 }
 
-fn descriptor_field<T>(field: &str, parsed: Result<T, nanocode_tempo::Error>) -> Result<T, Fault> {
-    parsed.map_err(|error| Fault::config(format!("invalid TIP-1034 descriptor {field}: {error}")))
-}
-
 impl Descriptor {
-    pub(crate) fn from_wire(descriptor: &ChannelDescriptor) -> Result<Self, Fault> {
+    pub(crate) fn from_wire(d: &ChannelDescriptor) -> Result<Self, Fault> {
+        fn f<T>(n: &str, r: Result<T, nanocode_tempo::Error>) -> Result<T, Fault> {
+            r.map_err(|e| Fault::config(format!("invalid TIP-1034 descriptor {n}: {e}")))
+        }
         Ok(Self {
-            payer: descriptor_field("payer", descriptor.payer.parse())?,
-            payee: descriptor_field("payee", descriptor.payee.parse())?,
-            operator: descriptor_field("operator", descriptor.operator.parse())?,
-            token: descriptor_field("token", descriptor.token.parse())?,
-            salt: descriptor_field("salt", parse_hash(&descriptor.salt))?,
-            authorized_signer: descriptor_field(
-                "authorizedSigner",
-                descriptor.authorized_signer.parse(),
-            )?,
-            expiring_nonce_hash: descriptor_field(
-                "expiringNonceHash",
-                parse_hash(&descriptor.expiring_nonce_hash),
-            )?,
+            payer: f("payer", d.payer.parse())?,
+            payee: f("payee", d.payee.parse())?,
+            operator: f("operator", d.operator.parse())?,
+            token: f("token", d.token.parse())?,
+            salt: f("salt", parse_hash(&d.salt))?,
+            authorized_signer: f("authorizedSigner", d.authorized_signer.parse())?,
+            expiring_nonce_hash: f("expiringNonceHash", parse_hash(&d.expiring_nonce_hash))?,
         })
     }
 
@@ -144,6 +117,14 @@ impl Descriptor {
             salt: hash_text(&self.salt),
             authorized_signer: self.authorized_signer.to_string(),
             expiring_nonce_hash: hash_text(&self.expiring_nonce_hash),
+        }
+    }
+
+    pub(crate) fn authority(self) -> Address {
+        if self.authorized_signer == Address::ZERO {
+            self.payer
+        } else {
+            self.authorized_signer
         }
     }
 
@@ -160,107 +141,69 @@ impl Descriptor {
     }
 
     pub(crate) fn channel_id(self, escrow: Address, chain_id: u64) -> Hash {
-        let mut tokens = self.tokens();
-        tokens.push(Token::Address(escrow));
-        tokens.push(Token::Uint(U256::from_u64(chain_id)));
-        keccak256(abi::encode(&tokens))
+        let mut t = self.tokens();
+        t.extend([
+            Token::Address(escrow),
+            Token::Uint(U256::from_u64(chain_id)),
+        ]);
+        keccak256(abi::encode(&t))
     }
 }
 
 pub(crate) fn wire_channel_id(
-    descriptor: &ChannelDescriptor,
+    d: &ChannelDescriptor,
     escrow: Address,
     chain_id: u64,
 ) -> Result<Hash, Fault> {
-    Descriptor::from_wire(descriptor).map(|descriptor| descriptor.channel_id(escrow, chain_id))
+    Descriptor::from_wire(d).map(|d| d.channel_id(escrow, chain_id))
 }
 
-fn precompile_amount(value: u128, label: &str) -> Result<U256, Fault> {
-    if value > PRECOMPILE_MAX_CUMULATIVE_AMOUNT {
-        return Err(Fault::config(format!(
-            "{label} {value} exceeds precompile uint96 max"
-        )));
-    }
-    Ok(U256::from_u128(value))
+pub(crate) fn precompile_amount(value: u128, label: &str) -> Result<U256, Fault> {
+    (value <= PRECOMPILE_MAX_CUMULATIVE_AMOUNT)
+        .then(|| U256::from_u128(value))
+        .ok_or_else(|| Fault::config(format!("{label} {value} exceeds precompile uint96 max")))
 }
 
-fn domain_separator(escrow: Address, chain_id: u64) -> Hash {
-    keccak256(abi::encode(&[
-        Token::FixedBytes(keccak256(DOMAIN_TYPE.as_bytes())),
-        Token::FixedBytes(keccak256(DOMAIN_NAME.as_bytes())),
-        Token::FixedBytes(keccak256(DOMAIN_VERSION.as_bytes())),
+pub(crate) fn signing_hash(
+    close: bool,
+    channel_id: &Hash,
+    cumulative_amount: u128,
+    escrow: Address,
+    chain_id: u64,
+) -> Result<Hash, Fault> {
+    let h = |b: &[u8]| Token::FixedBytes(keccak256(b));
+    let kind: &[u8] = if close {
+        b"CloseAuthorization(bytes32 channelId,uint96 cumulativeAmount)"
+    } else {
+        b"Voucher(bytes32 channelId,uint96 cumulativeAmount)"
+    };
+    let domain = keccak256(abi::encode(&[
+        h(b"EIP712Domain(string name,string version,uint256 chainId,address verifyingContract)"),
+        h(b"TIP20 Channel Reserve"),
+        h(b"1"),
         Token::Uint(U256::from_u64(chain_id)),
         Token::Address(escrow),
-    ]))
-}
-
-fn typed_hash(
-    struct_type: &str,
-    channel_id: &Hash,
-    cumulative_amount: u128,
-    escrow: Address,
-    chain_id: u64,
-) -> Result<Hash, Fault> {
-    let amount = precompile_amount(cumulative_amount, "cumulative_amount")?;
-    let struct_hash = keccak256(abi::encode(&[
-        Token::FixedBytes(keccak256(struct_type.as_bytes())),
-        Token::FixedBytes(*channel_id),
-        Token::Uint(amount),
     ]));
-    let mut message = Vec::with_capacity(EIP712_PREFIX.len() + 2 * struct_hash.len());
-    message.extend_from_slice(&EIP712_PREFIX);
-    message.extend_from_slice(&domain_separator(escrow, chain_id));
-    message.extend_from_slice(&struct_hash);
-    Ok(keccak256(message))
-}
-
-pub(crate) fn voucher_signing_hash(
-    channel_id: &Hash,
-    cumulative_amount: u128,
-    escrow: Address,
-    chain_id: u64,
-) -> Result<Hash, Fault> {
-    typed_hash(
-        VOUCHER_TYPE,
-        channel_id,
-        cumulative_amount,
-        escrow,
-        chain_id,
-    )
-}
-
-pub(crate) fn close_authorization_signing_hash(
-    channel_id: &Hash,
-    cumulative_amount: u128,
-    escrow: Address,
-    chain_id: u64,
-) -> Result<Hash, Fault> {
-    typed_hash(
-        CLOSE_AUTHORIZATION_TYPE,
-        channel_id,
-        cumulative_amount,
-        escrow,
-        chain_id,
-    )
+    let body = keccak256(abi::encode(&[
+        h(kind),
+        Token::FixedBytes(*channel_id),
+        Token::Uint(precompile_amount(cumulative_amount, "cumulative_amount")?),
+    ]));
+    Ok(keccak256([&[0x19u8, 0x01][..], &domain, &body].concat()))
 }
 
 pub(crate) fn verify_voucher_signature(
-    signature: &[u8],
-    expected_signer: Address,
+    sig: &[u8],
+    signer: Address,
     channel_id: &Hash,
-    cumulative_amount: u128,
+    amount: u128,
     escrow: Address,
     chain_id: u64,
 ) -> Result<bool, Fault> {
-    let hash = voucher_signing_hash(channel_id, cumulative_amount, escrow, chain_id)?;
-    let primitive = nanocode_tempo::PrimitiveSignature::from_bytes(signature)
-        .map_err(|error| Fault::config(format!("invalid snapshot voucher signature: {error}")))?;
-    if primitive.to_bytes() != signature {
-        return Ok(false);
-    }
-    Ok(primitive
-        .recover(&hash)
-        .is_ok_and(|address| address == expected_signer))
+    let hash = signing_hash(false, channel_id, amount, escrow, chain_id)?;
+    let p = nanocode_tempo::PrimitiveSignature::from_bytes(sig)
+        .map_err(|e| Fault::config(format!("invalid snapshot voucher signature: {e}")))?;
+    Ok(p.to_bytes() == sig && p.recover(&hash).is_ok_and(|a| a == signer))
 }
 
 pub(crate) fn open_call(
@@ -284,15 +227,12 @@ pub(crate) fn open_call(
     ))
 }
 
-pub(crate) fn top_up_call(
-    descriptor: Descriptor,
-    additional_deposit: u128,
-) -> Result<Vec<u8>, Fault> {
+pub(crate) fn top_up_call(descriptor: Descriptor, additional: u128) -> Result<Vec<u8>, Fault> {
     Ok(abi::call(
         TOP_UP_SIGNATURE,
         &[
             Token::Tuple(descriptor.tokens()),
-            Token::Uint(precompile_amount(additional_deposit, "additional_deposit")?),
+            Token::Uint(precompile_amount(additional, "additional_deposit")?),
         ],
     ))
 }
@@ -304,65 +244,47 @@ pub(crate) struct OnChainChannelState {
     pub(crate) close_requested_at: u64,
 }
 
-fn low_bytes(word: &[u8; abi::WORD], bytes: usize) -> u128 {
-    word[abi::WORD - bytes..]
-        .iter()
-        .fold(0u128, |value, byte| (value << u8::BITS) | u128::from(*byte))
-}
-
-fn low_u32(word: &[u8; abi::WORD]) -> u64 {
-    let mut bytes = [0u8; UINT32_BYTES];
-    bytes.copy_from_slice(&word[abi::WORD - UINT32_BYTES..]);
-    u64::from(u32::from_be_bytes(bytes))
-}
-
-fn decode_channel_state(data: &[u8]) -> Result<OnChainChannelState, Fault> {
-    let mut decoder = abi::Decoder::new(data);
-    let words: Vec<[u8; abi::WORD]> = (0..STATE_WORDS)
-        .map(|_| decoder.word())
-        .collect::<Result<_, _>>()
-        .map_err(|error| {
-            Fault::http(format!("failed to decode TIP-1034 channel state: {error}"))
-        })?;
-    Ok(OnChainChannelState {
-        settled: low_bytes(&words[0], UINT96_BYTES),
-        deposit: low_bytes(&words[1], UINT96_BYTES),
-        close_requested_at: low_u32(&words[2]),
-    })
-}
-
-pub(crate) fn call_request(to: Address, input: &[u8]) -> Value {
-    json!({
-        "to": format!("{to:#x}"),
-        "input": hex::encode_prefixed(input),
-        "feeToken": null,
-        "calls": [],
-        "keyType": null,
-        "keyData": null,
-    })
-}
-
 pub(crate) async fn read_channel_state(
     rpc: &Rpc,
     channel_id: &Hash,
     block: Option<u64>,
 ) -> Result<OnChainChannelState, Fault> {
     let input = abi::call(
-        GET_CHANNEL_STATE_SIGNATURE,
+        "getChannelState(bytes32)",
         &[Token::FixedBytes(*channel_id)],
     );
-    let block = match block {
-        Some(number) => Value::from(format!("{number:#x}")),
-        None => Value::from(PENDING_BLOCK),
+    let block = block.map_or_else(
+        || Value::from("pending"),
+        |n| Value::from(format!("{n:#x}")),
+    );
+    let call = json!({
+        "to": format!("{TIP20_CHANNEL_RESERVE_ADDRESS:#x}"),
+        "input": hex::encode_prefixed(&input),
+        "feeToken": null,
+        "calls": [],
+        "keyType": null,
+        "keyData": null,
+    });
+    let read_err = |e: &dyn std::fmt::Display| {
+        Fault::http(format!("failed to read TIP-1034 channel state: {e}"))
     };
-    let result: String = rpc
-        .call_as(
-            "eth_call",
-            json!([call_request(TIP20_CHANNEL_RESERVE_ADDRESS, &input), block]),
-        )
+    let raw: String = rpc
+        .call_as("eth_call", json!([call, block]))
         .await
-        .map_err(|error| Fault::http(format!("failed to read TIP-1034 channel state: {error}")))?;
-    let data = hex::decode(&result)
-        .map_err(|error| Fault::http(format!("failed to read TIP-1034 channel state: {error}")))?;
-    decode_channel_state(&data)
+        .map_err(|e| read_err(&e))?;
+    let data = hex::decode(&raw).map_err(|e| read_err(&e))?;
+    let mut dec = abi::Decoder::new(&data);
+    let mut low = |n: usize| -> Result<u128, Fault> {
+        let w = dec
+            .word()
+            .map_err(|e| Fault::http(format!("failed to decode TIP-1034 channel state: {e}")))?;
+        Ok(w[abi::WORD - n..]
+            .iter()
+            .fold(0u128, |v, &b| (v << 8) | u128::from(b)))
+    };
+    Ok(OnChainChannelState {
+        settled: low(12)?,
+        deposit: low(12)?,
+        close_requested_at: low(4)? as u64,
+    })
 }

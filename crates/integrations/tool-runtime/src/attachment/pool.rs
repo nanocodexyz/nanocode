@@ -1,17 +1,7 @@
-use super::{
-    AttachmentError, AttachmentTarget, RemoteMode, RemoteRunner, RunnerConnection,
-    catalog_wait_error, dial_upgrade_error, host::DialedSocket, routing::Route,
-    websocket_upgrade_error,
-};
-use crate::{
-    embedded::CodeModeHost,
-    remote::{CodeModeExecutors, SocketPolicy, SocketShutdown, SocketTransport},
-};
-use nanocode_sync::{SinkExt, StreamExt, future};
 use std::{
     collections::{BTreeMap, HashSet},
     fmt,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{
         Arc, Weak,
         atomic::{AtomicBool, Ordering},
@@ -19,15 +9,38 @@ use std::{
     time::Duration,
 };
 
-use nanocode_executor::{AbortHandle, JoinHandle, JoinSet};
-use nanocode_executor::{TcpListener, TcpStream};
-use nanocode_sync::Signal;
-use nanocode_sync::{Atom, Ordered, Slot};
-use nanocode_sync::{mpsc, watch};
+use nanocode_executor::{AbortHandle, JoinHandle, JoinSet, TcpListener, TcpStream};
+use nanocode_http::types::{HeaderValue, StatusCode, header};
+use nanocode_sync::{Atom, Ordered, Signal, Slot, StreamExt, future::BoxFuture, mpsc, watch};
 use nanocode_websocket::{
     CloseCode, CloseFrame, Message,
     server::{ErrorResponse, Request, Response},
 };
+
+use super::{
+    AttachmentError, AttachmentTarget, RemoteMode, RemoteRunner, RunnerConnection, TextFrames,
+    build_ws_request, catalog_err, catalog_wait_error, dial_upgrade_error, driver,
+    extract_bearer_auth, host::DialedSocket, reconnect_delay, routing::Route, transport_err,
+    websocket_upgrade_error,
+};
+use crate::{
+    embedded::CodeModeHost,
+    remote::{
+        CodeModeExecutors, SocketPolicy, SocketShutdown, SocketTransport, WIRE_HEADER,
+        WIRE_ZSTD_STREAM, WireDecoder, negotiate_wire,
+    },
+};
+
+const T: &str = "nanocode_code_mode::attachment";
+const UNNAMED_EXECUTOR: &str = "executor";
+const DUPLICATE_EXECUTOR: &str = "another runner already uses this name; pass a different --name";
+
+fn validate_workspace(ws: Option<&Path>) -> Result<(), AttachmentError> {
+    if ws.is_some_and(|w| !w.is_absolute()) {
+        return Err(catalog_err("runner workspace override must be absolute"));
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct Runner {
@@ -59,24 +72,16 @@ impl Runner {
             call_timeout: self.timeout,
         }
     }
-    pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
-        self.workspace = Some(workspace.into());
+    pub fn workspace(mut self, ws: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(ws.into());
         self
     }
     pub fn validate(&self) -> Result<(), AttachmentError> {
-        if self
-            .workspace
-            .as_ref()
-            .is_some_and(|workspace| !workspace.is_absolute())
-        {
-            return Err(AttachmentError::Catalog(
-                "runner workspace override must be absolute".into(),
-            ));
-        }
+        validate_workspace(self.workspace.as_deref())?;
         AttachmentTarget::new(&self.endpoint, self.token.clone())?;
         let remote = RemoteRunner::new(&self.name)?;
-        if let Some(timeout) = self.timeout {
-            remote.with_call_timeout(timeout)?;
+        if let Some(t) = self.timeout {
+            remote.with_call_timeout(t)?;
         }
         Ok(())
     }
@@ -118,6 +123,7 @@ impl Runner {
         self
     }
 }
+
 impl fmt::Debug for Runner {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Runner")
@@ -137,35 +143,24 @@ pub struct RunnerServerConfig {
     workspace: Option<PathBuf>,
     session: Option<String>,
 }
+
 impl RunnerServerConfig {
-    pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
-        self.workspace = Some(workspace.into());
+    pub fn workspace(mut self, ws: impl Into<PathBuf>) -> Self {
+        self.workspace = Some(ws.into());
         self
     }
     pub fn validate(&self) -> Result<(), AttachmentError> {
-        if self
-            .workspace
-            .as_ref()
-            .is_some_and(|workspace| !workspace.is_absolute())
-        {
-            return Err(AttachmentError::Catalog(
-                "runner workspace override must be absolute".into(),
-            ));
-        }
+        validate_workspace(self.workspace.as_deref())?;
         if self.address.trim().is_empty() {
-            return Err(error("runner listen address must not be empty"));
+            return Err(transport_err("runner listen address must not be empty"));
         }
-        if self
-            .token
-            .as_ref()
-            .is_some_and(|token| token.trim().is_empty())
-        {
+        if self.token.as_ref().is_some_and(|t| t.trim().is_empty()) {
             return Err(AttachmentError::Authentication(
                 "bearer credential must not be empty".into(),
             ));
         }
-        if let Some(timeout) = self.timeout {
-            RemoteRunner::new("validation")?.with_call_timeout(timeout)?;
+        if let Some(t) = self.timeout {
+            RemoteRunner::new("validation")?.with_call_timeout(t)?;
         }
         Ok(())
     }
@@ -200,6 +195,7 @@ impl RunnerServerConfig {
         self
     }
 }
+
 impl fmt::Debug for RunnerServerConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunnerServerConfig")
@@ -215,11 +211,13 @@ pub enum RunnerStatus {
     Disconnected,
     Failed(String),
 }
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RunnerProtocol {
     Tools,
     CodeMode,
 }
+
 #[derive(Clone, Debug)]
 pub struct RunnerInfo {
     pub name: String,
@@ -230,11 +228,14 @@ pub struct RunnerInfo {
     pub tool_count: usize,
     pub protocol: RunnerProtocol,
 }
+
 #[derive(Clone, Debug)]
 pub enum RunnerEvent {
     StatusChanged { info: RunnerInfo },
     Failed { name: String, error: String },
 }
+
+pub type Started = watch::Receiver<Option<Result<(), AttachmentError>>>;
 
 #[derive(Clone)]
 pub struct RunnerPool {
@@ -249,6 +250,7 @@ impl Default for RunnerPool {
         }
     }
 }
+
 struct PoolInner {
     state: Atom<PoolState>,
     events: Ordered<Vec<RunnerEvent>>,
@@ -265,6 +267,7 @@ impl Default for PoolInner {
         }
     }
 }
+
 #[derive(Clone, Default)]
 struct PoolState {
     revision: u64,
@@ -274,6 +277,7 @@ struct PoolState {
     servers: Vec<Arc<ServerInner>>,
     closed: bool,
 }
+
 struct ExecutorEntry {
     config: Option<Runner>,
     endpoint: String,
@@ -291,8 +295,8 @@ struct ExecutorEntry {
 impl Drop for ExecutorEntry {
     fn drop(&mut self) {
         self.shutdown.close();
-        if let Some(monitor) = self.monitor.take() {
-            monitor.abort();
+        if let Some(m) = self.monitor.take() {
+            m.abort();
         }
     }
 }
@@ -309,6 +313,7 @@ impl ExecutorEntry {
         }
     }
 }
+
 struct Entry {
     remote: RemoteRunner,
     endpoint: String,
@@ -324,32 +329,75 @@ struct Entry {
 impl Drop for Entry {
     fn drop(&mut self) {
         self.cancel.fire();
-        if let Some(monitor) = self.monitor.take() {
-            monitor.abort();
+        if let Some(m) = self.monitor.take() {
+            m.abort();
         }
     }
 }
+impl Entry {
+    fn info(&self, name: &str) -> RunnerInfo {
+        tools_info(
+            name,
+            &self.endpoint,
+            self.mode,
+            self.status.borrow().clone(),
+            self.workspace.as_ref(),
+            &self.remote,
+        )
+    }
+}
+
+fn tools_info(
+    name: &str,
+    endpoint: &str,
+    mode: RemoteMode,
+    status: RunnerStatus,
+    workspace: Option<&PathBuf>,
+    remote: &RemoteRunner,
+) -> RunnerInfo {
+    let tools = remote.tools_snapshot();
+    RunnerInfo {
+        name: name.into(),
+        endpoint: endpoint.into(),
+        mode,
+        status,
+        workspace: workspace.cloned().or_else(|| {
+            tools
+                .as_ref()
+                .and_then(|t| t.workspace().map(PathBuf::from))
+        }),
+        tool_count: tools.map_or(0, |t| t.iter().count()),
+        protocol: RunnerProtocol::Tools,
+    }
+}
+
+enum Refusal {
+    Revoked,
+    Duplicate,
+    Failed(AttachmentError),
+}
+
 impl PoolInner {
     fn commit<R>(&self, mut change: impl FnMut(&mut PoolState) -> (R, Vec<RunnerEvent>)) -> R {
-        let (output, revision, events) = self.state.update(|state| {
-            state.revision += 1;
-            let (output, events) = change(state);
-            (output, state.revision, events)
+        let (out, rev, evs) = self.state.update(|s| {
+            s.revision += 1;
+            let (out, evs) = change(s);
+            (out, s.revision, evs)
         });
-        self.publish(revision, events);
-        output
+        self.publish(rev, evs);
+        out
     }
     fn try_commit<R, E>(
         &self,
         mut change: impl FnMut(&mut PoolState) -> Result<(R, Vec<RunnerEvent>), E>,
     ) -> Result<R, E> {
-        let (output, revision, events) = self.state.modify(|state| {
-            let (output, events) = change(state)?;
-            state.revision += 1;
-            Ok((output, state.revision, events))
+        let (out, rev, evs) = self.state.modify(|s| {
+            let (out, evs) = change(s)?;
+            s.revision += 1;
+            Ok((out, s.revision, evs))
         })?;
-        self.publish(revision, events);
-        Ok(output)
+        self.publish(rev, evs);
+        Ok(out)
     }
     fn publish(&self, revision: u64, events: Vec<RunnerEvent>) {
         self.events.publish(revision, events, |events| {
@@ -357,22 +405,22 @@ impl PoolInner {
                 return;
             }
             let mut stale = false;
-            for subscriber in self.subscribers.get().iter() {
-                for event in &events {
-                    stale |= subscriber.send(event.clone()).is_err();
+            for sub in self.subscribers.get().iter() {
+                for ev in &events {
+                    stale |= sub.send(ev.clone()).is_err();
                 }
             }
             if stale {
-                self.subscribers
-                    .update(|subscribers| subscribers.retain(|sender| !sender.is_closed()));
+                self.subscribers.update(|s| s.retain(|tx| !tx.is_closed()));
             }
         });
     }
     fn emit(&self, event: RunnerEvent) {
         self.commit(|_| ((), vec![event.clone()]));
     }
+
     fn update(&self, name: &str, status: RunnerStatus, identity: &Arc<()>) {
-        let Some(entry) = self.state.read(|state| state.runners.get(name).cloned()) else {
+        let Some(entry) = self.state.read(|s| s.runners.get(name).cloned()) else {
             return;
         };
         if !Arc::ptr_eq(&entry.identity, identity)
@@ -383,7 +431,7 @@ impl PoolInner {
         }
         entry.status.send_replace(status.clone());
         let info = entry.info(name);
-        nanocode_trace::info!(target: "nanocode_code_mode::attachment", runner = name, ?status, "runner status changed");
+        nanocode_trace::info!(target: T, runner = name, ?status, "runner status changed");
         let mut events = vec![RunnerEvent::StatusChanged { info }];
         if let RunnerStatus::Failed(error) = status {
             events.push(RunnerEvent::Failed {
@@ -393,32 +441,51 @@ impl PoolInner {
         }
         self.commit(|_| ((), events.clone()));
     }
-}
-impl Entry {
-    fn info(&self, name: &str) -> RunnerInfo {
-        let tools = self.remote.tools_snapshot();
-        RunnerInfo {
-            name: name.into(),
-            endpoint: self.endpoint.clone(),
-            mode: self.mode,
-            status: self.status.borrow().clone(),
-            workspace: self.workspace.clone().or_else(|| {
-                tools
-                    .as_ref()
-                    .and_then(|tools| tools.workspace().map(PathBuf::from))
-            }),
-            tool_count: tools.map_or(0, |tools| tools.iter().count()),
-            protocol: RunnerProtocol::Tools,
+
+    fn insert_runner(
+        self: &Arc<Self>,
+        name: &str,
+        remote: RemoteRunner,
+        endpoint: String,
+        mode: RemoteMode,
+        workspace: Option<PathBuf>,
+        connection: Option<RunnerConnection>,
+        admissible: impl Fn(&PoolState) -> Result<(), AttachmentError>,
+    ) -> Result<(Arc<Entry>, Arc<Signal>, Arc<()>), AttachmentError> {
+        let status = watch::channel(RunnerStatus::Connecting).0;
+        let cancel = Arc::new(Signal::new());
+        let identity = Arc::new(());
+        let mon = monitor(
+            Arc::downgrade(self),
+            name.to_owned(),
+            remote.clone(),
+            identity.clone(),
+        );
+        let entry = Arc::new(Entry {
+            remote,
+            endpoint,
+            mode,
+            status,
+            connection: Slot::new(connection),
+            cancel: cancel.clone(),
+            monitor: Slot::new(Some(mon)),
+            identity: identity.clone(),
+            active: AtomicBool::new(true),
+            workspace,
+        });
+        let info = entry.info(name);
+        if let Err(e) = self.try_commit(|s| {
+            admissible(s)?;
+            s.runners.insert(name.to_owned(), Arc::clone(&entry));
+            Ok::<_, AttachmentError>(((), vec![RunnerEvent::StatusChanged { info: info.clone() }]))
+        }) {
+            if let Some(m) = entry.monitor.take() {
+                m.abort();
+            }
+            return Err(e);
         }
+        Ok((entry, cancel, identity))
     }
-}
-enum Refusal {
-    Revoked,
-    Duplicate,
-    Failed(AttachmentError),
-}
-fn error(value: impl fmt::Display) -> AttachmentError {
-    AttachmentError::Transport(value.to_string().into())
 }
 
 impl RunnerPool {
@@ -442,11 +509,10 @@ impl RunnerPool {
         });
     }
     pub fn servers(&self) -> Vec<RunnerServer> {
-        self.inner.state.read(|state| {
-            state
-                .servers
+        self.inner.state.read(|s| {
+            s.servers
                 .iter()
-                .filter(|server| !server.cancel.is_fired())
+                .filter(|srv| !srv.cancel.is_fired())
                 .map(|inner| RunnerServer {
                     inner: inner.clone(),
                 })
@@ -455,81 +521,60 @@ impl RunnerPool {
     }
     pub fn start(&self, config: Runner) -> Result<RunnerHandle, AttachmentError> {
         let name = config.name.clone();
-        let result = self.start_inner(config, None);
-        if let Err(error) = &result {
-            self.report_failure(name, error.to_string());
+        let res = self.start_inner(config, None);
+        if let Err(e) = &res {
+            self.report_failure(name, e.to_string());
         }
-        result
+        res
     }
+
     fn start_inner(
         &self,
         config: Runner,
         initial: Option<(DialedSocket, String)>,
     ) -> Result<RunnerHandle, AttachmentError> {
         config.validate()?;
-        nanocode_platform::Handle::try_current().map_err(error)?;
+        nanocode_platform::Handle::try_current().map_err(transport_err)?;
         super::install_default_rustls_crypto_provider();
         let target = AttachmentTarget::new(&config.endpoint, config.token)?;
         let mut remote = RemoteRunner::new(&config.name)?;
-        if let Some(timeout) = config.timeout {
-            remote = remote.with_call_timeout(timeout)?;
+        if let Some(t) = config.timeout {
+            remote = remote.with_call_timeout(t)?;
         }
-        let admissible = |state: &PoolState| {
-            validate_registration(state, &config.name, config.mode)?;
+        let admissible = |s: &PoolState| {
+            validate_registration(s, &config.name, config.mode)?;
             if config.mode == RemoteMode::Replace
-                && state
-                    .servers
+                && s.servers
                     .iter()
-                    .any(|server| server.mode == RemoteMode::Replace && !server.cancel.is_fired())
+                    .any(|srv| srv.mode == RemoteMode::Replace && !srv.cancel.is_fired())
             {
-                return Err(AttachmentError::Catalog(
-                    "a replacement listener is already configured".into(),
-                ));
+                return Err(catalog_err("a replacement listener is already configured"));
             }
             Ok(())
         };
         self.inner.state.read(admissible)?;
         let connection = remote.connect_established(target, initial)?;
-        let status = watch::channel(RunnerStatus::Connecting).0;
-        let identity = Arc::new(());
-        let handle = RunnerHandle {
-            pool: self.clone(),
-            name: config.name.clone(),
-            endpoint: config.endpoint.clone(),
-            mode: config.mode,
-            workspace: config.workspace.clone(),
-            kind: HandleKind::Tools(remote.clone()),
-            identity: identity.clone(),
-            status: status.subscribe(),
-        };
-        let monitor = monitor(
-            Arc::downgrade(&self.inner),
-            config.name.clone(),
+        let (entry, _, identity) = self.inner.insert_runner(
+            &config.name,
             remote.clone(),
-            identity.clone(),
-        );
-        let entry = Arc::new(Entry {
-            remote,
+            config.endpoint.clone(),
+            config.mode,
+            config.workspace.clone(),
+            Some(connection),
+            admissible,
+        )?;
+        Ok(RunnerHandle {
+            pool: self.clone(),
+            name: config.name,
             endpoint: config.endpoint,
             mode: config.mode,
-            status,
-            connection: Slot::new(Some(connection)),
-            cancel: Arc::new(Signal::new()),
-            monitor: Slot::new(Some(monitor)),
-            identity,
-            active: AtomicBool::new(true),
             workspace: config.workspace,
-        });
-        let info = entry.info(&config.name);
-        self.inner.try_commit(|state| {
-            admissible(state)?;
-            state
-                .runners
-                .insert(config.name.clone(), Arc::clone(&entry));
-            Ok::<_, AttachmentError>(((), vec![RunnerEvent::StatusChanged { info: info.clone() }]))
-        })?;
-        Ok(handle)
+            kind: HandleKind::Tools(remote),
+            identity,
+            status: entry.status.subscribe(),
+        })
     }
+
     #[must_use]
     pub fn awaiting_replacement(&self) -> bool {
         self.inner.code_mode.awaiting_replacement()
@@ -541,14 +586,14 @@ impl RunnerPool {
             .code_mode
             .replacement()
             .await
-            .map(|(name, host)| (name.to_string(), host.describe()))
+            .map(|(n, h)| (n.to_string(), h.describe()))
     }
     pub fn keep_connected(&self, config: Runner) -> Result<Started, AttachmentError> {
         config.validate()?;
         if config.mode == RemoteMode::Replace {
             self.inner.code_mode.await_replacement(true);
         }
-        nanocode_platform::Handle::try_current().map_err(error)?;
+        nanocode_platform::Handle::try_current().map_err(transport_err)?;
         let (receipt, started) = watch::channel(None);
         nanocode_platform::spawn_task(supervise(Arc::downgrade(&self.inner), config, receipt));
         Ok(started)
@@ -556,23 +601,24 @@ impl RunnerPool {
     pub fn connect<'call>(
         &'call self,
         config: Runner,
-    ) -> nanocode_sync::future::BoxFuture<'call, Result<RunnerHandle, AttachmentError>> {
+    ) -> BoxFuture<'call, Result<RunnerHandle, AttachmentError>> {
         Box::pin(async move {
             let name = config.name.clone();
-            let result = self.connect_detected(config).await;
-            if let Err(error) = &result {
-                self.report_failure(name, error.to_string());
+            let res = self.connect_detected(config).await;
+            if let Err(e) = &res {
+                self.report_failure(name, e.to_string());
             }
-            result
+            res
         })
     }
+
     async fn connect_detected(&self, config: Runner) -> Result<RunnerHandle, AttachmentError> {
         config.validate()?;
-        nanocode_platform::Handle::try_current().map_err(error)?;
+        nanocode_platform::Handle::try_current().map_err(transport_err)?;
         super::install_default_rustls_crypto_provider();
         self.inner
             .state
-            .read(|state| validate_registration(state, &config.name, config.mode))?;
+            .read(|s| validate_registration(s, &config.name, config.mode))?;
         let target = AttachmentTarget::new(&config.endpoint, config.token.clone())?;
         let (socket, first, decoder) = dial(&target, &config.name).await?;
         if code_mode_catalog(&first) {
@@ -584,13 +630,13 @@ impl RunnerPool {
                 config.timeout,
             )
             .await
-            .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
+            .map_err(catalog_err)?;
             let name = match transport.name() {
-                Some(advertised) if !config.named => {
+                Some(adv) if !config.named => {
                     self.inner
                         .state
-                        .read(|state| validate_registration(state, advertised, config.mode))?;
-                    advertised.to_owned()
+                        .read(|s| validate_registration(s, adv, config.mode))?;
+                    adv.to_owned()
                 }
                 _ => config.name.clone(),
             };
@@ -612,23 +658,21 @@ impl RunnerPool {
         let timeout = config.timeout;
         let handle = self.start_inner(config, Some((socket, first)))?;
         let wait = handle.ready();
-        let result = match timeout {
-            Some(timeout) => nanocode_platform::timeout(timeout, wait)
+        let res = match timeout {
+            Some(t) => nanocode_platform::timeout(t, wait)
                 .await
-                .map_err(error)
-                .and_then(|result| result),
+                .map_err(transport_err)
+                .and_then(|r| r),
             None => wait.await,
         };
-        if let Err(error) = result {
+        if let Err(e) = res {
             handle.disconnect().await?;
-            return Err(error);
+            return Err(e);
         }
         Ok(handle)
     }
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "each executor registration supplies its own connection facts"
-    )]
+
+    #[allow(clippy::too_many_arguments)]
     fn register_executor(
         &self,
         name: String,
@@ -658,7 +702,7 @@ impl RunnerPool {
             identity: identity.clone(),
             status: status.subscribe(),
         };
-        let monitor = executor_monitor(
+        let mon = executor_monitor(
             Arc::downgrade(&self.inner),
             name.clone(),
             identity.clone(),
@@ -677,32 +721,30 @@ impl RunnerPool {
             shutdown: shutdown.clone(),
             closed,
             host: Arc::clone(&host),
-            monitor: Slot::new(Some(monitor)),
+            monitor: Slot::new(Some(mon)),
         });
-        let registered = self.inner.state.modify(|state| {
-            if state.closed {
+        let reg = self.inner.state.modify(|s| {
+            if s.closed {
                 return Err(Refusal::Failed(AttachmentError::Closed));
             }
             if reconnect {
-                if let Some(runtime_id) = &runtime_id
-                    && state
-                        .revocations
-                        .contains(&(name.clone(), runtime_id.clone()))
+                if let Some(rt) = &runtime_id
+                    && s.revocations.contains(&(name.clone(), rt.clone()))
                 {
                     return Err(Refusal::Revoked);
                 }
             } else {
-                state.revocations.retain(|(revoked, _)| *revoked != name);
+                s.revocations.retain(|(r, _)| *r != name);
             }
-            let duplicate = state
+            let dup = s
                 .runners
                 .get(&name)
-                .is_some_and(|entry| entry.active.load(Ordering::SeqCst))
-                || state.executors.get(&name).is_some_and(|entry| {
-                    *entry.status.borrow() == RunnerStatus::Ready
-                        && !(reconnect && runtime_id.is_some() && entry.runtime_id == runtime_id)
+                .is_some_and(|e| e.active.load(Ordering::SeqCst))
+                || s.executors.get(&name).is_some_and(|e| {
+                    *e.status.borrow() == RunnerStatus::Ready
+                        && !(reconnect && runtime_id.is_some() && e.runtime_id == runtime_id)
                 });
-            if duplicate {
+            if dup {
                 return Err(Refusal::Duplicate);
             }
             if mode == RemoteMode::Replace
@@ -710,36 +752,34 @@ impl RunnerPool {
                     .inner
                     .code_mode
                     .default_executor()
-                    .is_some_and(|current| *current != *name)
+                    .is_some_and(|c| *c != *name)
             {
-                return Err(Refusal::Failed(AttachmentError::Catalog(
-                    "a replacement Code Mode executor is already configured".into(),
+                return Err(Refusal::Failed(catalog_err(
+                    "a replacement Code Mode executor is already configured",
                 )));
             }
-            state.revision += 1;
-            state.executors.insert(name.clone(), Arc::clone(&entry));
-            Ok(state.revision)
+            s.revision += 1;
+            s.executors.insert(name.clone(), Arc::clone(&entry));
+            Ok(s.revision)
         });
-        let revision = match registered {
-            Ok(revision) => revision,
+        let revision = match reg {
+            Ok(r) => r,
             Err(refusal) => {
-                if let Some(monitor) = entry.monitor.take() {
-                    monitor.abort();
+                if let Some(m) = entry.monitor.take() {
+                    m.abort();
                 }
                 return Err(match refusal {
                     Refusal::Revoked => {
                         shutdown.revoke();
-                        AttachmentError::Fenced(super::driver::ATTACHMENT_REVOKED_REASON.into())
+                        AttachmentError::Fenced(driver::ATTACHMENT_REVOKED_REASON.into())
                     }
                     Refusal::Duplicate => {
                         if reconnect {
                             shutdown.reject(DUPLICATE_EXECUTOR);
                         }
-                        AttachmentError::Catalog(
-                            format!("runner `{name}` is already registered").into(),
-                        )
+                        catalog_err(format!("runner `{name}` is already registered"))
                     }
-                    Refusal::Failed(error) => error,
+                    Refusal::Failed(e) => e,
                 });
             }
         };
@@ -752,20 +792,15 @@ impl RunnerPool {
                 .code_mode
                 .set_default(Some(Arc::from(name.as_str())));
         }
-        let current = self.inner.state.read(|state| {
-            state
-                .executors
-                .get(&name)
-                .map(|current| Arc::clone(&current.host))
-        });
-        if !current
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, &host))
-        {
+        let current = self
+            .inner
+            .state
+            .read(|s| s.executors.get(&name).map(|e| Arc::clone(&e.host)));
+        if !current.as_ref().is_some_and(|c| Arc::ptr_eq(c, &host)) {
             if self.inner.code_mode.remove_host(&name, &host)
-                && let Some(current) = current.clone()
+                && let Some(c) = current.clone()
             {
-                self.inner.code_mode.insert(name.as_str(), current);
+                self.inner.code_mode.insert(name.as_str(), c);
             }
             if current.is_none() && mode == RemoteMode::Replace {
                 self.inner.code_mode.clear_selections(&name);
@@ -773,85 +808,81 @@ impl RunnerPool {
             return Ok(handle);
         }
         let info = entry.info(&name);
-        nanocode_trace::info!(target: "nanocode_code_mode::attachment", runner = name, "Code Mode executor registered");
+        nanocode_trace::info!(target: T, runner = name, "Code Mode executor registered");
         self.inner.emit(RunnerEvent::StatusChanged { info });
         Ok(handle)
     }
+
     pub fn connected_hands(&self) -> Vec<RunnerSpec> {
-        self.inner.state.read(|state| {
-            state
-                .executors
+        self.inner.state.read(|s| {
+            s.executors
                 .values()
-                .filter(|entry| *entry.status.borrow() == RunnerStatus::Ready)
-                .filter_map(|entry| entry.config.as_ref().map(Runner::spec))
+                .filter(|e| *e.status.borrow() == RunnerStatus::Ready)
+                .filter_map(|e| e.config.as_ref().map(Runner::spec))
                 .collect()
         })
     }
     pub fn list(&self) -> Vec<RunnerInfo> {
-        let state = self.inner.state.get();
-        let mut runners = state
+        let s = self.inner.state.get();
+        let mut out: Vec<_> = s
             .runners
             .iter()
-            .map(|(name, entry)| entry.info(name))
-            .chain(state.executors.iter().map(|(name, entry)| entry.info(name)))
-            .collect::<Vec<_>>();
-        runners.sort_by(|left, right| left.name.cmp(&right.name));
-        runners
+            .map(|(n, e)| e.info(n))
+            .chain(s.executors.iter().map(|(n, e)| e.info(n)))
+            .collect();
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        out
     }
     pub fn subscribe(&self) -> mpsc::UnboundedReceiver<RunnerEvent> {
-        let (sender, receiver) = mpsc::unbounded_channel();
-        self.inner
-            .subscribers
-            .update(|subscribers| subscribers.push(sender.clone()));
-        receiver
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.inner.subscribers.update(|s| s.push(tx.clone()));
+        rx
     }
     pub fn disconnect<'call>(
         &'call self,
         name: &'call str,
-    ) -> nanocode_sync::future::BoxFuture<'call, Result<(), AttachmentError>> {
+    ) -> BoxFuture<'call, Result<(), AttachmentError>> {
         Box::pin(async move { self.disconnect_entry(name, None).await })
     }
+
     async fn disconnect_entry(
         &self,
         name: &str,
         identity: Option<&Arc<()>>,
     ) -> Result<(), AttachmentError> {
-        if let Some(closed) = self.disconnect_executor(name, identity, true)? {
-            Self::executor_closed(closed).await;
+        if let Some(mut closed) = self.disconnect_executor(name, identity, true)? {
+            let _ = closed.wait_for(Option::is_some).await;
             return Ok(());
         }
         Self::wait_disconnected(self.begin_disconnect(name, identity)?).await
     }
+
     fn disconnect_executor(
         &self,
         name: &str,
         identity: Option<&Arc<()>>,
         revoke: bool,
     ) -> Result<Option<watch::Receiver<Option<String>>>, AttachmentError> {
-        let entry = self.inner.try_commit(|state| {
-            let Some(entry) = state.executors.get(name) else {
+        let entry = self.inner.try_commit(|s| {
+            let Some(e) = s.executors.get(name) else {
                 return Ok((None, Vec::new()));
             };
-            if identity.is_some_and(|identity| !Arc::ptr_eq(&entry.identity, identity)) {
-                return Err(error(format!(
+            if identity.is_some_and(|id| !Arc::ptr_eq(&e.identity, id)) {
+                return Err(transport_err(format!(
                     "runner handle `{name}` is stale; the name belongs to a newer registration"
                 )));
             }
-            let Some(entry) = state.executors.remove(name) else {
+            let Some(e) = s.executors.remove(name) else {
                 return Ok((None, Vec::new()));
             };
-            let mut info = entry.info(name);
+            let mut info = e.info(name);
             info.status = RunnerStatus::Disconnected;
-            if revoke && let Some(runtime_id) = &entry.runtime_id {
-                state
-                    .revocations
-                    .insert((name.to_owned(), runtime_id.clone()));
+            if revoke && let Some(rt) = &e.runtime_id {
+                s.revocations.insert((name.to_owned(), rt.clone()));
             }
-            Ok((Some(entry), vec![RunnerEvent::StatusChanged { info }]))
+            Ok((Some(e), vec![RunnerEvent::StatusChanged { info }]))
         })?;
-        let Some(entry) = entry else {
-            return Ok(None);
-        };
+        let Some(entry) = entry else { return Ok(None) };
         entry.status.send_replace(RunnerStatus::Disconnected);
         self.inner.code_mode.remove_host(name, &entry.host);
         self.inner.code_mode.clear_selections(name);
@@ -862,36 +893,34 @@ impl RunnerPool {
         }
         Ok(Some(entry.closed.clone()))
     }
-    async fn executor_closed(mut closed: watch::Receiver<Option<String>>) {
-        let _ = closed.wait_for(Option::is_some).await;
-    }
+
     fn begin_disconnect(
         &self,
         name: &str,
         identity: Option<&Arc<()>>,
     ) -> Result<RemoteRunner, AttachmentError> {
-        let entry = self.inner.try_commit(|state| {
-            let entry = state
+        let entry = self.inner.try_commit(|s| {
+            let e = s
                 .runners
                 .get(name)
                 .cloned()
-                .ok_or_else(|| error(format!("runner `{name}` is not registered")))?;
-            if identity.is_some_and(|identity| !Arc::ptr_eq(&entry.identity, identity)) {
-                return Err(error(format!(
+                .ok_or_else(|| transport_err(format!("runner `{name}` is not registered")))?;
+            if identity.is_some_and(|id| !Arc::ptr_eq(&e.identity, id)) {
+                return Err(transport_err(format!(
                     "runner handle `{name}` is stale; the name belongs to a newer registration"
                 )));
             }
-            entry.active.store(false, Ordering::SeqCst);
-            if let Some(runtime_id) = entry.remote.runtime_id() {
-                state.revocations.insert((name.to_owned(), runtime_id));
+            e.active.store(false, Ordering::SeqCst);
+            if let Some(rt) = e.remote.runtime_id() {
+                s.revocations.insert((name.to_owned(), rt));
             }
-            let mut info = entry.info(name);
+            let mut info = e.info(name);
             info.status = RunnerStatus::Disconnected;
-            Ok((entry, vec![RunnerEvent::StatusChanged { info }]))
+            Ok((e, vec![RunnerEvent::StatusChanged { info }]))
         })?;
         entry.cancel.fire();
-        if let Some(monitor) = entry.monitor.take() {
-            monitor.abort();
+        if let Some(m) = entry.monitor.take() {
+            m.abort();
         }
         entry.connection.take();
         entry.status.send_replace(RunnerStatus::Disconnected);
@@ -899,42 +928,42 @@ impl RunnerPool {
         remote.revoke();
         Ok(remote)
     }
+
     async fn wait_disconnected(remote: RemoteRunner) -> Result<(), AttachmentError> {
-        let mut connected = remote.connection_status();
-        connected
-            .wait_for(|connected| !connected)
+        remote
+            .connection_status()
+            .wait_for(|c| !c)
             .await
-            .map_err(error)?;
+            .map_err(transport_err)?;
         Ok(())
     }
-    pub fn shutdown<'call>(
-        &'call self,
-    ) -> nanocode_sync::future::BoxFuture<'call, Result<(), AttachmentError>> {
+
+    pub fn shutdown<'call>(&'call self) -> BoxFuture<'call, Result<(), AttachmentError>> {
         Box::pin(async move {
-            let (names, executors, servers) = self.inner.commit(|state| {
-                state.closed = true;
+            let (names, executors, servers) = self.inner.commit(|s| {
+                s.closed = true;
                 (
                     (
-                        state.runners.keys().cloned().collect::<Vec<_>>(),
-                        state.executors.keys().cloned().collect::<Vec<_>>(),
-                        std::mem::take(&mut state.servers),
+                        s.runners.keys().cloned().collect::<Vec<_>>(),
+                        s.executors.keys().cloned().collect::<Vec<_>>(),
+                        std::mem::take(&mut s.servers),
                     ),
                     Vec::new(),
                 )
             });
-            for inner in &servers {
-                inner.cancel.fire();
+            for srv in &servers {
+                srv.cancel.fire();
             }
-            let executors = executors
+            let closed_list: Vec<_> = executors
                 .iter()
-                .map(|name| self.disconnect_executor(name, None, false))
-                .collect::<Result<Vec<_>, _>>()?;
-            let remotes = names
+                .map(|n| self.disconnect_executor(n, None, false))
+                .collect::<Result<_, _>>()?;
+            let remotes: Vec<_> = names
                 .into_iter()
-                .map(|name| self.begin_disconnect(&name, None))
-                .collect::<Result<Vec<_>, _>>()?;
-            for closed in executors.into_iter().flatten() {
-                Self::executor_closed(closed).await;
+                .map(|n| self.begin_disconnect(&n, None))
+                .collect::<Result<_, _>>()?;
+            for mut closed in closed_list.into_iter().flatten() {
+                let _ = closed.wait_for(Option::is_some).await;
             }
             for remote in remotes {
                 Self::wait_disconnected(remote).await?;
@@ -946,27 +975,27 @@ impl RunnerPool {
             Ok(())
         })
     }
-    pub(crate) fn catalog_revision(&self) -> Option<u64> {
-        self.inner.state.read(|state| {
-            (state.runners.is_empty() && state.executors.is_empty()).then_some(state.revision)
-        })
-    }
 
+    pub(crate) fn catalog_revision(&self) -> Option<u64> {
+        self.inner
+            .state
+            .read(|s| (s.runners.is_empty() && s.executors.is_empty()).then_some(s.revision))
+    }
     pub(crate) fn routes(&self) -> Vec<Route> {
-        self.inner.state.read(|state| {
-            state
-                .runners
+        self.inner.state.read(|s| {
+            s.runners
                 .values()
-                .filter(|entry| entry.active.load(Ordering::SeqCst) && entry.remote.is_connected())
-                .filter_map(|entry| {
-                    let tools = entry.remote.tools_snapshot()?;
+                .filter(|e| e.active.load(Ordering::SeqCst) && e.remote.is_connected())
+                .filter_map(|e| {
+                    let tools = e.remote.tools_snapshot()?;
+                    let workspace = e
+                        .workspace
+                        .clone()
+                        .or_else(|| tools.workspace().map(PathBuf::from))?;
                     Some(Route {
-                        workspace: entry
-                            .workspace
-                            .clone()
-                            .or_else(|| tools.workspace().map(PathBuf::from))?,
+                        workspace,
                         tools,
-                        mode: entry.mode,
+                        mode: e.mode,
                     })
                 })
                 .collect()
@@ -975,69 +1004,61 @@ impl RunnerPool {
     pub(crate) fn reserved_mounts(&self) -> Vec<String> {
         self.inner
             .state
-            .read(|state| state.runners.keys().cloned().collect())
+            .read(|s| s.runners.keys().cloned().collect())
     }
     pub(crate) fn replacement(&self) -> Option<String> {
-        let state = self.inner.state.get();
-        state
-            .runners
+        let s = self.inner.state.get();
+        s.runners
             .iter()
-            .find(|(_, entry)| entry.mode == RemoteMode::Replace)
-            .map(|(name, _)| name.clone())
+            .find(|(_, e)| e.mode == RemoteMode::Replace)
+            .map(|(n, _)| n.clone())
             .or_else(|| {
-                state
-                    .servers
+                s.servers
                     .iter()
-                    .find(|server| server.mode == RemoteMode::Replace && !server.cancel.is_fired())
-                    .map(|_| "incoming replacement runner".into())
+                    .any(|srv| srv.mode == RemoteMode::Replace && !srv.cancel.is_fired())
+                    .then(|| "incoming replacement runner".into())
             })
     }
+
     pub fn listen<'call>(
         &'call self,
         config: RunnerServerConfig,
-    ) -> nanocode_sync::future::BoxFuture<'call, Result<RunnerServer, AttachmentError>> {
+    ) -> BoxFuture<'call, Result<RunnerServer, AttachmentError>> {
         Box::pin(async move {
             super::install_default_rustls_crypto_provider();
             config.validate()?;
             let supplied = config.token.is_some();
             let token = match config.token {
-                Some(token) if !token.trim().is_empty() => token,
-                Some(_) => {
-                    return Err(AttachmentError::Authentication(
-                        "bearer credential must not be empty".into(),
-                    ));
-                }
+                Some(t) => t,
                 None => {
                     let mut bytes = [0u8; 32];
-                    nanocode_platform::fill_random(&mut bytes).map_err(error)?;
-                    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+                    nanocode_platform::fill_random(&mut bytes).map_err(transport_err)?;
+                    bytes.iter().map(|b| format!("{b:02x}")).collect()
                 }
             };
-            let listener = TcpListener::bind(&config.address).await.map_err(error)?;
-            let address = listener.local_addr().map_err(error)?;
-            if !address.ip().is_loopback() {
-                return Err(error(
+            let listener = TcpListener::bind(&config.address)
+                .await
+                .map_err(transport_err)?;
+            let addr = listener.local_addr().map_err(transport_err)?;
+            if !addr.ip().is_loopback() {
+                return Err(transport_err(
                     "plaintext runner listeners require a loopback address; use a TLS proxy for remote access",
                 ));
             }
-            let endpoint = format!("ws://{address}/");
+            let endpoint = format!("ws://{addr}/");
             let cancel = Arc::new(Signal::new());
-            let weak = Arc::downgrade(&self.inner);
-            let admissible = |state: &PoolState| {
-                if state.closed {
+            let admissible = |s: &PoolState| {
+                if s.closed {
                     return Err(AttachmentError::Closed);
                 }
                 if config.mode == RemoteMode::Replace
-                    && (state
-                        .runners
-                        .values()
-                        .any(|entry| entry.mode == RemoteMode::Replace)
-                        || state.servers.iter().any(|server| {
-                            server.mode == RemoteMode::Replace && !server.cancel.is_fired()
-                        }))
+                    && (s.runners.values().any(|e| e.mode == RemoteMode::Replace)
+                        || s.servers
+                            .iter()
+                            .any(|srv| srv.mode == RemoteMode::Replace && !srv.cancel.is_fired()))
                 {
-                    return Err(AttachmentError::Catalog(
-                        "a replacement runner or listener is already configured".into(),
+                    return Err(catalog_err(
+                        "a replacement runner or listener is already configured",
                     ));
                 }
                 Ok(())
@@ -1045,7 +1066,7 @@ impl RunnerPool {
             self.inner.state.read(admissible)?;
             let task = nanocode_platform::spawn_task(accept(
                 listener,
-                weak,
+                Arc::downgrade(&self.inner),
                 token.clone(),
                 endpoint.clone(),
                 config.timeout,
@@ -1055,7 +1076,7 @@ impl RunnerPool {
             ));
             let inner = Arc::new(ServerInner {
                 endpoint,
-                address: address.to_string(),
+                address: addr.to_string(),
                 token,
                 supplied,
                 timeout: config.timeout,
@@ -1065,9 +1086,9 @@ impl RunnerPool {
                 pool: Arc::downgrade(&self.inner),
                 mode: config.mode,
             });
-            self.inner.try_commit(|state| {
-                admissible(state)?;
-                state.servers.push(Arc::clone(&inner));
+            self.inner.try_commit(|s| {
+                admissible(s)?;
+                s.servers.push(Arc::clone(&inner));
                 Ok::<_, AttachmentError>(((), Vec::new()))
             })?;
             if config.mode == RemoteMode::Replace {
@@ -1077,59 +1098,54 @@ impl RunnerPool {
         })
     }
 }
+
 fn validate_registration(
-    state: &PoolState,
+    s: &PoolState,
     name: &str,
     mode: RemoteMode,
 ) -> Result<(), AttachmentError> {
-    if state.closed {
+    if s.closed {
         return Err(AttachmentError::Closed);
     }
-    if state
-        .runners
+    if s.runners
         .get(name)
-        .is_some_and(|entry| entry.active.load(Ordering::SeqCst))
-        || state
-            .executors
+        .is_some_and(|e| e.active.load(Ordering::SeqCst))
+        || s.executors
             .get(name)
-            .is_some_and(|entry| *entry.status.borrow() == RunnerStatus::Ready)
+            .is_some_and(|e| *e.status.borrow() == RunnerStatus::Ready)
     {
-        return Err(AttachmentError::Catalog(
-            format!("runner `{name}` is already registered").into(),
-        ));
+        return Err(catalog_err(format!(
+            "runner `{name}` is already registered"
+        )));
     }
     if mode == RemoteMode::Replace
-        && state
-            .runners
+        && s.runners
             .iter()
-            .any(|(existing, entry)| existing != name && entry.mode == RemoteMode::Replace)
+            .any(|(n, e)| n != name && e.mode == RemoteMode::Replace)
     {
-        return Err(AttachmentError::Catalog(
-            "a replacement runner is already configured".into(),
-        ));
+        return Err(catalog_err("a replacement runner is already configured"));
     }
     Ok(())
 }
-pub type Started = watch::Receiver<Option<Result<(), AttachmentError>>>;
 
 async fn supervise(
     pool: Weak<PoolInner>,
     config: Runner,
     receipt: watch::Sender<Option<Result<(), AttachmentError>>>,
 ) {
-    let mut backoff = super::INITIAL_TRANSPORT_BACKOFF;
-    let mut reported = false;
-    let began = nanocode_platform::now();
-    let mut connected = false;
+    let (mut backoff, mut reported, began, mut connected) = (
+        driver::INITIAL_TRANSPORT_BACKOFF,
+        false,
+        nanocode_platform::now(),
+        false,
+    );
     let started = |outcome| {
         if receipt.borrow().is_none() {
             receipt.send_replace(Some(outcome));
         }
     };
     loop {
-        let Some(inner) = pool.upgrade() else {
-            return;
-        };
+        let Some(inner) = pool.upgrade() else { return };
         let pool_handle = RunnerPool {
             inner,
             model_management: true,
@@ -1138,7 +1154,7 @@ async fn supervise(
             Ok(handle) => {
                 started(Ok(()));
                 connected = true;
-                backoff = super::INITIAL_TRANSPORT_BACKOFF;
+                backoff = driver::INITIAL_TRANSPORT_BACKOFF;
                 reported = false;
                 let HandleKind::CodeMode { .. } = handle.kind else {
                     return;
@@ -1150,24 +1166,18 @@ async fn supervise(
                 );
                 drop((handle, pool_handle));
                 if status
-                    .wait_for(|status| {
-                        matches!(status, RunnerStatus::Disconnected | RunnerStatus::Failed(_))
-                    })
+                    .wait_for(|s| matches!(s, RunnerStatus::Disconnected | RunnerStatus::Failed(_)))
                     .await
                     .is_err()
                 {
                     return;
                 }
-                let Some(inner) = pool.upgrade() else {
-                    return;
-                };
-                let dropped = inner.state.read(|state| {
-                    state
-                        .executors
+                let Some(inner) = pool.upgrade() else { return };
+                if !inner.state.read(|s| {
+                    s.executors
                         .get(&name)
-                        .is_some_and(|entry| Arc::ptr_eq(&entry.identity, &identity))
-                });
-                if !dropped {
+                        .is_some_and(|e| Arc::ptr_eq(&e.identity, &identity))
+                }) {
                     return;
                 }
             }
@@ -1176,13 +1186,10 @@ async fn supervise(
                     Some(limit) if !connected => {
                         let spent = nanocode_platform::now().duration_since(began);
                         if spent >= limit {
-                            let failure = AttachmentError::Transport(
-                                format!(
-                                    "runner did not connect within {} ms: {failure}",
-                                    limit.as_millis()
-                                )
-                                .into(),
-                            );
+                            let failure = transport_err(format!(
+                                "runner did not connect within {} ms: {failure}",
+                                limit.as_millis()
+                            ));
                             pool_handle.report_failure(config.name.clone(), failure.to_string());
                             if config.mode == RemoteMode::Replace {
                                 pool_handle.inner.code_mode.await_replacement(false);
@@ -1194,12 +1201,10 @@ async fn supervise(
                     }
                     _ => None,
                 };
-                let delay = super::reconnect_delay(&mut backoff);
-                let delay = remaining.map_or(delay, |remaining| delay.min(remaining));
+                let delay = reconnect_delay(&mut backoff);
+                let delay = remaining.map_or(delay, |r| delay.min(r));
                 let delay_ms = delay.as_millis();
-                nanocode_trace::warn!(target: "nanocode_code_mode::attachment",
-                    runner = config.name, error = %failure, reconnect_delay_ms = delay_ms,
-                    "runner connection attempt failed");
+                nanocode_trace::warn!(target: T, runner = config.name, error = %failure, reconnect_delay_ms = delay_ms, "runner connection attempt failed");
                 if !reported {
                     pool_handle.report_failure(
                         config.name.clone(),
@@ -1224,6 +1229,7 @@ async fn supervise(
         }
     }
 }
+
 fn executor_monitor(
     pool: Weak<PoolInner>,
     name: String,
@@ -1232,15 +1238,13 @@ fn executor_monitor(
     mut closed: watch::Receiver<Option<String>>,
 ) -> AbortHandle {
     nanocode_platform::spawn_task(async move {
-        let reason = match closed.wait_for(Option::is_some).await {
-            Ok(reason) => reason.clone().unwrap_or_default(),
-            Err(_) => crate::remote::LOCAL_CLOSED.to_owned(),
-        };
-        let Some(pool) = pool.upgrade() else {
-            return;
-        };
+        let reason = closed.wait_for(Option::is_some).await.map_or_else(
+            |_| crate::remote::LOCAL_CLOSED.to_owned(),
+            |r| r.clone().unwrap_or_default(),
+        );
+        let Some(pool) = pool.upgrade() else { return };
         pool.code_mode.remove_host(&name, &host);
-        let Some(entry) = pool.state.read(|state| state.executors.get(&name).cloned()) else {
+        let Some(entry) = pool.state.read(|s| s.executors.get(&name).cloned()) else {
             return;
         };
         if !Arc::ptr_eq(&entry.identity, &identity) {
@@ -1254,137 +1258,88 @@ fn executor_monitor(
         } else {
             RunnerStatus::Failed(reason)
         };
-        nanocode_trace::info!(target: "nanocode_code_mode::attachment", runner = name, ?status, "Code Mode executor closed");
+        nanocode_trace::info!(target: T, runner = name, ?status, "Code Mode executor closed");
         entry.status.send_replace(status);
-        let info = entry.info(&name);
-        pool.emit(RunnerEvent::StatusChanged { info });
+        pool.emit(RunnerEvent::StatusChanged {
+            info: entry.info(&name),
+        });
     })
     .abort_handle()
 }
+
 async fn dial(
     target: &AttachmentTarget,
     name: &str,
-) -> Result<(DialedSocket, String, Option<crate::remote::WireDecoder>), AttachmentError> {
-    use nanocode_websocket::IntoClientRequest;
-    let mut request = target
-        .endpoint()
-        .as_str()
-        .into_client_request()
-        .map_err(websocket_upgrade_error)?;
-    let mut authorization =
-        nanocode_http::types::HeaderValue::from_str(&format!("Bearer {}", target.bearer()))
-            .map_err(|failure| error(format!("encoding runner bearer credential: {failure}")))?;
-    authorization.set_sensitive(true);
-    request
-        .headers_mut()
-        .insert(nanocode_http::types::header::AUTHORIZATION, authorization);
-    request.headers_mut().insert(
-        crate::remote::WIRE_HEADER,
-        nanocode_http::types::HeaderValue::from_static(crate::remote::WIRE_ZSTD_STREAM),
-    );
-    let connector = super::driver::tls_connector(&request)
+) -> Result<(DialedSocket, String, Option<WireDecoder>), AttachmentError> {
+    let req = build_ws_request(target.endpoint().as_str(), target.bearer(), true)?;
+    let connector = driver::tls_connector(&req)
         .await
-        .map_err(|failure| error(format!("preparing TLS for runner WebSocket: {failure}")))?;
+        .map_err(|e| transport_err(format!("preparing TLS for runner WebSocket: {e}")))?;
     let (mut socket, response) = nanocode_platform::timeout(
-        super::driver::HANDSHAKE_TIMEOUT,
-        nanocode_websocket::connect_async_tls_with_config(request, None, true, connector),
+        driver::HANDSHAKE_TIMEOUT,
+        nanocode_websocket::connect_async_tls_with_config(req, None, true, connector),
     )
     .await
     .map_err(websocket_upgrade_error)?
     .map_err(dial_upgrade_error)?;
-    let mut decoder = (crate::remote::negotiate_wire(
+    let mut decoder = (negotiate_wire(
         response
             .headers()
-            .get(crate::remote::WIRE_HEADER)
-            .and_then(|value| value.to_str().ok()),
-    ) == Some(crate::remote::WIRE_ZSTD_STREAM))
-    .then(|| crate::remote::WireDecoder::new(SocketPolicy::runner().max_frame_bytes));
-    nanocode_trace::debug!(target: "nanocode_code_mode::attachment",
-        runner = name, "waiting for runner catalog after WebSocket upgrade");
+            .get(WIRE_HEADER)
+            .and_then(|v| v.to_str().ok()),
+    ) == Some(WIRE_ZSTD_STREAM))
+    .then(|| WireDecoder::new(SocketPolicy::runner().max_frame_bytes));
+    nanocode_trace::debug!(target: T, runner = name, "waiting for runner catalog after WebSocket upgrade");
     let first = wait_for_catalog(&mut socket, decoder.as_mut()).await?;
     Ok((socket, first, decoder))
 }
-async fn wait_for_catalog<S>(
+
+async fn wait_for_catalog<S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin>(
     socket: &mut nanocode_websocket::WebSocketStream<S>,
-    decoder: Option<&mut crate::remote::WireDecoder>,
-) -> Result<String, AttachmentError>
-where
-    S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin,
-{
-    nanocode_platform::timeout(
-        super::driver::HANDSHAKE_TIMEOUT,
-        first_catalog(socket, decoder),
-    )
+    mut decoder: Option<&mut WireDecoder>,
+) -> Result<String, AttachmentError> {
+    nanocode_platform::timeout(driver::HANDSHAKE_TIMEOUT, async {
+        while let Some(msg) = socket.next().await {
+            match msg.map_err(catalog_wait_error)? {
+                Message::Text(text) if decoder.is_none() => return Ok(text.to_string()),
+                Message::Binary(bytes) if decoder.is_some() => {
+                    if let Some(first) = decoder
+                        .as_mut()
+                        .expect("decoder present")
+                        .decode(&bytes)
+                        .map_err(catalog_wait_error)?
+                        .into_iter()
+                        .next()
+                    {
+                        return Ok(first);
+                    }
+                }
+                Message::Binary(_) | Message::Text(_) => {
+                    return Err(catalog_wait_error("runner sent unexpected frame type"));
+                }
+                Message::Close(Some(f)) => {
+                    return Err(transport_err(format!(
+                        "runner closed before publishing its catalog (WebSocket close code {})",
+                        f.code
+                    )));
+                }
+                Message::Close(None) => break,
+                _ => {}
+            }
+        }
+        Err(transport_err("runner closed before publishing its catalog"))
+    })
     .await
     .map_err(catalog_wait_error)?
 }
 
-async fn first_catalog<S>(
-    socket: &mut nanocode_websocket::WebSocketStream<S>,
-    mut decoder: Option<&mut crate::remote::WireDecoder>,
-) -> Result<String, AttachmentError>
-where
-    S: nanocode_io::AsyncRead + nanocode_io::AsyncWrite + Unpin,
-{
-    while let Some(message) = socket.next().await {
-        match message.map_err(catalog_wait_error)? {
-            Message::Text(text) if decoder.is_none() => return Ok(text.to_string()),
-            Message::Binary(bytes) if decoder.is_some() => {
-                let frames = decoder
-                    .as_mut()
-                    .expect("decoder present")
-                    .decode(&bytes)
-                    .map_err(catalog_wait_error)?;
-                if let Some(first) = frames.into_iter().next() {
-                    return Ok(first);
-                }
-            }
-            Message::Binary(_) | Message::Text(_) => {
-                return Err(catalog_wait_error("runner sent unexpected frame type"));
-            }
-            Message::Close(Some(frame)) => {
-                return Err(error(format!(
-                    "runner closed before publishing its catalog (WebSocket close code {})",
-                    frame.code
-                )));
-            }
-            Message::Close(None) => break,
-            _ => {}
-        }
-    }
-    Err(error("runner closed before publishing its catalog"))
-}
 fn code_mode_catalog(first: &str) -> bool {
-    serde_json::from_str::<serde_json::Value>(first).is_ok_and(|frame| {
-        frame.get("type").and_then(serde_json::Value::as_str) == Some("catalog")
-            && frame.get("definitions").is_some()
+    serde_json::from_str::<serde_json::Value>(first).is_ok_and(|f| {
+        f.get("type").and_then(serde_json::Value::as_str) == Some("catalog")
+            && f.get("definitions").is_some()
     })
 }
-const UNNAMED_EXECUTOR: &str = "executor";
-const DUPLICATE_EXECUTOR: &str = "another runner already uses this name; pass a different --name";
-#[allow(clippy::too_many_arguments)]
-async fn incoming_executor(
-    socket: nanocode_websocket::WebSocketStream<TcpStream>,
-    first: String,
-    decoder: Option<crate::remote::WireDecoder>,
-    pool: Weak<PoolInner>,
-    endpoint: String,
-    timeout: Option<Duration>,
-    mode: RemoteMode,
-    workspace: Option<PathBuf>,
-) -> Result<(), AttachmentError> {
-    let transport =
-        SocketTransport::established(socket, first, decoder, SocketPolicy::runner(), timeout)
-            .await
-            .map_err(|failure| AttachmentError::Catalog(failure.to_string().into()))?;
-    let name = transport.name().unwrap_or(UNNAMED_EXECUTOR).to_owned();
-    let pool = RunnerPool {
-        inner: pool.upgrade().ok_or(AttachmentError::Closed)?,
-        model_management: true,
-    };
-    pool.register_executor(name, endpoint, mode, workspace, transport, true, None)?;
-    Ok(())
-}
+
 fn monitor(
     pool: Weak<PoolInner>,
     name: String,
@@ -1392,16 +1347,27 @@ fn monitor(
     identity: Arc<()>,
 ) -> AbortHandle {
     nanocode_platform::spawn_task(async move {
-        let mut connected = remote.connection_status();
-        let mut failure = remote.failure_status();
+        let (mut connected, mut failure) = (remote.connection_status(), remote.failure_status());
         loop {
-            let status = if let Some(error) = failure.borrow().clone() { RunnerStatus::Failed(error.to_string()) } else if *connected.borrow() { RunnerStatus::Ready } else { RunnerStatus::Disconnected };
+            let status = if let Some(e) = failure.borrow().clone() {
+                RunnerStatus::Failed(e.to_string())
+            } else if *connected.borrow() {
+                RunnerStatus::Ready
+            } else {
+                RunnerStatus::Disconnected
+            };
             let Some(pool) = pool.upgrade() else { return };
-            if status != RunnerStatus::Disconnected || remote.tools_snapshot().is_some() { pool.update(&name, status, &identity); }
+            if status != RunnerStatus::Disconnected || remote.tools_snapshot().is_some() {
+                pool.update(&name, status, &identity);
+            }
             drop(pool);
-            nanocode_sync::select! { result = connected.changed() => if result.is_err() { return }, result = failure.changed() => if result.is_err() { return } }
+            nanocode_sync::select! {
+                res = connected.changed() => if res.is_err() { return },
+                res = failure.changed() => if res.is_err() { return },
+            }
         }
-    }).abort_handle()
+    })
+    .abort_handle()
 }
 
 #[derive(Clone)]
@@ -1415,30 +1381,24 @@ pub struct RunnerHandle {
     identity: Arc<()>,
     status: watch::Receiver<RunnerStatus>,
 }
+
 #[derive(Clone)]
 enum HandleKind {
     Tools(RemoteRunner),
     CodeMode { tool_count: usize },
 }
+
 impl RunnerHandle {
     pub fn info(&self) -> RunnerInfo {
         match &self.kind {
-            HandleKind::Tools(remote) => {
-                let tools = remote.tools_snapshot();
-                RunnerInfo {
-                    name: self.name.clone(),
-                    endpoint: self.endpoint.clone(),
-                    mode: self.mode,
-                    status: self.status(),
-                    workspace: self.workspace.clone().or_else(|| {
-                        tools
-                            .as_ref()
-                            .and_then(|tools| tools.workspace().map(PathBuf::from))
-                    }),
-                    tool_count: tools.map_or(0, |tools| tools.iter().count()),
-                    protocol: RunnerProtocol::Tools,
-                }
-            }
+            HandleKind::Tools(remote) => tools_info(
+                &self.name,
+                &self.endpoint,
+                self.mode,
+                self.status(),
+                self.workspace.as_ref(),
+                remote,
+            ),
             HandleKind::CodeMode { tool_count } => RunnerInfo {
                 name: self.name.clone(),
                 endpoint: self.endpoint.clone(),
@@ -1456,9 +1416,7 @@ impl RunnerHandle {
     pub fn subscribe(&self) -> watch::Receiver<RunnerStatus> {
         self.status.clone()
     }
-    pub fn disconnect<'call>(
-        &'call self,
-    ) -> nanocode_sync::future::BoxFuture<'call, Result<(), AttachmentError>> {
+    pub fn disconnect<'call>(&'call self) -> BoxFuture<'call, Result<(), AttachmentError>> {
         Box::pin(async move {
             self.pool
                 .disconnect_entry(&self.name, Some(&self.identity))
@@ -1472,18 +1430,19 @@ impl RunnerHandle {
                 RunnerStatus::Ready => return Ok(()),
                 RunnerStatus::Failed(reason) => {
                     let failure = match &self.kind {
-                        HandleKind::Tools(remote) => remote.failure_status().borrow().clone(),
+                        HandleKind::Tools(r) => r.failure_status().borrow().clone(),
                         HandleKind::CodeMode { .. } => None,
                     };
-                    return Err(failure.unwrap_or_else(|| error(reason)));
+                    return Err(failure.unwrap_or_else(|| transport_err(reason)));
                 }
                 RunnerStatus::Disconnected => return Err(AttachmentError::Closed),
                 RunnerStatus::Connecting => {}
             }
-            status.changed().await.map_err(error)?;
+            status.changed().await.map_err(transport_err)?;
         }
     }
 }
+
 impl fmt::Debug for RunnerHandle {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.info().fmt(f)
@@ -1494,6 +1453,7 @@ impl fmt::Debug for RunnerHandle {
 pub struct RunnerServer {
     inner: Arc<ServerInner>,
 }
+
 struct ServerInner {
     endpoint: String,
     address: String,
@@ -1509,11 +1469,12 @@ struct ServerInner {
 impl Drop for ServerInner {
     fn drop(&mut self) {
         self.cancel.fire();
-        if let Some(task) = self.task.take() {
-            task.abort();
+        if let Some(t) = self.task.take() {
+            t.abort();
         }
     }
 }
+
 impl RunnerServer {
     pub fn endpoint(&self) -> &str {
         &self.inner.endpoint
@@ -1521,7 +1482,6 @@ impl RunnerServer {
     pub fn token(&self) -> &str {
         &self.inner.token
     }
-    /// Whether the token came from the caller's configuration rather than being generated.
     pub fn token_supplied(&self) -> bool {
         self.inner.supplied
     }
@@ -1537,13 +1497,11 @@ impl RunnerServer {
     pub fn session(&self) -> Option<&str> {
         self.inner.session.as_deref()
     }
-    pub fn stop<'call>(
-        &'call self,
-    ) -> nanocode_sync::future::BoxFuture<'call, Result<(), AttachmentError>> {
+    pub fn stop<'call>(&'call self) -> BoxFuture<'call, Result<(), AttachmentError>> {
         Box::pin(async move {
             self.inner.cancel.fire();
-            if let Some(task) = self.inner.task.take() {
-                task.await.map_err(error)?;
+            if let Some(t) = self.inner.task.take() {
+                t.await.map_err(transport_err)?;
             }
             if let Some(inner) = self.inner.pool.upgrade() {
                 if self.inner.mode == RemoteMode::Replace {
@@ -1553,12 +1511,12 @@ impl RunnerServer {
                     inner,
                     model_management: true,
                 };
-                let names = pool
+                let names: Vec<_> = pool
                     .list()
                     .into_iter()
-                    .filter(|info| info.endpoint == self.endpoint())
-                    .map(|info| info.name)
-                    .collect::<Vec<_>>();
+                    .filter(|i| i.endpoint == self.endpoint())
+                    .map(|i| i.name)
+                    .collect();
                 for name in names {
                     pool.disconnect(&name).await?;
                 }
@@ -1567,6 +1525,7 @@ impl RunnerServer {
         })
     }
 }
+
 impl fmt::Debug for RunnerServer {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RunnerServer")
@@ -1574,6 +1533,7 @@ impl fmt::Debug for RunnerServer {
             .finish_non_exhaustive()
     }
 }
+
 #[allow(clippy::too_many_arguments)]
 async fn accept(
     listener: TcpListener,
@@ -1585,26 +1545,27 @@ async fn accept(
     workspace: Option<PathBuf>,
     cancel: Arc<Signal>,
 ) {
-    let mut connections = JoinSet::new();
+    let mut conns = JoinSet::new();
     loop {
         nanocode_sync::select! {
-            _ = cancel.wait() => { connections.shutdown().await; return },
-            Some(_) = connections.join_next(), if !connections.is_empty() => {}
+            _ = cancel.wait() => { conns.shutdown().await; return }
+            Some(_) = conns.join_next(), if !conns.is_empty() => {}
             accepted = listener.accept() => match accepted {
                 Ok((socket, peer)) => {
-                    let pool = pool.clone(); let token = token.clone(); let endpoint = endpoint.clone(); let workspace = workspace.clone();
-                    nanocode_platform::spawn_joined(&mut connections, async move {
+                    let (pool, token, endpoint, workspace) = (pool.clone(), token.clone(), endpoint.clone(), workspace.clone());
+                    nanocode_platform::spawn_joined(&mut conns, async move {
                         if let Err(error) = incoming(socket, pool.clone(), token, endpoint, timeout, mode, workspace).await {
-                            nanocode_trace::warn!(target: "nanocode_code_mode::attachment", %peer, %error, "runner listener connection failed");
-                            if let Some(pool) = pool.upgrade() { pool.emit(RunnerEvent::Failed { name: String::new(), error: error.to_string() }); }
+                            nanocode_trace::warn!(target: T, %peer, %error, "runner listener connection failed");
+                            if let Some(p) = pool.upgrade() { p.emit(RunnerEvent::Failed { name: String::new(), error: error.to_string() }); }
                         }
                     });
-                },
-                Err(error) => { nanocode_trace::warn!(target: "nanocode_code_mode::attachment", %error, "runner listener accept failed"); return }
+                }
+                Err(error) => { nanocode_trace::warn!(target: T, %error, "runner listener accept failed"); return }
             },
         }
     }
 }
+
 async fn incoming(
     stream: TcpStream,
     pool: Weak<PoolInner>,
@@ -1614,78 +1575,53 @@ async fn incoming(
     mode: RemoteMode,
     workspace: Option<PathBuf>,
 ) -> Result<(), AttachmentError> {
-    let refused = std::sync::atomic::AtomicBool::new(false);
-    let compressed = std::sync::atomic::AtomicBool::new(false);
-    let authenticate = |request: &Request, mut response: Response| {
-        let bearer = request
-            .headers()
-            .get(nanocode_http::types::header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "));
-        let protocol = request
-            .headers()
-            .get(nanocode_http::types::header::SEC_WEBSOCKET_PROTOCOL)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| {
-                let mut values = value.split(',').map(str::trim);
-                if values.next() == Some("bearer") {
-                    values.next()
-                } else {
-                    None
-                }
-            });
+    let refused = AtomicBool::new(false);
+    let compressed = AtomicBool::new(false);
+    let auth = |req: &Request, mut res: Response| {
+        let (bearer, protocol) = extract_bearer_auth(req.headers());
         if protocol.is_some() {
-            response.headers_mut().insert(
-                nanocode_http::types::header::SEC_WEBSOCKET_PROTOCOL,
-                nanocode_http::types::HeaderValue::from_static("bearer"),
+            res.headers_mut().insert(
+                header::SEC_WEBSOCKET_PROTOCOL,
+                HeaderValue::from_static("bearer"),
             );
         }
         if bearer.or(protocol) == Some(token.as_str()) {
-            if crate::remote::negotiate_wire(
-                request
-                    .headers()
-                    .get(crate::remote::WIRE_HEADER)
-                    .and_then(|value| value.to_str().ok()),
-            ) == Some(crate::remote::WIRE_ZSTD_STREAM)
+            if negotiate_wire(req.headers().get(WIRE_HEADER).and_then(|v| v.to_str().ok()))
+                == Some(WIRE_ZSTD_STREAM)
             {
-                response.headers_mut().insert(
-                    crate::remote::WIRE_HEADER,
-                    nanocode_http::types::HeaderValue::from_static(crate::remote::WIRE_ZSTD_STREAM),
-                );
-                compressed.store(true, std::sync::atomic::Ordering::Relaxed);
+                res.headers_mut()
+                    .insert(WIRE_HEADER, HeaderValue::from_static(WIRE_ZSTD_STREAM));
+                compressed.store(true, Ordering::Relaxed);
             }
-            Ok(response)
+            Ok(res)
         } else if bearer.is_none() && protocol.is_some() {
-            refused.store(true, std::sync::atomic::Ordering::Relaxed);
-            Ok(response)
+            refused.store(true, Ordering::Relaxed);
+            Ok(res)
         } else {
-            let mut response = ErrorResponse::new(Some("invalid runner credential".into()));
-            *response.status_mut() = nanocode_http::types::StatusCode::UNAUTHORIZED;
-            Err(response)
+            let mut rej = ErrorResponse::new(Some("invalid runner credential".into()));
+            *rej.status_mut() = StatusCode::UNAUTHORIZED;
+            Err(rej)
         }
     };
     let mut socket = nanocode_platform::timeout(
-        super::driver::HANDSHAKE_TIMEOUT,
-        nanocode_websocket::accept_hdr_async(stream, authenticate),
+        driver::HANDSHAKE_TIMEOUT,
+        nanocode_websocket::accept_hdr_async(stream, auth),
     )
     .await
     .map_err(websocket_upgrade_error)?
-    .map_err(|failure| match &failure {
-        nanocode_websocket::Error::Http(response)
-            if response.status() == nanocode_http::types::StatusCode::UNAUTHORIZED =>
-        {
-            error(format!("runner authentication failed: {failure}"))
+    .map_err(|e| match &e {
+        nanocode_websocket::Error::Http(r) if r.status() == StatusCode::UNAUTHORIZED => {
+            transport_err(format!("runner authentication failed: {e}"))
         }
-        _ => websocket_upgrade_error(failure),
+        _ => websocket_upgrade_error(e),
     })?;
-    if refused.load(std::sync::atomic::Ordering::Relaxed) {
-        let close = nanocode_websocket::CloseFrame {
-            code: nanocode_websocket::CloseCode::Policy,
+    if refused.load(Ordering::Relaxed) {
+        let close = CloseFrame {
+            code: CloseCode::Policy,
             reason: "invalid runner credential".into(),
         };
         let _ =
-            nanocode_platform::timeout(super::driver::HANDSHAKE_TIMEOUT, socket.close(Some(close)))
-                .await;
+            nanocode_platform::timeout(driver::HANDSHAKE_TIMEOUT, socket.close(Some(close))).await;
         return Err(AttachmentError::Authentication(
             format!(
                 "invalid runner credential (WebSocket close code {})",
@@ -1695,153 +1631,107 @@ async fn incoming(
         ));
     }
     let mut decoder = compressed
-        .load(std::sync::atomic::Ordering::Relaxed)
-        .then(|| crate::remote::WireDecoder::new(SocketPolicy::runner().max_frame_bytes));
+        .load(Ordering::Relaxed)
+        .then(|| WireDecoder::new(SocketPolicy::runner().max_frame_bytes));
     let first = wait_for_catalog(&mut socket, decoder.as_mut()).await?;
     if code_mode_catalog(&first) {
-        return incoming_executor(
-            socket, first, decoder, pool, endpoint, timeout, mode, workspace,
-        )
-        .await;
+        let transport =
+            SocketTransport::established(socket, first, decoder, SocketPolicy::runner(), timeout)
+                .await
+                .map_err(catalog_err)?;
+        let name = transport.name().unwrap_or(UNNAMED_EXECUTOR).to_owned();
+        let pool = RunnerPool {
+            inner: pool.upgrade().ok_or(AttachmentError::Closed)?,
+            model_management: true,
+        };
+        pool.register_executor(name, endpoint, mode, workspace, transport, true, None)?;
+        return Ok(());
     }
-    let mut frames = socket
-        .with(|text: String| future::ready(Ok::<_, nanocode_websocket::Error>(Message::text(text))))
-        .filter_map(|message| {
-            future::ready(match message {
-                Ok(Message::Text(text)) => Some(Ok(text.to_string())),
-                Ok(Message::Binary(_)) => {
-                    Some(Err(nanocode_websocket::Error::Io(std::io::Error::new(
-                        std::io::ErrorKind::InvalidData,
-                        "runner sent a binary frame",
-                    ))))
-                }
-                Ok(_) => None,
-                Err(error) => Some(Err(error)),
-            })
-        });
-    let catalog: serde_json::Value = serde_json::from_str(&first).map_err(error)?;
+    let mut frames = TextFrames(socket);
+    let catalog: serde_json::Value = serde_json::from_str(&first).map_err(transport_err)?;
     if catalog.get("type").and_then(serde_json::Value::as_str) != Some("catalog") {
-        return Err(AttachmentError::Catalog(
-            "runner must publish its catalog first".into(),
-        ));
+        return Err(catalog_err("runner must publish its catalog first"));
     }
     let name = catalog
         .pointer("/machines/0/id")
         .and_then(serde_json::Value::as_str)
-        .ok_or_else(|| {
-            AttachmentError::Catalog("incoming runner catalog requires machines[0].id".into())
-        })?
+        .ok_or_else(|| catalog_err("incoming runner catalog requires machines[0].id"))?
         .to_owned();
     let registration = (|| {
         let pool = pool.upgrade().ok_or(AttachmentError::Closed)?;
-        let admissible = |state: &PoolState| {
+        let admissible = |s: &PoolState| {
             if catalog
                 .get("runtime_id")
                 .and_then(serde_json::Value::as_str)
-                .is_some_and(|runtime_id| {
-                    state
-                        .revocations
-                        .contains(&(name.clone(), runtime_id.into()))
-                })
+                .is_some_and(|rt| s.revocations.contains(&(name.clone(), rt.into())))
             {
                 return Err(AttachmentError::Fenced(
-                    super::driver::ATTACHMENT_REVOKED_REASON.into(),
+                    driver::ATTACHMENT_REVOKED_REASON.into(),
                 ));
             }
-            validate_registration(state, &name, mode)
+            validate_registration(s, &name, mode)
         };
-        let existing = pool.state.read(|state| {
-            admissible(state)?;
-            Ok::<_, AttachmentError>(match state.runners.get(&name) {
-                Some(entry) if !entry.cancel.is_fired() => Some(entry.remote.clone()),
-                _ => None,
-            })
+        let existing = pool.state.read(|s| {
+            admissible(s)?;
+            Ok::<_, AttachmentError>(
+                s.runners
+                    .get(&name)
+                    .filter(|e| !e.cancel.is_fired())
+                    .map(|e| e.remote.clone()),
+            )
         })?;
         let mut remote = match existing {
-            Some(remote) => remote,
+            Some(r) => r,
             None => RemoteRunner::new(&name)?,
         };
-        if let Some(timeout) = timeout {
-            remote = remote.with_call_timeout(timeout)?;
+        if let Some(t) = timeout {
+            remote = remote.with_call_timeout(t)?;
         }
-
-        let status = watch::channel(RunnerStatus::Connecting).0;
-        let cancel = Arc::new(Signal::new());
-        let identity = Arc::new(());
-        let monitor = monitor(
-            Arc::downgrade(&pool),
-            name.clone(),
+        let (_, cancel, identity) = pool.insert_runner(
+            &name,
             remote.clone(),
-            identity.clone(),
-        );
-        let entry = Arc::new(Entry {
-            remote: remote.clone(),
-            endpoint: endpoint.clone(),
+            endpoint,
             mode,
-            status,
-            connection: Slot::default(),
-            cancel: cancel.clone(),
-            monitor: Slot::new(Some(monitor)),
-            identity: identity.clone(),
-            active: AtomicBool::new(true),
-            workspace: workspace.clone(),
-        });
-        let info = entry.info(&name);
-        let registered = pool.try_commit(|state| {
-            admissible(state)?;
-            state.runners.insert(name.clone(), Arc::clone(&entry));
-            Ok::<_, AttachmentError>(((), vec![RunnerEvent::StatusChanged { info: info.clone() }]))
-        });
-        if let Err(error) = registered {
-            if let Some(monitor) = entry.monitor.take() {
-                monitor.abort();
-            }
-            return Err(error);
-        }
-        Ok((remote, cancel, identity))
+            workspace,
+            None,
+            admissible,
+        )?;
+        Ok::<_, AttachmentError>((remote, cancel, identity))
     })();
     let (remote, cancel, identity) = match registration {
-        Ok(registration) => registration,
-        Err(error) => {
-            if error.is_revoked() {
-                let _ = frames
-                    .get_mut()
-                    .get_mut()
-                    .close(Some(revoked_close()))
-                    .await;
+        Ok(r) => r,
+        Err(e) => {
+            if e.is_revoked() {
+                let _ = frames.0.close(Some(revoked_close())).await;
             }
-            return Err(error);
+            return Err(e);
         }
     };
-    let (result, cancelled) = nanocode_sync::select! { _ = cancel.wait() => (Ok(()), true), result = remote.serve_catalog(first, &mut frames) => (result, false) };
+    let (res, cancelled) = nanocode_sync::select! {
+        _ = cancel.wait() => (Ok(()), true),
+        res = remote.serve_catalog(first, &mut frames) => (res, false),
+    };
     if cancelled {
-        let _ = frames
-            .get_mut()
-            .get_mut()
-            .close(Some(revoked_close()))
-            .await;
+        let _ = frames.0.close(Some(revoked_close())).await;
     }
     if let Some(pool) = pool.upgrade() {
-        pool.update(
-            &name,
-            match &result {
-                Ok(()) => RunnerStatus::Disconnected,
-                Err(error) => RunnerStatus::Failed(error.to_string()),
-            },
-            &identity,
-        );
-        if let Some(entry) = pool.state.read(|state| state.runners.get(&name).cloned())
-            && Arc::ptr_eq(&entry.identity, &identity)
+        let st = match &res {
+            Ok(()) => RunnerStatus::Disconnected,
+            Err(e) => RunnerStatus::Failed(e.to_string()),
+        };
+        pool.update(&name, st, &identity);
+        if let Some(e) = pool.state.read(|s| s.runners.get(&name).cloned())
+            && Arc::ptr_eq(&e.identity, &identity)
         {
-            entry.active.store(false, Ordering::SeqCst);
+            e.active.store(false, Ordering::SeqCst);
         }
     }
-    result
+    res
 }
 
 fn revoked_close() -> CloseFrame {
     CloseFrame {
         code: CloseCode::Policy,
-        reason: super::driver::ATTACHMENT_REVOKED_REASON.into(),
+        reason: driver::ATTACHMENT_REVOKED_REASON.into(),
     }
 }

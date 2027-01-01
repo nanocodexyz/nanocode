@@ -1,25 +1,33 @@
 use std::{
-    collections::HashMap,
-    path::PathBuf,
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    ffi::OsString,
+    io,
+    path::{Path, PathBuf},
     task::Poll,
     time::{Duration, Instant},
 };
 
 use nanocode::{
-    AgentStatus, ExecutionPolicyDisposition, ExecutorSelection, ModelSelection, PromptRequest,
-    PromptRoute, Runner, RunnerEvent, RunnerInfo, RunnerProtocol, RunnerServer, RunnerServerConfig,
-    RunnerStatus, ScopedAgentUpdate, ServiceTier, Thinking, TurnControl, TurnResult,
+    AgentStatus, ExecutionPolicyDisposition, ExecutorSelection, ModelSelection, Nanocode,
+    PromptRequest, PromptRoute, Runner, RunnerEvent, RunnerInfo, RunnerProtocol, RunnerServer,
+    RunnerServerConfig, RunnerStatus, ScopedAgentUpdate, ServiceTier, Thinking, TurnControl,
+    TurnResult,
     agent::{
         Agent, AgentEvents,
         events::{AgentEvent, AgentEventKind, SharedTextDelta, TextDeltaRef, TimedAgentEvent},
+        input::Prompt,
     },
+    code_mode::attachment::RemoteMode,
     durability::{SessionSummary, TranscriptItem},
 };
 use nanocode_observability::TUI_TARGET;
-use nanocode_sync::StreamExt;
-use nanocode_sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
+use nanocode_sync::{
+    StreamExt,
+    mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+};
 use nanocode_tui::{
-    composer::{Composer, ComposerAction},
+    composer::{Composer, ComposerAction, EditorMode},
     effort::{DialAction, EffortDial},
     history::History,
     input::{
@@ -30,35 +38,27 @@ use nanocode_tui::{
     queue::{Queue, QueueKind, QueueState, QueuedPrompt},
     scheduler::RenderScheduler,
     spinner::{LABEL_TICK, Spinner},
-    terminal::{Blocker, ProgramResume, ProgramStatus, SelectionEvent, TerminalSession},
+    terminal::{
+        Blocker, ProgramResume, ProgramStatus, ProgramStatusRecord, SelectionEvent, TerminalSession,
+    },
     theme::Theme,
     transcript::{CellKind, NoticeLevel, ToolStatus, Transcript, TranscriptPolicy},
-    tree::{AgentTree, NodeStatus},
+    tree::{AgentTree, NodeStatus, TreeNode},
 };
+use serde::{Deserialize, Serialize};
 
 use crate::{
     events::{Accepted, EventMapper},
     focus::Scope,
     host::{Host, Result, Route},
-    models, view,
+    models,
+    side::SIDE_AGENT,
+    view,
 };
 
-mod listeners;
-mod opening;
-mod program_status;
-pub(crate) mod reload;
-mod running;
-
-pub const DISPLAY_FRAME: Duration = Duration::from_micros(8_333);
-
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum Redraw {
-    None,
-    Streaming,
-    Immediate,
-}
 pub(crate) use crate::models::family_label;
 
+pub const DISPLAY_FRAME: Duration = Duration::from_micros(8_333);
 pub const SPINNER_FRAME: Duration = Duration::from_millis(80);
 pub const QUIT_CONFIRMATION: Duration = Duration::from_secs(3);
 pub const ESCAPE_INTERRUPT_WINDOW: Duration = Duration::from_secs(1);
@@ -67,6 +67,579 @@ pub const AUTOSCROLL_STEP: Duration = Duration::from_millis(50);
 pub const TOOL_PREVIEW_LINES: usize = 6;
 pub const DIFF_PREVIEW_LINES: usize = 40;
 const PROGRAM_STATUS_APP: &str = "nanocode";
+const OWNER_MOVED: &str = "this session was opened in another nc window, which now owns it; this window stopped writing so the two cannot conflict. /resume here takes it back and stops the other window";
+
+pub static FIRST_FRAME: nanocode_sync::SetOnce<()> = nanocode_sync::SetOnce::const_new();
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Redraw {
+    None,
+    Streaming,
+    Immediate,
+}
+
+pub(crate) fn new_transcript(quiet: bool) -> Transcript {
+    let mut t = Transcript::new(TranscriptPolicy {
+        collapsed_preview_lines: TOOL_PREVIEW_LINES,
+        collapsed_diff_lines: DIFF_PREVIEW_LINES,
+    });
+    t.set_quiet(quiet);
+    t
+}
+
+async fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    use nanocode_io::AsyncWriteExt;
+    let mut options = nanocode_executor::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let mut file = options.open(path).await?;
+    file.write_all(bytes).await?;
+    file.sync_all().await?;
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Listener {
+    address: String,
+    token: String,
+    replace: bool,
+    call_timeout: Option<Duration>,
+}
+
+impl Listener {
+    fn of(server: &RunnerServer) -> Self {
+        Self {
+            address: server.address().to_owned(),
+            token: server.token().to_owned(),
+            replace: server.mode() == RemoteMode::Replace,
+            call_timeout: server.call_timeout(),
+        }
+    }
+
+    fn config(&self, session: &str) -> RunnerServerConfig {
+        let mut config = RunnerServerConfig::listen(self.address.clone())
+            .token(self.token.clone())
+            .session(session);
+        if self.replace {
+            config = config.replace();
+        }
+        if let Some(timeout) = self.call_timeout {
+            config = config.call_timeout(timeout);
+        }
+        config
+    }
+}
+
+fn listeners_of_session(servers: &[RunnerServer], session: &str) -> Vec<Listener> {
+    servers
+        .iter()
+        .filter(|s| s.session() == Some(session))
+        .map(Listener::of)
+        .collect()
+}
+
+fn listener_path(home: &Path, session: &str) -> PathBuf {
+    home.join("sessions").join(format!("{session}.listeners"))
+}
+
+fn listener_writer(tx: UnboundedSender<AppEvent>) -> UnboundedSender<(PathBuf, Vec<Listener>)> {
+    let (writes, mut pending) = unbounded_channel::<(PathBuf, Vec<Listener>)>();
+    nanocode_platform::spawn_task(async move {
+        while let Some((path, listeners)) = pending.recv().await {
+            let res: Result<()> = if listeners.is_empty() {
+                match nanocode_executor::fs::remove_file(&path).await {
+                    Err(e) if e.kind() != io::ErrorKind::NotFound => Err(e.into()),
+                    _ => Ok(()),
+                }
+            } else {
+                match serde_json::to_vec(&listeners) {
+                    Ok(bytes) => write_private(&path, &bytes).await,
+                    Err(e) => Err(e.into()),
+                }
+            };
+            if let Err(error) = res
+                && tx
+                    .send(AppEvent::Notice(
+                        NoticeLevel::Error,
+                        format!(
+                            "could not save runner listeners to {}: {error}",
+                            path.display()
+                        ),
+                    ))
+                    .is_err()
+            {
+                break;
+            }
+        }
+    });
+    writes
+}
+
+async fn restore_listeners_task(runtime: Nanocode, home: PathBuf, session: String) -> AppEvent {
+    let path = listener_path(&home, &session);
+    let saved = match nanocode_executor::fs::read(&path).await {
+        Ok(bytes) => serde_json::from_slice::<Vec<Listener>>(&bytes).map_err(|e| e.to_string()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(e.to_string()),
+    };
+    let saved = match saved {
+        Ok(saved) => saved,
+        Err(error) => {
+            return AppEvent::ListenersRestored {
+                session,
+                saved: Vec::new(),
+                opened: Vec::new(),
+                failures: vec![format!("could not read {}: {error}", path.display())],
+            };
+        }
+    };
+    let mut opened = Vec::new();
+    let mut failures = Vec::new();
+    for listener in &saved {
+        if runtime
+            .runner_servers()
+            .iter()
+            .any(|s| s.address() == listener.address)
+        {
+            continue;
+        }
+        match runtime.listen_for_runners(listener.config(&session)).await {
+            Ok(server) => opened.push(server),
+            Err(error) => failures.push(format!("{}: {error}", listener.address)),
+        }
+    }
+    AppEvent::ListenersRestored {
+        session,
+        saved,
+        opened,
+        failures,
+    }
+}
+
+pub(crate) mod reload {
+    use std::{collections::HashMap, io, path::PathBuf};
+
+    use nanocode::{
+        ExecutorSelection, ModelSelection, Runner, RunnerSpec, ServiceTier, Thinking,
+        agent::input::Prompt,
+    };
+    use nanocode_tui::{
+        composer::EditorMode,
+        queue::{QueueKind, QueueState, QueuedPrompt},
+        theme::Theme,
+        transcript::NoticeLevel,
+    };
+    use serde::{Deserialize, Serialize};
+
+    use super::{App, AppEvent, write_private};
+    use crate::host::Result;
+
+    #[derive(Serialize, Deserialize)]
+    pub(crate) struct State {
+        pub session: Option<String>,
+        pub model: ModelSelection,
+        pub thinking: Thinking,
+        pub tier: ServiceTier,
+        pub moved: bool,
+        draft: String,
+        attachments: Vec<PathBuf>,
+        prompts: Vec<SavedPrompt>,
+        next_local: u64,
+        hold_queue: bool,
+        stashed_draft: Option<String>,
+        pending_switch: Option<(ModelSelection, Thinking, ServiceTier)>,
+        theme: Theme,
+        side: Option<crate::side::SavedSide>,
+        focus: Option<nanocode::subagents::AgentId>,
+        #[serde(default)]
+        pub(super) executor: SavedExecutor,
+        #[serde(default)]
+        pub(super) hands: Vec<SavedHand>,
+        #[serde(default)]
+        pub provider: Option<String>,
+        #[serde(default)]
+        pending_provider: Option<String>,
+        #[serde(default)]
+        vim: bool,
+    }
+
+    #[derive(Serialize, Deserialize)]
+    pub(super) struct SavedHand {
+        endpoint: String,
+        token: String,
+        name: Option<String>,
+        replace: bool,
+        call_timeout_ms: Option<u64>,
+    }
+
+    impl From<RunnerSpec> for SavedHand {
+        fn from(spec: RunnerSpec) -> Self {
+            Self {
+                endpoint: spec.endpoint,
+                token: spec.token,
+                name: spec.name,
+                replace: spec.replace,
+                call_timeout_ms: spec
+                    .call_timeout
+                    .map(|t| u64::try_from(t.as_millis()).unwrap_or(u64::MAX)),
+            }
+        }
+    }
+
+    impl SavedHand {
+        fn runner(self) -> Runner {
+            let mut r = Runner::connect(self.endpoint).token(self.token);
+            if let Some(name) = self.name {
+                r = r.name(name);
+            }
+            if let Some(ms) = self.call_timeout_ms {
+                r = r.call_timeout(std::time::Duration::from_millis(ms));
+            }
+            if self.replace {
+                r.replace()
+            } else {
+                r.alongside()
+            }
+        }
+    }
+
+    #[derive(Serialize, Deserialize)]
+    struct SavedPrompt {
+        id: String,
+        text: String,
+        prompt: Prompt,
+        steer: bool,
+        durable: bool,
+        #[serde(default)]
+        attachments: Vec<PathBuf>,
+    }
+
+    #[derive(Default, Serialize, Deserialize)]
+    pub(super) enum SavedExecutor {
+        #[default]
+        Local,
+        Names(Vec<String>),
+        All,
+    }
+
+    pub(crate) async fn read(path: &std::path::Path) -> Result<State> {
+        Ok(serde_json::from_slice(
+            &nanocode_executor::fs::read(path).await?,
+        )?)
+    }
+
+    impl App {
+        pub(super) fn reload_executor(&self) -> SavedExecutor {
+            match self.agent.as_ref().map(|a| {
+                self.host
+                    .runtime
+                    .runner_pool()
+                    .code_mode_executors()
+                    .selection(a.session_id())
+            }) {
+                Some(ExecutorSelection::Executor(name)) => {
+                    SavedExecutor::Names(vec![name.to_string()])
+                }
+                _ => SavedExecutor::Local,
+            }
+        }
+
+        pub(super) fn request_reload(&mut self, broadcast: bool) {
+            if !cfg!(unix) {
+                self.notice(
+                    NoticeLevel::Error,
+                    "reload is not supported on this platform",
+                );
+                return;
+            }
+            if self.host.config.store.is_none() {
+                self.notice(
+                    NoticeLevel::Warning,
+                    "reload requires a saved session; restart without --ephemeral",
+                );
+                return;
+            }
+            self.reload = true;
+            self.reload_all = broadcast;
+            self.quit = true;
+        }
+
+        pub(super) fn reload_state(&self) -> State {
+            State {
+                session: self.session_id(),
+                model: self.model.clone(),
+                thinking: self.thinking,
+                tier: self.tier,
+                moved: self.moved,
+                draft: self.composer.text().to_owned(),
+                attachments: self.attachments.clone(),
+                prompts: self
+                    .queue
+                    .items()
+                    .iter()
+                    .filter(|i| !(i.kind == QueueKind::Steer && i.state == QueueState::Sent))
+                    .map(|item| {
+                        let attachments = self
+                            .attachments_by_id
+                            .get(&item.id)
+                            .cloned()
+                            .unwrap_or_default();
+                        let (prompt, durable) =
+                            self.resumes.get(&item.id).cloned().unwrap_or_else(|| {
+                                (crate::extras::prompt_for(&item.text, &attachments), false)
+                            });
+                        SavedPrompt {
+                            id: item.id.clone(),
+                            text: item.text.clone(),
+                            prompt,
+                            steer: item.kind == QueueKind::Steer,
+                            durable,
+                            attachments,
+                        }
+                    })
+                    .collect(),
+                next_local: self.next_local,
+                hold_queue: self.hold_queue,
+                stashed_draft: self.stashed_draft.clone(),
+                pending_switch: self
+                    .pending_switch
+                    .clone()
+                    .map(|(m, th, ti, _)| (m, th, ti)),
+                theme: self.theme.clone(),
+                side: self.panes.saved(),
+                focus: self.focus,
+                executor: self.reload_executor(),
+                hands: self.reload_hands(),
+                provider: self.route.provider().map(str::to_owned),
+                pending_provider: self
+                    .pending_switch
+                    .as_ref()
+                    .and_then(|(_, _, _, route)| route.provider())
+                    .map(str::to_owned),
+                vim: self.composer.editor_mode() == EditorMode::Vim,
+            }
+        }
+
+        pub(super) fn reload_hands(&self) -> Vec<SavedHand> {
+            self.host
+                .runtime
+                .runner_pool()
+                .connected_hands()
+                .into_iter()
+                .map(SavedHand::from)
+                .collect()
+        }
+
+        pub(super) fn restore_reload(&mut self, state: State) {
+            if let Some(session) = &state.session {
+                let selection = match state.executor {
+                    SavedExecutor::Names(names) => names
+                        .into_iter()
+                        .next()
+                        .map_or(ExecutorSelection::Local, |n| {
+                            ExecutorSelection::Executor(n.into())
+                        }),
+                    SavedExecutor::Local | SavedExecutor::All => ExecutorSelection::Local,
+                };
+                self.host
+                    .runtime
+                    .runner_pool()
+                    .code_mode_executors()
+                    .select(session, Some(selection));
+            }
+            let registered: Vec<_> = self
+                .host
+                .runtime
+                .list_runners()
+                .into_iter()
+                .map(|r| r.name)
+                .collect();
+            for hand in state.hands {
+                if hand.name.as_ref().is_some_and(|n| registered.contains(n)) {
+                    continue;
+                }
+                let runtime = self.host.runtime.clone();
+                let runner = hand.runner();
+                self.spawn_event(async move {
+                    let (level, msg) = match runtime.connect_runner(runner).await {
+                        Ok(h) => (
+                            NoticeLevel::Info,
+                            format!("reconnected hand {}", h.info().name),
+                        ),
+                        Err(e) => (NoticeLevel::Error, format!("hand reconnection failed: {e}")),
+                    };
+                    AppEvent::Notice(level, msg)
+                });
+            }
+            if state.vim {
+                self.composer.set_editor_mode(EditorMode::Vim);
+            }
+            self.composer.set_text(state.draft);
+            self.attachments = state.attachments;
+            self.next_local = state.next_local;
+            self.hold_queue = state.hold_queue;
+            self.stashed_draft = state.stashed_draft;
+            self.pending_switch = match (
+                state.pending_switch,
+                crate::host::Route::of(state.pending_provider.as_deref()),
+            ) {
+                (Some((m, th, ti)), Ok(route)) => Some((m, th, ti, route)),
+                (Some(_), Err(error)) => {
+                    self.notice(NoticeLevel::Error, error.to_string());
+                    None
+                }
+                (None, _) => None,
+            };
+            self.theme.set_mode(state.theme.mode());
+            self.reload_side = state.side;
+            self.reload_focus = state.focus;
+            self.resumes = HashMap::new();
+            for item in state.prompts {
+                self.attachments_by_id
+                    .insert(item.id.clone(), item.attachments);
+                self.resumes
+                    .insert(item.id.clone(), (item.prompt, item.durable));
+                self.queue.push(QueuedPrompt {
+                    id: item.id,
+                    text: item.text,
+                    kind: if item.steer {
+                        QueueKind::Steer
+                    } else {
+                        QueueKind::FollowUp
+                    },
+                    state: QueueState::Pending,
+                });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    pub(super) struct Instance {
+        socket: std::sync::Arc<nanocode_executor::UnixDatagram>,
+        path: PathBuf,
+        listener: nanocode_executor::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    const REQUEST: &[u8] = b"reload";
+
+    #[cfg(unix)]
+    impl Instance {
+        pub(super) fn start(tx: nanocode_sync::mpsc::UnboundedSender<AppEvent>) -> Result<Self> {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            let dir = std::env::temp_dir()
+                .join(format!("nanocode-{}", nanocode_platform::unix::user_id()));
+            std::fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(&dir)?;
+            if std::fs::metadata(&dir)?.permissions().mode() & 0o077 != 0 {
+                return Err(format!("reload directory {} must be private", dir.display()).into());
+            }
+            let path = dir.join(format!("{}.sock", std::process::id()));
+            if let Err(e) = std::fs::remove_file(&path)
+                && e.kind() != io::ErrorKind::NotFound
+            {
+                return Err(e.into());
+            }
+            let socket = std::sync::Arc::new(nanocode_executor::UnixDatagram::bind(&path)?);
+            let receiver = socket.clone();
+            let listener = nanocode_platform::spawn_task(async move {
+                let mut msg = [0; REQUEST.len() + 1];
+                loop {
+                    match receiver.recv(&mut msg).await {
+                        Ok(len) if &msg[..len] == REQUEST => {
+                            if tx.send(AppEvent::Reload).is_err() {
+                                break;
+                            }
+                        }
+                        Ok(_) => {}
+                        Err(e) => {
+                            drop(tx.send(AppEvent::Notice(
+                                NoticeLevel::Error,
+                                format!("reload listener: {e}"),
+                            )));
+                            break;
+                        }
+                    }
+                }
+            });
+            Ok(Self {
+                socket,
+                path,
+                listener,
+            })
+        }
+
+        pub(super) async fn broadcast(&self) -> Result<()> {
+            let mut entries = nanocode_executor::fs::read_dir(
+                self.path.parent().ok_or("reload socket has no directory")?,
+            )
+            .await?;
+            let mut failures = Vec::new();
+            while let Some(entry) = entries.next_entry().await? {
+                let path = entry.path();
+                if path == self.path || path.extension().is_none_or(|e| e != "sock") {
+                    continue;
+                }
+                match self.socket.send_to(REQUEST, &path).await {
+                    Ok(_) => {}
+                    Err(e)
+                        if matches!(
+                            e.kind(),
+                            io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+                        ) =>
+                    {
+                        if let Err(e) = nanocode_executor::fs::remove_file(&path).await
+                            && e.kind() != io::ErrorKind::NotFound
+                        {
+                            failures.push(format!("{}: {e}", path.display()));
+                        }
+                    }
+                    Err(e) => failures.push(format!("{}: {e}", path.display())),
+                }
+            }
+            if !failures.is_empty() {
+                return Err(failures.join("\n").into());
+            }
+            Ok(())
+        }
+
+        pub(super) async fn save(&self, state: &State) -> Result<PathBuf> {
+            let path = self.path.with_extension("json");
+            write_private(&path, &serde_json::to_vec(state)?).await?;
+            Ok(path)
+        }
+
+        pub(super) async fn close(self) -> Result<()> {
+            self.listener.abort();
+            drop(self.listener.await);
+            drop(self.socket);
+            nanocode_executor::fs::remove_file(self.path).await?;
+            Ok(())
+        }
+    }
+
+    #[cfg(not(unix))]
+    pub(super) struct Instance;
+
+    #[cfg(not(unix))]
+    impl Instance {
+        pub(super) fn start(_: nanocode_sync::mpsc::UnboundedSender<AppEvent>) -> Result<Self> {
+            Ok(Self)
+        }
+        pub(super) async fn broadcast(&self) -> Result<()> {
+            Err("reload is not supported on this platform".into())
+        }
+        pub(super) async fn save(&self, _: &State) -> Result<PathBuf> {
+            Err("reload is not supported on this platform".into())
+        }
+        pub(super) async fn close(self) -> Result<()> {
+            Ok(())
+        }
+    }
+}
 
 pub enum AppEvent {
     Reload,
@@ -127,7 +700,7 @@ pub enum AppEvent {
     RunnerListening(std::result::Result<RunnerServer, String>),
     ListenersRestored {
         session: String,
-        saved: Vec<listeners::Listener>,
+        saved: Vec<Listener>,
         opened: Vec<RunnerServer>,
         failures: Vec<String>,
     },
@@ -236,11 +809,39 @@ pub struct Ready {
     pub prompts: Vec<String>,
 }
 
-#[derive(Clone, serde::Serialize, serde::Deserialize)]
+impl Ready {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fresh(
+        agent: Agent,
+        events: AgentEvents,
+        model: ModelSelection,
+        route: Route,
+        thinking: Thinking,
+        tier: ServiceTier,
+        notice: String,
+        reset_transcript: bool,
+    ) -> Self {
+        Self {
+            agent,
+            events,
+            model,
+            route,
+            thinking,
+            tier,
+            history: None,
+            notice,
+            reset_transcript,
+            pending: Vec::new(),
+            prompts: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Serialize, Deserialize)]
 pub struct PendingTurn {
     pub id: String,
     pub text: String,
-    pub prompt: nanocode::agent::input::Prompt,
+    pub prompt: Prompt,
     #[serde(default)]
     pub shown: bool,
 }
@@ -328,10 +929,6 @@ pub enum Overlay {
     Help(usize),
 }
 
-/// Signalled once the interactive interface has drawn its first frame: work that the
-/// frame does not need (the paying proxy, warming connections) waits for it.
-pub static FIRST_FRAME: nanocode_sync::SetOnce<()> = nanocode_sync::SetOnce::const_new();
-
 pub struct Launch {
     pub host: Host,
     pub model: ModelSelection,
@@ -348,7 +945,7 @@ pub struct Launch {
     pub tier_override: Option<ServiceTier>,
     pub reload: Option<reload::State>,
     pub reload_path: Option<PathBuf>,
-    pub runner_events: nanocode_sync::mpsc::UnboundedReceiver<RunnerEvent>,
+    pub runner_events: UnboundedReceiver<RunnerEvent>,
     pub tab_notice: Option<String>,
     pub last_session: crate::slash::LastSession,
     pub style: crate::slash::Style,
@@ -392,7 +989,7 @@ pub struct App {
     pub(crate) attachments: Vec<PathBuf>,
     attachments_by_id: HashMap<String, Vec<PathBuf>>,
     next_attachments: Vec<PathBuf>,
-    resumes: HashMap<String, (nanocode::agent::input::Prompt, bool)>,
+    resumes: HashMap<String, (Prompt, bool)>,
     resuming: bool,
     hold_queue: bool,
     moved: bool,
@@ -406,8 +1003,8 @@ pub struct App {
     pub(crate) unseen: Unseen,
     resumable: Option<String>,
     computer_use_notice: Option<String>,
-    listeners: Option<(String, Vec<listeners::Listener>)>,
-    listener_writes: UnboundedSender<(PathBuf, Vec<listeners::Listener>)>,
+    listeners: Option<(String, Vec<Listener>)>,
+    listener_writes: UnboundedSender<(PathBuf, Vec<Listener>)>,
     pub(crate) codex_callbacks: Option<nanocode_sync::mpsc::WeakSender<String>>,
     pub(crate) claude_callbacks: Option<nanocode_sync::mpsc::WeakSender<String>>,
     pub(crate) google_codes: Option<nanocode_sync::mpsc::WeakUnboundedSender<String>>,
@@ -442,21 +1039,255 @@ pub struct App {
     pub(crate) slash: crate::slash::Slash,
 }
 
-pub async fn run(launch: Launch, terminal: TerminalSession) -> Result<()> {
-    running::run(launch, terminal).await
+#[inline(never)]
+pub async fn run(launch: Launch, mut terminal: TerminalSession) -> Result<()> {
+    Box::pin(async move {
+        let (tx, mut rx) = unbounded_channel();
+        let history = launch
+            .history_path
+            .as_ref()
+            .map(|p| crate::history::load(p))
+            .unwrap_or_default();
+        let mut app = App {
+            host: launch.host.clone(),
+            agent: None,
+            events: None,
+            generation: 0,
+            model: launch.model.clone(),
+            route: launch.route,
+            thinking: launch.thinking,
+            tier: launch.tier,
+            transcript: new_transcript(false),
+            mapper: EventMapper::default(),
+            composer: Composer::new(
+                if launch.style.theme.placeholder() {
+                    "Ask anything · / for commands"
+                } else {
+                    ""
+                },
+                History::new(history),
+            )
+            .bare(!launch.style.theme.markers()),
+            queue: Queue::default(),
+            turn: TurnState::Idle,
+            overlay: None,
+            tree: AgentTree::default(),
+            show_tree: true,
+            quiet: false,
+            show_panel: true,
+            panel_refresh: false,
+            theme: launch.style.theme,
+            status: None,
+            starting: true,
+            pending_switch: None,
+            spinner: Spinner::new(Instant::now(), SPINNER_FRAME),
+            toggle_mouse: false,
+            home: launch.home.clone(),
+            finder: None,
+            finder_dismissed: None,
+            command_choice: None,
+            workspace_files: None,
+            workspace_skills: None,
+            files_loading: false,
+            finder_panes: Default::default(),
+            attachments: Vec::new(),
+            attachments_by_id: HashMap::new(),
+            next_attachments: Vec::new(),
+            resumes: HashMap::new(),
+            resuming: false,
+            hold_queue: false,
+            moved: false,
+            reload_file: None,
+            reloaded: launch.reload.is_some(),
+            pending_copy: None,
+            interrupting: false,
+            thinking_override: launch.thinking_override,
+            tier_override: launch.tier_override,
+            awaiting_terminal: false,
+            unseen: Unseen::Nothing,
+            resumable: None,
+            computer_use_notice: None,
+            listeners: None,
+            listener_writes: listener_writer(tx.clone()),
+            rex_tab_titles: crate::naming::rex_tab_titles(tx.clone()),
+            codex_callbacks: None,
+            claude_callbacks: None,
+            google_codes: None,
+            session_started: false,
+            tx,
+            quit: false,
+            reload: false,
+            reload_all: false,
+            submissions: nanocode_executor::JoinSet::new(),
+            reload_side: None,
+            reload_focus: None,
+            quit_armed: None,
+            esc_armed: None,
+            shells: Vec::new(),
+            stashed_draft: None,
+            host_edit: None,
+            dragging: None,
+            autoscroll_at: None,
+            clock_deadline: None,
+            btw: HashMap::new(),
+            next_btw: 0,
+            next_local: 0,
+            history_path: launch.history_path.clone(),
+            spans: crate::telemetry::TurnSpans::default(),
+            focus: None,
+            views: HashMap::new(),
+            panes: crate::side::Panes::default(),
+            naming: launch
+                .name
+                .map(|title| crate::naming::Naming::Chosen { title }),
+            rewinds: Vec::new(),
+            boundary: None,
+            slash: crate::slash::Slash {
+                statusline: launch.style.statusline,
+                ..crate::slash::Slash::default()
+            },
+        };
+        if launch.vim || launch.style.vim {
+            app.composer.set_editor_mode(EditorMode::Vim);
+        }
+        if !terminal.options().alternate_screen {
+            app.transcript.keep_scrollback();
+        }
+        if let Some(state) = launch.reload {
+            app.restore_reload(state);
+        }
+        for server in app.host.runtime.runner_servers() {
+            app.notice(NoticeLevel::Info, crate::host::listener_notice(&server));
+        }
+        if let Some(msg) = launch.tab_notice {
+            app.notice(NoticeLevel::Info, msg);
+        }
+        app.show_last_session(launch.last_session);
+        forward_runners(launch.runner_events, app.tx.clone());
+        if let Some(notices) = app.host.config.clients.notifying() {
+            forward_notices(notices, app.tx.clone());
+        }
+        app.welcome_wallet();
+        crate::update::notify(app.tx.clone());
+        if let Some(updates) = app.host.runtime.take_subagent_updates() {
+            forward_subagents(updates, app.tx.clone());
+        }
+        if let Some(prompt) = launch.prompt.clone().filter(|p| !p.trim().is_empty()) {
+            app.enqueue(QueueKind::FollowUp, prompt);
+        }
+        if launch.pick_session {
+            app.starting = false;
+            app.open_session_picker();
+            if let Some(path) = launch.reload_path {
+                nanocode_executor::fs::remove_file(path).await?;
+            }
+        } else if app.host.runtime.runner_pool().awaiting_replacement() {
+            if let Some(path) = launch.reload_path {
+                nanocode_executor::fs::remove_file(path).await?;
+            }
+            app.notice(
+                NoticeLevel::Info,
+                "waiting for a hand to connect; the session starts on it",
+            );
+            app.connect(launch.resume.clone());
+        } else {
+            app.reload_file = launch.reload_path;
+            app.connect(launch.resume.clone());
+        }
+        let mut instance = None;
+        let outcome = app.event_loop(&mut terminal, &mut rx, &mut instance).await;
+        if !app.reload
+            && let Err(e) = app.forget_resume(&mut terminal)
+        {
+            eprintln!("nanocode: could not clear the resume command: {e}");
+        }
+        if let Err(e) = terminal.close(&app.transcript.release_scrollback()) {
+            eprintln!("nanocode: could not print the transcript: {e}");
+        }
+        let session = app.session_id();
+        let moved = app.moved;
+        let executor = app.reload.then(|| app.reload_executor());
+        let hands = app.reload.then(|| app.reload_hands());
+        if app.reload_all
+            && let Some(inst) = &instance
+            && let Err(e) = inst.broadcast().await
+        {
+            eprintln!("nanocode: could not reload every window: {e}");
+        }
+        if let Some(agent) = app.agent.as_ref()
+            && let Err(e) = agent.flush().await
+            && !moved
+        {
+            eprintln!("nanocode: could not flush the session: {e}");
+        }
+        let left = app.reload && outcome.is_ok() && leave_commands(&app.host).await;
+        if !left {
+            if let Err(e) = app.host.runtime.shutdown().await
+                && !moved
+            {
+                eprintln!("nanocode: shutdown did not complete cleanly: {e}");
+            }
+            while let Some(res) = app.submissions.join_next().await {
+                if let Err(e) = res {
+                    eprintln!("nanocode: prompt task failed during shutdown: {e}");
+                }
+            }
+        }
+        if app.reload && outcome.is_ok() {
+            while let Some((generation, event)) = app.next_buffered_event() {
+                app.generated_event(generation, &event);
+            }
+            while let Ok(event) = rx.try_recv() {
+                match event {
+                    AppEvent::SteerSent { .. } => {
+                        app.handle_app(event);
+                    }
+                    AppEvent::Side {
+                        pane,
+                        update:
+                            update @ (crate::side::SideUpdate::Event(_)
+                            | crate::side::SideUpdate::Forked(_)
+                            | crate::side::SideUpdate::Restored { .. }),
+                    } => {
+                        app.side_update(pane, update);
+                    }
+                    _ => {}
+                }
+            }
+            let mut state = app.reload_state();
+            if let Some(executor) = executor {
+                state.executor = executor;
+            }
+            if let Some(hands) = hands {
+                state.hands = hands;
+            }
+            let inst = instance.ok_or("reload before the reload socket started")?;
+            let state = inst.save(&state).await?;
+            inst.close().await?;
+            return Err(reload_exec(session, state).into());
+        }
+        if let Some(inst) = instance {
+            inst.close().await?;
+        }
+        if let Some(s) = session {
+            eprintln!("{} resume {s}", invoked_name());
+        }
+        outcome
+    })
+    .await
 }
 
 async fn leave_commands(host: &Host) -> bool {
     if let Some(store) = host.config.store.as_ref()
-        && let Err(error) = store.flush().await
+        && let Err(e) = store.flush().await
     {
-        eprintln!("nanocode: could not flush the session store: {error}");
+        eprintln!("nanocode: could not flush the session store: {e}");
         return false;
     }
     match crate::leave_commands() {
         Ok(left) => left,
-        Err(error) => {
-            eprintln!("nanocode: reload stops the running commands: {error}");
+        Err(e) => {
+            eprintln!("nanocode: reload stops the running commands: {e}");
             false
         }
     }
@@ -465,57 +1296,39 @@ async fn leave_commands(host: &Host) -> bool {
 fn invoked_name() -> String {
     std::env::args_os()
         .next()
-        .and_then(|arg| {
-            std::path::Path::new(&arg)
+        .and_then(|a| {
+            Path::new(&a)
                 .file_name()
-                .map(|name| name.to_string_lossy().into_owned())
+                .map(|n| n.to_string_lossy().into_owned())
         })
         .unwrap_or_else(|| "nanocode".to_owned())
 }
 
-fn reload_program() -> std::io::Result<PathBuf> {
-    let name = invoked_name();
-    if let Some(paths) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&paths) {
-            let candidate = dir.join(&name);
-            if candidate.is_file() {
-                return Ok(candidate);
-            }
-        }
-    }
-    std::env::current_exe()
+fn find_on_path(name: &str) -> Option<PathBuf> {
+    std::env::var_os("PATH")
+        .into_iter()
+        .flat_map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+        .map(|d| d.join(name))
+        .find(|c| c.is_file())
 }
 
-fn resume_program() -> std::io::Result<std::ffi::OsString> {
+fn resume_command(session: &str) -> io::Result<Option<(Vec<String>, String)>> {
     let name = invoked_name();
-    let on_path = std::env::var_os("PATH")
-        .is_some_and(|paths| std::env::split_paths(&paths).any(|dir| dir.join(&name).is_file()));
-    if on_path {
-        return Ok(name.into());
-    }
-    std::env::current_exe().map(PathBuf::into_os_string)
-}
-
-fn resume_command(session: &str) -> std::io::Result<Option<(Vec<String>, String)>> {
-    let program = resume_program()?;
+    let program = match find_on_path(&name) {
+        Some(_) => OsString::from(name),
+        None => std::env::current_exe()?.into_os_string(),
+    };
     let cwd = std::env::current_dir()?.into_os_string();
     let argv = [program, "--resume".into(), session.into()]
         .into_iter()
         .chain(session_args(None))
-        .map(|argument| argument.into_string().ok())
+        .map(|a| a.into_string().ok())
         .collect::<Option<Vec<_>>>();
     Ok(argv.zip(cwd.into_string().ok()))
 }
 
-fn reload_args(session: Option<&str>, state: PathBuf) -> Vec<std::ffi::OsString> {
-    let mut args = session_args(session);
-    args.push("--reload-state".into());
-    args.push(state.into_os_string());
-    args
-}
-
-fn session_args(session: Option<&str>) -> Vec<std::ffi::OsString> {
-    let mut args: Vec<std::ffi::OsString> = Vec::new();
+fn session_args(session: Option<&str>) -> Vec<OsString> {
+    let mut args = Vec::new();
     let mut original = std::env::args_os().skip(1).peekable();
     while let Some(arg) = original.next() {
         let text = arg.to_string_lossy().into_owned();
@@ -525,20 +1338,20 @@ fn session_args(session: Option<&str>) -> Vec<std::ffi::OsString> {
         let (definition, inline) = if let Some(long) = text.strip_prefix("--") {
             let (name, value) = long
                 .split_once('=')
-                .map_or((long, None), |(name, value)| (name, Some(value)));
+                .map_or((long, None), |(n, v)| (n, Some(v)));
             (
                 crate::cli::COMMAND
                     .arguments()
-                    .find(|arg| arg.get_long() == Some(name)),
+                    .find(|a| a.get_long() == Some(name)),
                 value.is_some(),
             )
-        } else if let Some(short) = text.strip_prefix('-').filter(|short| !short.is_empty()) {
+        } else if let Some(short) = text.strip_prefix('-').filter(|s| !s.is_empty()) {
             let mut chars = short.chars();
             let flag = chars.next();
             (
                 crate::cli::COMMAND
                     .arguments()
-                    .find(|arg| arg.get_short() == flag),
+                    .find(|a| a.get_short() == flag),
                 !chars.as_str().is_empty(),
             )
         } else {
@@ -553,7 +1366,7 @@ fn session_args(session: Option<&str>) -> Vec<std::ffi::OsString> {
                 let required = definition.requires_value();
                 let present = original
                     .peek()
-                    .is_some_and(|next| !next.to_string_lossy().starts_with('-'));
+                    .is_some_and(|n| !n.to_string_lossy().starts_with('-'));
                 (required || present).then(|| original.next()).flatten()
             })
             .flatten();
@@ -567,21 +1380,26 @@ fn session_args(session: Option<&str>) -> Vec<std::ffi::OsString> {
         args.extend(value);
     }
     if let Some(session) = session {
-        args.push("--resume".into());
-        args.push(session.into());
+        args.extend([OsString::from("--resume"), session.into()]);
     }
     args
 }
 
 #[cfg(unix)]
-fn reload(session: Option<String>, state: PathBuf) -> String {
+fn reload_exec(session: Option<String>, state: PathBuf) -> String {
     use std::os::unix::process::CommandExt;
-    let program = match reload_program() {
-        Ok(program) => program,
-        Err(error) => return format!("reload failed to locate nanocode: {error}"),
+    let name = invoked_name();
+    let program = match find_on_path(&name).map_or_else(std::env::current_exe, Ok) {
+        Ok(p) => p,
+        Err(e) => return format!("reload failed to locate nanocode: {e}"),
     };
+    let mut args = session_args(session.as_deref());
+    args.extend([
+        OsString::from("--reload-state"),
+        state.clone().into_os_string(),
+    ]);
     let mut command = std::process::Command::new(&program);
-    command.args(reload_args(session.as_deref(), state.clone()));
+    command.args(args);
     if let Some(token) = nanocode_sys::environment::taken(crate::RESUME_TOKEN) {
         command.env(crate::RESUME_TOKEN, token);
     }
@@ -594,10 +1412,10 @@ fn reload(session: Option<String>, state: PathBuf) -> String {
 }
 
 #[cfg(not(unix))]
-fn reload(session: Option<String>, _state: PathBuf) -> String {
+fn reload_exec(session: Option<String>, _: PathBuf) -> String {
     match session {
-        Some(session) => format!(
-            "reload is not supported on this platform; run {} resume {session}",
+        Some(s) => format!(
+            "reload is not supported on this platform; run {} resume {s}",
             invoked_name()
         ),
         None => "reload is not supported on this platform".to_owned(),
@@ -617,8 +1435,7 @@ fn runner_info(info: &RunnerInfo, runs_cells: Option<bool>) -> String {
     let workspace = info
         .workspace
         .as_ref()
-        .map(|workspace| workspace.display().to_string())
-        .unwrap_or_else(|| "pending workspace".into());
+        .map_or_else(|| "pending workspace".into(), |w| w.display().to_string());
     let kind = match (info.protocol, runs_cells) {
         (RunnerProtocol::CodeMode, Some(true)) => "script-capable hand",
         (RunnerProtocol::CodeMode, Some(false)) => "tools-only hand",
@@ -635,13 +1452,10 @@ fn runner_info(info: &RunnerInfo, runs_cells: Option<bool>) -> String {
     )
 }
 
-fn forward_runners(
-    mut events: nanocode_sync::mpsc::UnboundedReceiver<RunnerEvent>,
-    tx: UnboundedSender<AppEvent>,
-) {
+fn forward_runners(mut events: UnboundedReceiver<RunnerEvent>, tx: UnboundedSender<AppEvent>) {
     nanocode_platform::spawn_task(async move {
         while let Some(event) = events.recv().await {
-            let (level, message) = match event {
+            let (level, msg) = match event {
                 RunnerEvent::StatusChanged { info } => {
                     (NoticeLevel::Info, runner_info(&info, None))
                 }
@@ -649,7 +1463,7 @@ fn forward_runners(
                     (NoticeLevel::Error, format!("runner {name}: {error}"))
                 }
             };
-            if tx.send(AppEvent::Notice(level, message)).is_err() {
+            if tx.send(AppEvent::Notice(level, msg)).is_err() {
                 break;
             }
         }
@@ -690,7 +1504,7 @@ async fn next_agent_event(
     events: &mut Option<(u64, AgentEvents)>,
 ) -> Option<(u64, TimedAgentEvent)> {
     match events {
-        Some((generation, events)) => events.recv_timed().await.map(|event| (*generation, event)),
+        Some((generation, events)) => events.recv_timed().await.map(|e| (*generation, e)),
         None => std::future::pending().await,
     }
 }
@@ -704,11 +1518,54 @@ async fn refresh_session_picker(overlay: &mut Option<Overlay>) -> bool {
     }
 }
 
+fn agent_status_path<'a>(
+    nodes: &BTreeMap<&str, &'a TreeNode>,
+    mut node: &'a TreeNode,
+) -> Option<String> {
+    let mut path = Vec::new();
+    for _ in 0..nodes.len() {
+        path.push(match node.id.strip_prefix(SIDE_AGENT) {
+            Some(id) => format!("btw-agents/{id}"),
+            None => format!("agents/{}", node.id),
+        });
+        let Some(parent) = node.parent.as_deref().and_then(|p| nodes.get(p)) else {
+            path.reverse();
+            return Some(path.join("/"));
+        };
+        node = parent;
+    }
+    nanocode_trace::warn!(target: "nanocode", agent.id = %node.id, "cycle in subagent tree");
+    None
+}
+
+fn first_line(text: &str) -> String {
+    text.lines().next().unwrap_or_default().to_owned()
+}
+
 impl App {
     pub fn session_id(&self) -> Option<String> {
-        self.agent
-            .as_ref()
-            .map(|agent| agent.session_id().to_owned())
+        self.agent.as_ref().map(|a| a.session_id().to_owned())
+    }
+
+    pub(crate) fn spawn_event(&self, task: impl Future<Output = AppEvent> + Send + 'static) {
+        let tx = self.tx.clone();
+        nanocode_platform::spawn_task(async move { drop(tx.send(task.await)) });
+    }
+
+    pub(crate) fn spawn_err<E: std::fmt::Display>(
+        &self,
+        prefix: &'static str,
+        task: impl Future<Output = std::result::Result<(), E>> + Send + 'static,
+    ) {
+        let tx = self.tx.clone();
+        nanocode_platform::spawn_task(async move {
+            if let Err(error) = task.await {
+                drop(tx.send(AppEvent::Notice(
+                    NoticeLevel::Error,
+                    format!("{prefix}: {error}"),
+                )));
+            }
+        });
     }
 
     async fn event_loop(
@@ -724,10 +1581,27 @@ impl App {
         let mut full_at: Option<Instant> = None;
         let mut first = true;
         let mut held: Option<(u64, TimedAgentEvent)> = None;
+        let apply_redraw = |redraw: Redraw,
+                            metrics: &mut crate::telemetry::FrameMetrics,
+                            dirty: &mut bool,
+                            scheduler: &mut RenderScheduler| match redraw
+        {
+            Redraw::Immediate => {
+                metrics.stream();
+                *dirty = true;
+                scheduler.request_immediate(Instant::now());
+            }
+            Redraw::Streaming => {
+                metrics.stream();
+                *dirty = true;
+                scheduler.request_streaming(Instant::now());
+            }
+            Redraw::None => {}
+        };
         while !self.quit {
-            while let Some(result) = self.submissions.try_join_next() {
-                if let Err(error) = result {
-                    self.notice(NoticeLevel::Error, format!("prompt task failed: {error}"));
+            while let Some(res) = self.submissions.try_join_next() {
+                if let Err(e) = res {
+                    self.notice(NoticeLevel::Error, format!("prompt task failed: {e}"));
                 }
             }
             metrics.wakeup();
@@ -742,25 +1616,22 @@ impl App {
                 }
             }
             if scheduler.is_due(now) {
-                let span = metrics.frame(self.agent.as_ref().map(|agent| agent.session_id()));
+                let span = metrics.frame(self.agent.as_ref().map(|a| a.session_id()));
                 let _frame = span.enter();
                 let frame_started = metrics.begin();
                 let cpu_started = crate::telemetry::frame_cpu(&span);
                 let animated = !dirty
                     && self.animating()
                     && full_at.is_some_and(|at| now < at)
-                    && match terminal.animate(self.spinner.frame(now)) {
-                        Ok(animated) => animated,
-                        Err(error) => {
-                            span.record("otel.status_code", "ERROR");
-                            return Err(error.into());
-                        }
-                    };
-                if !animated {
-                    if let Err(error) = terminal.draw(|frame| view::draw(self, frame)) {
+                    && terminal.animate(self.spinner.frame(now)).inspect_err(|_| {
                         span.record("otel.status_code", "ERROR");
-                        return Err(error.into());
-                    }
+                    })?;
+                if !animated {
+                    terminal
+                        .draw(|frame| view::draw(self, frame))
+                        .inspect_err(|_| {
+                            span.record("otel.status_code", "ERROR");
+                        })?;
                     if first {
                         first = false;
                         drop(FIRST_FRAME.set(()));
@@ -773,16 +1644,14 @@ impl App {
                     let at = self
                         .clock_deadline
                         .map_or(now + LABEL_TICK, |at| at.min(now + LABEL_TICK));
-                    full_at = Some(match &self.status {
-                        Some((_, until)) => at.min(*until),
-                        None => at,
-                    });
+                    full_at = Some(self.status.as_ref().map_or(at, |(_, until)| at.min(*until)));
                 }
                 crate::telemetry::record_frame_cpu(&span, cpu_started);
                 metrics.presented(frame_started, &span);
-                scheduler.presented(Instant::now());
+                let done = Instant::now();
+                scheduler.presented(done);
                 if self.animating() {
-                    scheduler.request_at(self.spinner.next_deadline(Instant::now()));
+                    scheduler.request_at(self.spinner.next_deadline(done));
                 }
                 if (self.animating() || self.panel_refresh)
                     && let Some(at) = full_at
@@ -790,7 +1659,7 @@ impl App {
                     scheduler.request_at(at);
                 }
                 if let Some((_, until)) = &self.status
-                    && *until > Instant::now()
+                    && *until > done
                 {
                     scheduler.request_at(*until);
                 }
@@ -798,9 +1667,7 @@ impl App {
             if let Some((generation, event)) = held.take()
                 && self.generated_event(generation, &event) != Redraw::None
             {
-                metrics.stream();
-                dirty = true;
-                scheduler.request_immediate(Instant::now());
+                apply_redraw(Redraw::Immediate, &mut metrics, &mut dirty, &mut scheduler);
             }
             if let Some(at) = self.autoscroll_at {
                 scheduler.request_at(at);
@@ -819,7 +1686,7 @@ impl App {
                             while let Some(event) = pending.take() {
                                 let resize = matches!(event, Event::Resize(..));
                                 let span = crate::telemetry::input_span(&event);
-                                span.record("session.id", self.agent.as_ref().map(|agent| agent.session_id()));
+                                span.record("session.id", self.agent.as_ref().map(|a| a.session_id()));
                                 let changed = span.in_scope(|| self.handle_terminal(event, terminal));
                                 span.record("input.redraw", changed);
                                 if changed {
@@ -827,20 +1694,14 @@ impl App {
                                     scheduler.request_immediate(Instant::now());
                                 }
                                 dirty |= changed;
-                                match std::future::poll_fn(|context| {
-                                    Poll::Ready(input.poll_next(context))
-                                })
-                                .await
-                                {
-                                    Poll::Ready(Some(Ok(event))) if !self.quit => {
-                                        pending = Some(event);
-                                    }
-                                    Poll::Ready(Some(Err(error))) => return Err(error.into()),
+                                match std::future::poll_fn(|cx| Poll::Ready(input.poll_next(cx))).await {
+                                    Poll::Ready(Some(Ok(ev))) if !self.quit => pending = Some(ev),
+                                    Poll::Ready(Some(Err(e))) => return Err(e.into()),
                                     _ => {}
                                 }
                             }
                         }
-                        Some(Err(error)) => return Err(error.into()),
+                        Some(Err(e)) => return Err(e.into()),
                         None => break,
                     }
                 }
@@ -867,19 +1728,7 @@ impl App {
                         }
                         redraw = redraw.max(self.generated_event(generation, &event));
                     }
-                    match redraw {
-                        Redraw::Immediate => {
-                            metrics.stream();
-                            dirty = true;
-                            scheduler.request_immediate(Instant::now());
-                        }
-                        Redraw::Streaming => {
-                            metrics.stream();
-                            dirty = true;
-                            scheduler.request_streaming(Instant::now());
-                        }
-                        Redraw::None => {}
-                    }
+                    apply_redraw(redraw, &mut metrics, &mut dirty, &mut scheduler);
                 }
                 event = rx.recv() => {
                     let Some(event) = event else { break };
@@ -891,19 +1740,7 @@ impl App {
                     {
                         redraw = redraw.max(self.handle_app(event));
                     }
-                    match redraw {
-                        Redraw::Immediate => {
-                            metrics.stream();
-                            dirty = true;
-                            scheduler.request_immediate(Instant::now());
-                        }
-                        Redraw::Streaming => {
-                            metrics.stream();
-                            dirty = true;
-                            scheduler.request_streaming(Instant::now());
-                        }
-                        Redraw::None => {}
-                    }
+                    apply_redraw(redraw, &mut metrics, &mut dirty, &mut scheduler);
                 }
                 changed = refresh_session_picker(&mut self.overlay) => {
                     if changed {
@@ -913,7 +1750,7 @@ impl App {
                 }
                 () = async {
                     match deadline {
-                        Some(deadline) => nanocode_platform::sleep_until(deadline).await,
+                        Some(d) => nanocode_platform::sleep_until(d).await,
                         None => std::future::pending().await,
                     }
                 } => {}
@@ -922,7 +1759,74 @@ impl App {
         Ok(())
     }
 
-    fn report_resume(&mut self, terminal: &mut TerminalSession) -> std::io::Result<()> {
+    fn report_program_status(
+        &self,
+        terminal: &mut TerminalSession,
+        status: ProgramStatus,
+    ) -> io::Result<()> {
+        if !terminal.supports_program_status() {
+            return Ok(());
+        }
+        terminal.report_status_with_message(
+            PROGRAM_STATUS_APP,
+            status,
+            self.title(),
+            &self.program_status_message(status),
+        )?;
+        let nodes: BTreeMap<_, _> = self
+            .tree
+            .nodes()
+            .iter()
+            .map(|n| (n.id.as_str(), n))
+            .collect();
+        let children = nodes
+            .values()
+            .filter_map(|node| {
+                let s = match node.status {
+                    NodeStatus::Pending | NodeStatus::Running => ProgramStatus::Working,
+                    NodeStatus::Idle => ProgramStatus::Idle,
+                    NodeStatus::Completed => ProgramStatus::Done,
+                    NodeStatus::Failed | NodeStatus::Unrecoverable => ProgramStatus::Error,
+                    NodeStatus::Closed => return None,
+                };
+                let id = agent_status_path(&nodes, node)?;
+                Some((id, ProgramStatusRecord::new(s, &node.label, &node.detail)))
+            })
+            .collect();
+        terminal.report_status_children(children)
+    }
+
+    fn program_status_message(&self, status: ProgramStatus) -> Cow<'_, str> {
+        let msg = match &self.turn {
+            _ if status == ProgramStatus::Blocked(Blocker::Auth) => "Needs sign-in",
+            _ if status == ProgramStatus::Blocked(Blocker::Hand) => "Waiting for a hand to connect",
+            TurnState::Idle if self.starting => "connecting…",
+            TurnState::Idle => match &self.unseen {
+                Unseen::Done(a) | Unseen::Failed(a) => a,
+                Unseen::Nothing if status == ProgramStatus::Working => "Working",
+                Unseen::Nothing => "",
+            },
+            _ if self.interrupting => "interrupting…",
+            _ if let Some(retry) = self.mapper.retry() => {
+                let reason = if retry.reason.is_empty() {
+                    "Request failed"
+                } else {
+                    &retry.reason
+                };
+                let a = retry.attempt;
+                return Cow::Owned(match retry.attempts {
+                    Some(total) => format!("{reason} (retrying · attempt {a} of {total})"),
+                    None => format!("{reason} (retrying · attempt {a})"),
+                });
+            }
+            _ if let Some(activity) = self.mapper.tool_activity() => activity,
+            TurnState::External(_) => "Working (woken by a finished subagent)",
+            _ => "Thinking",
+        };
+        Cow::Borrowed(msg)
+    }
+
+    fn report_resume(&mut self, terminal: &mut TerminalSession) -> io::Result<()> {
         let Some(token) = nanocode_sys::environment::taken(crate::RESUME_TOKEN) else {
             return Ok(());
         };
@@ -939,30 +1843,32 @@ impl App {
         if session == self.resumable {
             return Ok(());
         }
-        match &session {
-            Some(id) => match resume_command(id)? {
-                Some((argv, cwd)) => terminal.report_resume(
+        match session
+            .as_deref()
+            .map(resume_command)
+            .transpose()?
+            .flatten()
+        {
+            Some((argv, cwd)) => {
+                terminal.report_resume(
                     token,
                     ProgramResume::Command {
                         argv: &argv,
                         cwd: &cwd,
                     },
-                )?,
-                None => terminal.report_resume(token, ProgramResume::Clear)?,
-            },
+                )?;
+            }
             None => terminal.report_resume(token, ProgramResume::Clear)?,
         }
         self.resumable = session;
         Ok(())
     }
 
-    pub(crate) fn forget_resume(&mut self, terminal: &mut TerminalSession) -> std::io::Result<()> {
-        if self.resumable.is_none() {
+    pub(crate) fn forget_resume(&mut self, terminal: &mut TerminalSession) -> io::Result<()> {
+        if self.resumable.take().is_none() {
             return Ok(());
         }
-        self.resumable = None;
-        match nanocode_sys::environment::taken(crate::RESUME_TOKEN).and_then(|token| token.to_str())
-        {
+        match nanocode_sys::environment::taken(crate::RESUME_TOKEN).and_then(|t| t.to_str()) {
             Some(token) => terminal.report_resume(token, ProgramResume::Clear),
             None => Ok(()),
         }
@@ -972,11 +1878,11 @@ impl App {
         if self
             .google_codes
             .as_ref()
-            .is_some_and(|codes| codes.upgrade().is_some())
+            .is_some_and(|c| c.upgrade().is_some())
             || [&self.codex_callbacks, &self.claude_callbacks]
                 .into_iter()
                 .flatten()
-                .any(|callbacks| callbacks.upgrade().is_some())
+                .any(|c| c.upgrade().is_some())
         {
             return ProgramStatus::Blocked(Blocker::Auth);
         }
@@ -1026,10 +1932,6 @@ impl App {
     }
 
     pub(crate) fn local_id_pub(&mut self, prefix: &str) -> String {
-        self.local_id(prefix)
-    }
-
-    fn local_id(&mut self, prefix: &str) -> String {
         self.next_local += 1;
         format!("{prefix}-{}-{}", std::process::id(), self.next_local)
     }
@@ -1038,71 +1940,51 @@ impl App {
         if resume.is_some() {
             nanocode_tui::highlight::prewarm();
         }
-        let ready = self.connection(resume);
-        let tx = self.tx.clone();
-        nanocode_platform::spawn_task(async move {
-            let event = match ready.await {
-                Ok(ready) => AppEvent::AgentReady(Box::new(ready)),
-                Err(error) => AppEvent::AgentFailed(error.to_string()),
-            };
-            drop(tx.send(event));
-        });
-    }
-
-    fn connection(
-        &mut self,
-        resume: Option<String>,
-    ) -> impl Future<Output = Result<Ready>> + Send + 'static {
         self.starting = true;
         let thinking_override = self.thinking_override.take();
         let tier_override = self.tier_override.take();
-        let host = self.host.clone();
-        let model = self.model.clone();
-        let route = self.route;
-        let thinking = self.thinking;
-        let tier = self.tier;
+        let (host, model, route, thinking, tier) = (
+            self.host.clone(),
+            self.model.clone(),
+            self.route,
+            self.thinking,
+            self.tier,
+        );
         let span = nanocode_trace::info_span!(target: "nanocode", "nc.session.connect", model = %model, resume = resume.is_some(), otel.status_code = nanocode_trace::field::Empty);
-        nanocode_trace::Instrument::instrument(
+        let ready = nanocode_trace::Instrument::instrument(
             async move {
-                let ready = async {
-                    match resume {
-                        Some(session_id) => {
-                            open_session(&host, &session_id, thinking_override, tier_override).await
-                        }
-                        None => {
+                let res = match resume {
+                    Some(id) => open_session(&host, &id, thinking_override, tier_override).await,
+                    None => {
+                        async {
                             let (agent, events) = host.start(&model, thinking, route).await?;
                             apply_tier(&agent, &model, tier).await?;
-                            Ok(Ready {
-                                notice: format!("new session {}", agent.session_id()),
-                                agent,
-                                events,
-                                model,
-                                route,
-                                thinking,
-                                tier,
-                                history: None,
-                                reset_transcript: false,
-                                pending: Vec::new(),
-                                prompts: Vec::new(),
-                            })
+                            let notice = format!("new session {}", agent.session_id());
+                            Ok(Ready::fresh(
+                                agent, events, model, route, thinking, tier, notice, false,
+                            ))
                         }
+                        .await
                     }
                 };
-                ready.await.inspect_err(|_| {
+                res.inspect_err(|_| {
                     nanocode_trace::Span::current().record("otel.status_code", "ERROR");
                 })
             },
             span,
-        )
+        );
+        self.spawn_event(async move {
+            match ready.await {
+                Ok(ready) => AppEvent::AgentReady(Box::new(ready)),
+                Err(error) => AppEvent::AgentFailed(error.to_string()),
+            }
+        });
     }
 
     fn handle_app(&mut self, event: AppEvent) -> Redraw {
-        let _span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.app_event", event.kind = event.kind(), session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = nanocode_trace::info_span!(target: TUI_TARGET, "nc.app_event", event.kind = event.kind(), session.id = self.agent.as_ref().map(|a| a.session_id())).entered();
         match event {
-            AppEvent::Reload => {
-                self.request_reload(false);
-                Redraw::Immediate
-            }
+            AppEvent::Reload => self.request_reload(false),
             AppEvent::TempoLoaded => {
                 if matches!(
                     self.overlay,
@@ -1113,7 +1995,6 @@ impl App {
                         models::model_picker(&self.model, self.route, models::Menu::Tempo(tempo));
                     self.overlay = Some(Overlay::Picker(PickerPurpose::Tempo(choices), picker));
                 }
-                Redraw::Immediate
             }
             AppEvent::TurnStarted {
                 generation,
@@ -1128,31 +2009,16 @@ impl App {
                 };
                 self.turn = TurnState::Running { control, since };
                 self.flush_pending_steers();
-                Redraw::Immediate
             }
-            AppEvent::Files(files) => {
-                self.files_loaded(files);
-                Redraw::Immediate
-            }
-            AppEvent::RexPanes(panes) => {
-                self.rex_panes_loaded(panes);
-                Redraw::Immediate
-            }
+            AppEvent::Files(files) => self.files_loaded(files),
+            AppEvent::RexPanes(panes) => self.rex_panes_loaded(panes),
             AppEvent::ShellOutput { index, bytes } => {
                 self.shell_output(index, &bytes);
-                Redraw::Streaming
+                return Redraw::Streaming;
             }
-            AppEvent::ShellDone { index, result } => {
-                self.shell_done(index, result);
-                Redraw::Immediate
-            }
-            AppEvent::ImagePasted(result) => {
-                match result {
-                    Ok(path) => self.attach(path),
-                    Err(error) => self.flash(format!("image paste failed: {error}")),
-                }
-                Redraw::Immediate
-            }
+            AppEvent::ShellDone { index, result } => self.shell_done(index, result),
+            AppEvent::ImagePasted(Ok(path)) => self.attach(path),
+            AppEvent::ImagePasted(Err(e)) => self.flash(format!("image paste failed: {e}")),
             AppEvent::RoutedTurn {
                 generation,
                 id,
@@ -1170,7 +2036,6 @@ impl App {
                     since: Instant::now(),
                 };
                 self.flush_pending_steers();
-                Redraw::Immediate
             }
             AppEvent::TurnFinished { generation, result } => {
                 if generation != self.generation {
@@ -1180,14 +2045,12 @@ impl App {
                 self.boundary = result
                     .as_ref()
                     .ok()
-                    .filter(|result| result.boundary().is_some())
-                    .map(|result| crate::rewind::Before::Turn(result.clone()));
+                    .filter(|r| r.boundary().is_some())
+                    .map(|r| crate::rewind::Before::Turn(r.clone()));
                 self.unseen = match (&result, self.interrupting) {
                     (_, true) => Unseen::Nothing,
-                    (Ok(result), false) => {
-                        Unseen::Done(program_status::first_line(result.final_message()))
-                    }
-                    (Err(error), false) => Unseen::Failed(program_status::first_line(error)),
+                    (Ok(r), false) => Unseen::Done(first_line(r.final_message())),
+                    (Err(e), false) => Unseen::Failed(first_line(e)),
                 };
                 if std::mem::take(&mut self.resuming) && result.is_err() && !self.interrupting {
                     self.hold_after_failed_resume();
@@ -1207,7 +2070,6 @@ impl App {
                     _ if self.mapper.reported() => self.settle_turn(),
                     _ => self.awaiting_terminal = true,
                 }
-                Redraw::Immediate
             }
             AppEvent::PromptFailed {
                 generation,
@@ -1222,7 +2084,6 @@ impl App {
                 let steers = self.queue.drain_kind(QueueKind::Steer);
                 self.remove_sent_prompt();
                 self.restore_prompt(&error, text, steers);
-                Redraw::Immediate
             }
             AppEvent::PromptBlocked {
                 generation,
@@ -1242,7 +2103,6 @@ impl App {
                 } else {
                     self.recover(error, durable, blocked);
                 }
-                Redraw::Immediate
             }
             AppEvent::OwnerMoved { generation } => {
                 if generation != self.generation || self.moved {
@@ -1251,7 +2111,6 @@ impl App {
                 self.moved = true;
                 self.hold_queue = true;
                 self.notice(NoticeLevel::Warning, OWNER_MOVED);
-                Redraw::Immediate
             }
             AppEvent::Recovered {
                 generation,
@@ -1264,7 +2123,7 @@ impl App {
                     return Redraw::None;
                 }
                 match result {
-                    Ok(pending) if pending.first().is_some_and(|turn| turn.id != blocked.id) => {
+                    Ok(pending) if pending.first().is_some_and(|t| t.id != blocked.id) => {
                         if matches!(self.turn, TurnState::Idle) {
                             self.resume_pending(pending, Some((blocked, durable)));
                         } else {
@@ -1272,7 +2131,7 @@ impl App {
                         }
                     }
                     Ok(_) => {
-                        self.restore_prompt(&error, (!durable).then_some(blocked.text), Vec::new());
+                        self.restore_prompt(&error, (!durable).then_some(blocked.text), Vec::new())
                     }
                     Err(load) => {
                         self.notice(
@@ -1282,40 +2141,33 @@ impl App {
                         self.restore_prompt(&error, (!durable).then_some(blocked.text), Vec::new());
                     }
                 }
-                Redraw::Immediate
             }
-            AppEvent::SteerSent { id, result } => {
-                match result {
-                    Ok(()) => {
-                        self.queue.set_state(&id, QueueState::Sent);
+            AppEvent::SteerSent { id, result } => match result {
+                Ok(()) => {
+                    self.queue.set_state(&id, QueueState::Sent);
+                }
+                Err(error) => {
+                    if self.queue.convert(&id, QueueKind::FollowUp) {
+                        self.flash(format!("steer not admitted ({error}); queued as follow-up"));
                     }
-                    Err(error) => {
-                        if self.queue.convert(&id, QueueKind::FollowUp) {
-                            self.flash(format!(
-                                "steer not admitted ({error}); queued as follow-up"
-                            ));
-                        }
-                        if matches!(self.turn, TurnState::Idle) {
-                            self.after_turn();
-                        }
+                    if matches!(self.turn, TurnState::Idle) {
+                        self.after_turn();
                     }
                 }
-                Redraw::Immediate
-            }
+            },
             AppEvent::AgentReady(ready) => {
                 self.ready(*ready);
                 if let Some(path) = self.reload_file.take() {
                     let tx = self.tx.clone();
                     nanocode_platform::spawn_task(async move {
-                        if let Err(error) = nanocode_executor::fs::remove_file(&path).await {
+                        if let Err(e) = nanocode_executor::fs::remove_file(&path).await {
                             drop(tx.send(AppEvent::Notice(
                                 NoticeLevel::Error,
-                                format!("could not remove {}: {error}", path.display()),
+                                format!("could not remove {}: {e}", path.display()),
                             )));
                         }
                     });
                 }
-                Redraw::Immediate
             }
             AppEvent::AgentFailed(error) => {
                 self.starting = false;
@@ -1323,65 +2175,53 @@ impl App {
                     NoticeLevel::Error,
                     format!("failed to start agent: {error}"),
                 );
-                Redraw::Immediate
             }
             AppEvent::RexResume {
                 generation,
                 session_id,
                 result,
-            } => self.rex_resume(generation, session_id, result),
-            AppEvent::Sessions(result) => {
-                match result {
-                    Ok(sessions) if sessions.is_empty() => {
-                        self.flash("no saved sessions for this workspace");
-                        if self.agent.is_none() && !self.starting {
-                            self.connect(None);
-                        }
-                    }
-                    Ok(sessions) => {
-                        let (sessions, picker) = crate::sessions::picker(sessions);
-                        self.overlay =
-                            Some(Overlay::Picker(PickerPurpose::Session(sessions), picker));
-                    }
-                    Err(error) => {
-                        self.notice(
-                            NoticeLevel::Error,
-                            format!("failed to list sessions: {error}"),
-                        );
-                        if self.agent.is_none() && !self.starting {
-                            self.connect(None);
-                        }
+            } => {
+                return self.rex_resume(generation, session_id, result);
+            }
+            AppEvent::Sessions(result) => match result {
+                Ok(sessions) if sessions.is_empty() => {
+                    self.flash("no saved sessions for this workspace");
+                    if self.agent.is_none() && !self.starting {
+                        self.connect(None);
                     }
                 }
-                Redraw::Immediate
-            }
+                Ok(sessions) => {
+                    let (sessions, picker) = crate::sessions::picker(sessions);
+                    self.overlay = Some(Overlay::Picker(PickerPurpose::Session(sessions), picker));
+                }
+                Err(error) => {
+                    self.notice(
+                        NoticeLevel::Error,
+                        format!("failed to list sessions: {error}"),
+                    );
+                    if self.agent.is_none() && !self.starting {
+                        self.connect(None);
+                    }
+                }
+            },
             AppEvent::Btw { id, update } => {
                 self.btw_update(id, update);
-                Redraw::Streaming
+                return Redraw::Streaming;
             }
-            AppEvent::Side { pane, update } => self.side_update(pane, update),
-            AppEvent::Subagent(update) => self.subagent(update),
-            AppEvent::RunnerListening(result) => {
-                match result {
-                    Ok(server) => {
-                        self.notice(NoticeLevel::Info, crate::host::listener_notice(&server));
-                        self.sync_listeners();
-                    }
-                    Err(error) => self.notice(NoticeLevel::Error, error),
-                }
-                Redraw::Immediate
+            AppEvent::Side { pane, update } => return self.side_update(pane, update),
+            AppEvent::Subagent(update) => return self.subagent(update),
+            AppEvent::RunnerListening(Ok(server)) => {
+                self.notice(NoticeLevel::Info, crate::host::listener_notice(&server));
+                self.sync_listeners();
             }
+            AppEvent::RunnerListening(Err(error)) => self.notice(NoticeLevel::Error, error),
             AppEvent::ListenersRestored {
                 session,
                 saved,
                 opened,
                 failures,
             } => {
-                let Some(agent) = self
-                    .agent
-                    .clone()
-                    .filter(|agent| agent.session_id() == session)
-                else {
+                let Some(agent) = self.agent.clone().filter(|a| a.session_id() == session) else {
                     return Redraw::None;
                 };
                 for server in &opened {
@@ -1396,28 +2236,19 @@ impl App {
                         failures.join("; ")
                     );
                     self.notice(NoticeLevel::Error, text.clone());
-                    let tx = self.tx.clone();
-                    nanocode_platform::spawn_task(async move {
-                        if let Err(error) = agent.append_developer_message(text).await {
-                            drop(tx.send(AppEvent::Notice(
-                                NoticeLevel::Error,
-                                format!("could not tell the session its runner listener is gone: {error}"),
-                            )));
-                        }
-                    });
+                    self.spawn_err(
+                        "could not tell the session its runner listener is gone",
+                        async move { agent.append_developer_message(text).await.map(drop) },
+                    );
                 }
                 self.listeners = Some((session, saved));
                 self.sync_listeners();
-                Redraw::Immediate
             }
             AppEvent::SyncListeners => {
                 self.sync_listeners();
-                Redraw::None
+                return Redraw::None;
             }
-            AppEvent::Notice(level, text) => {
-                self.notice(level, text);
-                Redraw::Immediate
-            }
+            AppEvent::Notice(level, text) => self.notice(level, text),
             AppEvent::Compacted { since } => {
                 if !self.transcript.has_notice_since(
                     since,
@@ -1426,38 +2257,28 @@ impl App {
                 ) {
                     self.notice(NoticeLevel::Info, crate::events::COMPACTED);
                 }
-                Redraw::Immediate
             }
-            AppEvent::FocusReady(ready) => {
-                self.focus_ready(*ready);
-                Redraw::Immediate
-            }
-            AppEvent::Title { session, update } => {
-                self.title_update(&session, update);
-                Redraw::Immediate
-            }
+            AppEvent::FocusReady(ready) => self.focus_ready(*ready),
+            AppEvent::Title { session, update } => self.title_update(&session, update),
             AppEvent::AgentStopped { root, id, result } => {
                 if let Some(scope) = self.scope_of(&root) {
                     self.agent_stopped(scope, id, result);
                 }
-                Redraw::Immediate
             }
             AppEvent::AgentDirectory { root, result } => {
                 if self.session_id().as_deref() == Some(root.as_str()) {
                     self.agent_directory(result);
                 }
-                Redraw::Immediate
             }
             AppEvent::AgentsListed { root, result } => {
                 if self.session_id().as_deref() == Some(root.as_str()) {
                     match result {
                         Ok(text) => self.notice(NoticeLevel::Info, text),
-                        Err(error) => {
-                            self.notice(NoticeLevel::Error, format!("listing subagents: {error}"))
+                        Err(e) => {
+                            self.notice(NoticeLevel::Error, format!("listing subagents: {e}"))
                         }
                     }
                 }
-                Redraw::Immediate
             }
             AppEvent::Applied(result) => {
                 self.starting = false;
@@ -1468,18 +2289,13 @@ impl App {
                         self.tier = tier;
                         self.trace(notice);
                     }
-                    Err(error) => {
-                        self.notice(NoticeLevel::Error, format!("failed to switch: {error}"))
-                    }
+                    Err(e) => self.notice(NoticeLevel::Error, format!("failed to switch: {e}")),
                 }
                 self.after_turn();
-                Redraw::Immediate
             }
-            AppEvent::HostEditFinished { id, outcome } => {
-                self.finish_host_edit(id, outcome);
-                Redraw::Immediate
-            }
+            AppEvent::HostEditFinished { id, outcome } => self.finish_host_edit(id, outcome),
         }
+        Redraw::Immediate
     }
 
     fn rex_resume(
@@ -1512,27 +2328,22 @@ impl App {
         self.starting = false;
         self.moved = false;
         self.generation += 1;
-        if !ready.reset_transcript
-            && self
-                .agent
-                .as_ref()
-                .is_some_and(|agent| agent.session_id() != ready.agent.session_id())
-        {
+        let same_session = self
+            .agent
+            .as_ref()
+            .is_some_and(|a| a.session_id() == ready.agent.session_id());
+        if !ready.reset_transcript && self.agent.is_some() && !same_session {
             self.tree = AgentTree::default();
             self.reset_focus();
         }
-        if self
-            .agent
-            .as_ref()
-            .is_none_or(|agent| agent.session_id() != ready.agent.session_id())
-        {
+        let has_content = ready.history.as_ref().is_some_and(|h| !h.is_empty())
+            || !ready.prompts.is_empty()
+            || !ready.pending.is_empty();
+        if !same_session {
             self.mapper.reset_usage();
             self.rewinds.clear();
             self.unseen = Unseen::Nothing;
-            self.boundary = (ready.history.as_ref().is_none_or(Vec::is_empty)
-                && ready.prompts.is_empty()
-                && ready.pending.is_empty())
-            .then_some(crate::rewind::Before::Start);
+            self.boundary = (!has_content).then_some(crate::rewind::Before::Start);
         }
         if ready.reset_transcript {
             self.transcript.clear();
@@ -1543,15 +2354,10 @@ impl App {
                 self.close_side();
             }
         }
-        self.session_started = ready
-            .history
-            .as_ref()
-            .is_some_and(|history| !history.is_empty())
-            || !ready.prompts.is_empty()
-            || !ready.pending.is_empty();
+        self.session_started = has_content;
         match ready.history {
             Some(history) if !history.is_empty() => {
-                crate::sessions::replay(&mut self.transcript, history);
+                crate::sessions::replay(&mut self.transcript, history)
             }
             _ => {
                 for prompt in &ready.prompts {
@@ -1598,26 +2404,21 @@ impl App {
         let Some(agent) = self.agent.clone() else {
             return;
         };
-        let resumed = pending
-            .iter()
-            .map(|turn| turn.id.clone())
-            .collect::<std::collections::HashSet<_>>();
+        let resumed: HashSet<_> = pending.iter().map(|t| t.id.clone()).collect();
         let mut pending = pending.into_iter();
         let Some(first) = pending.next() else {
             return;
         };
-        let queued = self
+        let queued: Vec<_> = self
             .queue
             .drain_kind(QueueKind::FollowUp)
             .into_iter()
-            .filter(|item| !resumed.contains(&item.id))
-            .collect::<Vec<_>>();
+            .filter(|i| !resumed.contains(&i.id))
+            .collect();
         for turn in pending {
             self.hold(turn, true);
         }
-        if let Some((blocked, durable)) =
-            blocked.filter(|(blocked, _)| !resumed.contains(&blocked.id))
-        {
+        if let Some((blocked, durable)) = blocked.filter(|(b, _)| !resumed.contains(&b.id)) {
             self.hold(blocked, durable);
         }
         for item in queued {
@@ -1642,26 +2443,24 @@ impl App {
     }
 
     fn recover(&mut self, error: String, durable: bool, blocked: PendingTurn) {
-        let (Some(store), Some(agent)) = (self.host.config.store.clone(), self.agent.as_ref())
+        let (Some(store), Some(session_id)) = (self.host.config.store.clone(), self.session_id())
         else {
             self.restore_prompt(&error, (!durable).then_some(blocked.text), Vec::new());
             return;
         };
-        let session_id = agent.session_id().to_owned();
         let generation = self.generation;
-        let tx = self.tx.clone();
-        nanocode_platform::spawn_task(async move {
+        self.spawn_event(async move {
             let result = match store.turns(&session_id).await {
-                Ok(turns) => pending_turns(&turns, None).map_err(|error| error.to_string()),
-                Err(error) => Err(error.to_string()),
+                Ok(turns) => pending_turns(&turns, None).map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
             };
-            drop(tx.send(AppEvent::Recovered {
+            AppEvent::Recovered {
                 generation,
                 result,
                 error,
                 durable,
                 blocked,
-            }));
+            }
         });
     }
 
@@ -1671,31 +2470,37 @@ impl App {
     }
 
     fn remove_sent_prompt(&mut self) {
-        if let Some(item) = self
+        if let Some(id) = self
             .queue
             .items()
             .iter()
-            .find(|item| item.state == QueueState::Sent)
-            .map(|item| item.id.clone())
+            .find(|i| i.state == QueueState::Sent)
+            .map(|i| i.id.clone())
         {
-            self.queue.remove(&item);
+            self.queue.remove(&id);
         }
+    }
+
+    fn drop_queued(&mut self, id: &str) {
+        self.queue.remove(id);
+        self.resumes.remove(id);
+        self.attachments_by_id.remove(id);
     }
 
     fn restore_prompt(&mut self, error: &str, text: Option<String>, steers: Vec<QueuedPrompt>) {
         self.notice(NoticeLevel::Error, format!("prompt failed: {error}"));
         for steer in &steers {
-            if let Some(attachments) = self.attachments_by_id.remove(&steer.id) {
-                self.attachments.extend(attachments);
+            if let Some(a) = self.attachments_by_id.remove(&steer.id) {
+                self.attachments.extend(a);
             }
         }
         if text.is_none() {
             self.hold_after_failed_resume();
         }
-        let mut restored = text
+        let mut restored: Vec<_> = text
             .into_iter()
-            .chain(steers.into_iter().map(|steer| steer.text))
-            .collect::<Vec<_>>();
+            .chain(steers.into_iter().map(|s| s.text))
+            .collect();
         if restored.is_empty() {
             return;
         }
@@ -1707,7 +2512,7 @@ impl App {
 
     fn next_buffered_event(&mut self) -> Option<(u64, TimedAgentEvent)> {
         let (generation, events) = self.events.as_mut()?;
-        events.try_recv_timed().map(|event| (*generation, event))
+        events.try_recv_timed().map(|e| (*generation, e))
     }
 
     fn generated_event(&mut self, generation: u64, event: &TimedAgentEvent) -> Redraw {
@@ -1727,8 +2532,8 @@ impl App {
         if event.kind == AgentEventKind::ModelCallStarted {
             crate::model_call_started();
         }
-        let session_id = self.agent.as_ref().map(Agent::session_id);
-        self.spans.event(event, session_id);
+        self.spans
+            .event(event, self.agent.as_ref().map(Agent::session_id));
         if event.kind == AgentEventKind::ToolCall {
             self.mapper
                 .set_runners(crate::events::runner_routes(&self.host.runtime));
@@ -1742,8 +2547,10 @@ impl App {
         let mapped = self.mapper.apply(&mut self.transcript, event, delta);
         let shown = self.focus.and_then(|id| self.views.get(&id)).is_none();
         let redraw = if mapped.accepted.is_some()
-            || event.kind == AgentEventKind::RunStarted
-            || event.kind == AgentEventKind::AssistantMessage
+            || matches!(
+                event.kind,
+                AgentEventKind::RunStarted | AgentEventKind::AssistantMessage
+            )
             || event.kind.is_terminal()
         {
             Redraw::Immediate
@@ -1772,47 +2579,29 @@ impl App {
         {
             self.settle_turn();
         }
-        match mapped.accepted {
-            Some(Accepted::Steer { id, text }) => {
-                let removed = id.and_then(|id| self.queue.remove(&id));
-                if removed.is_none() {
-                    let found = self
-                        .queue
+        let found = match mapped.accepted {
+            Some(Accepted::Steer { id, text }) => id
+                .filter(|id| self.queue.items().iter().any(|i| i.id == *id))
+                .or_else(|| {
+                    self.queue
                         .items()
                         .iter()
-                        .find(|item| item.kind == QueueKind::Steer && item.text == text)
-                        .map(|item| item.id.clone());
-                    if let Some(found) = found {
-                        self.queue.remove(&found);
-                        self.resumes.remove(&found);
-                        self.attachments_by_id.remove(&found);
-                    }
-                }
-                if let Some(item) = removed {
-                    self.resumes.remove(&item.id);
-                    self.attachments_by_id.remove(&item.id);
-                }
-            }
-            Some(Accepted::Prompt { request_id }) => {
-                let found = request_id
-                    .and_then(|request| self.queue.remove(&request))
-                    .or_else(|| {
-                        let sent = self
-                            .queue
-                            .items()
-                            .iter()
-                            .find(|item| {
-                                item.kind == QueueKind::FollowUp && item.state == QueueState::Sent
-                            })
-                            .map(|item| item.id.clone())?;
-                        self.queue.remove(&sent)
-                    });
-                if let Some(item) = found {
-                    self.resumes.remove(&item.id);
-                    self.attachments_by_id.remove(&item.id);
-                }
-            }
-            None => {}
+                        .find(|i| i.kind == QueueKind::Steer && i.text == text)
+                        .map(|i| i.id.clone())
+                }),
+            Some(Accepted::Prompt { request_id }) => request_id
+                .filter(|id| self.queue.items().iter().any(|i| i.id == *id))
+                .or_else(|| {
+                    self.queue
+                        .items()
+                        .iter()
+                        .find(|i| i.kind == QueueKind::FollowUp && i.state == QueueState::Sent)
+                        .map(|i| i.id.clone())
+                }),
+            None => None,
+        };
+        if let Some(id) = found {
+            self.drop_queued(&id);
         }
         redraw
     }
@@ -1822,13 +2611,13 @@ impl App {
             return;
         }
         self.awaiting_terminal = false;
-        let unaccepted = self
+        let unaccepted: Vec<_> = self
             .queue
             .items()
             .iter()
-            .filter(|item| item.kind == QueueKind::Steer && item.state == QueueState::Sent)
-            .map(|item| item.id.clone())
-            .collect::<Vec<_>>();
+            .filter(|i| i.kind == QueueKind::Steer && i.state == QueueState::Sent)
+            .map(|i| i.id.clone())
+            .collect();
         for id in unaccepted {
             self.queue.convert(&id, QueueKind::FollowUp);
         }
@@ -1847,42 +2636,37 @@ impl App {
     }
 
     fn restore_listeners(&mut self) {
-        let Some(session) = self
-            .agent
-            .as_ref()
-            .map(|agent| agent.session_id().to_owned())
-        else {
+        let Some(session) = self.session_id() else {
             return;
         };
         if self.host.config.store.is_none()
             || self
                 .listeners
                 .as_ref()
-                .is_some_and(|(current, _)| *current == session)
+                .is_some_and(|(cur, _)| *cur == session)
         {
             return;
         }
         self.listeners = None;
-        let restored = listeners::restore(self.host.runtime.clone(), self.home.clone(), session);
-        let tx = self.tx.clone();
-        nanocode_platform::spawn_task(async move {
-            drop(tx.send(restored.await));
-        });
+        self.spawn_event(restore_listeners_task(
+            self.host.runtime.clone(),
+            self.home.clone(),
+            session,
+        ));
     }
 
     fn sync_listeners(&mut self) {
         let Some((session, saved)) = &mut self.listeners else {
             return;
         };
-        let current = listeners::of_session(&self.host.runtime.runner_servers(), session);
-        if current == *saved {
-            return;
+        let current = listeners_of_session(&self.host.runtime.runner_servers(), session);
+        if current != *saved {
+            saved.clone_from(&current);
+            drop(
+                self.listener_writes
+                    .send((listener_path(&self.home, session), current)),
+            );
         }
-        saved.clone_from(&current);
-        drop(
-            self.listener_writes
-                .send((listeners::path(&self.home, session), current)),
-        );
     }
 
     fn after_turn(&mut self) {
@@ -1898,24 +2682,24 @@ impl App {
             self.switch(model, thinking, tier, route);
             return;
         }
-        if self
-            .queue
-            .items()
-            .iter()
-            .any(|item| item.state == QueueState::Sent && item.kind == QueueKind::FollowUp)
+        if self.hold_queue
+            || self
+                .queue
+                .items()
+                .iter()
+                .any(|i| i.state == QueueState::Sent && i.kind == QueueKind::FollowUp)
         {
             return;
         }
-        if self.hold_queue {
-            return;
-        }
-        let next = self
+        let Some(id) = self
             .queue
             .items()
             .iter()
-            .find(|item| item.kind == QueueKind::FollowUp || item.state == QueueState::Pending)
-            .map(|item| item.id.clone());
-        let Some(id) = next else { return };
+            .find(|i| i.kind == QueueKind::FollowUp || i.state == QueueState::Pending)
+            .map(|i| i.id.clone())
+        else {
+            return;
+        };
         let Some(item) = self.queue.remove(&id) else {
             return;
         };
@@ -1927,8 +2711,7 @@ impl App {
         }
         let mut text = item.text;
         let mut attachments = self.attachments_by_id.remove(&id).unwrap_or_default();
-        let extra = self.queue.drain_kind(QueueKind::Steer);
-        for steer in extra {
+        for steer in self.queue.drain_kind(QueueKind::Steer) {
             text.push_str("\n\n");
             text.push_str(&steer.text);
             attachments.extend(self.attachments_by_id.remove(&steer.id).unwrap_or_default());
@@ -1938,10 +2721,10 @@ impl App {
     }
 
     pub(crate) fn start_turn(&mut self, text: String) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "start_turn", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("start_turn");
         let attachments = std::mem::take(&mut self.next_attachments);
         let Some(agent) = self.agent.clone() else {
-            let id = self.enqueue_follow_up(text);
+            let id = self.enqueue(QueueKind::FollowUp, text);
             self.attachments_by_id.insert(id, attachments);
             return;
         };
@@ -1957,14 +2740,7 @@ impl App {
         }
     }
 
-    fn launch_turn(
-        &mut self,
-        agent: Agent,
-        id: String,
-        text: String,
-        sent: nanocode::agent::input::Prompt,
-        durable: bool,
-    ) {
+    fn launch_turn(&mut self, agent: Agent, id: String, text: String, sent: Prompt, durable: bool) {
         nanocode_tui::highlight::prewarm();
         self.name_session(&agent, &text);
         if let Some(before) = self.boundary.take().filter(|_| !durable) {
@@ -1994,30 +2770,30 @@ impl App {
                 let request = PromptRequest::new(sent.clone()).request_id(id.clone());
                 match agent.prompt(request).await {
                     Ok(turn) => {
-                        let acknowledged = agent.acknowledge().await;
+                        let ack = agent.acknowledge().await;
                         drop(tx.send(AppEvent::TurnStarted {
                             generation,
                             control: turn.control(),
                         }));
-                        let result = match acknowledged {
+                        let result = match ack {
                             Ok(()) => turn.result().await,
-                            Err(error) => Err(error),
+                            Err(e) => Err(e),
                         }
-                        .map_err(|error| {
-                            report_owner_moved(&tx, generation, &error);
-                            error.to_string()
+                        .map_err(|e| {
+                            report_owner_moved(&tx, generation, &e);
+                            e.to_string()
                         });
                         drop(tx.send(AppEvent::TurnFinished { generation, result }));
                     }
-                    Err(error)
-                        if error.execution_policy_disposition()
+                    Err(e)
+                        if e.execution_policy_disposition()
                             == Some(ExecutionPolicyDisposition::Retry) =>
                     {
                         drop(tx.send(AppEvent::PromptBlocked {
                             generation,
-                            error: error.to_string(),
+                            error: e.to_string(),
                             durable,
-                            claimed: durable && operation_active(&error),
+                            claimed: durable && operation_active(&e),
                             blocked: PendingTurn {
                                 id,
                                 text,
@@ -2026,11 +2802,11 @@ impl App {
                             },
                         }));
                     }
-                    Err(error) => {
-                        report_owner_moved(&tx, generation, &error);
+                    Err(e) => {
+                        report_owner_moved(&tx, generation, &e);
                         drop(tx.send(AppEvent::PromptFailed {
                             generation,
-                            error: error.to_string(),
+                            error: e.to_string(),
                             text: (!durable).then_some(text),
                         }));
                     }
@@ -2041,138 +2817,110 @@ impl App {
         nanocode_platform::spawn_joined(&mut self.submissions, task);
     }
 
-    fn enqueue_follow_up(&mut self, text: String) -> String {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "enqueue_follow_up", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let id = self.local_id("follow");
+    fn enqueue(&mut self, kind: QueueKind, text: String) -> String {
+        let (action, prefix) = match kind {
+            QueueKind::FollowUp => ("enqueue_follow_up", "follow"),
+            QueueKind::Steer => ("enqueue_steer", "steer"),
+        };
+        let _span = self.action_span(action);
+        let id = self.local_id_pub(prefix);
         self.queue.push(QueuedPrompt {
             id: id.clone(),
-            kind: QueueKind::FollowUp,
+            kind,
             state: QueueState::Pending,
             text,
         });
         id
     }
 
-    fn enqueue_steer(&mut self, text: String) -> String {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "enqueue_steer", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let id = self.local_id("steer");
-        self.queue.push(QueuedPrompt {
-            id: id.clone(),
-            kind: QueueKind::Steer,
-            state: QueueState::Pending,
-            text,
-        });
-        id
+    fn take_pending_steers(&mut self) -> Vec<(String, Prompt)> {
+        let pending: Vec<_> = self
+            .queue
+            .items()
+            .iter()
+            .filter(|i| i.kind == QueueKind::Steer && i.state == QueueState::Pending)
+            .map(|i| (i.id.clone(), i.text.clone()))
+            .collect();
+        pending
+            .into_iter()
+            .map(|(id, text)| {
+                self.queue.set_state(&id, QueueState::Sent);
+                let prompt = self
+                    .resumes
+                    .get(&id)
+                    .map(|(p, _)| p.clone())
+                    .unwrap_or_else(|| {
+                        crate::extras::prompt_for(
+                            &text,
+                            self.attachments_by_id.get(&id).map_or(&[], Vec::as_slice),
+                        )
+                    });
+                (id, prompt)
+            })
+            .collect()
     }
 
     fn flush_pending_steers(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "flush_pending_steers", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("flush_pending_steers");
         if self.quit {
             return;
         }
-        if matches!(self.turn, TurnState::External(_)) {
-            self.route_pending_steers();
+        let external = matches!(self.turn, TurnState::External(_));
+        let control = control_of(&self.turn);
+        let agent = self.agent.clone();
+        if (!external && control.is_none()) || (external && agent.is_none()) {
             return;
         }
-        let TurnState::Running { control, .. } = &self.turn else {
-            return;
-        };
-        let pending = self
-            .queue
-            .items()
-            .iter()
-            .filter(|item| item.kind == QueueKind::Steer && item.state == QueueState::Pending)
-            .map(|item| (item.id.clone(), item.text.clone()))
-            .collect::<Vec<_>>();
-        let control = control.clone();
-        for (id, text) in pending {
-            self.queue.set_state(&id, QueueState::Sent);
-            let prompt = self
-                .resumes
-                .get(&id)
-                .map(|(prompt, _)| prompt.clone())
-                .unwrap_or_else(|| {
-                    crate::extras::prompt_for(
-                        &text,
-                        self.attachments_by_id.get(&id).map_or(&[], Vec::as_slice),
-                    )
-                });
-            let control = control.clone();
-            let tx = self.tx.clone();
-            let generation = self.generation;
-            nanocode_platform::spawn_joined(&mut self.submissions, async move {
-                let prompt = crate::extras::attach_rex_prompt(prompt, &tx).await;
-                let result = control
-                    .steer_with_id(id.clone(), prompt)
-                    .await
-                    .map_err(|error| {
-                        report_owner_moved(&tx, generation, &error);
-                        error.to_string()
-                    });
-                drop(tx.send(AppEvent::SteerSent { id, result }));
-            });
-        }
-    }
-
-    fn route_pending_steers(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "route_pending_steers", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let Some(agent) = self.agent.clone() else {
-            return;
-        };
-        let pending = self
-            .queue
-            .items()
-            .iter()
-            .filter(|item| item.kind == QueueKind::Steer && item.state == QueueState::Pending)
-            .map(|item| (item.id.clone(), item.text.clone()))
-            .collect::<Vec<_>>();
         let generation = self.generation;
-        for (id, text) in pending {
-            self.queue.set_state(&id, QueueState::Sent);
-            let prompt = self
-                .resumes
-                .get(&id)
-                .map(|(prompt, _)| prompt.clone())
-                .unwrap_or_else(|| {
-                    crate::extras::prompt_for(
-                        &text,
-                        self.attachments_by_id.get(&id).map_or(&[], Vec::as_slice),
-                    )
-                });
-            let agent = agent.clone();
+        for (id, prompt) in self.take_pending_steers() {
             let tx = self.tx.clone();
-            nanocode_platform::spawn_joined(&mut self.submissions, async move {
-                let prompt = crate::extras::attach_rex_prompt(prompt, &tx).await;
-                match agent.route_prompt(prompt).await {
-                    Ok(PromptRoute::Steered) => {
-                        drop(tx.send(AppEvent::SteerSent { id, result: Ok(()) }))
+            if external {
+                let agent = agent.clone().unwrap();
+                nanocode_platform::spawn_joined(&mut self.submissions, async move {
+                    let prompt = crate::extras::attach_rex_prompt(prompt, &tx).await;
+                    match agent.route_prompt(prompt).await {
+                        Ok(PromptRoute::Steered) => {
+                            drop(tx.send(AppEvent::SteerSent { id, result: Ok(()) }))
+                        }
+                        Ok(PromptRoute::Started(turn)) => {
+                            drop(tx.send(AppEvent::RoutedTurn {
+                                generation,
+                                id,
+                                control: turn.control(),
+                            }));
+                            let result = turn.result().await.map_err(|e| {
+                                report_owner_moved(&tx, generation, &e);
+                                e.to_string()
+                            });
+                            drop(tx.send(AppEvent::TurnFinished { generation, result }));
+                        }
+                        Err(e) => {
+                            report_owner_moved(&tx, generation, &e);
+                            drop(tx.send(AppEvent::SteerSent {
+                                id,
+                                result: Err(e.to_string()),
+                            }));
+                        }
                     }
-                    Ok(PromptRoute::Started(turn)) => {
-                        drop(tx.send(AppEvent::RoutedTurn {
-                            generation,
-                            id,
-                            control: turn.control(),
-                        }));
-                        let result = turn.result().await.map_err(|error| {
-                            report_owner_moved(&tx, generation, &error);
-                            error.to_string()
+                });
+            } else if let Some(control) = control.clone() {
+                nanocode_platform::spawn_joined(&mut self.submissions, async move {
+                    let prompt = crate::extras::attach_rex_prompt(prompt, &tx).await;
+                    let result = control
+                        .steer_with_id(id.clone(), prompt)
+                        .await
+                        .map_err(|e| {
+                            report_owner_moved(&tx, generation, &e);
+                            e.to_string()
                         });
-                        drop(tx.send(AppEvent::TurnFinished { generation, result }));
-                    }
-                    Err(error) => {
-                        report_owner_moved(&tx, generation, &error);
-                        drop(tx.send(AppEvent::SteerSent {
-                            id,
-                            result: Err(error.to_string()),
-                        }));
-                    }
-                }
-            });
+                    drop(tx.send(AppEvent::SteerSent { id, result }));
+                });
+            }
         }
     }
 
     fn interrupt(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "interrupt", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("interrupt");
         let shells = self.shells_running();
         self.interrupt_shells();
         if matches!(self.turn, TurnState::External(_)) {
@@ -2184,65 +2932,47 @@ impl App {
             nanocode_platform::spawn_task(async move {
                 match agent.cancel_active_turn().await {
                     Ok(()) | Err(nanocode::NanocodeError::TurnNotCancellable) => {}
-                    Err(error) => drop(tx.send(AppEvent::Notice(
+                    Err(e) => drop(tx.send(AppEvent::Notice(
                         NoticeLevel::Error,
-                        format!("interrupt failed: {error}"),
+                        format!("interrupt failed: {e}"),
                     ))),
                 }
             });
             return;
         }
-        let TurnState::Running { control, .. } = &self.turn else {
+        let Some(control) = control_of(&self.turn) else {
             if matches!(self.turn, TurnState::Starting(_)) && !shells {
                 self.flash("turn is starting; press esc again once it runs");
             }
             return;
         };
-        let control = control.clone();
-        let tx = self.tx.clone();
-        nanocode_platform::spawn_task(async move {
-            if let Err(error) = control.cancel().await {
-                drop(tx.send(AppEvent::Notice(
-                    NoticeLevel::Error,
-                    format!("interrupt failed: {error}"),
-                )));
-            }
-        });
-        let restored = self
+        let cancel = control.clone();
+        self.spawn_err("interrupt failed", async move { cancel.cancel().await });
+        let items: Vec<_> = self
             .queue
             .items()
             .iter()
-            .filter(|item| !(item.kind == QueueKind::FollowUp && item.state == QueueState::Sent))
-            .map(|item| item.text.clone())
-            .collect::<Vec<_>>();
-        let ids = self
-            .queue
-            .items()
-            .iter()
-            .filter(|item| !(item.kind == QueueKind::FollowUp && item.state == QueueState::Sent))
-            .map(|item| (item.id.clone(), item.kind, item.state))
-            .collect::<Vec<_>>();
-        for (id, kind, state) in ids {
+            .filter(|i| !(i.kind == QueueKind::FollowUp && i.state == QueueState::Sent))
+            .map(|i| (i.id.clone(), i.kind, i.state, i.text.clone()))
+            .collect();
+        let mut restored = Vec::with_capacity(items.len());
+        for (id, kind, state, text) in items {
             if kind == QueueKind::Steer && state == QueueState::Sent {
-                let control = control_of(&self.turn);
-                if let Some(control) = control {
-                    let id = id.clone();
-                    nanocode_platform::spawn_task(async move {
-                        drop(control.withdraw_steer(id).await);
-                    });
-                }
+                let c = control.clone();
+                let wid = id.clone();
+                nanocode_platform::spawn_task(async move { drop(c.withdraw_steer(wid).await) });
             }
             self.queue.remove(&id);
-            if let Some(attachments) = self.attachments_by_id.remove(&id) {
-                self.attachments.extend(attachments);
+            if let Some(a) = self.attachments_by_id.remove(&id) {
+                self.attachments.extend(a);
             }
+            restored.push(text);
         }
         if !restored.is_empty() {
-            let mut text = restored.join("\n\n");
             if !self.composer.is_empty() {
-                text = format!("{text}\n\n{}", self.composer.text());
+                restored.push(self.composer.text().to_owned());
             }
-            self.composer.set_text(text);
+            self.composer.set_text(restored.join("\n\n"));
         }
         self.interrupting = true;
     }
@@ -2255,7 +2985,7 @@ impl App {
                 if let Some((text, copied)) = self.pending_copy.take() {
                     match terminal.copy(&text) {
                         Ok(()) => self.flash(copied),
-                        Err(error) => self.flash(format!("copy failed: {error}")),
+                        Err(e) => self.flash(format!("copy failed: {e}")),
                     }
                 }
                 self.terminal_request(terminal);
@@ -2275,11 +3005,8 @@ impl App {
                     self.prepare_turn();
                 }
                 if let Some(Overlay::Picker(_, picker)) = &mut self.overlay {
-                    for character in text.chars().filter(|character| !character.is_control()) {
-                        picker.handle_key(KeyEvent::new(
-                            KeyCode::Char(character),
-                            KeyModifiers::NONE,
-                        ));
+                    for ch in text.chars().filter(|c| !c.is_control()) {
+                        picker.handle_key(KeyEvent::new(KeyCode::Char(ch), KeyModifiers::NONE));
                     }
                 } else if let Some(path) =
                     crate::extras::image_path(&text, &self.host.config.workspace)
@@ -2302,22 +3029,22 @@ impl App {
                         self.flash("copied the selection to the clipboard");
                         true
                     }
-                    SelectionEvent::Failed(error) => {
-                        self.flash(format!("copy failed: {error}"));
+                    SelectionEvent::Failed(e) => {
+                        self.flash(format!("copy failed: {e}"));
                         true
                     }
                 };
                 let handled = match mouse.kind {
                     MouseEventKind::Down(_) => self.click_pane(mouse.column, mouse.row),
                     MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
-                        let transcript = self.transcript_at(mouse.column, mouse.row);
-                        let previous = transcript.scroll_offset();
+                        let t = self.transcript_at(mouse.column, mouse.row);
+                        let prev = t.scroll_offset();
                         if mouse.kind == MouseEventKind::ScrollUp {
-                            transcript.scroll_up(3);
+                            t.scroll_up(3);
                         } else {
-                            transcript.scroll_down(3);
+                            t.scroll_down(3);
                         }
-                        transcript.scroll_offset() != previous
+                        t.scroll_offset() != prev
                     }
                     _ => false,
                 };
@@ -2350,8 +3077,8 @@ impl App {
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) if self.overlay.is_none() => {
                 let side = self.pane_at(mouse.column, mouse.row)?;
-                if let Some(previous) = self.dragging.take() {
-                    self.pane_transcript(previous).select_cancel();
+                if let Some(prev) = self.dragging.take() {
+                    self.pane_transcript(prev).select_cancel();
                 }
                 self.click_pane(mouse.column, mouse.row);
                 if self
@@ -2364,9 +3091,9 @@ impl App {
             }
             MouseEventKind::Drag(MouseButton::Left) => {
                 let side = self.dragging?;
-                let transcript = self.pane_transcript(side);
-                let changed = transcript.select_to(mouse.row);
-                if transcript.autoscrolling() && self.autoscroll_at.is_none() {
+                let t = self.pane_transcript(side);
+                let changed = t.select_to(mouse.row);
+                if t.autoscrolling() && self.autoscroll_at.is_none() {
                     self.autoscroll_at = Some(Instant::now() + AUTOSCROLL_STEP);
                 }
                 Some(changed)
@@ -2374,18 +3101,18 @@ impl App {
             MouseEventKind::Up(_) => {
                 let side = self.dragging.take()?;
                 self.autoscroll_at = None;
-                let transcript = self.pane_transcript(side);
-                let selected = transcript.select_end();
+                let t = self.pane_transcript(side);
+                let selected = t.select_end();
                 let link = selected
                     .is_none()
-                    .then(|| transcript.link_at(mouse.column, mouse.row))
+                    .then(|| t.link_at(mouse.column, mouse.row))
                     .flatten();
                 if let Some(text) = selected {
                     match terminal.copy(&text) {
                         Ok(()) => {
                             self.flash(format!("copied {} transcript lines", text.lines().count()))
                         }
-                        Err(error) => self.flash(format!("copy failed: {error}")),
+                        Err(e) => self.flash(format!("copy failed: {e}")),
                     }
                 }
                 if let Some(url) = link {
@@ -2415,6 +3142,7 @@ impl App {
     fn handle_key(&mut self, key: KeyEvent, terminal: &mut TerminalSession) {
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
+        let super_key = key.modifiers.contains(KeyModifiers::SUPER);
         if !(control && key.code == KeyCode::Char('c')) && self.quit_armed.take().is_some() {
             self.status = None;
         }
@@ -2434,22 +3162,18 @@ impl App {
         if key.code != KeyCode::Esc {
             self.esc_armed = None;
         }
-        if self.finder.is_some() {
+        if let Some(finder) = &mut self.finder {
             match key.code {
                 KeyCode::Up | KeyCode::Char('k')
                     if key.code == KeyCode::Up || key.modifiers == KeyModifiers::CONTROL =>
                 {
-                    if let Some(finder) = &mut self.finder {
-                        finder.finder.select_previous();
-                    }
+                    finder.finder.select_previous();
                     return;
                 }
                 KeyCode::Down | KeyCode::Char('j')
                     if key.code == KeyCode::Down || key.modifiers == KeyModifiers::CONTROL =>
                 {
-                    if let Some(finder) = &mut self.finder {
-                        finder.finder.select_next();
-                    }
+                    finder.finder.select_next();
                     return;
                 }
                 KeyCode::Tab | KeyCode::Enter if key.modifiers.is_empty() => {
@@ -2468,9 +3192,9 @@ impl App {
             return;
         }
         let vim_normal = self.composer.vim_normal();
-        let vim_escape = self.composer.vim_captures_escape()
-            && (key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('[')));
-        if vim_escape {
+        if self.composer.vim_captures_escape()
+            && (key.code == KeyCode::Esc || (control && key.code == KeyCode::Char('[')))
+        {
             self.composer.handle_key(key);
             self.update_finder();
             return;
@@ -2478,13 +3202,13 @@ impl App {
         if vim_normal && control {
             match key.code {
                 KeyCode::Char('u') => {
-                    let transcript = self.active_transcript();
-                    transcript.scroll_up((transcript.page() / 2).max(1));
+                    let t = self.active_transcript();
+                    t.scroll_up((t.page() / 2).max(1));
                     return;
                 }
                 KeyCode::Char('d') => {
-                    let transcript = self.active_transcript();
-                    transcript.scroll_down((transcript.page() / 2).max(1));
+                    let t = self.active_transcript();
+                    t.scroll_down((t.page() / 2).max(1));
                     return;
                 }
                 KeyCode::Char('r') => {
@@ -2529,7 +3253,7 @@ impl App {
             {
                 self.open_agent_list();
             }
-            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::SUPER) => {
+            KeyCode::Char('r') if super_key => {
                 if self.composer.is_empty() {
                     self.command("resume");
                 } else {
@@ -2542,12 +3266,12 @@ impl App {
             KeyCode::Char('v') if control => self.paste_image(),
             KeyCode::F(1) => self.overlay = Some(Overlay::Help(0)),
             KeyCode::PageUp if !self.composer.overflows() => {
-                let transcript = self.active_transcript();
-                transcript.scroll_up(transcript.page());
+                let t = self.active_transcript();
+                t.scroll_up(t.page());
             }
             KeyCode::PageDown if !self.composer.overflows() => {
-                let transcript = self.active_transcript();
-                transcript.scroll_down(transcript.page());
+                let t = self.active_transcript();
+                t.scroll_down(t.page());
             }
             KeyCode::Home if control && self.composer.is_empty() => {
                 self.active_transcript().scroll_to_top();
@@ -2555,13 +3279,13 @@ impl App {
             KeyCode::End if control && self.composer.is_empty() => {
                 self.active_transcript().scroll_to_bottom();
             }
-            KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::SUPER) => {
+            KeyCode::Char('c') if super_key => {
                 if let Some(text) = self.composer.selection() {
                     self.pending_copy =
                         Some((text.to_owned(), "copied the selection to the clipboard"));
                 }
             }
-            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::SUPER) => {
+            KeyCode::Char('x') if super_key => {
                 if let Some(text) = self.composer.cut() {
                     self.pending_copy = Some((text, "cut the selection to the clipboard"));
                     self.command_choice = None;
@@ -2623,7 +3347,7 @@ impl App {
         }
         if self
             .quit_armed
-            .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
+            .is_some_and(|at| at.elapsed() < QUIT_CONFIRMATION)
         {
             self.quit = true;
             return;
@@ -2705,7 +3429,6 @@ impl App {
     #[cfg(unix)]
     fn suspend(&mut self) {
         use nanocode_sys::unix::{process_group, session_of, signal};
-
         let result = match session_of(0) {
             Ok(session) if process_group() == session => {
                 self.flash("to suspend, start nanocode from a shell with job control");
@@ -2725,10 +3448,10 @@ impl App {
     }
 
     fn toggle_full_detail(&mut self) {
-        let transcript = self.active_transcript();
-        transcript.toggle_expanded();
-        let open = transcript.expanded();
-        self.flash(if open {
+        let t = self.active_transcript();
+        t.toggle_expanded();
+        let expanded = t.expanded();
+        self.flash(if expanded {
             "full detail · ctrl+o or esc closes · alt+o cycles beautified and raw"
         } else {
             "full detail closed"
@@ -2742,9 +3465,9 @@ impl App {
     }
 
     fn cycle_display_mode(&mut self) {
-        let transcript = self.active_transcript();
-        let mode = transcript.cycle_mode();
-        let label = if transcript.is_quiet() && !transcript.expanded() {
+        let t = self.active_transcript();
+        let mode = t.cycle_mode();
+        let label = if t.is_quiet() && !t.expanded() {
             "quiet"
         } else {
             mode.label()
@@ -2757,21 +3480,18 @@ impl App {
             .pending_switch
             .clone()
             .unwrap_or_else(|| (self.model.clone(), self.thinking, self.tier, self.route));
-        let levels = model
+        let levels: Vec<_> = model
             .capabilities(nanocode::ModelTransport::Native)
             .thinking()
-            .collect::<Vec<_>>();
+            .collect();
         if levels.is_empty() {
             self.flash(format!("{model} reports no thinking levels"));
             return;
         }
-        let next = levels
-            .iter()
-            .position(|level| *level == thinking)
-            .map_or_else(
-                || model.default_thinking(),
-                |index| levels[(index + 1) % levels.len()],
-            );
+        let next = levels.iter().position(|l| *l == thinking).map_or_else(
+            || model.default_thinking(),
+            |i| levels[(i + 1) % levels.len()],
+        );
         self.request_switch(model, next, tier, route);
         self.flash(if self.pending_switch.is_some() {
             format!("thinking: {next} after this turn · ctrl+t cycles")
@@ -2785,17 +3505,17 @@ impl App {
             && !self.composer.history().is_browsing()
             && self
                 .recallable()
-                .is_some_and(|item| item.kind == QueueKind::Steer)
+                .is_some_and(|i| i.kind == QueueKind::Steer)
     }
 
     fn command_popup_key(&mut self, key: KeyEvent) -> bool {
         let code = match key.code {
             KeyCode::Char('k') if key.modifiers == KeyModifiers::CONTROL => KeyCode::Up,
             KeyCode::Char('j') if key.modifiers == KeyModifiers::CONTROL => KeyCode::Down,
-            code @ (KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter)
+            c @ (KeyCode::Up | KeyCode::Down | KeyCode::Tab | KeyCode::Enter)
                 if key.modifiers.is_empty() =>
             {
-                code
+                c
             }
             _ => return false,
         };
@@ -2808,14 +3528,14 @@ impl App {
         };
         match (code, selected) {
             (KeyCode::Up | KeyCode::Down, _) if !self.composer.history().is_browsing() => {
-                let count = candidates.len();
-                let index = match (selected, code == KeyCode::Down) {
-                    (Some(index), true) => (index + 1) % count,
-                    (Some(index), false) => (index + count - 1) % count,
+                let n = candidates.len();
+                let i = match (selected, code == KeyCode::Down) {
+                    (Some(i), true) => (i + 1) % n,
+                    (Some(i), false) => (i + n - 1) % n,
                     (None, true) => 0,
-                    (None, false) => count - 1,
+                    (None, false) => n - 1,
                 };
-                self.choose_command(&candidates[index]);
+                self.choose_command(&candidates[i]);
                 true
             }
             (KeyCode::Tab, None) => {
@@ -2824,17 +3544,12 @@ impl App {
                 }
                 true
             }
-            (KeyCode::Tab, Some(index)) => {
-                self.composer
-                    .set_text(candidates.swap_remove(index).completion);
+            (KeyCode::Tab, Some(i)) => {
+                self.composer.set_text(candidates.swap_remove(i).completion);
                 true
             }
-            (KeyCode::Enter, Some(index)) => {
-                let text = candidates
-                    .swap_remove(index)
-                    .completion
-                    .trim_end()
-                    .to_owned();
+            (KeyCode::Enter, Some(i)) => {
+                let text = candidates.swap_remove(i).completion.trim_end().to_owned();
                 if crate::commands::needs_argument(&text) {
                     self.composer.set_text(format!("{text} "));
                     return true;
@@ -2851,18 +3566,18 @@ impl App {
     }
 
     fn promote_follow_up(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "promote_follow_up", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("promote_follow_up");
         let latest = self
             .queue
             .items()
             .iter()
             .rev()
-            .find(|item| {
-                item.kind == QueueKind::FollowUp
-                    && item.state == QueueState::Pending
-                    && !self.resumes.contains_key(&item.id)
+            .find(|i| {
+                i.kind == QueueKind::FollowUp
+                    && i.state == QueueState::Pending
+                    && !self.resumes.contains_key(&i.id)
             })
-            .map(|item| item.id.clone());
+            .map(|i| i.id.clone());
         match latest {
             Some(id) => {
                 self.queue.convert(&id, QueueKind::Steer);
@@ -2873,34 +3588,25 @@ impl App {
     }
 
     fn open_recent_prompts(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "open_recent_prompts", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let mut seen = std::collections::HashSet::new();
-        let items = self
+        let _span = self.action_span("open_recent_prompts");
+        let mut seen = HashSet::new();
+        let entries: Vec<String> = self
             .composer
             .history()
             .entries()
             .iter()
             .rev()
-            .filter(|entry| !entry.starts_with('/') && seen.insert(entry.as_str()))
-            .map(|entry| PickerItem::choice(entry.replace('\n', " ⏎ ")))
-            .collect::<Vec<_>>();
-        if items.is_empty() {
+            .filter(|e| !e.starts_with('/') && seen.insert(e.as_str()))
+            .cloned()
+            .collect();
+        if entries.is_empty() {
             self.flash("no recent prompts");
             return;
         }
-        let entries = self
-            .composer
-            .history()
-            .entries()
+        let items = entries
             .iter()
-            .rev()
-            .filter(|entry| !entry.starts_with('/'))
-            .fold(Vec::<String>::new(), |mut unique, entry| {
-                if !unique.contains(entry) {
-                    unique.push(entry.clone());
-                }
-                unique
-            });
+            .map(|e| PickerItem::choice(e.replace('\n', " ⏎ ")))
+            .collect();
         let picker = Picker::new("Recent prompts", items)
             .filterable()
             .footer("type to filter · enter to edit · esc cancel");
@@ -2908,7 +3614,7 @@ impl App {
     }
 
     fn edit_externally(&mut self, terminal: &mut TerminalSession) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "edit_externally", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("edit_externally");
         if let Some(address) = crate::nvim::server() {
             if self.host_edit.is_some() {
                 self.flash("draft already open in neovim");
@@ -2919,10 +3625,10 @@ impl App {
             let path = std::env::temp_dir()
                 .join(format!("nanocode-prompt-{}-{id}.md", std::process::id()));
             let original = self.composer.text().to_owned();
-            if let Err(error) = std::fs::write(&path, &original) {
+            if let Err(e) = std::fs::write(&path, &original) {
                 self.notice(
                     NoticeLevel::Error,
-                    format!("could not write {}: {error}", path.display()),
+                    format!("could not write {}: {e}", path.display()),
                 );
                 return;
             }
@@ -2942,17 +3648,17 @@ impl App {
             return;
         }
         let path = std::env::temp_dir().join(format!("nanocode-prompt-{}.md", std::process::id()));
-        if let Err(error) = std::fs::write(&path, self.composer.text()) {
+        if let Err(e) = std::fs::write(&path, self.composer.text()) {
             self.notice(
                 NoticeLevel::Error,
-                format!("could not write {}: {error}", path.display()),
+                format!("could not write {}: {e}", path.display()),
             );
             return;
         }
         let editor = std::env::var("VISUAL")
             .or_else(|_| std::env::var("EDITOR"))
             .unwrap_or_else(|_| "vi".to_owned());
-        let Some(words) = shlex_words(&editor).filter(|words| !words.is_empty()) else {
+        let Some(words) = shlex_words(&editor).filter(|w| !w.is_empty()) else {
             self.notice(
                 NoticeLevel::Error,
                 format!("could not parse editor command {editor:?}"),
@@ -2967,18 +3673,15 @@ impl App {
             .status();
         drop(terminal.resume());
         match status {
-            Ok(status) if status.success() => match std::fs::read_to_string(&path) {
+            Ok(s) if s.success() => match std::fs::read_to_string(&path) {
                 Ok(text) => self.composer.set_text(text.trim_end_matches('\n')),
-                Err(error) => self.notice(
+                Err(e) => self.notice(
                     NoticeLevel::Error,
-                    format!("could not read {}: {error}", path.display()),
+                    format!("could not read {}: {e}", path.display()),
                 ),
             },
-            Ok(status) => self.flash(format!("{editor} exited with {status}; draft unchanged")),
-            Err(error) => self.notice(
-                NoticeLevel::Error,
-                format!("could not run {editor}: {error}"),
-            ),
+            Ok(s) => self.flash(format!("{editor} exited with {s}; draft unchanged")),
+            Err(e) => self.notice(NoticeLevel::Error, format!("could not run {editor}: {e}")),
         }
         drop(std::fs::remove_file(&path));
     }
@@ -3013,45 +3716,27 @@ impl App {
         match outcome {
             crate::nvim::HostEditOutcome::Closed(text) => self.apply_host_edit(&edit, &text),
             crate::nvim::HostEditOutcome::Disconnected(reason) => {
-                match std::fs::read_to_string(&edit.path) {
+                let p = edit.path.display();
+                let detail = match std::fs::read_to_string(&edit.path) {
                     Ok(text) => {
                         let saved = text.trim_end_matches('\n');
                         if saved != edit.original {
                             if self.composer.text() == edit.original {
                                 self.composer.set_text(saved);
-                                self.notice(
-                                    NoticeLevel::Warning,
-                                    format!(
-                                        "neovim host disconnected ({reason}); restored saved draft (file kept at {})",
-                                        edit.path.display()
-                                    ),
-                                );
+                                format!("restored saved draft (file kept at {p})")
                             } else {
-                                self.notice(
-                                    NoticeLevel::Warning,
-                                    format!(
-                                        "neovim host disconnected ({reason}); kept current draft and saved file at {}",
-                                        edit.path.display()
-                                    ),
-                                );
+                                format!("kept current draft and saved file at {p}")
                             }
                         } else {
-                            self.notice(
-                                NoticeLevel::Warning,
-                                format!(
-                                    "neovim host disconnected ({reason}); draft preserved at {}",
-                                    edit.path.display()
-                                ),
-                            );
+                            format!("draft preserved at {p}")
                         }
                     }
-                    Err(_) => {
-                        self.notice(
-                            NoticeLevel::Warning,
-                            format!("neovim host disconnected ({reason}); draft preserved"),
-                        );
-                    }
-                }
+                    Err(_) => "draft preserved".to_owned(),
+                };
+                self.notice(
+                    NoticeLevel::Warning,
+                    format!("neovim host disconnected ({reason}); {detail}"),
+                );
             }
             crate::nvim::HostEditOutcome::Failed(reason) => {
                 drop(std::fs::remove_file(&edit.path));
@@ -3061,17 +3746,14 @@ impl App {
     }
 
     fn recallable(&self) -> Option<&QueuedPrompt> {
-        self.queue.items().iter().rev().find(|item| {
-            !(item.kind == QueueKind::FollowUp && item.state == QueueState::Sent)
-                && !self
-                    .resumes
-                    .get(&item.id)
-                    .is_some_and(|(_, durable)| *durable)
+        self.queue.items().iter().rev().find(|i| {
+            !(i.kind == QueueKind::FollowUp && i.state == QueueState::Sent)
+                && !self.resumes.get(&i.id).is_some_and(|(_, durable)| *durable)
         })
     }
 
     fn recall_queued(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "recall_queued", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("recall_queued");
         let Some(item) = self.recallable().cloned() else {
             self.flash("nothing queued");
             return;
@@ -3080,66 +3762,60 @@ impl App {
             && item.state == QueueState::Sent
             && let Some(control) = control_of(&self.turn)
         {
-            let id = item.id.clone();
-            let tx = self.tx.clone();
-            let text = item.text.clone();
+            let (id, tx, text) = (item.id.clone(), self.tx.clone(), item.text.clone());
             nanocode_platform::spawn_task(async move {
-                match control.withdraw_steer(id).await {
-                    Ok(true) => {}
-                    Ok(false) => drop(tx.send(AppEvent::Notice(
-                        NoticeLevel::Warning,
-                        format!("steer was already delivered: {text}"),
-                    ))),
-                    Err(error) => drop(tx.send(AppEvent::Notice(
-                        NoticeLevel::Warning,
-                        format!("withdraw failed: {error}"),
-                    ))),
-                }
+                let msg = match control.withdraw_steer(id).await {
+                    Ok(true) => return,
+                    Ok(false) => format!("steer was already delivered: {text}"),
+                    Err(e) => format!("withdraw failed: {e}"),
+                };
+                drop(tx.send(AppEvent::Notice(NoticeLevel::Warning, msg)));
             });
         }
         self.queue.remove(&item.id);
         self.resumes.remove(&item.id);
-        if let Some(attachments) = self.attachments_by_id.remove(&item.id) {
-            self.attachments.extend(attachments);
+        if let Some(a) = self.attachments_by_id.remove(&item.id) {
+            self.attachments.extend(a);
         }
-        let text = if self.composer.is_empty() {
+        self.composer.set_text(if self.composer.is_empty() {
             item.text
         } else {
             format!("{}\n{}", item.text, self.composer.text())
-        };
-        self.composer.set_text(text);
+        });
     }
 
     fn submit(&mut self, text: String, queue: bool) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "submit", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("submit");
         if !crate::history::recordable(&text) {
             let entries = self
                 .composer
                 .history()
                 .entries()
                 .iter()
-                .filter(|entry| crate::history::recordable(entry))
+                .filter(|e| crate::history::recordable(e))
                 .cloned()
                 .collect();
             *self.composer.history_mut() = History::new(entries);
         }
-        self.append_history(&text);
+        if let Some(path) = &self.history_path {
+            crate::history::append(path, &text);
+        }
         self.stashed_draft = None;
         if self.panes.side_active() {
             self.side_submit(text);
             return;
         }
         self.transcript.scroll_to_bottom();
-        if let Some(command) = text.strip_prefix('/')
-            && !command.starts_with('/')
+        if let Some(cmd) = text.strip_prefix('/')
+            && !cmd.starts_with('/')
         {
-            self.command(command.trim());
+            self.command(cmd.trim());
             return;
         }
-        if let Some(command) = text.strip_prefix('!')
-            && !command.trim().is_empty()
+        if let Some(cmd) = text.strip_prefix('!')
+            && !cmd.trim().is_empty()
         {
-            self.run_shell(command.trim().to_owned());
+            self.run_shell(cmd.trim().to_owned());
             return;
         }
         if let Some(id) = self.focus {
@@ -3157,11 +3833,12 @@ impl App {
         let attachments = std::mem::take(&mut self.attachments);
         match self.turn {
             TurnState::Running { .. } | TurnState::Starting(_) | TurnState::External(_) => {
-                let id = if queue {
-                    self.enqueue_follow_up(text)
+                let kind = if queue {
+                    QueueKind::FollowUp
                 } else {
-                    self.enqueue_steer(text)
+                    QueueKind::Steer
                 };
+                let id = self.enqueue(kind, text);
                 self.attachments_by_id.insert(id, attachments);
                 if queue {
                     self.flash("queued for after this turn · tab on an empty prompt takes it back");
@@ -3172,12 +3849,12 @@ impl App {
             TurnState::Idle
                 if self.agent.is_none() || self.pending_switch.is_some() || self.starting =>
             {
-                let id = self.enqueue_follow_up(text);
+                let id = self.enqueue(QueueKind::FollowUp, text);
                 self.attachments_by_id.insert(id, attachments);
             }
             TurnState::Idle if self.hold_queue => {
                 self.hold_queue = false;
-                let id = self.enqueue_follow_up(text);
+                let id = self.enqueue(QueueKind::FollowUp, text);
                 self.attachments_by_id.insert(id, attachments);
                 self.after_turn();
             }
@@ -3188,36 +3865,45 @@ impl App {
         }
     }
 
-    fn append_history(&self, text: &str) {
-        if let Some(path) = &self.history_path {
-            crate::history::append(path, text);
-        }
-    }
-
     pub(crate) fn deliver_to_main(&mut self, text: String) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "deliver_to_main", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("deliver_to_main");
         match self.turn {
             TurnState::Idle
                 if self.agent.is_none() || self.pending_switch.is_some() || self.starting =>
             {
-                self.enqueue_follow_up(text);
+                self.enqueue(QueueKind::FollowUp, text);
             }
             TurnState::Idle => self.start_turn(text),
             _ => {
-                self.enqueue_steer(text);
+                self.enqueue(QueueKind::Steer, text);
                 self.flush_pending_steers();
             }
+        }
+    }
+
+    fn adapt_model(&mut self, route: Route, model: ModelSelection) -> Option<ModelSelection> {
+        let family = self.model.family();
+        match crate::host::follows_harness(&self.host.config.clients, route, &model, &family) {
+            true => Some(crate::host::on_harness(&model, &family)),
+            false if family.as_str() == nanocode::freehand::FAMILY => {
+                self.notice(
+                    NoticeLevel::Error,
+                    crate::host::harness_mismatch(route, &model, &family),
+                );
+                None
+            }
+            false => Some(model),
         }
     }
 
     pub(crate) fn command(&mut self, command: &str) {
         let (name, argument) = command
             .split_once(' ')
-            .map_or((command, ""), |(name, rest)| (name, rest.trim()));
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.command", command.name = name, session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+            .map_or((command, ""), |(n, rest)| (n, rest.trim()));
+        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.command", command.name = name, session.id = self.agent.as_ref().map(|a| a.session_id())).entered();
         let name = match name {
             "m" | "models" => "model",
-            name => name,
+            n => n,
         };
         match name {
             "model" if self.session_started => {
@@ -3235,7 +3921,7 @@ impl App {
             "harness" if argument.is_empty() => {
                 let picker = models::harness_picker(&self.model.family(), |family| {
                     self.harness_model(family)
-                        .map_or_else(|error| error, |(route, model)| route.label(&model))
+                        .map_or_else(|e| e, |(route, model)| route.label(&model))
                 });
                 self.overlay = Some(Overlay::Picker(PickerPurpose::Harness, picker));
             }
@@ -3248,34 +3934,19 @@ impl App {
                 ),
             },
             "model" => {
-                match self
+                let resolved = self
                     .host
                     .config
                     .clients
                     .resolve(argument)
-                    .and_then(|(route, model)| match &self.host.config.gateway {
-                        Some(gateway) if route == Route::Native => {
-                            gateway.check(&model).map(|()| (route, model))
-                        }
-                        _ => Ok((route, model)),
-                    }) {
+                    .and_then(|(r, m)| match &self.host.config.gateway {
+                        Some(gw) if r == Route::Native => gw.check(&m).map(|()| (r, m)),
+                        _ => Ok((r, m)),
+                    });
+                match resolved {
                     Ok((route, model)) => {
-                        let family = self.model.family();
-                        let model = match crate::host::follows_harness(
-                            &self.host.config.clients,
-                            route,
-                            &model,
-                            &family,
-                        ) {
-                            true => crate::host::on_harness(&model, &family),
-                            false if family.as_str() == nanocode::freehand::FAMILY => {
-                                self.notice(
-                                    NoticeLevel::Error,
-                                    crate::host::harness_mismatch(route, &model, &family),
-                                );
-                                return;
-                            }
-                            false => model,
+                        let Some(model) = self.adapt_model(route, model) else {
+                            return;
                         };
                         let picker = models::thinking_picker(&model, route, self.thinking);
                         self.overlay = Some(Overlay::Picker(
@@ -3283,38 +3954,32 @@ impl App {
                             picker,
                         ));
                     }
-                    Err(error) => self.notice(NoticeLevel::Error, error.to_string()),
+                    Err(e) => self.notice(NoticeLevel::Error, e.to_string()),
                 }
             }
             "thinking" | "effort" | "reasoning" if argument.is_empty() => {
-                let model = self.model.clone();
-                self.open_dial(model, self.route, self.thinking, false);
+                self.open_dial(self.model.clone(), self.route, self.thinking, false);
             }
             "thinking" | "effort" | "reasoning" => match crate::host::parse_thinking(argument) {
-                Ok(thinking) => {
-                    self.request_switch(self.model.clone(), thinking, self.tier, self.route);
-                }
-                Err(error) => self.notice(NoticeLevel::Error, error.to_string()),
+                Ok(t) => self.request_switch(self.model.clone(), t, self.tier, self.route),
+                Err(e) => self.notice(NoticeLevel::Error, e.to_string()),
             },
             "fast" if argument == "on" => self.switch_tier(ServiceTier::Fast),
             "fast" if argument == "off" => self.switch_tier(ServiceTier::Standard),
             "ultrafast" => self.ultrafast(argument),
             "fast" | "tier" => {
-                let capabilities = self.model.capabilities(nanocode::ModelTransport::Native);
-                let tiers = capabilities.service_tiers().collect::<Vec<_>>();
+                let tiers: Vec<_> = self
+                    .model
+                    .capabilities(nanocode::ModelTransport::Native)
+                    .service_tiers()
+                    .collect();
                 let tier = if argument.is_empty() {
-                    let current = tiers
-                        .iter()
-                        .position(|tier| *tier == self.tier)
-                        .unwrap_or(0);
-                    tiers[(current + 1) % tiers.len()]
+                    let cur = tiers.iter().position(|t| *t == self.tier).unwrap_or(0);
+                    tiers[(cur + 1) % tiers.len()]
                 } else {
                     match crate::host::parse_tier(argument) {
-                        Ok(tier) => tier,
-                        Err(error) => {
-                            self.notice(NoticeLevel::Error, error.to_string());
-                            return;
-                        }
+                        Ok(t) => t,
+                        Err(e) => return self.notice(NoticeLevel::Error, e.to_string()),
                     }
                 };
                 self.request_switch(self.model.clone(), self.thinking, tier, self.route);
@@ -3341,7 +4006,7 @@ impl App {
                 .config
                 .clients
                 .panel_command()
-                .is_some_and(|(command, _)| command.strip_prefix('/') == Some(name)) =>
+                .is_some_and(|(cmd, _)| cmd.strip_prefix('/') == Some(name)) =>
             {
                 self.show_panel = !self.show_panel;
             }
@@ -3383,9 +4048,7 @@ impl App {
                 self.notice(
                     NoticeLevel::Warning,
                     match crate::commands::closest(other, extra) {
-                        Some(command) => {
-                            format!("unknown command /{other}; did you mean {command}?")
-                        }
+                        Some(cmd) => format!("unknown command /{other}; did you mean {cmd}?"),
                         None => format!("unknown command /{other}; try /help"),
                     },
                 );
@@ -3395,52 +4058,47 @@ impl App {
 
     pub fn runner_status(&self) -> String {
         let runners = self.host.runtime.list_runners();
-        if runners.is_empty() && self.host.runtime.runner_servers().is_empty() {
+        let servers = self.host.runtime.runner_servers();
+        if runners.is_empty() && servers.is_empty() {
             return "local tools".into();
         }
-        let selected = self.agent.as_ref().and_then(|agent| {
+        let selected = self.agent.as_ref().and_then(|a| {
             match self
                 .host
                 .runtime
                 .runner_pool()
                 .code_mode_executors()
-                .selection(agent.session_id())
+                .selection(a.session_id())
             {
-                ExecutorSelection::Executor(name) => Some(name.to_string()),
+                ExecutorSelection::Executor(name) => Some(format!("exec on {name}")),
                 ExecutorSelection::Local => None,
             }
         });
-        let mut lines =
-            selected
-                .map(|name| format!("exec on {name}"))
-                .into_iter()
-                .chain(runners.into_iter().map(|runner| {
-                    format!("{} {}", runner.name, runner_status_label(&runner.status))
-                }))
-                .collect::<Vec<_>>();
-        lines.extend(
-            self.host
-                .runtime
-                .runner_servers()
-                .iter()
-                .map(|server| format!("listening {}", server.endpoint())),
-        );
-        lines.join(" · ")
+        selected
+            .into_iter()
+            .chain(
+                runners
+                    .into_iter()
+                    .map(|r| format!("{} {}", r.name, runner_status_label(&r.status))),
+            )
+            .chain(
+                servers
+                    .iter()
+                    .map(|s| format!("listening {}", s.endpoint())),
+            )
+            .collect::<Vec<_>>()
+            .join(" · ")
     }
 
     fn runner_list(&self) -> String {
         let pool = self.host.runtime.runner_pool();
         let executors = pool.code_mode_executors();
         let (label, snapshot) = match &self.agent {
-            Some(agent) => (
+            Some(a) => (
                 "Session exec target",
                 executors
-                    .for_session(
-                        agent.session_id(),
-                        &agent.session().lineage.root_session_id,
-                        None,
-                    )
-                    .selection_snapshot(Some(agent.session_id())),
+                    .for_session(a.session_id(), &a.session().lineage.root_session_id, None)
+                    .selection_snapshot(Some(a.session_id())),
             ),
             None => (
                 "New session exec target",
@@ -3449,61 +4107,56 @@ impl App {
         };
         let readiness = snapshot.readiness();
         let placement = match snapshot.target() {
-            Some(target) => {
-                let target = match target {
-                    ExecutorSelection::Local => "this machine",
-                    ExecutorSelection::Executor(name) => name,
-                };
-                format!("{label} {target} ({}, {readiness})", snapshot.reason())
+            Some(ExecutorSelection::Local) => {
+                format!("{label} this machine ({}, {readiness})", snapshot.reason())
+            }
+            Some(ExecutorSelection::Executor(name)) => {
+                format!("{label} {name} ({}, {readiness})", snapshot.reason())
             }
             None => format!("{label} pending ({readiness})"),
         };
         let mut lines = vec![placement];
-        let runners = pool.list();
-        let servers = pool.servers();
+        let (runners, servers) = (pool.list(), pool.servers());
         if runners.is_empty() && servers.is_empty() {
             lines.push("no runners or listeners".to_owned());
         }
-        lines.extend(runners.iter().map(|runner| {
-            let runs_cells = executors.get(&runner.name).map(|host| host.runs_cells());
-            runner_info(runner, runs_cells)
-        }));
+        lines.extend(
+            runners
+                .iter()
+                .map(|r| runner_info(r, executors.get(&r.name).map(|h| h.runs_cells()))),
+        );
         lines.extend(
             servers
                 .iter()
-                .map(|server| format!("listening {}", server.endpoint())),
+                .map(|s| format!("listening {}", s.endpoint())),
         );
         lines.join("\n")
     }
 
     fn runner_command(&mut self, argument: &str) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "runner_command", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("runner_command");
         let Some(words) = shlex_words(argument) else {
             self.notice(NoticeLevel::Error, "unterminated quote in /hands command");
             return;
         };
-        let parsed = crate::commands::RunnerCommand::try_parse_from(
+        let action = match crate::commands::RunnerCommand::try_parse_from(
             std::iter::once("/hands".to_owned()).chain(words),
-        );
-        let action = match parsed {
-            Ok(command) => command
-                .action
-                .unwrap_or(crate::commands::RunnerAction::List),
-            Err(error) => {
-                let level = if error.use_stderr() {
+        ) {
+            Ok(cmd) => cmd.action.unwrap_or(crate::commands::RunnerAction::List),
+            Err(e) => {
+                let level = if e.use_stderr() {
                     NoticeLevel::Error
                 } else {
                     NoticeLevel::Info
                 };
-                self.notice(level, error.to_string());
+                self.notice(level, e.to_string());
                 return;
             }
         };
         let runtime = self.host.runtime.clone();
-        let tx = self.tx.clone();
         match action {
             crate::commands::RunnerAction::List => {
-                self.notice(NoticeLevel::Info, self.runner_list());
+                self.notice(NoticeLevel::Info, self.runner_list())
             }
             crate::commands::RunnerAction::Connect {
                 url,
@@ -3512,30 +4165,27 @@ impl App {
                 replace,
             } => {
                 let mut runner = Runner::connect(url);
-                if let Some(token) = token {
-                    runner = runner.token(token);
+                if let Some(t) = token {
+                    runner = runner.token(t);
                 }
-                if let Some(name) = name {
-                    runner = runner.name(name);
+                if let Some(n) = name {
+                    runner = runner.name(n);
                 }
                 runner = if replace {
                     runner.replace()
                 } else {
                     runner.alongside()
                 };
-                let session = self
-                    .agent
-                    .as_ref()
-                    .map(|agent| agent.session_id().to_owned());
-                nanocode_platform::spawn_task(async move {
-                    let (level, message) = match runtime.connect_runner(runner).await {
-                        Ok(handle) => {
-                            let info = handle.info();
-                            if let Some(session) = session
+                let session = self.session_id();
+                self.spawn_event(async move {
+                    let (level, msg) = match runtime.connect_runner(runner).await {
+                        Ok(h) => {
+                            let info = h.info();
+                            if let Some(s) = session
                                 .filter(|_| info.protocol == RunnerProtocol::CodeMode && !replace)
                             {
                                 runtime.runner_pool().code_mode_executors().select(
-                                    &session,
+                                    &s,
                                     Some(ExecutorSelection::Executor(info.name.as_str().into())),
                                 );
                             }
@@ -3544,80 +4194,69 @@ impl App {
                                 format!("connected runner {}", runner_info(&info, None)),
                             )
                         }
-                        Err(error) => (
-                            NoticeLevel::Error,
-                            format!("runner connection failed: {error}"),
-                        ),
+                        Err(e) => (NoticeLevel::Error, format!("runner connection failed: {e}")),
                     };
-                    drop(tx.send(AppEvent::Notice(level, message)));
+                    AppEvent::Notice(level, msg)
                 });
                 self.flash("connecting runner…");
             }
             crate::commands::RunnerAction::Listen { address, token } => {
                 let mut config = RunnerServerConfig::listen(address.to_string());
-                if let Some(agent) = &self.agent {
-                    config = config.session(agent.session_id());
+                if let Some(a) = &self.agent {
+                    config = config.session(a.session_id());
                 }
-                if let Some(token) = token {
-                    config = config.token(token);
+                if let Some(t) = token {
+                    config = config.token(t);
                 }
-                nanocode_platform::spawn_task(async move {
-                    let result = runtime
-                        .listen_for_runners(config)
-                        .await
-                        .map_err(|error| error.to_string());
-                    drop(tx.send(AppEvent::RunnerListening(result)));
+                self.spawn_event(async move {
+                    AppEvent::RunnerListening(
+                        runtime
+                            .listen_for_runners(config)
+                            .await
+                            .map_err(|e| e.to_string()),
+                    )
                 });
                 self.flash("opening runner listener…");
             }
             crate::commands::RunnerAction::Select { name } => {
-                let Some(session) = self
-                    .agent
-                    .as_ref()
-                    .map(|agent| agent.session_id().to_owned())
-                else {
+                let Some(session) = self.session_id() else {
                     self.notice(NoticeLevel::Error, "no active session to route");
                     return;
                 };
                 let executors = runtime.runner_pool().code_mode_executors();
-                if let Some(error) = name
-                    .as_deref()
-                    .and_then(|name| executors.connected(name).err())
-                {
-                    self.notice(NoticeLevel::Error, error.to_string());
+                if let Some(e) = name.as_deref().and_then(|n| executors.connected(n).err()) {
+                    self.notice(NoticeLevel::Error, e.to_string());
                     return;
                 }
-                let (selection, message) = match name {
+                let (sel, msg) = match name {
                     None => (
                         ExecutorSelection::Local,
                         "exec cells run on this machine".to_owned(),
                     ),
-                    Some(name) => (
-                        ExecutorSelection::Executor(name.as_str().into()),
-                        format!("exec cells run on {name}"),
+                    Some(n) => (
+                        ExecutorSelection::Executor(n.as_str().into()),
+                        format!("exec cells run on {n}"),
                     ),
                 };
-                executors.select(&session, Some(selection));
-                self.notice(NoticeLevel::Info, message);
+                executors.select(&session, Some(sel));
+                self.notice(NoticeLevel::Info, msg);
             }
             crate::commands::RunnerAction::Disconnect { name } => {
-                nanocode_platform::spawn_task(async move {
-                    let (level, message) = match runtime.disconnect_runner(&name).await {
+                self.spawn_event(async move {
+                    let (level, msg) = match runtime.disconnect_runner(&name).await {
                         Ok(_) => (NoticeLevel::Info, format!("disconnected runner {name}")),
-                        Err(error) => (
-                            NoticeLevel::Error,
-                            format!("runner disconnect failed: {error}"),
-                        ),
+                        Err(e) => (NoticeLevel::Error, format!("runner disconnect failed: {e}")),
                     };
-                    drop(tx.send(AppEvent::Notice(level, message)));
+                    AppEvent::Notice(level, msg)
                 });
             }
             crate::commands::RunnerAction::StopListening => {
                 let servers = runtime.runner_servers();
+                let tx = self.tx.clone();
                 nanocode_platform::spawn_task(async move {
                     for server in servers {
-                        if let Err(error) = server.stop().await {
-                            drop(tx.send(AppEvent::Notice(NoticeLevel::Error, error.to_string())));
+                        if let Err(e) = server.stop().await {
+                            drop(tx.send(AppEvent::Notice(NoticeLevel::Error, e.to_string())));
                             return;
                         }
                     }
@@ -3632,30 +4271,32 @@ impl App {
     }
 
     fn overlay_key(&mut self, key: KeyEvent) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "overlay_key", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("overlay_key");
         let control = key.modifiers.contains(KeyModifiers::CONTROL);
         if control && key.code == KeyCode::Char('c') {
             self.close_overlay();
             return;
         }
-        let toggled = match (&self.overlay, key.code) {
-            (
-                Some(
-                    Overlay::Picker(
-                        PickerPurpose::Model(_)
-                        | PickerPurpose::LoadingTempo
-                        | PickerPurpose::Tempo(_)
-                        | PickerPurpose::Thinking(..)
-                        | PickerPurpose::Tier(..),
-                        _,
-                    )
-                    | Overlay::Dial { .. },
-                ),
-                KeyCode::Char('p'),
-            )
-            | (Some(Overlay::Picker(PickerPurpose::Agents(_), _)), KeyCode::Char('x')) => control,
-            _ => false,
-        };
+        let toggled = control
+            && matches!(
+                (&self.overlay, key.code),
+                (
+                    Some(
+                        Overlay::Picker(
+                            PickerPurpose::Model(_)
+                                | PickerPurpose::LoadingTempo
+                                | PickerPurpose::Tempo(_)
+                                | PickerPurpose::Thinking(..)
+                                | PickerPurpose::Tier(..),
+                            _,
+                        ) | Overlay::Dial { .. }
+                    ),
+                    KeyCode::Char('p'),
+                ) | (
+                    Some(Overlay::Picker(PickerPurpose::Agents(_), _)),
+                    KeyCode::Char('x')
+                )
+            );
         if toggled {
             self.overlay = None;
             return;
@@ -3665,16 +4306,16 @@ impl App {
         };
         let action = match overlay {
             Overlay::Help(section) => {
-                let sections = crate::help::SECTIONS.len();
+                let n = crate::help::SECTIONS.len();
                 match key.code {
                     KeyCode::Esc | KeyCode::Enter | KeyCode::Char('q') | KeyCode::F(1) => {
                         self.overlay = None;
                     }
                     KeyCode::Tab | KeyCode::Right | KeyCode::Char('l') => {
-                        *section = (*section + 1) % sections;
+                        *section = (*section + 1) % n
                     }
                     KeyCode::BackTab | KeyCode::Left | KeyCode::Char('h') => {
-                        *section = (*section + sections - 1) % sections;
+                        *section = (*section + n - 1) % n;
                     }
                     _ => {}
                 }
@@ -3684,23 +4325,20 @@ impl App {
                 match dial.handle_key(key) {
                     DialAction::Cancelled => self.overlay = None,
                     DialAction::Selected(index) => {
-                        let Some(Overlay::Dial {
+                        if let Some(Overlay::Dial {
                             model,
                             route,
                             levels,
                             then_tier,
                             ..
                         }) = self.overlay.take()
-                        else {
-                            return;
-                        };
-                        let Some(thinking) = levels.get(index).copied() else {
-                            return;
-                        };
-                        if then_tier {
-                            self.after_thinking(model, thinking, route);
-                        } else {
-                            self.request_switch(model, thinking, self.tier, route);
+                            && let Some(&thinking) = levels.get(index)
+                        {
+                            if then_tier {
+                                self.after_thinking(model, thinking, route);
+                            } else {
+                                self.request_switch(model, thinking, self.tier, route);
+                            }
                         }
                     }
                     DialAction::Changed | DialAction::Ignored => {}
@@ -3720,10 +4358,9 @@ impl App {
             }
             PickerAction::Cancelled => self.close_overlay(),
             PickerAction::Selected(index) => {
-                let Some(Overlay::Picker(purpose, picker)) = self.overlay.take() else {
-                    return;
-                };
-                self.picked(purpose, &picker, index);
+                if let Some(Overlay::Picker(purpose, picker)) = self.overlay.take() {
+                    self.picked(purpose, &picker, index);
+                }
             }
             PickerAction::Changed | PickerAction::Ignored => {}
         }
@@ -3752,7 +4389,6 @@ impl App {
             self.flash("Tempo models are unavailable in this session");
             return;
         };
-        let tx = self.tx.clone();
         self.overlay = Some(Overlay::Picker(
             PickerPurpose::LoadingTempo,
             Picker::new(
@@ -3760,9 +4396,9 @@ impl App {
                 vec![PickerItem::choice("Back to models")],
             ),
         ));
-        nanocode_platform::spawn_task(async move {
+        self.spawn_event(async move {
             tempo.load().await;
-            drop(tx.send(AppEvent::TempoLoaded));
+            AppEvent::TempoLoaded
         });
     }
 
@@ -3773,7 +4409,7 @@ impl App {
         thinking: Thinking,
         then_tier: bool,
     ) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "open_dial", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("open_dial");
         match models::thinking_dial(&model, route, thinking, &self.theme) {
             Some((dial, levels)) => {
                 self.overlay = Some(Overlay::Dial {
@@ -3813,15 +4449,15 @@ impl App {
         }
         let (route, model) = match self.harness_model(family) {
             Ok(chosen) => chosen,
-            Err(error) => {
-                self.notice(NoticeLevel::Error, error);
-                return;
-            }
+            Err(e) => return self.notice(NoticeLevel::Error, e),
         };
-        let capabilities = model.capabilities(nanocode::ModelTransport::Native);
-        let thinking = capabilities.normalize_thinking(self.thinking);
-        let tier = capabilities.normalize_service_tier(self.tier);
-        self.request_switch(model, thinking, tier, route);
+        let cap = model.capabilities(nanocode::ModelTransport::Native);
+        self.request_switch(
+            model,
+            cap.normalize_thinking(self.thinking),
+            cap.normalize_service_tier(self.tier),
+            route,
+        );
     }
 
     fn after_thinking(&mut self, model: ModelSelection, thinking: Thinking, route: Route) {
@@ -3838,31 +4474,17 @@ impl App {
     }
 
     fn picked(&mut self, purpose: PickerPurpose, picker: &Picker, index: usize) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "picked", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("picked");
         match purpose {
             PickerPurpose::LoadingTempo => self.open_models(),
             PickerPurpose::Model(choices) | PickerPurpose::Tempo(choices) => {
                 let (route, model) = match choices.into_iter().nth(index) {
                     Some(models::Choice::BrowseTempo) => return self.browse_tempo(),
-                    Some(models::Choice::Select(route, model)) => (route, model),
+                    Some(models::Choice::Select(r, m)) => (r, m),
                     Some(models::Choice::Header) | None => return,
                 };
-                let family = self.model.family();
-                let model = match crate::host::follows_harness(
-                    &self.host.config.clients,
-                    route,
-                    &model,
-                    &family,
-                ) {
-                    true => crate::host::on_harness(&model, &family),
-                    false if family.as_str() == nanocode::freehand::FAMILY => {
-                        self.notice(
-                            NoticeLevel::Error,
-                            crate::host::harness_mismatch(route, &model, &family),
-                        );
-                        return;
-                    }
-                    false => model,
+                let Some(model) = self.adapt_model(route, model) else {
+                    return;
                 };
                 let thinking = if model.supports_thinking(self.thinking) {
                     self.thinking
@@ -3877,17 +4499,14 @@ impl App {
                 }
             }
             PickerPurpose::Thinking(model, route) => {
-                let Some(thinking) = models::thinking_at(&model, picker, index) else {
-                    return;
-                };
-                self.after_thinking(model, thinking, route);
+                if let Some(thinking) = models::thinking_at(&model, picker, index) {
+                    self.after_thinking(model, thinking, route);
+                }
             }
             PickerPurpose::Tier(model, thinking, route) => {
-                let tiers = models::tier_options(&model);
-                let Some(tier) = tiers.get(index).copied() else {
-                    return;
-                };
-                self.request_switch(model, thinking, tier, route);
+                if let Some(&tier) = models::tier_options(&model).get(index) {
+                    self.request_switch(model, thinking, tier, route);
+                }
             }
             PickerPurpose::Theme => {
                 if let Some(item) = picker.items().get(index) {
@@ -3901,8 +4520,8 @@ impl App {
                 }
             }
             PickerPurpose::Rewind(rewinds) => {
-                if let Some(rewind) = rewinds.get(index) {
-                    self.rewind(rewind.clone());
+                if let Some(r) = rewinds.get(index) {
+                    self.rewind(r.clone());
                 }
             }
             PickerPurpose::Help(entries) => {
@@ -3913,8 +4532,8 @@ impl App {
             PickerPurpose::StatusLine => self.statusline_picked(index),
             PickerPurpose::Login => self.login_picked(index),
             PickerPurpose::Agents(ids) => {
-                if let Some(id) = ids.get(index) {
-                    self.switch_agent(*id);
+                if let Some(&id) = ids.get(index) {
+                    self.switch_agent(id);
                 }
             }
             PickerPurpose::Recent(entries) => {
@@ -3945,16 +4564,84 @@ pub async fn apply_tier(agent: &Agent, model: &ModelSelection, tier: ServiceTier
     Ok(())
 }
 
+#[inline(never)]
 pub async fn open_session(
     host: &Host,
     session_id: &str,
     thinking_override: Option<Thinking>,
     tier_override: Option<ServiceTier>,
 ) -> Result<Ready> {
-    opening::open_session(host, session_id, thinking_override, tier_override).await
+    Box::pin(async move {
+        let store = host
+            .config
+            .store
+            .as_ref()
+            .ok_or("resume requires durability; remove --ephemeral")?;
+        let mut stored = nanocode_trace::Instrument::instrument(
+            store.load(session_id),
+            nanocode_trace::info_span!(target: "nanocode", "nc.session.load", session.id = session_id),
+        )
+        .await?;
+        let model = stored.summary.record.model.clone();
+        let route = Route::of(stored.summary.record.provider.as_deref())?;
+        if !host.config.clients.serves_route(route) {
+            return Err(format!(
+                "session {session_id} runs {}, which this build does not offer",
+                route.label(&model)
+            )
+            .into());
+        }
+        let checkpoint_thinking = stored.checkpoint_thinking()?;
+        let recorded_tier = stored
+            .checkpoint_service_tier()?
+            .or_else(|| stored.summary.record.initial.map(|i| i.service_tier));
+        let opened_thinking = checkpoint_thinking.unwrap_or_else(|| model.default_thinking());
+        let thinking = thinking_override
+            .or(checkpoint_thinking)
+            .or_else(|| stored.summary.record.initial.map(|i| i.thinking))
+            .unwrap_or(opened_thinking);
+        let cap = model.capabilities(nanocode::ModelTransport::Native);
+        cap.check_thinking(thinking)?;
+        let pending = pending_turns(&stored.turns, stored.in_progress.as_deref())?;
+        let prompts = stored
+            .turns
+            .iter()
+            .filter(|t| t.status != nanocode::durability::TurnStatus::Pending)
+            .filter_map(|t| t.preview.clone())
+            .collect();
+        let history = stored.take_transcript()?;
+        let (agent, events) = nanocode_trace::Instrument::instrument(
+            host.open(store, stored),
+            nanocode_trace::info_span!(target: "nanocode", "nc.session.restore", session.id = session_id),
+        )
+        .await?;
+        if thinking != opened_thinking {
+            agent.set_thinking(thinking).await?;
+        }
+        let tier = match tier_override {
+            Some(tier) => {
+                cap.check_service_tier(tier)?;
+                apply_tier(&agent, &model, tier).await?;
+                tier
+            }
+            None => recorded_tier.unwrap_or_default(),
+        };
+        Ok(Ready {
+            notice: format!("resumed session {session_id} · {} · thinking {thinking}", route.label(&model)),
+            agent,
+            events,
+            model,
+            route,
+            thinking,
+            tier,
+            history: Some(history),
+            reset_transcript: true,
+            pending,
+            prompts,
+        })
+    })
+    .await
 }
-
-const OWNER_MOVED: &str = "this session was opened in another nc window, which now owns it; this window stopped writing so the two cannot conflict. /resume here takes it back and stops the other window";
 
 fn report_owner_moved(
     tx: &UnboundedSender<AppEvent>,
@@ -3970,9 +4657,9 @@ fn owner_moved(error: &nanocode::NanocodeError) -> bool {
     use nanocode::durability::{Error, StoreError};
     match error {
         nanocode::NanocodeError::ExecutionPolicy { source, .. } => {
-            source.downcast_ref::<Error>().is_some_and(|error| {
+            source.downcast_ref::<Error>().is_some_and(|e| {
                 matches!(
-                    error,
+                    e,
                     Error::ModelOwnerFenced | Error::Store(StoreError::Fenced)
                 )
             }) || source
@@ -4001,12 +4688,11 @@ fn pending_turns(
 ) -> Result<Vec<PendingTurn>> {
     turns
         .iter()
-        .filter(|turn| turn.status == nanocode::durability::TurnStatus::Pending)
+        .filter(|t| t.status == nanocode::durability::TurnStatus::Pending)
         .map(|turn| {
             let input = turn.input.get("prompt").unwrap_or(&turn.input).clone();
-            let prompt = serde_json::from_value::<nanocode::agent::input::Prompt>(input).map_err(
-                |error| format!("pending turn {} has an unreadable prompt: {error}", turn.id),
-            )?;
+            let prompt = serde_json::from_value::<Prompt>(input)
+                .map_err(|e| format!("pending turn {} has an unreadable prompt: {e}", turn.id))?;
             Ok::<_, crate::host::Error>(PendingTurn {
                 id: turn.id.clone(),
                 text: turn.preview.clone().unwrap_or_default(),
@@ -4023,14 +4709,11 @@ pub fn subagent_status(status: &AgentStatus) -> (NodeStatus, String) {
         AgentStatus::Running => (NodeStatus::Running, String::new()),
         AgentStatus::Completed { output } => {
             let text = match output {
-                serde_json::Value::String(text) => text.clone(),
+                serde_json::Value::String(t) => t.clone(),
                 serde_json::Value::Null => String::new(),
                 other => other.to_string(),
             };
-            (
-                NodeStatus::Completed,
-                text.lines().next().unwrap_or_default().to_owned(),
-            )
+            (NodeStatus::Completed, first_line(&text))
         }
         AgentStatus::Interrupted => (NodeStatus::Idle, "interrupted".into()),
         AgentStatus::Failed { error } => (NodeStatus::Failed, error.clone()),
@@ -4043,22 +4726,22 @@ fn shlex_words(command: &str) -> Option<Vec<String>> {
     let mut current = String::new();
     let mut quote = None;
     let mut started = false;
-    for character in command.chars() {
-        match (quote, character) {
-            (Some(open), character) if character == open => quote = None,
-            (Some(_), character) => current.push(character),
+    for ch in command.chars() {
+        match (quote, ch) {
+            (Some(open), c) if c == open => quote = None,
+            (Some(_), c) => current.push(c),
             (None, '"' | '\'') => {
-                quote = Some(character);
+                quote = Some(ch);
                 started = true;
             }
-            (None, character) if character.is_whitespace() => {
+            (None, c) if c.is_whitespace() => {
                 if started {
                     words.push(std::mem::take(&mut current));
                     started = false;
                 }
             }
-            (None, character) => {
-                current.push(character);
+            (None, c) => {
+                current.push(c);
                 started = true;
             }
         }
@@ -4073,23 +4756,22 @@ fn shlex_words(command: &str) -> Option<Vec<String>> {
 }
 
 fn may_mutate_files(event: &AgentEvent) -> bool {
-    let Ok(payload) = serde_json::from_str::<serde_json::Value>(event.payload.get()) else {
-        return false;
-    };
-    matches!(
-        payload["tool"].as_str(),
-        Some(
-            "Edit"
-                | "MultiEdit"
-                | "NotebookEdit"
-                | "Write"
-                | "apply_patch"
-                | "edit_file"
-                | "write_file"
-                | "exec"
-                | "Bash"
-                | "exec_command"
-                | "run_command"
+    serde_json::from_str::<serde_json::Value>(event.payload.get()).is_ok_and(|p| {
+        matches!(
+            p["tool"].as_str(),
+            Some(
+                "Edit"
+                    | "MultiEdit"
+                    | "NotebookEdit"
+                    | "Write"
+                    | "apply_patch"
+                    | "edit_file"
+                    | "write_file"
+                    | "exec"
+                    | "Bash"
+                    | "exec_command"
+                    | "run_command"
+            )
         )
-    )
+    })
 }

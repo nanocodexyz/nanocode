@@ -12,7 +12,6 @@ pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<Strin
         .get("content")
         .and_then(Value::as_str)
         .ok_or_else(|| "Missing required parameter: content".to_owned())?;
-    let absolute_path = resolve_to_cwd(raw_path, cwd);
-    files.write(&absolute_path, content).await?;
+    files.write(&resolve_to_cwd(raw_path, cwd), content).await?;
     Ok(format!("Successfully wrote to {raw_path}"))
 }

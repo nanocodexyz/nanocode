@@ -1,4 +1,6 @@
+use nanocode_sync::{Atom, Signal};
 use std::{
+    collections::HashMap,
     error::Error,
     fmt,
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
@@ -12,9 +14,9 @@ const fn v4(a: u8, b: u8, c: u8, d: u8, bits: u8) -> Cidr {
     }
 }
 
-const fn v6(first: u16, second: u16, third: u16, bits: u8) -> Cidr {
+const fn v6(a: u16, b: u16, c: u16, bits: u8) -> Cidr {
     Cidr {
-        network: IpAddr::V6(Ipv6Addr::new(first, second, third, 0, 0, 0, 0, 0)),
+        network: IpAddr::V6(Ipv6Addr::new(a, b, c, 0, 0, 0, 0, 0)),
         bits,
     }
 }
@@ -49,6 +51,7 @@ pub const SPECIAL: [Cidr; 26] = [
 ];
 
 const GLOBAL_UNICAST: Cidr = v6(0x2000, 0, 0, 3);
+pub(super) const TAILNET_SUFFIX: &str = ".ts.net";
 
 #[must_use]
 pub const fn is_public(address: IpAddr) -> bool {
@@ -62,28 +65,28 @@ pub const fn is_public(address: IpAddr) -> bool {
 }
 
 const fn special(address: IpAddr) -> bool {
-    let mut index = 0;
-    while index < SPECIAL.len() {
-        if SPECIAL[index].covers(address) {
+    let mut i = 0;
+    while i < SPECIAL.len() {
+        if SPECIAL[i].covers(address) {
             return true;
         }
-        index += 1;
+        i += 1;
     }
     false
 }
 
 const fn embedded(v6: Ipv6Addr) -> Option<Ipv4Addr> {
     match v6.segments() {
-        [0, 0, 0, 0, 0, 0 | 0xffff, high, low] | [0x64, 0xff9b, 0, 0, 0, 0, high, low] => Some(
-            Ipv4Addr::from_bits(((high as u32) << u16::BITS) | low as u32),
-        ),
+        [0, 0, 0, 0, 0, 0 | 0xffff, hi, lo] | [0x64, 0xff9b, 0, 0, 0, 0, hi, lo] => {
+            Some(Ipv4Addr::from_bits(((hi as u32) << 16) | lo as u32))
+        }
         _ => None,
     }
 }
 
 #[must_use]
 pub fn reachable(address: IpAddr, deny: &[Cidr]) -> bool {
-    is_public(address) && !deny.iter().any(|cidr| cidr.contains(address))
+    is_public(address) && !deny.iter().any(|c| c.contains(address))
 }
 
 pub(super) enum Literal {
@@ -95,63 +98,58 @@ pub(super) enum Literal {
 pub(super) fn literal(host: &str) -> Literal {
     let bare = host
         .strip_prefix('[')
-        .and_then(|host| host.strip_suffix(']'))
+        .and_then(|h| h.strip_suffix(']'))
         .unwrap_or(host);
-    let unzoned = bare.split_once('%').map_or(bare, |(address, _)| address);
-    if let Ok(v6) = unzoned.parse::<Ipv6Addr>() {
+    if let Ok(v6) = bare
+        .split_once('%')
+        .map_or(bare, |(a, _)| a)
+        .parse::<Ipv6Addr>()
+    {
         return Literal::Address(IpAddr::V6(v6));
     }
-    let dotted = bare.strip_suffix('.').unwrap_or(bare);
-    let parts: Vec<&str> = dotted.split('.').collect();
-    if !parts.iter().all(|part| numeric(part)) {
+    let parts: Vec<&str> = bare.strip_suffix('.').unwrap_or(bare).split('.').collect();
+    fn hex(p: &str) -> Option<&str> {
+        p.strip_prefix("0x").or_else(|| p.strip_prefix("0X"))
+    }
+    if !parts.iter().all(|p| {
+        hex(p).map_or_else(
+            || !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()),
+            |d| d.bytes().all(|b| b.is_ascii_hexdigit()),
+        )
+    }) {
         return Literal::Name;
     }
-    dotted_v4(&parts).map_or(Literal::Malformed, |v4| Literal::Address(IpAddr::V4(v4)))
-}
-
-fn numeric(part: &str) -> bool {
-    let hex = part.strip_prefix("0x").or_else(|| part.strip_prefix("0X"));
-    hex.map_or_else(
-        || !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()),
-        |digits| digits.bytes().all(|b| b.is_ascii_hexdigit()),
-    )
-}
-
-fn part_value(part: &str) -> Option<u32> {
-    let (digits, radix) = match part.strip_prefix("0x").or_else(|| part.strip_prefix("0X")) {
-        Some(hex) => (hex, 16),
-        None => match part.strip_prefix('0') {
-            Some(octal) if !octal.is_empty() => (octal, 8),
-            _ => (part, 10),
-        },
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    u32::from_str_radix(digits, radix).ok()
-}
-
-fn dotted_v4(parts: &[&str]) -> Option<Ipv4Addr> {
-    let values = parts
-        .iter()
-        .map(|part| part_value(part))
-        .collect::<Option<Vec<u32>>>()?;
-    let (last, leading) = values.split_last()?;
-    let leading_bits = u8::BITS.checked_mul(u32::try_from(leading.len()).ok()?)?;
-    let width = u32::BITS
-        .checked_sub(leading_bits)
-        .filter(|width| *width >= u8::BITS)?;
-    if leading.iter().any(|value| *value > u32::from(u8::MAX))
-        || last.checked_shr(width).unwrap_or(0) != 0
-    {
-        return None;
-    }
-    let high = leading
-        .iter()
-        .fold(0_u32, |high, value| (high << u8::BITS) | value)
-        .checked_shl(width)
-        .unwrap_or(0);
-    Some(Ipv4Addr::from_bits(high | last))
+    let parsed = (|| {
+        let vals = parts
+            .iter()
+            .map(|p| {
+                let (d, r) = match hex(p) {
+                    Some(h) => (h, 16),
+                    None => match p.strip_prefix('0') {
+                        Some(o) if !o.is_empty() => (o, 8),
+                        _ => (*p, 10),
+                    },
+                };
+                (!d.is_empty())
+                    .then(|| u32::from_str_radix(d, r).ok())
+                    .flatten()
+            })
+            .collect::<Option<Vec<u32>>>()?;
+        let (last, lead) = vals.split_last()?;
+        let width = 32u32
+            .checked_sub(8u32.checked_mul(u32::try_from(lead.len()).ok()?)?)
+            .filter(|&w| w >= 8)?;
+        if lead.iter().any(|&v| v > 255) || last.checked_shr(width).unwrap_or(0) != 0 {
+            return None;
+        }
+        let hi = lead
+            .iter()
+            .fold(0u32, |a, v| (a << 8) | v)
+            .checked_shl(width)
+            .unwrap_or(0);
+        Some(Ipv4Addr::from_bits(hi | last))
+    })();
+    parsed.map_or(Literal::Malformed, |v4| Literal::Address(IpAddr::V4(v4)))
 }
 
 #[must_use]
@@ -159,14 +157,12 @@ pub fn host_matches(pattern: &str, host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     pattern.strip_prefix("*.").map_or_else(
         || host == pattern,
-        |domain| {
-            host.strip_suffix(domain)
-                .is_some_and(|prefix| prefix.len() > 1 && prefix.ends_with('.'))
+        |d| {
+            host.strip_suffix(d)
+                .is_some_and(|p| p.len() > 1 && p.ends_with('.'))
         },
     )
 }
-
-pub(super) const TAILNET_SUFFIX: &str = ".ts.net";
 
 #[must_use]
 pub fn tailnet_host(host: &str) -> bool {
@@ -207,21 +203,21 @@ impl Cidr {
     }
 
     const fn covers(&self, address: IpAddr) -> bool {
-        let prefix = self.bits as u32;
+        let p = self.bits as u32;
         match (address, self.network) {
-            (IpAddr::V4(address), IpAddr::V4(network)) => {
-                let mask = match u32::MAX.checked_shl(u32::BITS - prefix) {
-                    Some(mask) => mask,
+            (IpAddr::V4(a), IpAddr::V4(n)) => {
+                let m = match u32::MAX.checked_shl(32 - p) {
+                    Some(m) => m,
                     None => 0,
                 };
-                address.to_bits() & mask == network.to_bits() & mask
+                a.to_bits() & m == n.to_bits() & m
             }
-            (IpAddr::V6(address), IpAddr::V6(network)) => {
-                let mask = match u128::MAX.checked_shl(u128::BITS - prefix) {
-                    Some(mask) => mask,
+            (IpAddr::V6(a), IpAddr::V6(n)) => {
+                let m = match u128::MAX.checked_shl(128 - p) {
+                    Some(m) => m,
                     None => 0,
                 };
-                address.to_bits() & mask == network.to_bits() & mask
+                a.to_bits() & m == n.to_bits() & m
             }
             _ => false,
         }
@@ -236,34 +232,26 @@ impl FromStr for Cidr {
             text: text.to_owned(),
             cause,
         };
-        let (network, bits) = text.split_once('/').unwrap_or((text, ""));
-        let network: IpAddr = network
-            .parse()
-            .map_err(|error| not(Some(Box::new(error))))?;
+        let (net, bits) = text.split_once('/').unwrap_or((text, ""));
+        let network: IpAddr = net.parse().map_err(|e| not(Some(Box::new(e))))?;
         let most: u8 = if network.is_ipv4() { 32 } else { 128 };
         let bits = if bits.is_empty() {
             most
         } else {
-            bits.parse().map_err(|error| not(Some(Box::new(error))))?
+            bits.parse().map_err(|e| not(Some(Box::new(e))))?
         };
         if bits > most {
             return Err(not(None));
         }
-        match network {
-            IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-                Some(v4) => {
-                    let mapped = u8::try_from(u128::BITS - u32::BITS)
-                        .map_err(|error| not(Some(Box::new(error))))?;
-                    let bits = bits.checked_sub(mapped).ok_or_else(|| not(None))?;
-                    Ok(Self {
-                        network: IpAddr::V4(v4),
-                        bits,
-                    })
-                }
-                None => Ok(Self { network, bits }),
-            },
-            IpAddr::V4(_) => Ok(Self { network, bits }),
+        if let IpAddr::V6(v6) = network
+            && let Some(v4) = v6.to_ipv4_mapped()
+        {
+            return Ok(Self {
+                network: IpAddr::V4(v4),
+                bits: bits.checked_sub(96).ok_or_else(|| not(None))?,
+            });
         }
+        Ok(Self { network, bits })
     }
 }
 
@@ -281,8 +269,72 @@ impl fmt::Display for NotCidr {
 
 impl Error for NotCidr {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
-        self.cause
-            .as_deref()
-            .map(|cause| cause as &(dyn Error + 'static))
+        self.cause.as_deref().map(|c| c as &(dyn Error + 'static))
     }
+}
+
+#[derive(Clone)]
+pub struct Holder {
+    pub name: String,
+    pub addresses: Vec<IpAddr>,
+}
+
+#[derive(Default)]
+pub struct Addresses {
+    held: Atom<Option<HashMap<String, Holder>>>,
+    synced: Signal,
+}
+
+impl Addresses {
+    #[must_use]
+    pub fn name(&self, address: IpAddr) -> Option<String> {
+        let address = address.to_canonical();
+        self.held.read(|held| {
+            let mut owners = held
+                .as_ref()?
+                .values()
+                .filter(|h| h.addresses.contains(&address))
+                .map(|h| &h.name);
+            let owner = owners.next()?;
+            owners.next().is_none().then(|| owner.clone())
+        })
+    }
+
+    pub fn listed(&self, held: impl IntoIterator<Item = (String, Holder)>, most: usize) {
+        let map = held
+            .into_iter()
+            .map(|(k, h)| (k, canonical(h)))
+            .take(most)
+            .collect();
+        self.held.set(Some(map));
+        self.synced.fire();
+    }
+
+    pub fn changed(&self, key: &str, holder: Option<Holder>, most: usize) {
+        let holder = holder.map(canonical);
+        self.held.update(|held| {
+            let Some(held) = held else { return };
+            match holder.clone() {
+                Some(h) if held.len() < most || held.contains_key(key) => {
+                    drop(held.insert(key.to_owned(), h));
+                }
+                _ => drop(held.remove(key)),
+            }
+        });
+    }
+
+    pub fn lost(&self) {
+        self.held.set(None);
+    }
+
+    pub async fn synced(&self) {
+        self.synced.wait().await;
+    }
+}
+
+fn canonical(mut h: Holder) -> Holder {
+    for ip in &mut h.addresses {
+        *ip = ip.to_canonical();
+    }
+    h
 }

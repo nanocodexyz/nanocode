@@ -3,28 +3,25 @@ use crate::prompts::BASH;
 use nanocode_gatelog::{Block, Status};
 use nanocode_gates::{Decided, Extract, Extracted, Intended, Used};
 use nanocode_model_wire::types::{PiContent, PiModelResponse};
-use serde_json::value::RawValue;
+use serde_json::{Value, value::RawValue};
 
 pub struct FreehandExtract {
     tools: Vec<String>,
+}
+
+fn err(e: impl std::fmt::Display) -> String {
+    e.to_string()
 }
 
 impl FreehandExtract {
     #[must_use]
     pub fn new(mut tools: Vec<String>) -> Self {
         for name in crate::tools::HAND_TOOLS {
-            if !tools.iter().any(|existing| existing == name) {
-                tools.push((*name).to_owned());
+            if !tools.iter().any(|t| t == name) {
+                tools.push(name.to_owned());
             }
         }
         Self { tools }
-    }
-
-    fn tool_index(&self, name: &str) -> Option<u16> {
-        self.tools
-            .iter()
-            .position(|entry| entry == name)
-            .and_then(|pos| u16::try_from(pos).ok())
     }
 }
 
@@ -37,47 +34,45 @@ impl Extract for FreehandExtract {
     }
 
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
-        let decoded: PiModelResponse = serde_json::from_str(response.get())
-            .map_err(|error| format!("a freehand reply does not decode: {error}"))?;
-        let mut blocks = Vec::with_capacity(decoded.content.len() + 1);
+        let dec: PiModelResponse = serde_json::from_str(response.get())
+            .map_err(|e| format!("a freehand reply does not decode: {e}"))?;
+        let mut blocks = Vec::with_capacity(dec.content.len() + 1);
         blocks.push(Block::Native(response.get().as_bytes().to_vec()));
-        for item in &decoded.content {
-            if let PiContent::ToolCall {
+        for item in &dec.content {
+            let PiContent::ToolCall {
                 id,
                 name,
                 arguments,
             } = item
-            {
-                match self.tool_index(name) {
-                    Some(tool) => {
-                        let input =
-                            serde_json::to_vec(arguments).map_err(|error| error.to_string())?;
-                        blocks.push(Block::ToolUse {
-                            id: id.clone(),
-                            tool: u64::from(tool),
-                            input,
-                        });
-                    }
-                    None => {
-                        let bytes = serde_json::to_vec(item).map_err(|error| error.to_string())?;
-                        blocks.push(Block::Native(bytes));
-                    }
-                }
-            }
+            else {
+                continue;
+            };
+            let idx = self
+                .tools
+                .iter()
+                .position(|t| t == name)
+                .and_then(|p| u16::try_from(p).ok());
+            blocks.push(match idx {
+                Some(tool) => Block::ToolUse {
+                    id: id.clone(),
+                    tool: u64::from(tool),
+                    input: serde_json::to_vec(arguments).map_err(err)?,
+                },
+                None => Block::Native(serde_json::to_vec(item).map_err(err)?),
+            });
         }
         Ok(Extracted {
             blocks,
-            cost: decoded.usage.output_tokens,
+            cost: dec.usage.output_tokens,
             retrievable: false,
         })
     }
 
     fn response(&self, blocks: &[Block]) -> Result<Box<RawValue>, String> {
         let Some(Block::Native(raw)) = blocks.first() else {
-            return Err("a freehand reply starts with its raw payload".to_owned());
+            return Err("a freehand reply starts with its raw payload".into());
         };
-        let text = std::str::from_utf8(raw).map_err(|error| error.to_string())?;
-        RawValue::from_string(text.to_owned()).map_err(|error| error.to_string())
+        RawValue::from_string(std::str::from_utf8(raw).map_err(err)?.to_owned()).map_err(err)
     }
 
     fn intended(&self, blocks: &[Block], block: usize) -> Option<Intended> {
@@ -94,14 +89,14 @@ impl Extract for FreehandExtract {
         let Block::Native(bytes) = blocks.get(block)? else {
             return None;
         };
-        let index = u32::try_from(block.checked_sub(1)?).ok()?;
+        let idx = u32::try_from(block.checked_sub(1)?).ok()?;
         let PiContent::ToolCall { id, name, .. } = serde_json::from_slice(bytes).ok()? else {
             return None;
         };
         Some(Used {
             id,
             tool: name,
-            block: index,
+            block: idx,
         })
     }
 
@@ -110,43 +105,36 @@ impl Extract for FreehandExtract {
     }
 
     fn unlisted(&self, id: &str, tool: &str, input: &[u8]) -> Result<Block, String> {
-        let arguments: serde_json::Value =
-            serde_json::from_slice(input).map_err(|error| error.to_string())?;
-        let bytes = serde_json::to_vec(&PiContent::ToolCall {
+        let call = PiContent::ToolCall {
             id: id.to_owned(),
             name: tool.to_owned(),
-            arguments,
-        })
-        .map_err(|error| error.to_string())?;
-        Ok(Block::Native(bytes))
+            arguments: serde_json::from_slice(input).map_err(err)?,
+        };
+        Ok(Block::Native(serde_json::to_vec(&call).map_err(err)?))
     }
 
     fn unlisted_arguments(&self, native: &[u8]) -> Result<Vec<u8>, String> {
         let PiContent::ToolCall { arguments, .. } = serde_json::from_slice(native)
-            .map_err(|error| format!("a freehand tool call does not decode: {error}"))?
+            .map_err(|e| format!("a freehand tool call does not decode: {e}"))?
         else {
-            return Err("a freehand unlisted tool use is not a tool call".to_owned());
+            return Err("a freehand unlisted tool use is not a tool call".into());
         };
-        serde_json::to_vec(&arguments).map_err(|error| error.to_string())
+        serde_json::to_vec(&arguments).map_err(err)
     }
 
     fn failed(&self, text: &str) -> Result<Box<RawValue>, String> {
-        serde_json::value::to_raw_value(&ToolOut::failed(BASH, text.to_owned()))
-            .map_err(|error| error.to_string())
+        serde_json::value::to_raw_value(&ToolOut::failed(BASH, text.to_owned())).map_err(err)
     }
 
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
-        let value: serde_json::Value =
-            serde_json::from_str(output.get()).map_err(|error| error.to_string())?;
-        let status = if value
+        let val: Value = serde_json::from_str(output.get()).map_err(err)?;
+        let err_flag = val
             .get("is_error")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false)
-        {
-            Status::Error
-        } else {
-            Status::Ok
-        };
-        Ok((status, output.get().as_bytes().to_vec()))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        Ok((
+            if err_flag { Status::Error } else { Status::Ok },
+            output.get().as_bytes().to_vec(),
+        ))
     }
 }

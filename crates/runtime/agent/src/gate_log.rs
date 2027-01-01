@@ -4,12 +4,9 @@ use std::sync::Arc;
 
 use nanocode_agent_core::{
     ClaudeModel, ClaudeTokens, EstimatedUsdCost, GeminiTokens, Model, NanocodeError, ReportedCost,
-    ServiceTier, UsdAmount, estimate_gemini_cost, estimate_tokens,
-};
-use nanocode_agent_core::backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding};
-use crate::durability::facts::{
-    Decision, EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Marker, ModelOut,
-    Outcome as FactOutcome, StoredFact, TurnStatus, Value,
+    ServiceTier, UsdAmount,
+    backend::{BackendFuture, DurableTurns, TurnAdmission, TurnEnding},
+    estimate_gemini_cost, estimate_tokens,
 };
 use nanocode_gatelog::Block;
 #[cfg(not(nanocode_gates_only))]
@@ -17,30 +14,35 @@ use nanocode_gates::cells::GateCells;
 use nanocode_gates::{
     Decided, EVENT_SLOTS, Extract, GateFactLog, GatesError, TurnIndex, prompt_id, used,
 };
-use nanocode_sync::{Actor, Atom, OnceCell, Stopped};
+use nanocode_sync::{Actor, Atom, OnceCell, Slot, Stopped};
 #[cfg(not(nanocode_gates_only))]
 use nanocode_tool_host::code_mode::{CellJournalSink, CellJournals};
 use nanocode_tool_host::embedded::HostFuture;
 use serde::{Deserialize, Serialize};
-use serde_json::{Map, Value as Json, value::RawValue};
+use serde_json::{Map, Value as Json, json, value::RawValue};
 
 use crate::{
     SessionEvent,
-    durability::StoreError,
+    durability::{
+        StoreError,
+        facts::{
+            Decision, EffectResult as FactEffectResult, Fact, FactLog, Input, InputKind, Marker,
+            ModelOut, Outcome as FactOutcome, StoredFact, TurnStatus, Value,
+        },
+    },
     events::AgentEventKind,
     gate_events::{Arrival, Cursor as EventCursor, Key, Publishing, RESULT_SLOT, key, run_end},
     input::Prompt,
-    log_common::{logged, raw},
+    log_common::{
+        Lifecycle, Outcome, Replacement, logged, mark_started, page_of, queued_record, raw,
+        steered_fields,
+    },
     session_log::{
         LogPage, LoggedEvent, Replaced, Started, Submission, Submitted, TurnRecord, TurnState,
         edited, now, submission_digest,
     },
     turn_log::{EventLog, Guarded, Logged, Recording, TurnLog},
 };
-
-
-
-use nanocode_sync::Slot;
 
 pub trait TurnFacts: Send + Sync + 'static {
     fn put<'a>(&'a self, fact: StoredFact) -> HostFuture<'a, Result<u64, StoreError>>;
@@ -66,7 +68,13 @@ impl TurnFacts for GateFactBridge {
 
     fn seen(&self, id: [u8; 16]) -> HostFuture<'_, Result<bool, StoreError>> {
         Box::pin(async move {
-            self.0.task().await.map_err(refused)?.seen(id).await.map_err(|e| StoreError::NotCommitted(e.to_string()))
+            self.0
+                .task()
+                .await
+                .map_err(refused)?
+                .seen(id)
+                .await
+                .map_err(|error| StoreError::NotCommitted(error.to_string()))
         })
     }
 
@@ -88,14 +96,14 @@ impl TurnFacts for GateFactBridge {
 }
 
 pub struct SyncTurnFacts {
-    facts: nanocode_sync::Atom<Vec<StoredFact>>,
+    facts: Atom<Vec<StoredFact>>,
     seq: std::sync::atomic::AtomicU64,
 }
 
 impl SyncTurnFacts {
     pub fn new() -> Arc<Self> {
         Arc::new(Self {
-            facts: nanocode_sync::Atom::new(Vec::new()),
+            facts: Atom::new(Vec::new()),
             seq: std::sync::atomic::AtomicU64::new(0),
         })
     }
@@ -108,7 +116,7 @@ impl SyncTurnFacts {
 impl TurnFacts for SyncTurnFacts {
     fn put<'a>(&'a self, fact: StoredFact) -> HostFuture<'a, Result<u64, StoreError>> {
         let seq = self.seq.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let mut held = self.facts.read(Clone::clone); held.push(fact); self.facts.set(held);
+        self.facts.update(|held| held.push(fact.clone()));
         Box::pin(async move { Ok(seq) })
     }
 
@@ -157,10 +165,6 @@ pub mod sim {
         MUTATION.load(Ordering::Relaxed) == mutation as u8
     }
 
-    /// Milliseconds an acknowledging `GateLog` sleeps after start() writes
-    /// a started turn's prompt, creating a window where the sim's time-based
-    /// crash can land between that write and the turn's first gate. Zero
-    /// (the default) disables it.
     static CRASH_WINDOW_MS: AtomicU64 = AtomicU64::new(0);
 
     pub fn set_crash_window(ms: u64) {
@@ -174,23 +178,6 @@ pub mod sim {
 
 type Answered = Option<(TurnRecord, Option<LoggedEvent>)>;
 
-#[derive(Serialize)]
-struct Lifecycle<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: &'a str,
-}
-
-#[derive(Serialize)]
-struct Finished<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: &'a str,
-    status: &'static str,
-    #[serde(flatten)]
-    fields: &'a Map<String, Json>,
-}
-
 struct State {
     store: Arc<dyn TurnFacts>,
     turns: Vec<TurnRecord>,
@@ -198,34 +185,7 @@ struct State {
     edits: HashMap<String, HashMap<String, String>>,
 }
 
-#[derive(Serialize)]
-struct Replacement<'a> {
-    #[serde(rename = "type")]
-    kind: &'static str,
-    request_id: &'a str,
-    edit_id: &'a str,
-    digest: &'a str,
-}
-
-/// A session's turn log kept as facts in its gate log.
-///
-/// Starting a turn appends its prompt as an `Input` fact, which writes
-/// nothing by itself: it reaches storage with the next fact that writes a
-/// gate (an intent to call an external tool, an at-risk model output, or the
-/// turn's end), so the prompt costs no write of its own. Until then a crash
-/// loses the turn. A host that tells a caller the turn was accepted or
-/// started before it ends, and keeps no durable copy of the prompt itself,
-/// opens the log with [`GateLog::acknowledging`], or calls
-/// [`GateFactLog::ack`] (or `Agent::acknowledge`) after starting the turn
-/// and before it replies; either writes the prompt as one gate.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum LogMode {
-    Async,
-    Sync,
-}
-
 pub struct GateLog {
-    mode: LogMode,
     state: OnceCell<Actor<State>>,
     sync_state: Option<Arc<Slot<State>>>,
     facts: Arc<GateFactLog>,
@@ -279,20 +239,14 @@ fn queued(
     seq: u64,
 ) -> Result<TurnRecord, StoreError> {
     let digest = submission_digest(&prompt, hand.as_deref())?;
-    Ok(TurnRecord {
+    Ok(queued_record(
         request_id,
-        state: TurnState::Queued,
         digest,
-        prompt: Some(prompt),
+        Some(prompt),
         hand,
         metadata,
-        cancel_requested: false,
-        note: None,
-        first_seq: seq,
-        last_seq: None,
-        result: None,
-        retry: None,
-    })
+        seq,
+    ))
 }
 
 fn result_body(
@@ -300,7 +254,7 @@ fn result_body(
     state: TurnState,
     fields: &Map<String, Json>,
 ) -> Result<Box<RawValue>, StoreError> {
-    raw(&Finished {
+    raw(&Outcome {
         kind: "result",
         request_id: &record.request_id,
         status: state.as_str(),
@@ -308,86 +262,106 @@ fn result_body(
     })
 }
 
-fn close(record: &mut TurnRecord, state: TurnState, body: Box<RawValue>, seq: u64) -> LoggedEvent {
-    record.state = state;
-    record.note = None;
-    record.retry = None;
-    record.last_seq = Some(seq);
-    record.result = Some(body.clone());
-    logged(seq, Some(&record.request_id), now(), body)
-}
-
-
-
-fn retire<T>(turns: &mut Vec<T>, window: Option<u64>, terminal: impl Fn(&T) -> bool) {
-    let Some(window) = window else {
-        return;
-    };
-    let closed = turns.iter().filter(|turn| terminal(turn)).count() as u64;
-    let mut retired = closed.saturating_sub(window);
-    turns.retain(|turn| {
-        let retire = retired > 0 && terminal(turn);
-        retired -= u64::from(retire);
-        !retire
-    });
+fn build_stored_record(
+    request_id: String,
+    prompt_json: &RawValue,
+    hand: Option<String>,
+    metadata: Box<RawValue>,
+    first_seq: u64,
+    state: Option<TurnState>,
+    note: Option<String>,
+    last_seq: Option<u64>,
+    error: Option<String>,
+    steered: bool,
+) -> Result<TurnRecord, StoreError> {
+    let prompt: Prompt = serde_json::from_str(prompt_json.get())
+        .map_err(|err| invalid("decode a turn prompt", &err))?;
+    let mut record = queued(request_id, prompt, hand, metadata, first_seq)?;
+    record.state = state.unwrap_or(TurnState::Running);
+    record.note = note;
+    if let Some(last) = last_seq {
+        let mut fields = if steered {
+            steered_fields()
+        } else {
+            Map::new()
+        };
+        if let Some(error) = error {
+            fields.insert("error".to_owned(), Json::String(error));
+        }
+        record.result = Some(result_body(&record, record.state, &fields)?);
+        record.last_seq = Some(last);
+    }
+    Ok(record)
 }
 
 fn rebuilt(index: TurnIndex) -> Result<Vec<TurnRecord>, StoreError> {
     let TurnIndex { turns, steers, .. } = index;
-    let steered = steers
-        .into_iter()
-        .map(|steer| {
-            let prompt: Prompt = serde_json::from_str(steer.prompt.get())
-                .map_err(|error| invalid("decode a steered turn's prompt", &error))?;
-            queued(
-                steer.request_id,
-                prompt,
-                None,
-                raw(&Map::new())?,
-                steer.first_seq,
-            )
-        });
+    let steered = steers.into_iter().map(|steer| {
+        let prompt: Prompt = serde_json::from_str(steer.prompt.get())
+            .map_err(|error| invalid("decode a steered turn's prompt", &error))?;
+        queued(
+            steer.request_id,
+            prompt,
+            None,
+            raw(&Map::new())?,
+            steer.first_seq,
+        )
+    });
     turns
         .into_iter()
         .map(|held| {
-            let prompt: Prompt = serde_json::from_str(held.prompt.get())
-                .map_err(|error| invalid("decode a turn prompt", &error))?;
-            let mut record = queued(
+            build_stored_record(
                 held.request_id,
-                prompt,
+                &held.prompt,
                 held.hand,
                 held.metadata,
                 held.first_seq,
-            )?;
-            record.state = held.outcome.as_ref().map_or(TurnState::Running, state_of);
-            record.note = held.note;
-            if let Some(last) = held.last_seq {
-                let mut fields = Map::new();
-                if let Some(error) = held.error {
-                    fields.insert("error".to_owned(), Json::String(error));
-                }
-                if held.steered {
-                    fields.insert("cancelled".to_owned(), Json::Bool(true));
-                    fields.insert("steered".to_owned(), Json::Bool(true));
-                }
-                let body = result_body(&record, record.state, &fields)?;
-                record.last_seq = Some(last);
-                record.result = Some(body);
-            }
-            Ok(record)
+                held.outcome.as_ref().map(state_of),
+                held.note,
+                held.last_seq,
+                held.error,
+                held.steered,
+            )
         })
         .chain(steered)
         .collect()
 }
 
 impl State {
+    fn open_state(
+        store: Arc<dyn TurnFacts>,
+        turns: Vec<TurnRecord>,
+        cursor: Arc<Atom<EventCursor>>,
+    ) -> Self {
+        for turn in turns.iter().filter(|turn| turn.state == TurnState::Running) {
+            store.started(&turn.request_id);
+        }
+        Self {
+            store,
+            turns,
+            cursor,
+            edits: HashMap::new(),
+        }
+    }
+
     fn next(&self) -> u64 {
         self.cursor.update(EventCursor::unlogged)
     }
 
     fn retire(&mut self) {
-        retire(&mut self.turns, self.store.resend_turns(), |record| {
-            record.state.is_terminal()
+        let Some(window) = self.store.resend_turns() else {
+            return;
+        };
+        let closed = self
+            .turns
+            .iter()
+            .filter(|turn| turn.state.is_terminal())
+            .count() as u64;
+        let mut retired = closed.saturating_sub(window);
+        self.turns.retain(|turn| {
+            let drop = retired > 0 && turn.state.is_terminal();
+            retired -= u64::from(drop);
+            !drop
         });
     }
 
@@ -525,9 +499,7 @@ impl State {
         let seq = self.next();
         self.store.started(request_id);
         let record = &mut self.turns[index];
-        record.state = TurnState::Running;
-        record.note = None;
-        record.retry = None;
+        mark_started(record);
         let body = raw(&Lifecycle {
             kind: "running",
             request_id,
@@ -554,21 +526,25 @@ impl State {
         let body = result_body(&self.turns[index], state, fields)?;
         let seq = self.next();
         if self.turns[index].state == TurnState::Running {
-            let cost_usd = finished_cost_usd(fields);
             let fact = Fact::Marker(Marker::Status {
                 turn: self.turns[index].request_id.clone(),
                 status: TurnStatus::Finished {
                     last: seq,
                     outcome,
                     result: body.clone(),
-                    cost_usd,
+                    cost_usd: finished_cost_usd(fields),
                 },
             });
             self.store.put(fact).await?;
         }
         self.store.closed(&self.turns[index].request_id);
         let record = &mut self.turns[index];
-        let event = close(record, state, body, seq);
+        record.state = state;
+        record.note = None;
+        record.retry = None;
+        record.last_seq = Some(seq);
+        record.result = Some(body.clone());
+        let event = logged(seq, Some(&record.request_id), now(), body);
         let closed = record.clone();
         self.retire();
         Ok((closed, event))
@@ -580,12 +556,12 @@ impl State {
         state: TurnState,
         fields: &Map<String, Json>,
     ) -> Result<Option<(TurnRecord, LoggedEvent)>, StoreError> {
-        let Some(index) = self.position(request_id) else {
+        let Some(index) = self
+            .position(request_id)
+            .filter(|&i| !self.turns[i].state.is_terminal())
+        else {
             return Ok(None);
         };
-        if self.turns[index].state.is_terminal() {
-            return Ok(None);
-        }
         self.closed(index, state, fields).await.map(Some)
     }
 
@@ -597,29 +573,28 @@ impl State {
         let Some(index) = self.position(request_id) else {
             return Ok(None);
         };
-        let record = &mut self.turns[index];
-        match record.state {
+        match self.turns[index].state {
             TurnState::Queued => {
                 let (record, event) = self.closed(index, TurnState::Cancelled, fields).await?;
                 Ok(Some((record, Some(event))))
             }
             TurnState::Running => {
-                record.cancel_requested = true;
-                Ok(Some((record.clone(), None)))
+                self.turns[index].cancel_requested = true;
+                Ok(Some((self.turns[index].clone(), None)))
             }
             TurnState::Completed | TurnState::Failed | TurnState::Cancelled => {
-                Ok(Some((record.clone(), None)))
+                Ok(Some((self.turns[index].clone(), None)))
             }
         }
     }
 
     async fn interrupted(&mut self, request_id: &str, note: &str) -> Result<(), StoreError> {
-        let Some(index) = self.position(request_id) else {
+        let Some(index) = self
+            .position(request_id)
+            .filter(|&i| self.turns[i].state == TurnState::Running)
+        else {
             return Ok(());
         };
-        if self.turns[index].state != TurnState::Running {
-            return Ok(());
-        }
         let fact = Fact::Marker(Marker::Status {
             turn: request_id.to_owned(),
             status: TurnStatus::Interrupted {
@@ -636,38 +611,41 @@ impl State {
         request_id: &str,
         digest: &str,
     ) -> Result<Option<(TurnRecord, LoggedEvent)>, StoreError> {
-        let Some(index) = self.position(request_id) else {
+        let Some(index) = self.position(request_id).filter(|&i| {
+            self.turns[i].state == TurnState::Queued && self.turns[i].digest == digest
+        }) else {
             return Ok(None);
         };
-        let record = &self.turns[index];
-        if record.state != TurnState::Queued || record.digest != digest {
-            return Ok(None);
-        }
-        let fields = Map::from_iter([
-            ("cancelled".to_owned(), Json::Bool(true)),
-            ("steered".to_owned(), Json::Bool(true)),
-        ]);
-        self.closed(index, TurnState::Cancelled, &fields)
+        self.closed(index, TurnState::Cancelled, &steered_fields())
             .await
             .map(Some)
     }
 }
 
 impl GateLog {
-    pub async fn open(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
-        Ok(Self {
-            mode: LogMode::Async,
+    fn build(
+        facts: Arc<GateFactLog>,
+        session_id: &str,
+        cursor: Arc<Atom<EventCursor>>,
+        sync_state: Option<State>,
+        resumed: bool,
+    ) -> Self {
+        Self {
             state: OnceCell::new(),
-            sync_state: None,
+            sync_state: sync_state.map(|state| Arc::new(Slot::new(Some(state)))),
             facts,
-            cursor: Arc::default(),
+            cursor,
             publishing: OnceCell::new(),
             session_id: Arc::from(session_id),
-            resumed: false,
+            resumed,
             acknowledges: false,
             #[cfg(not(nanocode_gates_only))]
             cells: None,
-        })
+        }
+    }
+
+    pub async fn open(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
+        Ok(Self::build(facts, session_id, Arc::default(), None, false))
     }
 
     pub async fn open_recovered(
@@ -686,74 +664,24 @@ impl GateLog {
     }
 
     pub fn open_resumed(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
-        Ok(Self {
-            mode: LogMode::Async,
-            state: OnceCell::new(),
-            sync_state: None,
-            facts,
-            cursor: Arc::default(),
-            publishing: OnceCell::new(),
-            session_id: Arc::from(session_id),
-            resumed: true,
-            acknowledges: false,
-            #[cfg(not(nanocode_gates_only))]
-            cells: None,
-        })
+        Ok(Self::build(facts, session_id, Arc::default(), None, true))
     }
 
     pub fn new_sync(facts: Arc<GateFactLog>, sync_store: Arc<dyn TurnFacts>) -> Self {
-        let cursor = Arc::<Atom<EventCursor>>::default();
-        let state = State {
-            store: sync_store,
-            turns: Vec::new(),
-            cursor: Arc::clone(&cursor),
-            edits: HashMap::new(),
-        };
-        Self {
-            mode: LogMode::Sync,
-            state: OnceCell::new(),
-            sync_state: Some(Arc::new(Slot::new(Some(state)))),
-            facts,
-            cursor,
-            publishing: OnceCell::new(),
-            session_id: Arc::from("sync"),
-            resumed: false,
-            acknowledges: false,
-            #[cfg(not(nanocode_gates_only))]
-            cells: None,
-        }
+        let cursor = Arc::default();
+        let state = State::open_state(sync_store, Vec::new(), Arc::clone(&cursor));
+        Self::build(facts, "sync", cursor, Some(state), false)
     }
 
-
-    /// Create a durable sync GateLog that writes through to the GateFactLog
-    /// and rebuilds its turn state from the store on open, so a reopen on
-    /// the same store recovers every committed turn.
-    pub async fn new_sync_durable(facts: Arc<GateFactLog>, session_id: &str) -> Result<Self, StoreError> {
+    pub async fn new_sync_durable(
+        facts: Arc<GateFactLog>,
+        session_id: &str,
+    ) -> Result<Self, StoreError> {
         let turns = rebuilt(facts.turn_index().await?)?;
-        let cursor = Arc::<Atom<EventCursor>>::default();
+        let cursor = Arc::default();
         let store: Arc<dyn TurnFacts> = Arc::new(GateFactBridge(Arc::clone(&facts)));
-        for turn in turns.iter().filter(|turn| turn.state == TurnState::Running) {
-            store.started(&turn.request_id);
-        }
-        let state = State {
-            store,
-            turns,
-            cursor: Arc::clone(&cursor),
-            edits: HashMap::new(),
-        };
-        let log = Self {
-            mode: LogMode::Sync,
-            state: OnceCell::new(),
-            sync_state: Some(Arc::new(Slot::new(Some(state)))),
-            facts,
-            cursor,
-            publishing: OnceCell::new(),
-            session_id: Arc::from(session_id),
-            resumed: false,
-            acknowledges: false,
-            #[cfg(not(nanocode_gates_only))]
-            cells: None,
-        };
+        let state = State::open_state(store, turns, Arc::clone(&cursor));
+        let log = Self::build(facts, session_id, cursor, Some(state), false);
         log.publishing().await?;
         Ok(log)
     }
@@ -768,19 +696,23 @@ impl GateLog {
                     rebuilt(self.facts.turn_index().await?)?
                 };
                 let store: Arc<dyn TurnFacts> = Arc::new(GateFactBridge(Arc::clone(&self.facts)));
-                for turn in turns.iter().filter(|turn| turn.state == TurnState::Running) {
-                    store.started(&turn.request_id);
-                }
-                let state = State {
-                    store,
-                    turns,
-                    cursor: Arc::clone(&self.cursor),
-                    edits: HashMap::new(),
-                };
-                Actor::spawn(state)
-                    .map_err(|error| StoreError::NotCommitted(error.to_string()))
+                let state = State::open_state(store, turns, Arc::clone(&self.cursor));
+                Actor::spawn(state).map_err(|error| StoreError::NotCommitted(error.to_string()))
             })
             .await
+    }
+
+    async fn with_state<R: Send + 'static>(
+        &self,
+        op: impl for<'a> FnOnce(&'a mut State) -> Logged<'a, R> + Send + 'static,
+    ) -> Result<R, StoreError> {
+        if let Some(slot) = &self.sync_state {
+            let mut state = slot.take().expect("the sync state is available");
+            let result = op(&mut state).await;
+            slot.put(state);
+            return result;
+        }
+        self.state().await?.run(op).await.map_err(stopped)?
     }
 
     async fn publishing(&self) -> Result<&Actor<Publishing>, StoreError> {
@@ -804,28 +736,10 @@ impl GateLog {
         &self.facts
     }
 
-    /// Has [`TurnLog::start`] write each started turn's prompt as a gate
-    /// before it returns, for a host that reports a turn accepted or running
-    /// before the turn ends and keeps no durable copy of the prompt itself.
-    ///
-    /// Off by default: a started turn's prompt then reaches storage with the
-    /// turn's first gate, so a host with a durable queue of the turns it
-    /// accepted pays no write per turn. A host can instead write the prompts
-    /// itself with [`GateFactLog::ack`] (or `Agent::acknowledge`).
     #[must_use]
     pub const fn acknowledging(mut self, acknowledges: bool) -> Self {
         self.acknowledges = acknowledges;
         self
-    }
-
-    async fn acknowledge_started(
-        &self,
-        started: &Result<Option<Started>, StoreError>,
-    ) -> Result<(), StoreError> {
-        match started {
-            Ok(Some(started)) => self.acknowledged(&started.record.request_id).await,
-            _ => Ok(()),
-        }
     }
 
     async fn acknowledged(&self, request_id: &str) -> Result<(), StoreError> {
@@ -843,7 +757,6 @@ impl GateLog {
         Ok(())
     }
 
-    /// Attach cell journal support backed by the gate store.
     #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn with_cells(mut self, cells: Arc<GateCells>) -> Self {
@@ -851,77 +764,36 @@ impl GateLog {
         self
     }
 
-    /// A CellJournalSink backed by the gate store, when the session keeps cells.
     #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn sink(&self) -> Option<Arc<dyn CellJournalSink>> {
-        self.cells.as_ref().map(|cells| Arc::clone(cells) as Arc<dyn CellJournalSink>)
+        self.cells
+            .as_ref()
+            .map(|cells| Arc::clone(cells) as Arc<dyn CellJournalSink>)
     }
 
-    /// CellJournals backed by the gate store, when the session keeps cells.
     #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn journals(&self) -> Option<CellJournals> {
         self.sink().map(CellJournals::with_sink)
     }
 
-
-    async fn with_sync<R>(&self, op: impl FnOnce(&mut State) -> R) -> R {
-        let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
-        let mut state = slot.take().expect("the sync state is available");
-        let result = op(&mut state);
-        slot.put(state);
-        result
-    }
-
     async fn started_unacked(&self, request_id: &str) -> Result<Option<Started>, StoreError> {
         let id = request_id.to_owned();
-        if self.mode == LogMode::Sync {
-            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
-            let mut sh = slot.take().expect("the sync state is available");
-            let result = sh.started(&id).await;
-            slot.put(sh);
-            return result;
-        }
-        self.state()
-            .await?
-            .run(move |state| Box::pin(async move { state.started(&id).await }))
+        self.with_state(move |state| Box::pin(async move { state.started(&id).await }))
             .await
-            .map_err(stopped)?
     }
 
     pub async fn submit(&self, submission: &Submission) -> Result<Submitted, StoreError> {
-        if self.mode == LogMode::Sync {
-            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
-            let mut state = slot.take().expect("the sync state is available");
-            let submission = submission.clone();
-            let result = state.submitted(&submission).await;
-            slot.put(state);
-            return result;
-        }
         let submission = submission.clone();
-        self.state().await?
-            .run(move |state| Box::pin(async move { state.submitted(&submission).await }))
+        self.with_state(move |state| Box::pin(async move { state.submitted(&submission).await }))
             .await
-            .map_err(stopped)?
     }
 
     pub async fn interrupted(&self, request_id: &str, note: &str) -> Result<(), StoreError> {
-        if self.mode == LogMode::Sync {
-            let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
-            let mut state = slot.take().expect("the sync state is available");
-            let id = request_id.to_owned();
-            let note = note.to_owned();
-            let result = state.interrupted(&id, &note).await;
-            slot.put(state);
-            return result;
-        }
-        let id = request_id.to_owned();
-        let note = note.to_owned();
-        self.state().await?
-            .run(move |state| Box::pin(async move { state.interrupted(&id, &note).await }))
+        let (id, note) = (request_id.to_owned(), note.to_owned());
+        self.with_state(move |state| Box::pin(async move { state.interrupted(&id, &note).await }))
             .await
-            .map_err(stopped)?
     }
 
     async fn recorded(&self, recording: Recording<'_>) -> Result<Vec<LoggedEvent>, String> {
@@ -977,20 +849,88 @@ impl GateLog {
     }
 
     async fn running(&self) -> Result<Option<String>, StoreError> {
-        self.state()
-            .await?
-            .run(|state| {
-                Box::pin(async move {
-                    state
-                        .turns
-                        .iter()
-                        .rev()
-                        .find(|turn| turn.state == TurnState::Running)
-                        .map(|turn| turn.request_id.clone())
-                })
+        self.with_state(|state| {
+            Box::pin(async move {
+                Ok(state
+                    .turns
+                    .iter()
+                    .rev()
+                    .find(|turn| turn.state == TurnState::Running)
+                    .map(|turn| turn.request_id.clone()))
             })
-            .await
-            .map_err(stopped)
+        })
+        .await
+    }
+
+    pub async fn page(&self, after: u64, limit: usize) -> Result<LogPage, StoreError> {
+        paged(&self.facts, None, after, limit, None).await
+    }
+
+    pub async fn page_bounded(
+        &self,
+        after: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<LogPage, StoreError> {
+        paged(&self.facts, None, after, limit, Some(max_bytes)).await
+    }
+
+    pub async fn compacted_through(&self) -> Result<u64, StoreError> {
+        let entries = self.facts.compacted_events().await?;
+        Ok(match entries {
+            0 => 0,
+            entries => (entries + 1) * EVENT_SLOTS - 1,
+        })
+    }
+
+    pub async fn turn_page(
+        &self,
+        request_id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<LogPage, StoreError> {
+        paged(&self.facts, Some(request_id), after, limit, None).await
+    }
+
+    pub async fn turn_page_bounded(
+        &self,
+        request_id: &str,
+        after: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> Result<LogPage, StoreError> {
+        paged(&self.facts, Some(request_id), after, limit, Some(max_bytes)).await
+    }
+
+    async fn compacted_away(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
+        let task = self.facts.task().await.map_err(refused)?;
+        if !task.seen(prompt_id(request_id)).await.map_err(refused)? {
+            return Ok(None);
+        }
+        let mut record = queued_record(
+            request_id.to_owned(),
+            String::new(),
+            None,
+            None,
+            raw(&Map::new())?,
+            0,
+        );
+        record.state = TurnState::Completed;
+        Ok(Some(record))
+    }
+
+    async fn archived(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
+        let wanted = request_id.to_owned();
+        let found = self
+            .facts
+            .events_from(
+                0,
+                Some(request_id),
+                Archived::default(),
+                move |held, entry, fact| held.visited(&wanted, entry, fact),
+            )
+            .await?;
+        found.record(request_id)
     }
 }
 
@@ -1006,14 +946,6 @@ impl EventLog for GateLog {
         Box::pin(async { Ok(()) })
     }
 }
-
-
-// ----- Event page derivation from gate entries -----
-// Produces the Stored<SessionEvent> wire shape:
-//   { source: "agent", event: { type: "...", payload: {...} } }
-// with model.call.completed usage parsed from each backend's ModelOut response
-// (Claude, Codex/OpenAI Responses, Gemini/Antigravity), and assistant.message
-// derived from ModelOut content blocks.
 
 #[derive(Serialize)]
 struct StoredAgentEvent<'a, T> {
@@ -1046,15 +978,10 @@ struct ModelCallPayload<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     time_to_first_output_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    timing: Option<TimingPayload>,
+    timing: Option<Json>,
 }
 
-#[derive(Serialize)]
-struct TimingPayload {
-    replayed: bool,
-}
-
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct ModelCallUsage {
     input_tokens: u64,
     input_tokens_details: InputTokensDetails,
@@ -1064,7 +991,7 @@ struct ModelCallUsage {
     total_tokens: u64,
 }
 
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 struct InputTokensDetails {
     cached_tokens: u64,
     cache_write_tokens: u64,
@@ -1085,11 +1012,6 @@ struct InputAcceptedPayload<'a> {
     input: Option<&'a RawValue>,
     #[serde(skip_serializing_if = "Option::is_none")]
     item_id: Option<&'a str>,
-}
-
-#[derive(Serialize)]
-struct RunStartedPayload<'a> {
-    request_id: &'a str,
 }
 
 #[derive(Serialize)]
@@ -1159,11 +1081,6 @@ struct NestedCodeCall<'a> {
 }
 
 #[derive(Serialize)]
-struct TextResult<'a> {
-    text: Option<&'a RawValue>,
-}
-
-#[derive(Serialize)]
 struct RunCompletedPayload<'a> {
     request_id: &'a str,
     status: &'static str,
@@ -1181,17 +1098,24 @@ struct ContextNoticePayload<'a> {
     after_model_call_index: Option<u64>,
 }
 
-#[derive(Serialize)]
-struct AssistantMessagePayload<'a> {
-    text: &'a str,
-    model_call_index: u64,
-}
-
 fn event_body(kind: &'static str, payload: &impl Serialize) -> Result<Box<RawValue>, StoreError> {
     raw(&StoredAgentEvent {
         source: "agent",
         event: EventBody { kind, payload },
     })
+}
+
+fn field_u64(value: &Json, keys: &[&str]) -> u64 {
+    keys.iter()
+        .find_map(|key| value.get(*key))
+        .and_then(Json::as_u64)
+        .unwrap_or(0)
+}
+
+fn field_str<'a>(value: &'a Json, keys: &[&str]) -> Option<&'a str> {
+    keys.iter()
+        .find_map(|key| value.get(*key))
+        .and_then(Json::as_str)
 }
 
 struct ParsedUsage {
@@ -1200,70 +1124,36 @@ struct ParsedUsage {
     stop_reason: Option<String>,
 }
 
-#[derive(Default, Deserialize)]
-struct Responded {
-    #[serde(default)]
-    id: Option<String>,
-}
-
 fn parse_usage(response: &RawValue) -> ParsedUsage {
-    let parsed: Result<Json, _> = serde_json::from_str(response.get());
-    let obj = match &parsed {
-        Ok(Json::Object(obj)) => obj,
-        _ => {
-            return ParsedUsage {
-                usage: ModelCallUsage {
-                    input_tokens: 0,
-                    input_tokens_details: InputTokensDetails {
-                        cached_tokens: 0,
-                        cache_write_tokens: 0,
-                    },
-                    output_tokens: 0,
-                    output_tokens_details: None,
-                    total_tokens: 0,
-                },
-                model: None,
-                stop_reason: None,
-            };
-        }
+    let Ok(parsed @ Json::Object(_)) = serde_json::from_str::<Json>(response.get()) else {
+        return ParsedUsage {
+            usage: ModelCallUsage::default(),
+            model: None,
+            stop_reason: None,
+        };
     };
-
-    // Claude: { usage: { input_tokens, output_tokens, cache_read_input_tokens, ... }, model, stop_reason }
-    //   where input_tokens excludes cache_read_input_tokens and cache_creation_input_tokens.
-    // Codex/OpenAI Responses: { usage: { input_tokens, input_tokens_details: { cached_tokens, ... },
-    //   output_tokens, output_tokens_details: { reasoning_tokens }, total_tokens }, model, status }
-    //   where input_tokens already includes cached_tokens.
-    if let Some(usage) = obj.get("usage") {
-        let input = usage
-            .get("input_tokens")
-            .and_then(Json::as_u64)
-            .unwrap_or(0);
-        let output = usage
-            .get("output_tokens")
-            .and_then(Json::as_u64)
-            .unwrap_or(0);
-        let exclusive_cache = usage.get("cache_read_input_tokens").is_some()
-            || usage.get("cache_creation_input_tokens").is_some()
-            || usage.get("cached_input_tokens").is_some()
-            || usage.get("cache_write_input_tokens").is_some();
+    if let Some(usage) = parsed.get("usage") {
+        let input = field_u64(usage, &["input_tokens"]);
+        let output = field_u64(usage, &["output_tokens"]);
+        let exclusive_cache = [
+            "cache_read_input_tokens",
+            "cache_creation_input_tokens",
+            "cached_input_tokens",
+            "cache_write_input_tokens",
+        ]
+        .iter()
+        .any(|key| usage.get(*key).is_some());
+        let details = usage.get("input_tokens_details");
         let cached = usage
             .get("cache_read_input_tokens")
             .or_else(|| usage.get("cached_input_tokens"))
-            .or_else(|| {
-                usage
-                    .get("input_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-            })
+            .or_else(|| details.and_then(|d| d.get("cached_tokens")))
             .and_then(Json::as_u64)
             .unwrap_or(0);
         let cache_write = usage
             .get("cache_creation_input_tokens")
             .or_else(|| usage.get("cache_write_input_tokens"))
-            .or_else(|| {
-                usage
-                    .get("input_tokens_details")
-                    .and_then(|d| d.get("cache_write_tokens"))
-            })
+            .or_else(|| details.and_then(|d| d.get("cache_write_tokens")))
             .and_then(Json::as_u64)
             .unwrap_or(0);
         let total_input = if exclusive_cache {
@@ -1278,16 +1168,6 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
             .and_then(Json::as_u64)
             .filter(|tokens| *tokens > 0 || usage.get("output_tokens_details").is_some())
             .map(|reasoning_tokens| OutputTokensDetails { reasoning_tokens });
-        let model = obj
-            .get("model")
-            .or_else(|| obj.get("reported_model"))
-            .and_then(Json::as_str)
-            .map(str::to_owned);
-        let stop = obj
-            .get("stop_reason")
-            .or_else(|| obj.get("status"))
-            .and_then(Json::as_str)
-            .map(str::to_owned);
         return ParsedUsage {
             usage: ModelCallUsage {
                 input_tokens: total_input,
@@ -1299,30 +1179,19 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
                 output_tokens_details,
                 total_tokens: total_input.saturating_add(output),
             },
-            model,
-            stop_reason: stop,
+            model: field_str(&parsed, &["model", "reported_model"]).map(str::to_owned),
+            stop_reason: field_str(&parsed, &["stop_reason", "status"]).map(str::to_owned),
         };
     }
-
-    // Antigravity/Gemini: { counters: { usage: { input, cached, output, reasoning, total } } }
-    if let Some(counters) = obj.get("counters") {
+    if let Some(counters) = parsed.get("counters") {
         let usage = counters.get("usage");
-        let input = usage
-            .and_then(|u| u.get("input"))
-            .and_then(Json::as_u64)
-            .unwrap_or(0);
-        let cached = usage
-            .and_then(|u| u.get("cached"))
-            .and_then(Json::as_u64)
-            .unwrap_or(0);
-        let output = usage
-            .and_then(|u| u.get("output"))
-            .and_then(Json::as_u64)
-            .unwrap_or(0);
-        let reasoning = usage
-            .and_then(|u| u.get("reasoning"))
-            .and_then(Json::as_u64)
-            .unwrap_or(0);
+        let counter = |k| usage.map_or(0, |u| field_u64(u, &[k]));
+        let (input, cached, output, reasoning) = (
+            counter("input"),
+            counter("cached"),
+            counter("output"),
+            counter("reasoning"),
+        );
         let total_output = output.saturating_add(reasoning);
         return ParsedUsage {
             usage: ModelCallUsage {
@@ -1339,40 +1208,23 @@ fn parse_usage(response: &RawValue) -> ParsedUsage {
             stop_reason: None,
         };
     }
-
     ParsedUsage {
-        usage: ModelCallUsage {
-            input_tokens: 0,
-            input_tokens_details: InputTokensDetails {
-                cached_tokens: 0,
-                cache_write_tokens: 0,
-            },
-            output_tokens: 0,
-            output_tokens_details: None,
-            total_tokens: 0,
-        },
-        model: obj.get("model").and_then(Json::as_str).map(str::to_owned),
-        stop_reason: obj.get("status").and_then(Json::as_str).map(str::to_owned),
+        usage: ModelCallUsage::default(),
+        model: field_str(&parsed, &["model"]).map(str::to_owned),
+        stop_reason: field_str(&parsed, &["status"]).map(str::to_owned),
     }
 }
 
 fn extract_backend_decision_model(raw: &RawValue) -> Option<String> {
     let parsed: Json = serde_json::from_str(raw.get()).ok()?;
     let model = parsed.get("settings")?.get("model")?;
-    if let Some(name) = model.as_str() {
-        return (!name.is_empty()).then(|| name.to_owned());
-    }
-    let name = model.get("model")?.as_str()?;
+    let name = model.as_str().or_else(|| model.get("model")?.as_str())?;
     (!name.is_empty()).then(|| name.to_owned())
 }
 
 fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) -> Option<UsdAmount> {
     let obj: Json = serde_json::from_str(response.get()).ok()?;
-    let model_str = obj
-        .get("model")
-        .or_else(|| obj.get("reported_model"))
-        .and_then(Json::as_str)
-        .or(fallback_model);
+    let model_str = field_str(&obj, &["model", "reported_model"]).or(fallback_model);
 
     if let Some(usage) = obj.get("usage") {
         if let Some(cost) = usage
@@ -1393,52 +1245,44 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
         {
             #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-            let nano_usd = (usd * 1e9).round() as u64;
-            return Some(UsdAmount::from_nano_usd(nano_usd));
+            return Some(UsdAmount::from_nano_usd((usd * 1e9).round() as u64));
         }
 
         let model_str = model_str?;
+        let raw_input = field_u64(usage, &["input_tokens"]);
+        let output_tokens = field_u64(usage, &["output_tokens"]);
+        let details = usage.get("input_tokens_details");
+        let cached_detail = details
+            .and_then(|d| d.get("cached_tokens"))
+            .or_else(|| usage.get("cached_input_tokens"))
+            .and_then(Json::as_u64)
+            .unwrap_or(0);
+
         if let Ok(claude_model) = model_str.parse::<ClaudeModel>() {
-            let input_tokens = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
-            let cache_read_input_tokens = usage
-                .get("cache_read_input_tokens")
-                .or_else(|| usage.get("cached_input_tokens"))
-                .and_then(Json::as_u64)
-                .unwrap_or(0);
-            let output_tokens = usage
-                .get("output_tokens")
-                .and_then(Json::as_u64)
-                .unwrap_or(0);
-            let (cache_write_5m_input_tokens, cache_write_1h_input_tokens) =
-                if let Some(created) = usage.get("cache_creation") {
-                    (
-                        created
-                            .get("ephemeral_5m_input_tokens")
-                            .and_then(Json::as_u64)
-                            .unwrap_or(0),
-                        created
-                            .get("ephemeral_1h_input_tokens")
-                            .and_then(Json::as_u64)
-                            .unwrap_or(0),
-                    )
-                } else {
-                    (
-                        usage
-                            .get("cache_creation_input_tokens")
-                            .or_else(|| usage.get("cache_write_input_tokens"))
-                            .and_then(Json::as_u64)
-                            .unwrap_or(0),
-                        0,
-                    )
-                };
+            let (write_5m, write_1h) = match usage.get("cache_creation") {
+                Some(c) => (
+                    field_u64(c, &["ephemeral_5m_input_tokens"]),
+                    field_u64(c, &["ephemeral_1h_input_tokens"]),
+                ),
+                None => (
+                    field_u64(
+                        usage,
+                        &["cache_creation_input_tokens", "cache_write_input_tokens"],
+                    ),
+                    0,
+                ),
+            };
             let fast_mode = obj.get("service_tier").and_then(Json::as_str) == Some("fast");
             return claude_model
                 .estimate_cost(
                     ClaudeTokens {
-                        input_tokens,
-                        cache_read_input_tokens,
-                        cache_write_5m_input_tokens,
-                        cache_write_1h_input_tokens,
+                        input_tokens: raw_input,
+                        cache_read_input_tokens: field_u64(
+                            usage,
+                            &["cache_read_input_tokens", "cached_input_tokens"],
+                        ),
+                        cache_write_5m_input_tokens: write_5m,
+                        cache_write_1h_input_tokens: write_1h,
                         output_tokens,
                     },
                     fast_mode,
@@ -1453,19 +1297,7 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             ) {
                 return None;
             }
-            let raw_input = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
-            let output_tokens = usage
-                .get("output_tokens")
-                .and_then(Json::as_u64)
-                .unwrap_or(0);
-            let cached_tokens = usage
-                .get("input_tokens_details")
-                .and_then(|d| d.get("cached_tokens"))
-                .or_else(|| usage.get("cached_input_tokens"))
-                .and_then(Json::as_u64)
-                .unwrap_or(0);
-            let cache_write_tokens = usage
-                .get("input_tokens_details")
+            let cache_write_tokens = details
                 .and_then(|d| d.get("cache_write_tokens"))
                 .or_else(|| usage.get("cache_write_input_tokens"))
                 .and_then(Json::as_u64)
@@ -1474,7 +1306,7 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
                 || usage.get("cache_write_input_tokens").is_some();
             let input_tokens = if exclusive_cache {
                 raw_input
-                    .saturating_add(cached_tokens)
+                    .saturating_add(cached_detail)
                     .saturating_add(cache_write_tokens)
             } else {
                 raw_input
@@ -1488,7 +1320,7 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             return Some(
                 estimate_tokens(
                     input_tokens,
-                    cached_tokens,
+                    cached_detail,
                     cache_write_tokens,
                     output_tokens,
                     codex_model,
@@ -1498,36 +1330,19 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
             );
         }
 
-        if let Some(cost) = estimate_gemini_cost(
+        let input_tokens = match usage.get("cached_input_tokens").and_then(Json::as_u64) {
+            Some(cached) => raw_input.saturating_add(cached),
+            None => raw_input,
+        };
+        return estimate_gemini_cost(
             model_str,
             GeminiTokens {
-                input_tokens: {
-                    let raw_input = usage.get("input_tokens").and_then(Json::as_u64).unwrap_or(0);
-                    let cached = usage
-                        .get("cached_input_tokens")
-                        .and_then(Json::as_u64)
-                        .unwrap_or(0);
-                    if usage.get("cached_input_tokens").is_some() {
-                        raw_input.saturating_add(cached)
-                    } else {
-                        raw_input
-                    }
-                },
-                cached_input_tokens: usage
-                    .get("input_tokens_details")
-                    .and_then(|d| d.get("cached_tokens"))
-                    .or_else(|| usage.get("cached_input_tokens"))
-                    .and_then(Json::as_u64)
-                    .unwrap_or(0),
-                output_tokens: usage
-                    .get("output_tokens")
-                    .and_then(Json::as_u64)
-                    .unwrap_or(0),
+                input_tokens,
+                cached_input_tokens: cached_detail,
+                output_tokens,
             },
-        ) {
-            return Some(cost.amount());
-        }
-        return None;
+        )
+        .map(|c| c.amount());
     }
 
     if let Some(counters) = obj.get("counters") {
@@ -1536,96 +1351,74 @@ fn estimate_model_out_cost(response: &RawValue, fallback_model: Option<&str>) ->
         }
         let usage = counters.get("usage")?;
         let model_str = model_str?;
-        let input = usage.get("input").and_then(Json::as_u64).unwrap_or(0);
-        let cached = usage.get("cached").and_then(Json::as_u64).unwrap_or(0);
-        let output = usage.get("output").and_then(Json::as_u64).unwrap_or(0);
-        let reasoning = usage.get("reasoning").and_then(Json::as_u64).unwrap_or(0);
+        let output = field_u64(usage, &["output"]).saturating_add(field_u64(usage, &["reasoning"]));
         return estimate_gemini_cost(
             model_str,
             GeminiTokens {
-                input_tokens: input,
-                cached_input_tokens: cached,
-                output_tokens: output.saturating_add(reasoning),
+                input_tokens: field_u64(usage, &["input"]),
+                cached_input_tokens: field_u64(usage, &["cached"]),
+                output_tokens: output,
             },
         )
         .map(|c| c.amount());
     }
-
     None
+}
+
+fn join_texts<'a>(parts: impl Iterator<Item = &'a str>) -> Option<String> {
+    let mut text = String::new();
+    for part in parts {
+        if !text.is_empty() {
+            text.push('\n');
+        }
+        text.push_str(part);
+    }
+    (!text.is_empty()).then_some(text)
 }
 
 fn extract_text(response: &RawValue) -> Option<String> {
     let parsed: Json = serde_json::from_str(response.get()).ok()?;
-
-    // Claude: { content: [{ type: "text", text: "..." }, ...] }
-    if let Some(content) = parsed.get("content").and_then(Json::as_array) {
-        let mut text = String::new();
-        for block in content {
-            if block.get("type").and_then(Json::as_str) == Some("text") {
-                if let Some(t) = block.get("text").and_then(Json::as_str) {
-                    if !text.is_empty() {
-                        text.push('\n');
-                    }
-                    text.push_str(t);
-                }
-            }
-        }
-        if !text.is_empty() {
-            return Some(text);
-        }
+    if let Some(content) = parsed.get("content").and_then(Json::as_array)
+        && let Some(text) = join_texts(
+            content
+                .iter()
+                .filter(|b| b.get("type").and_then(Json::as_str) == Some("text"))
+                .filter_map(|b| b.get("text").and_then(Json::as_str)),
+        )
+    {
+        return Some(text);
     }
-
-    // Codex/OpenAI Responses: { output: [{ type: "message", content: [{ type: "output_text", text }] }] }
-    if let Some(output) = parsed.get("output").and_then(Json::as_array) {
-        let mut text = String::new();
-        for item in output {
-            let kind = item.get("type").and_then(Json::as_str);
-            if kind == Some("message") {
-                if let Some(content) = item.get("content").and_then(Json::as_array) {
-                    for block in content {
-                        if block.get("type").and_then(Json::as_str) == Some("output_text") {
-                            if let Some(t) = block.get("text").and_then(Json::as_str) {
-                                if !text.is_empty() {
-                                    text.push('\n');
-                                }
-                                text.push_str(t);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if !text.is_empty() {
-            return Some(text);
-        }
+    if let Some(output) = parsed.get("output").and_then(Json::as_array)
+        && let Some(text) = join_texts(
+            output
+                .iter()
+                .filter(|item| item.get("type").and_then(Json::as_str) == Some("message"))
+                .filter_map(|item| item.get("content").and_then(Json::as_array))
+                .flatten()
+                .filter(|b| b.get("type").and_then(Json::as_str) == Some("output_text"))
+                .filter_map(|b| b.get("text").and_then(Json::as_str)),
+        )
+    {
+        return Some(text);
     }
-
-    // Antigravity/Gemini: { parts: [{ text: "..." }, ...] }
-    if let Some(parts) = parsed.get("parts").and_then(Json::as_array) {
-        let mut text = String::new();
-        for part in parts {
-            if let Some(t) = part.get("text").and_then(Json::as_str) {
-                if !text.is_empty() {
-                    text.push('\n');
-                }
-                text.push_str(t);
-            }
-        }
-        if !text.is_empty() {
-            return Some(text);
-        }
-    }
-
-    None
-}
-
-#[derive(Deserialize)]
-struct Instructed<'a> {
-    #[serde(borrow)]
-    instruction: &'a RawValue,
+    parsed
+        .get("parts")
+        .and_then(Json::as_array)
+        .and_then(|parts| {
+            join_texts(
+                parts
+                    .iter()
+                    .filter_map(|p| p.get("text").and_then(Json::as_str)),
+            )
+        })
 }
 
 fn instruction(value: &RawValue) -> Option<&RawValue> {
+    #[derive(Deserialize)]
+    struct Instructed<'a> {
+        #[serde(borrow)]
+        instruction: &'a RawValue,
+    }
     serde_json::from_str::<Instructed<'_>>(value.get())
         .ok()
         .map(|prompt| prompt.instruction)
@@ -1669,12 +1462,11 @@ fn uses(extract: &dyn Extract, fact: &StoredFact) -> Vec<Use> {
         .collect()
 }
 
-#[derive(Deserialize)]
-struct Succeeded {
-    success: bool,
-}
-
 fn succeeded(output: &RawValue) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Succeeded {
+        success: bool,
+    }
     serde_json::from_str::<Succeeded>(output.get())
         .ok()
         .map(|output| {
@@ -1702,7 +1494,9 @@ fn expand_code_output(output: &RawValue) -> Result<Option<Box<RawValue>>, StoreE
     for call in calls.iter_mut().filter_map(Json::as_object_mut) {
         if call.get("output_from_structured") == Some(&Json::Bool(true))
             && !call.contains_key("output")
-            && let Some(result) = call.get("structured_result").filter(|value| value.is_object())
+            && let Some(result) = call
+                .get("structured_result")
+                .filter(|value| value.is_object())
         {
             let text = result.to_string();
             call.remove("output_from_structured");
@@ -1722,108 +1516,92 @@ fn derive_events(
     let at = now();
     let base = entry * EVENT_SLOTS;
     match fact {
-        Fact::Input(input @ Input {
-            turn,
-            kind: InputKind::Prompt,
-            ..
-        }) => {
-            let accepted = event_body("input.accepted", &InputAcceptedPayload {
-                kind: "prompt",
-                request_id: turn,
-                session_id: input.session_id.as_deref(),
-                input: match &input.value {
-                    Value::Inline(value) => instruction(value),
-                    Value::Blob(_) => None,
-                },
-                item_id: input.item_id.as_deref(),
-            });
-            let started = event_body("run.started", &RunStartedPayload { request_id: turn });
-            vec![
-                (
-                    Key::Accepted(turn.clone()),
-                    accepted.map(|body| logged(base, Some(turn), at, body)),
-                ),
-                (
-                    Key::Started(turn.clone()),
-                    started.map(|body| logged(base + RESULT_SLOT, Some(turn), at, body)),
-                ),
-            ]
-        }
-        Fact::Input(
-            input @ Input {
-                turn,
-                kind: InputKind::Steer { message_id },
-                ..
-            },
-        ) => {
-            let request_id = message_id.as_deref().unwrap_or(turn);
-            let body = event_body("input.accepted", &InputAcceptedPayload {
-                kind: "steer",
-                request_id,
-                session_id: input.session_id.as_deref(),
-                input: match &input.value {
-                    Value::Inline(value) => instruction(value),
-                    Value::Blob(_) => None,
-                },
-                item_id: input.item_id.as_deref(),
-            });
-            vec![(
-                Key::Accepted(request_id.to_owned()),
-                body.map(|body| logged(base, Some(turn), at, body)),
-            )]
-        }
-        Fact::ModelOut(model_out @ ModelOut {
-            turn, response, ..
-        }) => {
-            let response_json = match response {
-                Value::Inline(v) => v,
+        Fact::Input(input @ Input { turn, kind, .. }) => {
+            let (kind_str, request_id, emit_started) = match kind {
+                InputKind::Prompt => ("prompt", turn.as_str(), true),
+                InputKind::Steer { message_id } => {
+                    ("steer", message_id.as_deref().unwrap_or(turn), false)
+                }
                 _ => return Vec::new(),
             };
+            let accepted = event_body(
+                "input.accepted",
+                &InputAcceptedPayload {
+                    kind: kind_str,
+                    request_id,
+                    session_id: input.session_id.as_deref(),
+                    input: match &input.value {
+                        Value::Inline(value) => instruction(value),
+                        Value::Blob(_) => None,
+                    },
+                    item_id: input.item_id.as_deref(),
+                },
+            );
+            let mut events = vec![(
+                Key::Accepted(request_id.to_owned()),
+                accepted.map(|body| logged(base, Some(turn), at, body)),
+            )];
+            if emit_started {
+                let started = event_body("run.started", &json!({ "request_id": turn }));
+                events.push((
+                    Key::Started(turn.clone()),
+                    started.map(|body| logged(base + RESULT_SLOT, Some(turn), at, body)),
+                ));
+            }
+            events
+        }
+        Fact::ModelOut(model_out @ ModelOut { turn, response, .. }) => {
+            let Value::Inline(response_json) = response else {
+                return Vec::new();
+            };
+            #[derive(Default, Deserialize)]
+            struct Responded {
+                #[serde(default)]
+                id: Option<String>,
+            }
             let stride = RESULT_SLOT / (uses.len() as u64 + 2).next_power_of_two();
             let parsed = parse_usage(response_json);
             let responded: Responded =
                 serde_json::from_str(response_json.get()).unwrap_or_default();
             let mut events = Vec::with_capacity(uses.len() + 2);
-
-            let timing = if model_out.replayed {
-                Some(TimingPayload { replayed: true })
-            } else {
-                None
-            };
-            let payload = ModelCallPayload {
-                call_index: Some(entry),
-                model: parsed.model.as_deref(),
-                status: parsed.stop_reason.as_deref(),
-                usage: parsed.usage,
-                duration_ns: model_out.duration_ns,
-                attempt: model_out.attempt.as_deref(),
-                time_to_first_event_ns: model_out.time_to_first_event_ns,
-                time_to_first_output_ns: model_out.time_to_first_output_ns,
-                timing,
-            };
-            let body = event_body("model.call.completed", &payload);
+            let body = event_body(
+                "model.call.completed",
+                &ModelCallPayload {
+                    call_index: Some(entry),
+                    model: parsed.model.as_deref(),
+                    status: parsed.stop_reason.as_deref(),
+                    usage: parsed.usage,
+                    duration_ns: model_out.duration_ns,
+                    attempt: model_out.attempt.as_deref(),
+                    time_to_first_event_ns: model_out.time_to_first_event_ns,
+                    time_to_first_output_ns: model_out.time_to_first_output_ns,
+                    timing: model_out.replayed.then(|| json!({ "replayed": true })),
+                },
+            );
             events.push((
                 Key::ModelCall(responded.id.filter(|id| !id.is_empty())),
                 body.map(|body| logged(base, Some(turn), at, body)),
             ));
-
             if let Some(text) = extract_text(response_json) {
-                let body = event_body("assistant.message", &AssistantMessagePayload {
-                    text: &text,
-                    model_call_index: entry,
-                });
+                let body = event_body(
+                    "assistant.message",
+                    &json!({ "text": text, "model_call_index": entry }),
+                );
                 events.push((
                     Key::message(&text),
                     body.map(|body| logged(base + stride, Some(turn), at, body)),
                 ));
             }
             for (slot, called) in (2..).zip(uses) {
-                let body = event_body("tool.call", &ToolCallPayload {
-                    call_id: &called.call_id,
-                    tool: &called.tool,
-                    arguments: called.arguments.as_deref(),
-                    parent_call_id: None,
-                });
+                let body = event_body(
+                    "tool.call",
+                    &ToolCallPayload {
+                        call_id: &called.call_id,
+                        tool: &called.tool,
+                        arguments: called.arguments.as_deref(),
+                        parent_call_id: None,
+                    },
+                );
                 events.push((
                     Key::Call(called.call_id.clone()),
                     body.map(|body| logged(base + slot * stride, Some(turn), at, body)),
@@ -1832,11 +1610,15 @@ fn derive_events(
             events
         }
         Fact::EffectResult(FactEffectResult {
-            call_id, output, duration_ns, status, tool, structured_result,
+            call_id,
+            output,
+            duration_ns,
+            status,
+            tool,
+            structured_result,
         }) => {
-            let output_value = match output {
-                Value::Inline(v) => v,
-                _ => return Vec::new(),
+            let Value::Inline(output_value) = output else {
+                return Vec::new();
             };
             let called = paging.calls.get(call_id);
             let turn = paging.turn_of(fact);
@@ -1856,53 +1638,60 @@ fn derive_events(
                     .iter()
                     .filter(|nested| !paging.calls.contains_key(nested.call_id.as_str()));
                 for (slot, nested) in (base..base + RESULT_SLOT).step_by(2).zip(nested) {
-                    let call_body = event_body("tool.call", &ToolCallPayload {
-                        call_id: nested.call_id.as_str(),
-                        tool: nested.name.as_str(),
-                        arguments: nested.input,
-                        parent_call_id: Some(parent_id),
-                    });
+                    let call_body = event_body(
+                        "tool.call",
+                        &ToolCallPayload {
+                            call_id: nested.call_id.as_str(),
+                            tool: nested.name.as_str(),
+                            arguments: nested.input,
+                            parent_call_id: Some(parent_id),
+                        },
+                    );
                     events.push((
                         Key::Nested,
                         call_body.map(|body| logged(slot, turn, at, body)),
                     ));
-                    let result_body = raw(&TextResult {
-                        text: nested.output,
-                    })
-                    .and_then(|result_raw| {
-                        event_body("tool.result", &ToolResultPayload {
-                            call_id: nested.call_id.as_str(),
-                            result: &result_raw,
-                            duration_ns: nested.duration_ns,
-                            started_after_ns: nested.started_after_ns,
-                            status: nested
-                                .success
-                                .map(|ok| if ok { "completed" } else { "failed" }),
-                            tool: Some(nested.name.as_str()),
-                            structured_result: nested
-                                .structured_result
-                                .filter(|v| v.get() != "null"),
-                            parent_call_id: Some(parent_id),
-                        })
-                    });
+                    let result_body =
+                        raw(&json!({ "text": nested.output })).and_then(|result_raw| {
+                            event_body(
+                                "tool.result",
+                                &ToolResultPayload {
+                                    call_id: nested.call_id.as_str(),
+                                    result: &result_raw,
+                                    duration_ns: nested.duration_ns,
+                                    started_after_ns: nested.started_after_ns,
+                                    status: nested
+                                        .success
+                                        .map(|ok| if ok { "completed" } else { "failed" }),
+                                    tool: Some(nested.name.as_str()),
+                                    structured_result: nested
+                                        .structured_result
+                                        .filter(|v| v.get() != "null"),
+                                    parent_call_id: Some(parent_id),
+                                },
+                            )
+                        });
                     events.push((
                         Key::Nested,
                         result_body.map(|body| logged(slot + 1, turn, at, body)),
                     ));
                 }
             }
-            let body = event_body("tool.result", &ToolResultPayload {
-                call_id,
-                result: output_value,
-                duration_ns: *duration_ns,
-                started_after_ns: None,
-                status: status.as_deref().or_else(|| succeeded(output_value)),
-                tool: tool
-                    .as_deref()
-                    .or_else(|| called.map(|called| called.tool.as_str())),
-                structured_result: structured_result.as_deref(),
-                parent_call_id: None,
-            });
+            let body = event_body(
+                "tool.result",
+                &ToolResultPayload {
+                    call_id,
+                    result: output_value,
+                    duration_ns: *duration_ns,
+                    started_after_ns: None,
+                    status: status.as_deref().or_else(|| succeeded(output_value)),
+                    tool: tool
+                        .as_deref()
+                        .or_else(|| called.map(|called| called.tool.as_str())),
+                    structured_result: structured_result.as_deref(),
+                    parent_call_id: None,
+                },
+            );
             events.push((
                 Key::Result(call_id.clone()),
                 body.map(|body| logged(base + RESULT_SLOT, turn, at, body)),
@@ -1911,19 +1700,24 @@ fn derive_events(
         }
         Fact::Marker(Marker::Status {
             turn,
-            status: TurnStatus::Finished { outcome, result, cost_usd, .. },
+            status:
+                TurnStatus::Finished {
+                    outcome,
+                    result,
+                    cost_usd,
+                    ..
+                },
         }) => {
-            let status_str = match outcome {
-                FactOutcome::Completed => "completed",
-                FactOutcome::Failed => "failed",
-                FactOutcome::Cancelled => "cancelled",
-            };
             let failed = matches!(outcome, FactOutcome::Failed);
             let body = event_body(
-                if failed { "run.failed" } else { "run.completed" },
+                if failed {
+                    "run.failed"
+                } else {
+                    "run.completed"
+                },
                 &RunCompletedPayload {
                     request_id: turn,
-                    status: status_str,
+                    status: state_of(outcome).as_str(),
                     cost_usd: (*cost_usd).or_else(|| paging.estimated_cost(turn)),
                     error: finished_error(result),
                 },
@@ -1942,7 +1736,10 @@ fn derive_events(
             )]
         }
         Fact::Marker(Marker::ContextNotice {
-            turn, role, text, after_model_call_index,
+            turn,
+            role,
+            text,
+            after_model_call_index,
         }) => {
             let mapped_after = after_model_call_index.map(|index| {
                 if paging.answering.as_deref() == Some(turn.as_str()) {
@@ -1956,11 +1753,14 @@ fn derive_events(
                     index
                 }
             });
-            let body = event_body("context.notice", &ContextNoticePayload {
-                role,
-                text,
-                after_model_call_index: mapped_after,
-            });
+            let body = event_body(
+                "context.notice",
+                &ContextNoticePayload {
+                    role,
+                    text,
+                    after_model_call_index: mapped_after,
+                },
+            );
             vec![(
                 Key::Notice,
                 body.map(|body| logged(base, Some(turn), at, body)),
@@ -1992,86 +1792,7 @@ pub(crate) async fn paged(
             move |page, entry, fact| page.visited(&query, &*extract, entry, fact),
         )
         .await?;
-    let next_cursor = paging.events.last().map_or(after, |event| event.seq);
-    Ok(LogPage {
-        events: paging.events,
-        next_cursor,
-        has_more: paging.has_more,
-    })
-}
-
-impl GateLog {
-    pub async fn page(&self, after: u64, limit: usize) -> Result<LogPage, StoreError> {
-        paged(&self.facts, None, after, limit, None).await
-    }
-
-    pub async fn page_bounded(
-        &self,
-        after: u64,
-        limit: usize,
-        max_bytes: usize,
-    ) -> Result<LogPage, StoreError> {
-        paged(&self.facts, None, after, limit, Some(max_bytes)).await
-    }
-
-    pub async fn compacted_through(&self) -> Result<u64, StoreError> {
-        let entries = self.facts.compacted_events().await?;
-        Ok(match entries {
-            0 => 0,
-            entries => (entries + 1) * EVENT_SLOTS - 1,
-        })
-    }
-
-    pub async fn turn_page(
-        &self,
-        request_id: &str,
-        after: u64,
-        limit: usize,
-    ) -> Result<LogPage, StoreError> {
-        paged(&self.facts, Some(request_id), after, limit, None).await
-    }
-
-    pub async fn turn_page_bounded(
-        &self,
-        request_id: &str,
-        after: u64,
-        limit: usize,
-        max_bytes: usize,
-    ) -> Result<LogPage, StoreError> {
-        paged(&self.facts, Some(request_id), after, limit, Some(max_bytes)).await
-    }
-
-    async fn compacted_away(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
-        let task = self.facts.task().await.map_err(refused)?;
-        if !task.seen(prompt_id(request_id)).await.map_err(refused)? {
-            return Ok(None);
-        }
-        Ok(Some(TurnRecord {
-            request_id: request_id.to_owned(),
-            state: TurnState::Completed,
-            digest: String::new(),
-            prompt: None,
-            hand: None,
-            metadata: raw(&Map::new())?,
-            cancel_requested: false,
-            note: None,
-            first_seq: 0,
-            last_seq: None,
-            result: None,
-            retry: None,
-        }))
-    }
-
-    async fn archived(&self, request_id: &str) -> Result<Option<TurnRecord>, StoreError> {
-        let wanted = request_id.to_owned();
-        let found = self
-            .facts
-            .events_from(0, Some(request_id), Archived::default(), move |held, entry, fact| {
-                held.visited(&wanted, entry, fact)
-            })
-            .await?;
-        found.record(request_id)
-    }
+    Ok(page_of(paging.events, after, paging.has_more))
 }
 
 struct Prompted {
@@ -2091,12 +1812,7 @@ struct Archived {
 }
 
 impl Archived {
-    fn visited(
-        &mut self,
-        wanted: &str,
-        entry: Option<u64>,
-        fact: &StoredFact,
-    ) -> ControlFlow<()> {
+    fn visited(&mut self, wanted: &str, entry: Option<u64>, fact: &StoredFact) -> ControlFlow<()> {
         if let Some(entry) = entry.filter(|_| logs(fact)) {
             self.last = entry;
         }
@@ -2114,14 +1830,18 @@ impl Archived {
                     prompt: value.to_owned(),
                     metadata: metadata.to_owned(),
                     hand: hand.clone(),
-                    first: first.or(entry.map(|entry| entry * EVENT_SLOTS)).unwrap_or_default(),
+                    first: first
+                        .or(entry.map(|entry| entry * EVENT_SLOTS))
+                        .unwrap_or_default(),
                 });
             }
             Fact::Marker(Marker::Status { turn, status })
                 if turn == wanted && self.prompt.is_some() =>
             {
                 match status {
-                    TurnStatus::Finished { outcome, result, .. } => {
+                    TurnStatus::Finished {
+                        outcome, result, ..
+                    } => {
                         self.state = Some(state_of(outcome));
                         self.note = None;
                         self.error = finished_error(result);
@@ -2146,27 +1866,19 @@ impl Archived {
         else {
             return Ok(None);
         };
-        let prompt: Prompt = serde_json::from_str(prompt.get())
-            .map_err(|error| invalid("decode a turn prompt", &error))?;
-        let mut record = queued(
+        build_stored_record(
             request_id.to_owned(),
-            prompt,
+            &prompt,
             hand,
             metadata,
             first,
-        )?;
-        record.state = self.state.unwrap_or(TurnState::Running);
-        record.note = self.note;
-        if self.state.is_some() {
-            let mut fields = Map::new();
-            if let Some(error) = self.error {
-                fields.insert("error".to_owned(), Json::String(error));
-            }
-            let body = result_body(&record, record.state, &fields)?;
-            record.last_seq = Some(run_end(self.last));
-            record.result = Some(body);
-        }
-        Ok(Some(record))
+            self.state,
+            self.note,
+            self.state.map(|_| run_end(self.last)),
+            self.error,
+            false,
+        )
+        .map(Some)
     }
 }
 
@@ -2247,7 +1959,10 @@ impl Paging {
             if extract.decided(body) == Decided::Compaction);
         if let Some(entry) = entry.filter(|_| logs(fact)) {
             self.last = entry;
-            self.open = self.turn_of(fact).map(str::to_owned).or_else(|| self.open.take());
+            self.open = self
+                .turn_of(fact)
+                .map(str::to_owned)
+                .or_else(|| self.open.take());
         }
         if wanted.is_some_and(|wanted| self.turn_of(fact) != Some(wanted)) {
             return Vec::new();
@@ -2286,9 +2001,7 @@ impl Paging {
 
     fn track_session_model(&mut self, fact: &StoredFact) {
         match fact {
-            Fact::Decision(Decision::Route { model }) => {
-                self.session_model = Some(model.clone());
-            }
+            Fact::Decision(Decision::Route { model }) => self.session_model = Some(model.clone()),
             Fact::Decision(Decision::Backend(raw)) => {
                 if let Some(model) = extract_backend_decision_model(raw) {
                     self.session_model = Some(model);
@@ -2319,24 +2032,27 @@ impl Paging {
                 }
                 self.outputs.extend(entry);
                 for called in uses {
-                    self.calls.insert(called.call_id.clone(), Called {
-                        turn: Some(turn.clone()),
-                        tool: called.tool.clone(),
-                    });
+                    self.calls.insert(
+                        called.call_id.clone(),
+                        Called {
+                            turn: Some(turn.clone()),
+                            tool: called.tool.clone(),
+                        },
+                    );
                 }
                 if !*replayed {
-                    let entry = self.costs.entry(turn.clone()).or_default();
-                    entry.calls += 1;
-                    let fallback_model = self
+                    let cost = self.costs.entry(turn.clone()).or_default();
+                    cost.calls += 1;
+                    let fallback = self
                         .turn_models
                         .get(turn)
                         .or(self.session_model.as_ref())
                         .map(String::as_str);
-                    match estimate_model_out_cost(response, fallback_model) {
+                    match estimate_model_out_cost(response, fallback) {
                         Some(amount) => {
-                            entry.nano_usd = entry.nano_usd.saturating_add(amount.nano_usd());
+                            cost.nano_usd = cost.nano_usd.saturating_add(amount.nano_usd());
                         }
-                        None => entry.unpriced = true,
+                        None => cost.unpriced = true,
                     }
                 }
             }
@@ -2345,24 +2061,17 @@ impl Paging {
                 replayed: false,
                 ..
             }) => {
-                let entry = self.costs.entry(turn.clone()).or_default();
-                entry.calls += 1;
-                entry.unpriced = true;
+                let cost = self.costs.entry(turn.clone()).or_default();
+                cost.calls += 1;
+                cost.unpriced = true;
             }
-            Fact::Input(_)
-            | Fact::Intent(_)
-            | Fact::ModelOut(_)
-            | Fact::EffectResult(_)
-            | Fact::Decision(_)
-            | Fact::Base(_)
-            | Fact::Marker(_) => {}
+            _ => {}
         }
     }
 
     fn estimated_cost(&self, turn: &str) -> Option<f64> {
         let cost = self.costs.get(turn)?;
-        (cost.calls > 0 && !cost.unpriced)
-            .then(|| UsdAmount::from_nano_usd(cost.nano_usd).as_f64())
+        (cost.calls > 0 && !cost.unpriced).then(|| UsdAmount::from_nano_usd(cost.nano_usd).as_f64())
     }
 
     fn settle(&mut self, fact: &StoredFact) {
@@ -2399,7 +2108,7 @@ impl Paging {
                     .get(call_id)
                     .and_then(|called| called.turn.as_deref())
             }
-            Fact::EffectResult(_) | Fact::Decision(_) | Fact::Base(_) | Fact::Marker(_) => None,
+            _ => None,
         }
     }
 }
@@ -2430,59 +2139,45 @@ impl TurnLog for GateLog {
     fn turn<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<TurnRecord>> {
         let id = request_id.to_owned();
         Box::pin(async move {
-            if self.mode == LogMode::Sync {
-                return self.with_sync(|state| {
-                    Ok(state.position(&id).map(|index| state.turns[index].clone()))
-                }).await;
-            }
             let held = self
-                .state()
-                .await?
-                .run(move |state| {
-                    Box::pin(
-                        async move { state.position(&id).map(|index| state.turns[index].clone()) },
-                    )
+                .with_state(move |state| {
+                    Box::pin(async move {
+                        Ok(state.position(&id).map(|index| state.turns[index].clone()))
+                    })
                 })
-                .await
-                .map_err(stopped)?;
-            match held {
+                .await?;
+            if self.sync_state.is_some()
+                || held.is_some()
+                || sim::mutated(sim::Mutation::ArchivedTurnUnread)
+            {
+                return Ok(held);
+            }
+            match self.archived(request_id).await? {
                 Some(record) => Ok(Some(record)),
-                None if sim::mutated(sim::Mutation::ArchivedTurnUnread) => Ok(None),
-                None => match self.archived(request_id).await? {
-                    Some(record) => Ok(Some(record)),
-                    None => self.compacted_away(request_id).await,
-                },
+                None => self.compacted_away(request_id).await,
             }
         })
     }
 
     fn pending(&self) -> Logged<'_, Vec<TurnRecord>> {
-        Box::pin(async move {
-            if self.mode == LogMode::Sync {
-                return self.with_sync(|state| {
-                    Ok(state.turns.iter().filter(|r| !r.state.is_terminal()).cloned().collect())
-                }).await;
-            }
-            self.state().await?
-                .run(|state| {
-                    Box::pin(async move {
-                        state
-                            .turns
-                            .iter()
-                            .filter(|record| !record.state.is_terminal())
-                            .cloned()
-                            .collect()
-                    })
-                })
-                .await
-                .map_err(stopped)
-        })
+        Box::pin(self.with_state(|state| {
+            Box::pin(async move {
+                Ok(state
+                    .turns
+                    .iter()
+                    .filter(|record| !record.state.is_terminal())
+                    .cloned()
+                    .collect())
+            })
+        }))
     }
 
     fn start<'a>(&'a self, request_id: &'a str) -> Logged<'a, Option<Started>> {
         Box::pin(async move {
             let result = self.started_unacked(request_id).await;
-            self.acknowledge_started(&result).await?;
+            if let Ok(Some(started)) = &result {
+                self.acknowledged(&started.record.request_id).await?;
+            }
             result
         })
     }
@@ -2510,21 +2205,10 @@ impl TurnLog for GateLog {
         state: TurnState,
         fields: &'a Map<String, Json>,
     ) -> Logged<'a, Option<(TurnRecord, LoggedEvent)>> {
-        let id = request_id.to_owned();
-        let fields = fields.clone();
-        Box::pin(async move {
-            if self.mode == LogMode::Sync {
-                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
-                let mut sh = slot.take().expect("the sync state is available");
-                let result = sh.finished(&id, state, &fields).await;
-                slot.put(sh);
-                return result;
-            }
-            self.state().await?
-                .run(move |held| Box::pin(async move { held.finished(&id, state, &fields).await }))
-                .await
-                .map_err(stopped)?
-        })
+        let (id, fields) = (request_id.to_owned(), fields.clone());
+        Box::pin(self.with_state(move |held| {
+            Box::pin(async move { held.finished(&id, state, &fields).await })
+        }))
     }
 
     fn cancel<'a>(
@@ -2532,21 +2216,12 @@ impl TurnLog for GateLog {
         request_id: &'a str,
         fields: &'a Map<String, Json>,
     ) -> Logged<'a, Answered> {
-        let id = request_id.to_owned();
-        let fields = fields.clone();
-        Box::pin(async move {
-            if self.mode == LogMode::Sync {
-                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
-                let mut sh = slot.take().expect("the sync state is available");
-                let result = sh.cancelled(&id, &fields).await;
-                slot.put(sh);
-                return result;
-            }
-            self.state().await?
-                .run(move |state| Box::pin(async move { state.cancelled(&id, &fields).await }))
-                .await
-                .map_err(stopped)?
-        })
+        let (id, fields) = (request_id.to_owned(), fields.clone());
+        Box::pin(
+            self.with_state(move |state| {
+                Box::pin(async move { state.cancelled(&id, &fields).await })
+            }),
+        )
     }
 
     fn replace_queued<'a>(
@@ -2557,20 +2232,9 @@ impl TurnLog for GateLog {
         steering: bool,
     ) -> Logged<'a, Guarded<Replaced>> {
         let (id, edit, text) = (request_id.to_owned(), edit_id.to_owned(), text.to_owned());
-        Box::pin(async move {
-            if self.mode == LogMode::Sync {
-                return self
-                    .with_sync(|state| state.replaced(&id, &edit, &text, steering))
-                    .await;
-            }
-            self.state()
-                .await?
-                .run(move |state| {
-                    Box::pin(async move { state.replaced(&id, &edit, &text, steering) })
-                })
-                .await
-                .map_err(stopped)?
-        })
+        Box::pin(self.with_state(move |state| {
+            Box::pin(async move { state.replaced(&id, &edit, &text, steering) })
+        }))
     }
 
     fn withdraw_steered<'a>(
@@ -2578,21 +2242,12 @@ impl TurnLog for GateLog {
         request_id: &'a str,
         digest: &'a str,
     ) -> Logged<'a, Option<(TurnRecord, LoggedEvent)>> {
-        let id = request_id.to_owned();
-        let digest = digest.to_owned();
-        Box::pin(async move {
-            if self.mode == LogMode::Sync {
-                let slot = self.sync_state.as_ref().expect("sync mode has a sync_state");
-                let mut sh = slot.take().expect("the sync state is available");
-                let result = sh.withdrawn(&id, &digest).await;
-                slot.put(sh);
-                return result;
-            }
-            self.state().await?
-                .run(move |state| Box::pin(async move { state.withdrawn(&id, &digest).await }))
-                .await
-                .map_err(stopped)?
-        })
+        let (id, digest) = (request_id.to_owned(), digest.to_owned());
+        Box::pin(
+            self.with_state(move |state| {
+                Box::pin(async move { state.withdrawn(&id, &digest).await })
+            }),
+        )
     }
 }
 
@@ -2620,14 +2275,17 @@ impl GateTurns {
         &self.log
     }
 
-    /// Has starting a turn write its prompt as a gate before it returns:
-    /// see [`GateLog::acknowledging`].
+    fn map_log(self, name: &str, f: impl FnOnce(GateLog) -> GateLog) -> Self {
+        let log = Arc::try_unwrap(self.log)
+            .unwrap_or_else(|_| panic!("{name} called after the GateLog was shared"));
+        Self {
+            log: Arc::new(f(log)),
+        }
+    }
+
     #[must_use]
     pub fn acknowledging(self, acknowledges: bool) -> Self {
-        let log = Arc::try_unwrap(self.log)
-            .unwrap_or_else(|_arc| panic!("acknowledging called after the GateLog was shared"))
-            .acknowledging(acknowledges);
-        Self { log: Arc::new(log) }
+        self.map_log("acknowledging", |log| log.acknowledging(acknowledges))
     }
 
     pub async fn interrupted(&self) -> Result<Vec<(String, Prompt)>, StoreError> {
@@ -2639,21 +2297,12 @@ impl GateTurns {
             .collect())
     }
 
-    /// Attach cell journal support to the underlying gate log.
     #[cfg(not(nanocode_gates_only))]
     #[must_use]
-    pub fn with_cells(mut self, cells: Arc<GateCells>) -> Self {
-        let log = Arc::try_unwrap(self.log)
-            .unwrap_or_else(|_arc| {
-                // This should only be called right after open, before any clones.
-                panic!("with_cells called after the GateLog was shared");
-            })
-            .with_cells(cells);
-        self.log = Arc::new(log);
-        self
+    pub fn with_cells(self, cells: Arc<GateCells>) -> Self {
+        self.map_log("with_cells", |log| log.with_cells(cells))
     }
 
-    /// A CellJournalSink backed by the gate store.
     #[cfg(not(nanocode_gates_only))]
     #[must_use]
     pub fn sink(&self) -> Option<Arc<dyn CellJournalSink>> {
@@ -2749,13 +2398,14 @@ impl DurableTurns for GateTurns {
         let log = Arc::clone(&self.log);
         Box::pin(async move {
             let (state, fields) = match ending {
-                TurnEnding::Completed { final_message, usage } => {
+                TurnEnding::Completed {
+                    final_message,
+                    usage,
+                } => {
                     let mut fields = Map::new();
                     fields.insert("final_message".to_owned(), Json::String(final_message));
-                    if let Some(usage) = usage {
-                        if let Ok(v) = serde_json::to_value(&usage) {
-                            fields.insert("usage".to_owned(), v);
-                        }
+                    if let Some(v) = usage.and_then(|u| serde_json::to_value(&u).ok()) {
+                        fields.insert("usage".to_owned(), v);
                     }
                     (TurnState::Completed, fields)
                 }
@@ -2787,8 +2437,6 @@ impl DurableTurns for GateTurns {
     }
 }
 
-
-
 fn finished_error(result: &RawValue) -> Option<String> {
     #[derive(Deserialize)]
     struct ErrorField {
@@ -2801,130 +2449,12 @@ fn finished_error(result: &RawValue) -> Option<String> {
 }
 
 fn finished_cost_usd(fields: &Map<String, Json>) -> Option<f64> {
-    fields
-        .get("cost_usd")
-        .and_then(Json::as_f64)
-        .or_else(|| {
-            fields
-                .get("ok")
-                .and_then(|ok| ok.get("usage"))
-                .and_then(|usage| usage.get("estimated_cost"))
-                .and_then(|cost| cost.get("usd"))
-                .and_then(|usd| usd.as_f64().or_else(|| usd.as_str()?.parse::<f64>().ok()))
-        })
-}
-
-#[cfg(test)]
-mod usage_tests {
-    use super::*;
-
-    #[test]
-    fn parse_usage_claude_sums_cache_tokens_and_omits_reasoning() {
-        let raw = serde_json::value::to_raw_value(&serde_json::json!({
-            "model": "claude-sonnet-4-6",
-            "stop_reason": "end_turn",
-            "usage": {
-                "input_tokens": 60,
-                "cache_read_input_tokens": 30,
-                "cache_creation_input_tokens": 10,
-                "output_tokens": 12
-            }
-        }))
-        .unwrap();
-        let parsed = parse_usage(&raw);
-        let json = serde_json::to_value(&parsed.usage).unwrap();
-        assert_eq!(parsed.model.as_deref(), Some("claude-sonnet-4-6"));
-        assert_eq!(parsed.stop_reason.as_deref(), Some("end_turn"));
-        assert_eq!(json["input_tokens"], 100);
-        assert_eq!(json["input_tokens_details"]["cached_tokens"], 30);
-        assert_eq!(json["input_tokens_details"]["cache_write_tokens"], 10);
-        assert_eq!(json["output_tokens"], 12);
-        assert_eq!(json["total_tokens"], 112);
-        assert!(json.get("output_tokens_details").is_none());
-    }
-
-    #[test]
-    fn parse_usage_codex_keeps_inclusive_input_and_reasoning_tokens() {
-        let raw = serde_json::value::to_raw_value(&serde_json::json!({
-            "id": "resp_1",
-            "model": "gpt-5.4",
-            "status": "completed",
-            "output": [],
-            "usage": {
-                "input_tokens": 100,
-                "input_tokens_details": { "cached_tokens": 40 },
-                "output_tokens": 7,
-                "output_tokens_details": { "reasoning_tokens": 3 },
-                "total_tokens": 107
-            }
-        }))
-        .unwrap();
-        let parsed = parse_usage(&raw);
-        let json = serde_json::to_value(&parsed.usage).unwrap();
-        assert_eq!(parsed.model.as_deref(), Some("gpt-5.4"));
-        assert_eq!(parsed.stop_reason.as_deref(), Some("completed"));
-        assert_eq!(json["input_tokens"], 100);
-        assert_eq!(json["input_tokens_details"]["cached_tokens"], 40);
-        assert_eq!(json["input_tokens_details"]["cache_write_tokens"], 0);
-        assert_eq!(json["output_tokens"], 7);
-        assert_eq!(json["output_tokens_details"]["reasoning_tokens"], 3);
-        assert_eq!(json["total_tokens"], 107);
-    }
-
-    #[test]
-    fn finished_cost_usd_reads_direct_or_nested_ok_usage_cost() {
-        let direct: Map<String, Json> = serde_json::from_value(serde_json::json!({
-            "cost_usd": 0.125
-        }))
-        .unwrap();
-        assert_eq!(finished_cost_usd(&direct), Some(0.125));
-
-        let nested_str: Map<String, Json> = serde_json::from_value(serde_json::json!({
-            "ok": {
-                "usage": {
-                    "estimated_cost": { "usd": "0.00001836" }
-                }
-            }
-        }))
-        .unwrap();
-        assert_eq!(finished_cost_usd(&nested_str), Some(0.00001836));
-
-        let nested_num: Map<String, Json> = serde_json::from_value(serde_json::json!({
-            "ok": {
-                "usage": {
-                    "estimated_cost": { "usd": 0.5 }
-                }
-            }
-        }))
-        .unwrap();
-        assert_eq!(finished_cost_usd(&nested_num), Some(0.5));
-    }
-
-    #[test]
-    fn parse_usage_and_cost_support_pi_model_response_shape() {
-        let raw = serde_json::value::to_raw_value(&serde_json::json!({
-            "content": [{ "type": "text", "text": "done" }],
-            "usage": {
-                "input_tokens": 100,
-                "cached_input_tokens": 50,
-                "cache_write_input_tokens": 10,
-                "output_tokens": 25,
-                "reasoning_output_tokens": 8
-            },
-            "stop_reason": "end_turn",
-            "reported_model": "gpt-6.2-astra"
-        }))
-        .unwrap();
-        let parsed = parse_usage(&raw);
-        let json = serde_json::to_value(&parsed.usage).unwrap();
-        assert_eq!(parsed.model.as_deref(), Some("gpt-6.2-astra"));
-        assert_eq!(parsed.stop_reason.as_deref(), Some("end_turn"));
-        assert_eq!(json["input_tokens"], 160);
-        assert_eq!(json["input_tokens_details"]["cached_tokens"], 50);
-        assert_eq!(json["input_tokens_details"]["cache_write_tokens"], 10);
-        assert_eq!(json["output_tokens"], 25);
-        assert_eq!(json["output_tokens_details"]["reasoning_tokens"], 8);
-        assert_eq!(json["total_tokens"], 185);
-        assert!(estimate_model_out_cost(&raw, None).is_some());
-    }
+    fields.get("cost_usd").and_then(Json::as_f64).or_else(|| {
+        fields
+            .get("ok")?
+            .get("usage")?
+            .get("estimated_cost")?
+            .get("usd")
+            .and_then(|usd| usd.as_f64().or_else(|| usd.as_str()?.parse::<f64>().ok()))
+    })
 }

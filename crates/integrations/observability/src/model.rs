@@ -18,11 +18,11 @@ pub enum Value {
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Bool(left), Self::Bool(right)) => left == right,
-            (Self::I64(left), Self::I64(right)) => left == right,
-            (Self::F64(left), Self::F64(right)) => left.to_bits() == right.to_bits(),
-            (Self::String(left), Self::String(right)) => left == right,
-            (Self::Strings(left), Self::Strings(right)) => left == right,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::I64(a), Self::I64(b)) => a == b,
+            (Self::F64(a), Self::F64(b)) => a.to_bits() == b.to_bits(),
+            (Self::String(a), Self::String(b)) => a == b,
+            (Self::Strings(a), Self::Strings(b)) => a == b,
             _ => false,
         }
     }
@@ -34,42 +34,38 @@ impl Hash for Value {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
-            Self::Bool(value) => value.hash(state),
-            Self::I64(value) => value.hash(state),
-            Self::F64(value) => value.to_bits().hash(state),
-            Self::String(value) => value.hash(state),
-            Self::Strings(value) => value.hash(state),
+            Self::Bool(v) => v.hash(state),
+            Self::I64(v) => v.hash(state),
+            Self::F64(v) => v.to_bits().hash(state),
+            Self::String(v) => v.hash(state),
+            Self::Strings(v) => v.hash(state),
         }
     }
 }
 
 impl From<bool> for Value {
-    fn from(value: bool) -> Self {
-        Self::Bool(value)
+    fn from(v: bool) -> Self {
+        Self::Bool(v)
     }
 }
-
 impl From<i64> for Value {
-    fn from(value: i64) -> Self {
-        Self::I64(value)
+    fn from(v: i64) -> Self {
+        Self::I64(v)
     }
 }
-
 impl From<f64> for Value {
-    fn from(value: f64) -> Self {
-        Self::F64(value)
+    fn from(v: f64) -> Self {
+        Self::F64(v)
     }
 }
-
 impl From<&'static str> for Value {
-    fn from(value: &'static str) -> Self {
-        Self::String(Cow::Borrowed(value))
+    fn from(v: &'static str) -> Self {
+        Self::String(Cow::Borrowed(v))
     }
 }
-
 impl From<String> for Value {
-    fn from(value: String) -> Self {
-        Self::String(Cow::Owned(value))
+    fn from(v: String) -> Self {
+        Self::String(Cow::Owned(v))
     }
 }
 
@@ -164,8 +160,8 @@ pub struct Resource {
 
 impl Resource {
     pub fn insert(&mut self, pair: KeyValue) {
-        match self.attributes.iter_mut().find(|held| held.key == pair.key) {
-            Some(held) => held.value = pair.value,
+        match self.attributes.iter_mut().find(|h| h.key == pair.key) {
+            Some(h) => h.value = pair.value,
             None => self.attributes.push(pair),
         }
     }
@@ -180,9 +176,9 @@ impl Resource {
         let mut merged = Self {
             attributes: self.attributes.clone(),
             schema_url: match (&self.schema_url, &other.schema_url) {
-                (Some(left), Some(right)) if left == right => Some(left.clone()),
+                (Some(a), Some(b)) if a == b => Some(a.clone()),
                 (Some(_), Some(_)) | (None, None) => None,
-                (None, Some(url)) | (Some(url), None) => Some(url.clone()),
+                (None, Some(u)) | (Some(u), None) => Some(u.clone()),
             },
         };
         for pair in &other.attributes {
@@ -195,18 +191,16 @@ impl Resource {
 #[derive(Debug)]
 pub enum ExportError {
     AlreadyShutdown,
-
     Timeout(std::time::Duration),
-
     InternalFailure(String),
 }
 
 impl std::fmt::Display for ExportError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::AlreadyShutdown => formatter.write_str("Shutdown already invoked"),
-            Self::Timeout(timeout) => write!(formatter, "Operation timed out after {timeout:?}"),
-            Self::InternalFailure(reason) => write!(formatter, "Operation failed: {reason}"),
+            Self::AlreadyShutdown => f.write_str("Shutdown already invoked"),
+            Self::Timeout(t) => write!(f, "Operation timed out after {t:?}"),
+            Self::InternalFailure(r) => write!(f, "Operation failed: {r}"),
         }
     }
 }

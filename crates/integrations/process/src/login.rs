@@ -1,3 +1,4 @@
+use nanocode_sync::{Atom, SingleFlight};
 use std::{
     collections::HashMap,
     ffi::{OsStr, OsString},
@@ -7,11 +8,12 @@ use std::{
     sync::{Arc, LazyLock},
 };
 
-use nanocode_sync::{Atom, SingleFlight};
-
 const UNDIFFED: [&str; 4] = ["PWD", "OLDPWD", "SHLVL", "_"];
-
 const MARK: &str = "nanocode-login-environment";
+const BASH_LOGIN: &str = "shopt -s login_shell; if [ -e /etc/profile ]; then . /etc/profile; fi; if [ -e ~/.bash_profile ]; then . ~/.bash_profile; elif [ -e ~/.bash_login ]; then . ~/.bash_login; elif [ -e ~/.profile ]; then . ~/.profile; fi; [ -z \"${BASH_ENV-}${POSIXLY_CORRECT-}\" ] || exit 1; ";
+
+#[derive(Clone, PartialEq, Eq)]
+struct Fingerprint(Vec<Option<[i64; 7]>>);
 
 struct Snapshot {
     shell: PathBuf,
@@ -31,9 +33,11 @@ pub(crate) async fn environment(
     environment: &[(OsString, OsString)],
     secrets: &[(OsString, OsString)],
 ) -> Result<Vec<(OsString, OsString)>, String> {
-    let current = SNAPSHOT.get().as_ref().clone().filter(|snapshot| {
-        snapshot.shell == shell && fingerprint(&snapshot.files) == snapshot.fingerprint
-    });
+    let current = SNAPSHOT
+        .get()
+        .as_ref()
+        .clone()
+        .filter(|s| s.shell == shell && fingerprint(&s.files) == s.fingerprint);
     let snapshot = match current {
         Some(snapshot) => snapshot,
         None => {
@@ -56,7 +60,7 @@ pub(crate) async fn environment(
 }
 
 fn undiffed(name: &OsStr) -> bool {
-    UNDIFFED.iter().any(|undiffed| name == *undiffed)
+    UNDIFFED.iter().any(|u| name == *u)
 }
 
 impl Snapshot {
@@ -65,14 +69,18 @@ impl Snapshot {
         environment: &[(OsString, OsString)],
         secrets: &[(OsString, OsString)],
     ) -> Vec<(OsString, OsString)> {
-        let mut applied: Vec<(OsString, OsString)> = self
+        let mut applied: Vec<_> = self
             .child
             .iter()
-            .filter(|(name, _)| !undiffed(name) && !self.dropped(name, environment))
+            .filter(|(name, _)| {
+                !undiffed(name)
+                    && !(self.origin.contains_key(name)
+                        && !environment.iter().any(|(listed, _)| listed == name))
+            })
             .cloned()
             .collect();
         for (name, value) in environment {
-            let secret = secrets.iter().any(|(secret, _)| secret == name);
+            let secret = secrets.iter().any(|(s, _)| s == name);
             if !secret && !undiffed(name) && self.origin.get(name) == Some(value) {
                 continue;
             }
@@ -81,53 +89,45 @@ impl Snapshot {
         }
         applied
     }
-
-    fn dropped(&self, name: &OsStr, environment: &[(OsString, OsString)]) -> bool {
-        self.origin.contains_key(name) && !environment.iter().any(|(listed, _)| listed == name)
-    }
 }
-
-#[derive(Clone, PartialEq, Eq)]
-struct Fingerprint(Vec<Option<[i64; 7]>>);
 
 fn fingerprint(files: &[PathBuf]) -> Fingerprint {
     Fingerprint(
         files
             .iter()
             .map(|file| {
-                std::fs::metadata(file).ok().map(|metadata| {
-                    [
-                        metadata.dev() as i64,
-                        metadata.ino() as i64,
-                        metadata.size() as i64,
-                        metadata.mtime(),
-                        metadata.mtime_nsec(),
-                        metadata.ctime(),
-                        metadata.ctime_nsec(),
-                    ]
-                })
+                let m = std::fs::metadata(file).ok()?;
+                Some([
+                    m.dev() as i64,
+                    m.ino() as i64,
+                    m.size() as i64,
+                    m.mtime(),
+                    m.mtime_nsec(),
+                    m.ctime(),
+                    m.ctime_nsec(),
+                ])
             })
             .collect(),
     )
 }
 
-fn startup_files(shell: &Path, environment: &HashMap<OsString, OsString>) -> Vec<PathBuf> {
-    let variable = |name: &str| environment.get(OsStr::new(name)).map(PathBuf::from);
-    let home = variable("HOME");
+fn startup_files(shell: &Path, env: &HashMap<OsString, OsString>) -> Vec<PathBuf> {
+    let var = |name: &str| env.get(OsStr::new(name)).map(PathBuf::from);
+    let home = var("HOME");
     let mut files = match shell.file_name().and_then(OsStr::to_str) {
         Some("zsh") => {
-            let dir = variable("ZDOTDIR").or(home);
-            let mut files = vec![PathBuf::from("/etc/zshenv")];
-            files.extend(dir.as_ref().map(|dir| dir.join(".zshenv")));
-            files.extend(["/etc/zprofile", "/etc/zlogin"].map(PathBuf::from));
-            if let Some(dir) = dir {
-                files.extend([".zprofile", ".zlogin"].map(|file| dir.join(file)));
+            let dir = var("ZDOTDIR").or(home);
+            let mut f = vec![PathBuf::from("/etc/zshenv")];
+            f.extend(dir.as_ref().map(|d| d.join(".zshenv")));
+            f.extend(["/etc/zprofile", "/etc/zlogin"].map(PathBuf::from));
+            if let Some(d) = dir {
+                f.extend([".zprofile", ".zlogin"].map(|n| d.join(n)));
             }
-            files
+            f
         }
         Some("bash") => {
-            let mut files: Vec<PathBuf> = variable("BASH_ENV").into_iter().collect();
-            files.extend(
+            let mut f: Vec<_> = var("BASH_ENV").into_iter().collect();
+            f.extend(
                 [
                     "/etc/profile",
                     "/etc/profile.d",
@@ -136,17 +136,16 @@ fn startup_files(shell: &Path, environment: &HashMap<OsString, OsString>) -> Vec
                 ]
                 .map(PathBuf::from),
             );
-            if let Some(home) = home {
-                files.extend(
-                    [".bash_profile", ".bash_login", ".profile", ".bashrc"]
-                        .map(|file| home.join(file)),
+            if let Some(h) = home {
+                f.extend(
+                    [".bash_profile", ".bash_login", ".profile", ".bashrc"].map(|n| h.join(n)),
                 );
             }
-            files
+            f
         }
         _ => {
             return home
-                .map(|home| home.join(".profile"))
+                .map(|h| h.join(".profile"))
                 .into_iter()
                 .chain([PathBuf::from("/etc/profile")])
                 .collect();
@@ -158,23 +157,23 @@ fn startup_files(shell: &Path, environment: &HashMap<OsString, OsString>) -> Vec
     files
 }
 
-const BASH_LOGIN: &str = "shopt -s login_shell; if [ -e /etc/profile ]; then . /etc/profile; fi; if [ -e ~/.bash_profile ]; then . ~/.bash_profile; elif [ -e ~/.bash_login ]; then . ~/.bash_login; elif [ -e ~/.profile ]; then . ~/.profile; fi; [ -z \"${BASH_ENV-}${POSIXLY_CORRECT-}\" ] || exit 1; ";
-
 async fn in_process(
     shell: &Path,
     workdir: &Path,
     launched: &[(OsString, OsString)],
     report: &str,
 ) -> Option<Vec<u8>> {
-    let psh = |name: &OsStr| name.as_encoded_bytes().starts_with(b"PSH_");
-    if shell.file_name() != Some(OsStr::new("bash")) || launched.iter().any(|(name, _)| psh(name)) {
+    if shell.file_name() != Some(OsStr::new("bash"))
+        || launched
+            .iter()
+            .any(|(name, _)| name.as_encoded_bytes().starts_with(b"PSH_"))
+    {
         return None;
     }
-    let mut environment = launched.to_vec();
-    environment.push((OsString::from("PSH_NAME"), shell.as_os_str().to_owned()));
-    let script = format!("{BASH_LOGIN}{report}");
-    let output = super::embedded::output(&script, workdir, &environment).await?;
-    (matches!(output.status, Ok(0)) && !output.stderr).then_some(output.stdout)
+    let mut env = launched.to_vec();
+    env.push((OsString::from("PSH_NAME"), shell.as_os_str().to_owned()));
+    let out = super::embedded::output(&format!("{BASH_LOGIN}{report}"), workdir, &env).await?;
+    (matches!(out.status, Ok(0)) && !out.stderr).then_some(out.stdout)
 }
 
 async fn probe(
@@ -187,7 +186,7 @@ async fn probe(
     let found = |stdout: &[u8]| {
         stdout
             .windows(mark.len())
-            .rposition(|window| window == mark)
+            .rposition(|w| w == mark)
             .map(|at| at + mark.len())
     };
     let reported = format!("printf '\\0%s\\0' {MARK}; command env -0");
@@ -217,20 +216,20 @@ async fn probe(
             output.stdout
         }
     };
-    let reported = found(&stdout)
+    let tail = found(&stdout)
         .map(|at| &stdout[at..])
         .ok_or_else(|| failed("did not report its environment".to_owned()))?;
-    let child: Vec<(OsString, OsString)> = reported
-        .split(|byte| *byte == 0)
+    let child: Vec<_> = tail
+        .split(|&b| b == 0)
         .filter_map(|entry| {
-            let equals = entry.iter().position(|byte| *byte == b'=')?;
+            let eq = entry.iter().position(|&b| b == b'=')?;
             Some((
-                OsString::from_vec(entry[..equals].to_vec()),
-                OsString::from_vec(entry[equals + 1..].to_vec()),
+                OsString::from_vec(entry[..eq].to_vec()),
+                OsString::from_vec(entry[eq + 1..].to_vec()),
             ))
         })
         .collect();
-    let reported: HashMap<OsString, OsString> = child.iter().cloned().collect();
+    let reported: HashMap<_, _> = child.iter().cloned().collect();
     let files = startup_files(shell, &reported);
     Ok(Snapshot {
         shell: shell.to_owned(),

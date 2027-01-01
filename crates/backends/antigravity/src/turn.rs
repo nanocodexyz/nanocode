@@ -1,12 +1,14 @@
 use crate::driver::{Inner, Progress, State, Turn, emit, response, response_with_parts};
 use crate::fold::Wrap;
-use crate::nanotools::RecoveredCall;
-use crate::profile::{Profile, SKIP_SIGNATURE, Thinking as ProfileThinking};
+use crate::nanotools::{RecoveredCall, ToolCallOutput};
+use crate::profile::{
+    LabelsMode, Prefix, Profile, Request, SKIP_SIGNATURE, Thinking as ProfileThinking,
+};
 use crate::prompts;
-use crate::request::Request;
+use crate::sim::{Mutation, mutated};
 use nanocode_agent_core::{
     BackendError, BackendFailure, CostStatus, GeminiTokens, NanocodeError, ReportedTurnUsage,
-    Result, SideAnswer, TurnResult, TurnUsage,
+    Result, ServiceTier, SideAnswer, TurnResult, TurnUsage,
     events::{AgentEventKind, AgentEventPublisher, RunFailure, RunFailureKind},
     input::{Prompt, PromptMessageRole},
 };
@@ -25,11 +27,18 @@ use serde_json::{Value, json};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
+const MODEL_STEP: &str = "model_call";
+pub(crate) const MOVED: &str = "The session moved to another server while this call ran, so its outcome is unknown. Check what it changed before you run it again.";
+const RUNNING: &str =
+    "This tool call is still running in the main conversation; its result is not available yet.";
+pub(crate) const INTERRUPTED: &str =
+    "Tool execution interrupted; outcome unknown. Check what it changed before you run it again.";
+
 pub(crate) fn transcript_prefix(
     mut old: impl std::io::BufRead,
     body: &[u8],
 ) -> std::io::Result<usize> {
-    if crate::sim::mutated(crate::sim::Mutation::TranscriptRewritten) {
+    if mutated(Mutation::TranscriptRewritten) {
         return Ok(0);
     }
     let mut matched = 0;
@@ -69,17 +78,32 @@ fn sync_transcript(path: &std::path::Path, body: &[u8]) -> std::io::Result<()> {
     Ok(())
 }
 
-const MODEL_STEP: &str = "model_call";
-pub(crate) const MOVED: &str = "The session moved to another server while this call ran, so its outcome is unknown. Check what it changed before you run it again.";
-const RUNNING: &str =
-    "This tool call is still running in the main conversation; its result is not available yet.";
-pub(crate) const INTERRUPTED: &str =
-    "Tool execution interrupted; outcome unknown. Check what it changed before you run it again.";
+fn truncate_utf8(text: &mut String, max: usize) -> bool {
+    if text.len() <= max {
+        return false;
+    }
+    let mut cut = max;
+    while !text.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    text.truncate(cut);
+    true
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Output {
     Published,
     Withheld,
+}
+
+#[derive(Default)]
+struct StreamTiming {
+    attempt_base: u32,
+    attempt_started_ns: Option<u64>,
+    send_ns: Option<u64>,
+    response_headers_ns: Option<u64>,
+    first_event: Option<u64>,
+    first_output: Option<u64>,
 }
 
 struct ModelStream<'a> {
@@ -88,12 +112,7 @@ struct ModelStream<'a> {
     output: Output,
     events: &'a AgentEventPublisher,
     started: nanocode_platform::Instant,
-    attempt_base: u32,
-    attempt_started_ns: Option<u64>,
-    send_ns: Option<u64>,
-    response_headers_ns: Option<u64>,
-    first_event: Option<u64>,
-    first_output: Option<u64>,
+    t: StreamTiming,
 }
 
 fn elapsed_ns(started: nanocode_platform::Instant) -> u64 {
@@ -104,17 +123,42 @@ impl ModelStream<'_> {
     fn observe(&mut self, event: StreamEvent<'_>) {
         match event {
             StreamEvent::AttemptStarted { .. } => {
-                self.attempt_started_ns = Some(elapsed_ns(self.started));
-                self.send_ns = None;
-                self.response_headers_ns = None;
-                self.first_event = None;
-                self.first_output = None;
+                self.t = StreamTiming {
+                    attempt_base: self.t.attempt_base,
+                    attempt_started_ns: Some(elapsed_ns(self.started)),
+                    ..StreamTiming::default()
+                };
             }
             StreamEvent::ResponseHeaders { send_ns, .. } => {
-                self.send_ns = Some(send_ns);
-                self.response_headers_ns = Some(elapsed_ns(self.started));
+                self.t.send_ns = Some(send_ns);
+                self.t.response_headers_ns = Some(elapsed_ns(self.started));
             }
-            StreamEvent::Part(part) => self.part(part),
+            StreamEvent::Part(part) => {
+                self.t
+                    .first_event
+                    .get_or_insert_with(|| elapsed_ns(self.started));
+                let Some(text) = part.text.as_deref().filter(|text| !text.is_empty()) else {
+                    return;
+                };
+                self.t
+                    .first_output
+                    .get_or_insert_with(|| elapsed_ns(self.started));
+                if self.output == Output::Withheld {
+                    return;
+                }
+                let (kind, payload) = if part.is_thought() {
+                    (
+                        AgentEventKind::ReasoningSummaryDelta,
+                        json!({"model_call_index": self.call, "text": text}),
+                    )
+                } else {
+                    (
+                        AgentEventKind::AssistantDelta,
+                        json!({"model_call_index": self.call, "item_id": format!("call-{}", self.call), "text": text}),
+                    )
+                };
+                emit(self.events, kind, payload);
+            }
             StreamEvent::Retrying {
                 attempt,
                 next_attempt,
@@ -123,9 +167,10 @@ impl ModelStream<'_> {
                 error,
                 error_class,
             } => {
-                self.first_event = None;
-                self.first_output = None;
-                if !crate::sim::mutated(crate::sim::Mutation::RetryEventMissing) {
+                self.t.first_event = None;
+                self.t.first_output = None;
+                if !mutated(Mutation::RetryEventMissing) {
+                    let base = self.t.attempt_base;
                     emit(
                         self.events,
                         AgentEventKind::ModelAttemptRetrying,
@@ -133,9 +178,9 @@ impl ModelStream<'_> {
                             "model_call_index": self.call,
                             "model": self.model,
                             "error_class": error_class,
-                            "attempt": attempt.saturating_add(self.attempt_base),
-                            "next_attempt": next_attempt.saturating_add(self.attempt_base),
-                            "max_attempts": max_attempts.saturating_add(u64::from(self.attempt_base)),
+                            "attempt": attempt.saturating_add(base),
+                            "next_attempt": next_attempt.saturating_add(base),
+                            "max_attempts": max_attempts.saturating_add(u64::from(base)),
                             "delay_ns": u64::try_from(delay.as_nanos()).unwrap_or(u64::MAX),
                             "error": error.to_string(),
                         }),
@@ -146,41 +191,14 @@ impl ModelStream<'_> {
         }
     }
 
-    fn part(&mut self, part: &Part) {
-        self.first_event
-            .get_or_insert_with(|| elapsed_ns(self.started));
-        let Some(text) = part.text.as_deref().filter(|text| !text.is_empty()) else {
-            return;
-        };
-        self.first_output
-            .get_or_insert_with(|| elapsed_ns(self.started));
-        if self.output == Output::Withheld {
-            return;
-        }
-        let call = self.call;
-        if part.is_thought() {
-            emit(
-                self.events,
-                AgentEventKind::ReasoningSummaryDelta,
-                json!({"model_call_index": call, "text": text}),
-            );
-        } else {
-            emit(
-                self.events,
-                AgentEventKind::AssistantDelta,
-                json!({"model_call_index": call, "item_id": format!("call-{call}"), "text": text}),
-            );
-        }
-    }
-
     fn timing(&self, duration_ns: u64, first_event_ns: u64) -> Value {
         json!({
             "replayed": false,
-            "attempt_started_ns": self.attempt_started_ns,
-            "send_ns": self.send_ns,
-            "response_headers_ns": self.response_headers_ns,
+            "attempt_started_ns": self.t.attempt_started_ns,
+            "send_ns": self.t.send_ns,
+            "response_headers_ns": self.t.response_headers_ns,
             "first_event_ns": first_event_ns,
-            "first_output_ns": self.first_output,
+            "first_output_ns": self.t.first_output,
             "response_completed_ns": duration_ns,
             "total_ns": duration_ns,
         })
@@ -205,7 +223,7 @@ impl std::error::Error for ModelFailure {}
 
 impl BackendFailure for ModelFailure {
     fn run_failure(&self) -> RunFailure {
-        RunFailure::provider(self.kind, self.retryable(), None)
+        RunFailure::provider(self.kind, self.retryable, None)
     }
 
     fn retryable(&self) -> bool {
@@ -229,10 +247,8 @@ fn model_error(error: &ClientError) -> NanocodeError {
         ClientError::Blocked(_) | ClientError::InvalidRequest(_) => RunFailureKind::RequestRejected,
         ClientError::Decode(_) => RunFailureKind::Provider,
     };
-    let overflow = kind == RunFailureKind::ContextWindowExceeded;
     let retryable = error.retryable();
-    assert!(!(overflow && retryable));
-    assert!(!matches!(error, ClientError::Interrupted(_)));
+    assert!(!(kind == RunFailureKind::ContextWindowExceeded && retryable));
     NanocodeError::Response(BackendError(Box::new(ModelFailure {
         message: error.to_string(),
         retryable,
@@ -245,39 +261,24 @@ fn model_error(error: &ClientError) -> NanocodeError {
     })))
 }
 
-fn refused_media(error: &NanocodeError) -> bool {
-    matches!(
-        error,
-        NanocodeError::Response(backend) if backend
-            .0
-            .as_any()
-            .downcast_ref::<ModelFailure>()
-            .is_some_and(|failure| failure.refused_media)
-    )
+fn model_failure(error: &NanocodeError) -> Option<&ModelFailure> {
+    let NanocodeError::Response(backend) = error else {
+        return None;
+    };
+    backend.0.as_any().downcast_ref::<ModelFailure>()
 }
 
 fn is_context_overflow(error: &NanocodeError) -> bool {
-    let NanocodeError::Response(backend) = error else {
-        return false;
-    };
-    let overflow = backend
-        .0
-        .as_any()
-        .downcast_ref::<ModelFailure>()
-        .is_some_and(|failure| failure.kind == RunFailureKind::ContextWindowExceeded);
-    assert!(!overflow || !backend.0.retryable());
-    assert!(matches!(error, NanocodeError::Response(_)));
-    overflow
+    model_failure(error)
+        .is_some_and(|failure| failure.kind == RunFailureKind::ContextWindowExceeded)
 }
 
 pub(crate) fn normalize(parts: Vec<Part>, skip: bool) -> Vec<Part> {
-    let echo_raw_thoughts = crate::sim::mutated(crate::sim::Mutation::RawThoughtsEchoed);
+    let echo_raw_thoughts = mutated(Mutation::RawThoughtsEchoed);
     let has_signed_non_call = parts.iter().any(|part| {
         !part.is_thought() && part.function_call.is_none() && part.thought_signature.is_some()
     });
-    let mut carry = None;
-    let mut first_non_thought = true;
-    let mut first_call = true;
+    let (mut carry, mut first_non_thought, mut first_call) = (None, true, true);
     let mut out = Vec::with_capacity(parts.len());
     for mut part in parts {
         if part.is_thought() {
@@ -338,6 +339,28 @@ struct Ran {
     truncated: bool,
 }
 
+impl Ran {
+    fn plain(key: &'static str, output: ToolCallOutput) -> Self {
+        Self {
+            key,
+            body: output.text,
+            parts: output.parts,
+            wrapped: None,
+            truncated: output.truncated,
+        }
+    }
+
+    fn error(body: String) -> Self {
+        Self {
+            key: "error",
+            body,
+            parts: Vec::new(),
+            wrapped: None,
+            truncated: false,
+        }
+    }
+}
+
 enum RecoveredTool {
     Found(Ran),
     Unsent,
@@ -372,39 +395,8 @@ struct StreamReply {
     recovery_usage: crate::driver::Usage,
 }
 
-enum FinishRecovery {
-    Continue,
-    Retry,
-}
-
-impl FinishRecovery {
-    fn from_reply(reply: &Reply) -> Option<Self> {
-        let reason = reply.finish_reason.as_deref()?;
-        if reason.eq_ignore_ascii_case("MALFORMED_FUNCTION_CALL") {
-            Some(Self::Retry)
-        } else if reason.eq_ignore_ascii_case("MAX_TOKENS") && !has_calls(&reply.parts) {
-            Some(Self::Continue)
-        } else {
-            None
-        }
-    }
-}
-
 fn has_calls(parts: &[Part]) -> bool {
     parts.iter().any(|part| part.function_call.is_some())
-}
-
-fn extend_reply(contents: &mut Arc<Vec<Content>>, partial: &mut String, parts: &[Part]) {
-    assert!(!has_calls(parts));
-    let text = visible(parts);
-    let contents = Arc::make_mut(contents);
-    if !text.is_empty() {
-        partial.push_str(&text);
-        contents.push(Content::model(vec![Part::text(text)]));
-    }
-    contents.push(Content::user(vec![Part::text(system_message(
-        "The output limit cut this response short. Continue directly from where it stopped.",
-    ))]));
 }
 
 fn prepend_partial(parts: &mut Vec<Part>, mut partial: String) {
@@ -433,14 +425,13 @@ async fn stream_reply(
     let mut recovery_usage = crate::driver::Usage::default();
     let mut partial = String::new();
     let mut attempts = 0u32;
-    let mut remaining =
-        if recover && !crate::sim::mutated(crate::sim::Mutation::FinishRecoverySkipped) {
-            client.max_retries()
-        } else {
-            0
-        };
+    let mut remaining = if recover && !mutated(Mutation::FinishRecoverySkipped) {
+        client.max_retries()
+    } else {
+        0
+    };
     loop {
-        stream.attempt_base = attempts;
+        stream.t.attempt_base = attempts;
         let (mut reply, used, served_priority) = client
             .stream_contents_with_tier(
                 &request.profile.model,
@@ -450,11 +441,16 @@ async fn stream_reply(
             )
             .await?;
         attempts = attempts.saturating_add(used);
-        let priority = nanocode_agent_core::ServiceTier::from_fast_mode(request.fast_mode)
-            .served(served_priority.map(nanocode_agent_core::ServiceTier::from_fast_mode))
-            != nanocode_agent_core::ServiceTier::Standard;
-        let recovery = FinishRecovery::from_reply(&reply).filter(|_| remaining > 0);
-        let Some(recovery) = recovery else {
+        let priority = ServiceTier::from_fast_mode(request.fast_mode)
+            .served(served_priority.map(ServiceTier::from_fast_mode))
+            != ServiceTier::Standard;
+        let reason = reply.finish_reason.as_deref();
+        let retry_malformed = remaining > 0
+            && reason.is_some_and(|r| r.eq_ignore_ascii_case("MALFORMED_FUNCTION_CALL"));
+        let continue_max = remaining > 0
+            && !has_calls(&reply.parts)
+            && reason.is_some_and(|r| r.eq_ignore_ascii_case("MAX_TOKENS"));
+        if !retry_malformed && !continue_max {
             prepend_partial(&mut reply.parts, partial);
             return Ok(StreamReply {
                 reply,
@@ -462,26 +458,31 @@ async fn stream_reply(
                 priority,
                 recovery_usage,
             });
-        };
+        }
         remaining -= 1;
         recovery_usage.add(reply.usage, priority);
-        match recovery {
-            FinishRecovery::Continue => {
-                extend_reply(&mut request.contents, &mut partial, &reply.parts);
+        if continue_max {
+            let text = visible(&reply.parts);
+            let contents = Arc::make_mut(&mut request.contents);
+            if !text.is_empty() {
+                partial.push_str(&text);
+                contents.push(Content::model(vec![Part::text(text)]));
             }
-            FinishRecovery::Retry => {
-                let error = ClientError::Decode(
-                    "response stopped with finish_reason=MALFORMED_FUNCTION_CALL".to_owned(),
-                );
-                stream.observe(StreamEvent::Retrying {
-                    attempt: used,
-                    next_attempt: used.saturating_add(1),
-                    max_attempts: u64::from(used) + u64::from(remaining) + 1,
-                    delay: std::time::Duration::ZERO,
-                    error: &error,
-                    error_class: "malformed_function_call",
-                });
-            }
+            contents.push(Content::user(vec![Part::text(system_message(
+                "The output limit cut this response short. Continue directly from where it stopped.",
+            ))]));
+        } else {
+            let error = ClientError::Decode(
+                "response stopped with finish_reason=MALFORMED_FUNCTION_CALL".to_owned(),
+            );
+            stream.observe(StreamEvent::Retrying {
+                attempt: used,
+                next_attempt: used.saturating_add(1),
+                max_attempts: u64::from(used) + u64::from(remaining) + 1,
+                delay: std::time::Duration::ZERO,
+                error: &error,
+                error_class: "malformed_function_call",
+            });
         }
     }
 }
@@ -516,56 +517,21 @@ pub(crate) fn effort(profile: &Profile) -> String {
     }
 }
 
-fn model_call_span(
-    session_id: &str,
-    call_index: u64,
-    model: &str,
-    reasoning_mode: &str,
-    effort: &str,
-    input_item_count: usize,
-) -> Span {
-    info_span!(
-        target: "nanocode",
-        "model.call",
-        otel.kind = "internal",
-        otel.status_code = Empty,
-        session.id = session_id,
-        model,
-        reasoning.mode = reasoning_mode,
-        reasoning.effort = effort,
-        model.call_index = call_index,
-        model.input.item_count = input_item_count,
-        model.attempts = Empty,
-        model.response.status = Empty,
-        model.output.item_count = Empty,
-        model.tool_call_count = Empty,
-        status = Empty,
-        duration_ns = Empty,
-        input_tokens = Empty,
-        cached_input_tokens = Empty,
-        cache_write_input_tokens = Empty,
-        output_tokens = Empty,
-        reasoning_output_tokens = Empty,
-        total_tokens = Empty,
-        time_to_first_event_ns = Empty,
-        time_to_first_output_ns = Empty,
-    )
-}
-
 impl crate::driver::Usage {
     fn add(&mut self, usage: nanocode_backend_antigravity_client::Usage, priority: bool) {
         let output = usage.candidates_token_count + usage.thoughts_token_count;
-        self.input += usage.prompt_token_count;
-        self.cached += usage.cached_content_token_count;
-        self.output += output;
-        self.reasoning += usage.thoughts_token_count;
-        self.total += usage.total_token_count;
-        if priority {
-            let tokens = self.priority.get_or_insert_default();
-            tokens.input_tokens += usage.prompt_token_count;
-            tokens.cached_input_tokens += usage.cached_content_token_count;
-            tokens.output_tokens += output;
-        }
+        self.merge(Self {
+            input: usage.prompt_token_count,
+            cached: usage.cached_content_token_count,
+            output,
+            reasoning: usage.thoughts_token_count,
+            total: usage.total_token_count,
+            priority: priority.then_some(GeminiTokens {
+                input_tokens: usage.prompt_token_count,
+                cached_input_tokens: usage.cached_content_token_count,
+                output_tokens: output,
+            }),
+        });
     }
 
     const fn has_tokens(self) -> bool {
@@ -598,9 +564,9 @@ fn call_billing(model: &str, call: crate::driver::Usage) -> ModelCallBilling {
     };
     ModelCallBilling {
         service_tier: if call.priority.is_some() {
-            nanocode_agent_core::ServiceTier::Priority
+            ServiceTier::Priority
         } else {
-            nanocode_agent_core::ServiceTier::Standard
+            ServiceTier::Standard
         },
         cost,
     }
@@ -608,7 +574,7 @@ fn call_billing(model: &str, call: crate::driver::Usage) -> ModelCallBilling {
 
 pub(crate) fn reported(model: &str, usage: crate::driver::Usage) -> TurnUsage {
     let has_usage = usage.has_tokens();
-    let estimated_cost = (has_usage && !crate::sim::mutated(crate::sim::Mutation::CostDropped))
+    let estimated_cost = (has_usage && !mutated(Mutation::CostDropped))
         .then(|| {
             GeminiTokens {
                 input_tokens: usage.input,
@@ -679,6 +645,32 @@ async fn steered(preempt: Option<&mut nanocode_sync::watch::Receiver<u64>>) {
     std::future::pending::<()>().await;
 }
 
+fn fail_model_call(
+    span: &Span,
+    events: &AgentEventPublisher,
+    call: u64,
+    model: &str,
+    started: nanocode_platform::Instant,
+    status: &str,
+    error: impl std::fmt::Display,
+) {
+    let duration_ns = elapsed_ns(started);
+    span.record("status", status);
+    span.record("otel.status_code", "ERROR");
+    span.record("duration_ns", duration_ns);
+    emit(
+        events,
+        AgentEventKind::ModelCallFailed,
+        json!({
+            "call_index": call,
+            "model_call_index": call,
+            "model": model,
+            "duration_ns": duration_ns,
+            "error": error.to_string(),
+        }),
+    );
+}
+
 impl State {
     fn phase(&self) -> Phase {
         match self.contents.last() {
@@ -691,10 +683,11 @@ impl State {
     }
 
     pub(crate) fn open_ids(&self, turn: &str) -> Vec<String> {
-        if !matches!(self.phase(), Phase::Calls) {
-            return Vec::new();
-        }
-        let Some(last) = self.contents.last() else {
+        let Some(last) = self
+            .contents
+            .last()
+            .filter(|_| matches!(self.phase(), Phase::Calls))
+        else {
             return Vec::new();
         };
         let mut ids = crate::record::call_ids(turn, self.calls.saturating_sub(1), &last.parts);
@@ -703,13 +696,14 @@ impl State {
     }
 
     pub(crate) fn close_calls(&mut self, answer: &str) {
-        if !matches!(self.phase(), Phase::Calls) {
-            return;
-        }
-        let Some(last) = self.contents.last() else {
+        let Some(last) = self
+            .contents
+            .last()
+            .filter(|_| matches!(self.phase(), Phase::Calls))
+        else {
             return;
         };
-        let calls = last.calls().cloned().collect::<Vec<_>>();
+        let calls: Vec<_> = last.calls().cloned().collect();
         let mut responses = std::mem::take(&mut self.progress.responses);
         for call in calls.iter().skip(responses.len()) {
             responses.push(response(call, "error", answer.to_owned()));
@@ -720,7 +714,7 @@ impl State {
 
 impl Inner {
     pub(crate) fn origin(&self, context: Option<Arc<str>>) -> Origin {
-        if crate::sim::mutated(crate::sim::Mutation::OriginMissing) {
+        if mutated(Mutation::OriginMissing) {
             return Origin::default();
         }
         Origin {
@@ -730,47 +724,18 @@ impl Inner {
     }
 
     pub(crate) fn compaction_origin(&self, context: Option<Arc<str>>) -> Origin {
-        if crate::sim::mutated(crate::sim::Mutation::CompactionOriginMissing) {
+        if mutated(Mutation::CompactionOriginMissing) {
             return Origin::default();
         }
         self.origin(context)
     }
 
     fn rendered_contents(&self, state: &State) -> Arc<Vec<Content>> {
-        let profile = self.profile.get();
-        let contents = match profile.gemini {
-            true => {
-                crate::clearing::clear_contents(&state.contents, self.config.tool_result_clearing)
-            }
-            false => Arc::clone(&state.contents),
-        };
-        assert!(contents.len() == state.contents.len());
-        assert!(profile.gemini || Arc::ptr_eq(&contents, &state.contents));
-        contents
-    }
-
-    pub(crate) async fn request(
-        &self,
-        state: &State,
-        kind: RequestKind<'_>,
-        max_output_tokens: u32,
-        call: u64,
-        output: Output,
-        events: &AgentEventPublisher,
-        preempt: Option<&mut nanocode_sync::watch::Receiver<u64>>,
-    ) -> Result<RequestOutcome> {
-        let contents = self.rendered_contents(state);
-        self.request_contents(
-            contents,
-            state,
-            kind,
-            max_output_tokens,
-            call,
-            output,
-            events,
-            preempt,
-        )
-        .await
+        if self.profile.get().gemini {
+            crate::clearing::clear_contents(&state.contents, self.config.tool_result_clearing)
+        } else {
+            Arc::clone(&state.contents)
+        }
     }
 
     #[expect(
@@ -803,6 +768,7 @@ impl Inner {
             }
             RequestKind::Extra(_) => Vec::new(),
         };
+        let fast_mode = self.fast_mode();
         let request = Request {
             contents,
             extra: extra.as_ref(),
@@ -813,17 +779,16 @@ impl Inner {
             call,
             max_output_tokens,
             execution: state.last_execution.as_deref(),
-            labels: crate::request::LabelsMode::for_route(&config.client.endpoint().route),
-            fast_mode: self.fast_mode(),
+            labels: LabelsMode::for_route(&config.client.endpoint().route),
+            fast_mode,
         };
         let effort_label = effort(&profile);
         let input_item_count = request.contents.len() + usize::from(extra.is_some());
-        let context_window = (!crate::sim::mutated(
-            crate::sim::Mutation::ModelCallContextWindowMissing,
-        ))
-        .then(|| nanocode_types::events::ModelCallContextWindow {
-            tokens: profile.context_window,
-            auto_compact_token_limit: Some(self.compaction_limit()),
+        let context_window = (!mutated(Mutation::ModelCallContextWindowMissing)).then(|| {
+            nanocode_types::events::ModelCallContextWindow {
+                tokens: profile.context_window,
+                auto_compact_token_limit: Some(self.compaction_limit()),
+            }
         });
         emit(
             events,
@@ -837,16 +802,34 @@ impl Inner {
                 "context_window": context_window,
             }),
         );
-        let span = if crate::sim::mutated(crate::sim::Mutation::ModelCallSpanMissing) {
+        let span = if mutated(Mutation::ModelCallSpanMissing) {
             Span::none()
         } else {
-            model_call_span(
-                &config.session,
-                call,
-                &profile.model,
-                "standard",
-                &effort_label,
-                input_item_count,
+            info_span!(
+                target: "nanocode",
+                "model.call",
+                otel.kind = "internal",
+                otel.status_code = Empty,
+                session.id = config.session.as_str(),
+                model = profile.model.as_str(),
+                reasoning.mode = "standard",
+                reasoning.effort = effort_label.as_str(),
+                model.call_index = call,
+                model.input.item_count = input_item_count,
+                model.attempts = Empty,
+                model.response.status = Empty,
+                model.output.item_count = Empty,
+                model.tool_call_count = Empty,
+                status = Empty,
+                duration_ns = Empty,
+                input_tokens = Empty,
+                cached_input_tokens = Empty,
+                cache_write_input_tokens = Empty,
+                output_tokens = Empty,
+                reasoning_output_tokens = Empty,
+                total_tokens = Empty,
+                time_to_first_event_ns = Empty,
+                time_to_first_output_ns = Empty,
             )
         };
         let started = nanocode_platform::now();
@@ -856,32 +839,12 @@ impl Inner {
             output,
             events,
             started,
-            attempt_base: 0,
-            attempt_started_ns: None,
-            send_ns: None,
-            response_headers_ns: None,
-            first_event: None,
-            first_output: None,
+            t: StreamTiming::default(),
         };
         let recover = matches!(kind, RequestKind::Reply { .. });
-        let fast_mode = request.fast_mode;
         let reply = nanocode_sync::select! {
             () = steered(preempt) => {
-                let duration_ns = elapsed_ns(started);
-                span.record("status", "cancelled");
-                span.record("otel.status_code", "ERROR");
-                span.record("duration_ns", duration_ns);
-                emit(
-                    events,
-                    AgentEventKind::ModelCallFailed,
-                    json!({
-                        "call_index": call,
-                        "model_call_index": call,
-                        "model": profile.model,
-                        "duration_ns": duration_ns,
-                        "error": "a steer preempted this model call",
-                    }),
-                );
+                fail_model_call(&span, events, call, &profile.model, started, "cancelled", "a steer preempted this model call");
                 return Ok(RequestOutcome::Preempted);
             }
             reply = stream_reply(&config.client, request, &mut stream, recover)
@@ -895,7 +858,6 @@ impl Inner {
         } = match reply {
             Ok(reply) => reply,
             Err(error) => {
-                let duration_ns = elapsed_ns(started);
                 let failure = model_error(&error);
                 let status = if matches!(
                     failure,
@@ -905,20 +867,7 @@ impl Inner {
                 } else {
                     "failed"
                 };
-                span.record("status", status);
-                span.record("otel.status_code", "ERROR");
-                span.record("duration_ns", duration_ns);
-                emit(
-                    events,
-                    AgentEventKind::ModelCallFailed,
-                    json!({
-                        "call_index": call,
-                        "model_call_index": call,
-                        "model": profile.model,
-                        "duration_ns": duration_ns,
-                        "error": error.to_string(),
-                    }),
-                );
+                fail_model_call(&span, events, call, &profile.model, started, status, &error);
                 return Err(failure);
             }
         };
@@ -926,7 +875,7 @@ impl Inner {
         usage.add(reply.usage, priority);
         let total_tokens = usage.total.max(usage.input + usage.output);
         let duration_ns = elapsed_ns(started);
-        let first_event_ns = stream.first_event.unwrap_or(duration_ns);
+        let first_event_ns = stream.t.first_event.unwrap_or(duration_ns);
         let finish_status = reply
             .finish_reason
             .as_deref()
@@ -937,7 +886,7 @@ impl Inner {
             .iter()
             .filter(|part| part.function_call.is_some())
             .count();
-        let reported_attempt = if crate::sim::mutated(crate::sim::Mutation::RetryAttemptLost) {
+        let reported_attempt = if mutated(Mutation::RetryAttemptLost) {
             1
         } else {
             attempts
@@ -953,7 +902,7 @@ impl Inner {
         span.record("reasoning_output_tokens", usage.reasoning);
         span.record("total_tokens", total_tokens);
         span.record("time_to_first_event_ns", first_event_ns);
-        if let Some(first_output_ns) = stream.first_output {
+        if let Some(first_output_ns) = stream.t.first_output {
             span.record("time_to_first_output_ns", first_output_ns);
         }
         span.record("status", "completed");
@@ -969,42 +918,31 @@ impl Inner {
             "status": finish_status,
             "duration_ns": duration_ns,
             "time_to_first_event_ns": first_event_ns,
-            "time_to_first_output_ns": stream.first_output,
+            "time_to_first_output_ns": stream.t.first_output,
             "tool_calls": tool_calls,
             "usage": {
                 "input_tokens": usage.input,
-                "input_tokens_details": {
-                    "cached_tokens": usage.cached,
-                    "cache_write_tokens": 0,
-                },
+                "input_tokens_details": {"cached_tokens": usage.cached, "cache_write_tokens": 0},
                 "output_tokens": usage.output,
                 "output_tokens_details": {"reasoning_tokens": usage.reasoning},
                 "total_tokens": total_tokens,
             },
         });
-        if let Some(object) = completed.as_object_mut() {
-            if matches!(kind, RequestKind::Extra(_)) {
-                object.insert("outside_turn_usage".to_owned(), Value::Bool(true));
-            }
-            if fast_mode || usage.priority.is_some() {
-                object.insert(
-                    "service_tier".to_owned(),
-                    json!(if usage.priority.is_some() {
-                        "priority"
-                    } else {
-                        "standard"
-                    }),
-                );
-            }
-            if !crate::sim::mutated(crate::sim::Mutation::TimingDropped) {
-                object.insert(
-                    "timing".to_owned(),
-                    stream.timing(duration_ns, first_event_ns),
-                );
-            }
-            if !carried_results.is_empty() {
-                object.insert("tool_results".to_owned(), json!(carried_results));
-            }
+        if matches!(kind, RequestKind::Extra(_)) {
+            completed["outside_turn_usage"] = Value::Bool(true);
+        }
+        if fast_mode || usage.priority.is_some() {
+            completed["service_tier"] = json!(if usage.priority.is_some() {
+                "priority"
+            } else {
+                "standard"
+            });
+        }
+        if !mutated(Mutation::TimingDropped) {
+            completed["timing"] = stream.timing(duration_ns, first_event_ns);
+        }
+        if !carried_results.is_empty() {
+            completed["tool_results"] = json!(carried_results);
         }
         emit(events, AgentEventKind::ModelCallCompleted, completed);
         self.log_usage(call, &profile.model, usage);
@@ -1016,8 +954,8 @@ impl Inner {
                     .has_tokens()
                     .then(|| Box::new(recovery_usage)),
                 duration_ns,
-                time_to_first_event_ns: stream.first_event,
-                time_to_first_output_ns: stream.first_output,
+                time_to_first_event_ns: stream.t.first_event,
+                time_to_first_output_ns: stream.t.first_output,
             },
         ))
     }
@@ -1051,23 +989,16 @@ impl Inner {
             return;
         };
         let logs = logs.clone();
-        let mut full = String::new();
-        let mut compact = String::new();
+        let (mut full, mut compact) = (String::new(), String::new());
         for (index, content) in state.transcript.iter().flatten().enumerate() {
-            let line = content.to_json().encode();
-            full.push_str(&line);
+            full.push_str(&content.to_json().encode());
             full.push('\n');
             let mut truncated = Vec::new();
             let mut short = content.clone();
             for part in short.parts_mut() {
                 if let Some(text) = part.text.as_mut()
-                    && text.len() > 2_000
+                    && truncate_utf8(text, 2_000)
                 {
-                    let mut cut = 2_000;
-                    while !text.is_char_boundary(cut) {
-                        cut -= 1;
-                    }
-                    text.truncate(cut);
                     truncated.push("text");
                 }
                 if let Some(response) = part.function_response.as_mut()
@@ -1075,13 +1006,8 @@ impl Inner {
                 {
                     for (key, value) in map.iter_mut() {
                         if let Value::String(body) = value
-                            && body.len() > 2_000
+                            && truncate_utf8(body, 2_000)
                         {
-                            let mut cut = 2_000;
-                            while !body.is_char_boundary(cut) {
-                                cut -= 1;
-                            }
-                            body.truncate(cut);
                             truncated.push(if key == "error" { "error" } else { "output" });
                         }
                     }
@@ -1100,9 +1026,9 @@ impl Inner {
         }
         let save = move || {
             std::fs::create_dir_all(&logs)?;
-            let first = sync_transcript(&logs.join("transcript_full.jsonl"), full.as_bytes());
-            let second = sync_transcript(&logs.join("transcript.jsonl"), compact.as_bytes());
-            first.and(second)
+            sync_transcript(&logs.join("transcript_full.jsonl"), full.as_bytes()).and(
+                sync_transcript(&logs.join("transcript.jsonl"), compact.as_bytes()),
+            )
         };
         #[cfg(not(target_family = "wasm"))]
         let result = nanocode_platform::spawn_blocking(save)
@@ -1123,15 +1049,16 @@ impl Inner {
         events: &AgentEventPublisher,
     ) -> Result<(Reply, u64)> {
         let output_tokens = self.profile.get().compaction_output_tokens;
-        let output = match crate::sim::mutated(crate::sim::Mutation::CompactionStreamed) {
-            true => Output::Published,
-            false => Output::Withheld,
+        let output = if mutated(Mutation::CompactionStreamed) {
+            Output::Published
+        } else {
+            Output::Withheld
         };
         let mut contents = self.rendered_contents(state);
         let mut call = state.calls;
         let mut cleared_all = false;
         loop {
-            let reply = self
+            match self
                 .request_contents(
                     Arc::clone(&contents),
                     state,
@@ -1142,19 +1069,13 @@ impl Inner {
                     events,
                     None,
                 )
-                .await;
-            match reply {
-                Ok(RequestOutcome::Reply(reply, _)) => {
-                    assert!(call >= state.calls);
-                    assert!(call < u64::MAX || state.calls == u64::MAX);
-                    return Ok((reply, call.saturating_add(1)));
-                }
+                .await
+            {
+                Ok(RequestOutcome::Reply(reply, _)) => return Ok((reply, call.saturating_add(1))),
                 Ok(RequestOutcome::Preempted) => return Err(NanocodeError::TurnCancelled),
                 Err(error)
                     if is_context_overflow(&error)
-                        && !crate::sim::mutated(
-                            crate::sim::Mutation::CompactionOverflowNotRecovered,
-                        ) =>
+                        && !mutated(Mutation::CompactionOverflowNotRecovered) =>
                 {
                     if !cleared_all {
                         cleared_all = true;
@@ -1185,48 +1106,57 @@ impl Inner {
         emit(events, AgentEventKind::ModelCompactionStarted, json!({}));
         self.write_transcript(state).await;
         self.before_compaction(state).await;
-        let extra = Content::user(vec![match instructions {
-            Some(text) => Part::text(format!(
-                "{}\n\n## Compact Instructions\n{text}",
-                prompts::COMPACTION
-            )),
-            None => Part::text(prompts::COMPACTION),
-        }]);
-        let (reply, next_calls) = match self.compact_reply(state, &extra, events).await {
-            Ok(outcome) => outcome,
-            Err(NanocodeError::TurnCancelled) => return Err(NanocodeError::TurnCancelled),
-            Err(error) => {
-                emit(
-                    events,
-                    AgentEventKind::ModelCompactionFailed,
-                    json!({"error": error.to_string()}),
-                );
-                return Err(error);
-            }
-        };
-        if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), false) {
+        let result = self.compact_inner(state, events, instructions).await;
+        if let Err(error) = &result
+            && !matches!(error, NanocodeError::TurnCancelled)
+        {
             emit(
                 events,
                 AgentEventKind::ModelCompactionFailed,
                 json!({"error": error.to_string()}),
             );
+        }
+        result
+    }
+
+    async fn compact_inner(
+        &self,
+        state: &mut State,
+        events: &AgentEventPublisher,
+        instructions: Option<&str>,
+    ) -> Result<()> {
+        let extra = Content::user(vec![Part::text(match instructions {
+            Some(text) => format!("{}\n\n## Compact Instructions\n{text}", prompts::COMPACTION),
+            None => prompts::COMPACTION.to_owned(),
+        })]);
+        let (reply, next_calls) = self.compact_reply(state, &extra, events).await?;
+        if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), false) {
             return Err(error);
         }
         state.calls = next_calls;
-        let has_tool_call = reply.parts.iter().any(|part| part.function_call.is_some());
         let summary = visible(&reply.parts);
-        if has_tool_call || summary.trim().is_empty() {
-            let error = NanocodeError::InvalidRequest(
+        if has_calls(&reply.parts) || summary.trim().is_empty() {
+            return Err(NanocodeError::InvalidRequest(
                 "Antigravity compaction returned an empty or tool-calling reply".into(),
-            );
-            emit(
-                events,
-                AgentEventKind::ModelCompactionFailed,
-                json!({"error": error.to_string()}),
-            );
-            return Err(error);
+            ));
         }
-        let summary = self.compaction_content(state, summary.trim()).await;
+        let keep = self.profile.get().max_user_requests;
+        let requests = &state.requests[state.requests.len().saturating_sub(keep)..];
+        let mut text = prompts::context_summary(
+            &local_timestamp(nanocode_platform::system_time()),
+            requests,
+            summary.trim(),
+            self.config.logs.is_some(),
+        );
+        if let Some(hook) = &self.config.compaction_hooks.after
+            && let Some(context) = hook(self.config.session.clone()).await
+            && !context.trim().is_empty()
+            && !mutated(Mutation::CompactionContextDropped)
+        {
+            text.push_str("\n\n");
+            text.push_str(&system_message(&context));
+        }
+        let summary = Content::user(vec![Part::text(text)]);
         if let Some(transcript) = state.transcript.as_mut() {
             transcript.push(summary.clone());
         }
@@ -1238,36 +1168,14 @@ impl Inner {
         Ok(())
     }
 
-    async fn compaction_content(&self, state: &State, summary: &str) -> Content {
-        let keep = self.profile.get().max_user_requests;
-        let requests = &state.requests[state.requests.len().saturating_sub(keep)..];
-        let mut text = prompts::context_summary(
-            &local_timestamp(Self::now()),
-            requests,
-            summary,
-            self.config.logs.is_some(),
-        );
-        if let Some(hook) = &self.config.compaction_hooks.after
-            && let Some(context) = hook(self.config.session.clone()).await
-            && !context.trim().is_empty()
-            && !crate::sim::mutated(crate::sim::Mutation::CompactionContextDropped)
-        {
-            text.push_str("\n\n");
-            text.push_str(&system_message(&context));
-        }
-        Content::user(vec![Part::text(text)])
-    }
-
     fn context<'a>(
         &'a self,
         call_id: &'a str,
         turn: &'a Turn,
         instruction_revision: Option<u64>,
     ) -> ToolContext<'a> {
-        let revision = instruction_revision
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::RevisionMissing));
-        let host_context = (!crate::sim::mutated(crate::sim::Mutation::HostContextMissing))
-            .then_some(&*turn.host_context);
+        let revision = instruction_revision.filter(|_| !mutated(Mutation::RevisionMissing));
+        let host_context = (!mutated(Mutation::HostContextMissing)).then_some(&*turn.host_context);
         ToolContext::new(
             self.config.model.as_str(),
             &self.config.session,
@@ -1295,45 +1203,26 @@ impl Inner {
             .as_ref()
             .is_some_and(crate::facts::AntigravityFacts::reconciles_results);
         let created = (!reconciles
-            || crate::sim::mutated(crate::sim::Mutation::FactsResultStamped)
-            || crate::sim::mutated(crate::sim::Mutation::FactsResultFormatted))
-        .then(Self::now);
+            || mutated(Mutation::FactsResultStamped)
+            || mutated(Mutation::FactsResultFormatted))
+        .then(nanocode_platform::system_time);
         let nano = &self.config.nano;
         if !nano.handles(name) {
-            return Ran {
-                key: "error",
-                body: format!("Encountered error in tool validation: tool {name:?} not found"),
-                parts: Vec::new(),
-                wrapped: None,
-                truncated: false,
-            };
+            return Ran::error(format!(
+                "Encountered error in tool validation: tool {name:?} not found"
+            ));
         }
-        let own_format = nano.is_code_mode(name) || nano.is_builtin(name);
+        let own_format = nano.own_format(name);
         let (key, output, wrap) = match nano
             .call(name, args, context, events, model_call_index)
             .await
         {
-            Ok(output) if own_format => {
-                return Ran {
-                    key: "output",
-                    body: output.text,
-                    parts: output.parts,
-                    wrapped: None,
-                    truncated: output.truncated,
-                };
-            }
-            Err(output) if own_format => {
-                return Ran {
-                    key: "error",
-                    body: output.text,
-                    parts: output.parts,
-                    wrapped: None,
-                    truncated: output.truncated,
-                };
-            }
+            Ok(output) if own_format => return Ran::plain("output", output),
+            Err(output) if own_format => return Ran::plain("error", output),
             Ok(output) => {
-                let prefix =
-                    created.map_or_else(String::new, |start| with_header(start, Self::now(), ""));
+                let prefix = created.map_or_else(String::new, |start| {
+                    with_header(start, nanocode_platform::system_time(), "")
+                });
                 ("output", output, Wrap::new(prefix, true))
             }
             Err(output) => (
@@ -1359,7 +1248,7 @@ impl Inner {
         body: String,
     ) -> (&'static str, String, bool) {
         let nano = &self.config.nano;
-        if nano.is_code_mode(name) || nano.is_builtin(name) {
+        if nano.own_format(name) {
             return (key, body, false);
         }
         match key {
@@ -1368,10 +1257,11 @@ impl Inner {
                 format!("Encountered error in tool execution: {body}"),
                 false,
             ),
-            _ => {
-                let truncated = body.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
-                ("output", truncate(&body, None), truncated)
-            }
+            _ => (
+                "output",
+                truncate(&body, None),
+                body.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT,
+            ),
         }
     }
 
@@ -1380,24 +1270,10 @@ impl Inner {
         if nano.handles(name) {
             match nano.recover(name, context).await {
                 RecoveredCall::Found(Ok(output)) => {
-                    return RecoveredTool::Found(Ran {
-                        key: "output",
-                        body: output.text,
-                        parts: output.parts,
-                        wrapped: None,
-                        truncated: output.truncated,
-                    });
+                    return RecoveredTool::Found(Ran::plain("output", output));
                 }
-                RecoveredCall::Found(Err(output))
-                    if nano.is_code_mode(name) || nano.is_builtin(name) =>
-                {
-                    return RecoveredTool::Found(Ran {
-                        key: "error",
-                        body: output.text,
-                        parts: output.parts,
-                        wrapped: None,
-                        truncated: output.truncated,
-                    });
+                RecoveredCall::Found(Err(output)) if nano.own_format(name) => {
+                    return RecoveredTool::Found(Ran::plain("error", output));
                 }
                 RecoveredCall::Found(Err(output)) => {
                     return RecoveredTool::Found(Ran {
@@ -1412,13 +1288,7 @@ impl Inner {
                 RecoveredCall::Unknown => {}
             }
         }
-        RecoveredTool::Found(Ran {
-            key: "error",
-            body: MOVED.to_owned(),
-            parts: Vec::new(),
-            wrapped: None,
-            truncated: false,
-        })
+        RecoveredTool::Found(Ran::error(MOVED.to_owned()))
     }
 
     fn finish_execution(&self, state: &mut State) {
@@ -1427,38 +1297,18 @@ impl Inner {
             "{}-execution-{}-{:?}",
             self.config.session,
             state.executions,
-            Self::now()
+            nanocode_platform::system_time()
         )));
-    }
-
-    fn deliver_idle(state: &mut State, notices: Vec<String>) -> bool {
-        let delivered = !notices.is_empty();
-        for notice in notices {
-            state.step += 1;
-            state.push(Content::user(vec![Part::text(notice)]));
-        }
-        delivered
-    }
-
-    fn notice(&self, events: &AgentEventPublisher) {
-        if let Some(notice) = &self.config.notice
-            && !self.noticed.swap(true, Ordering::SeqCst)
-        {
-            emit(
-                events,
-                AgentEventKind::RunError,
-                json!({"error": notice, "source": "antigravity", "observational": true}),
-            );
-        }
     }
 
     async fn open(&self, state: &mut State, prompt: &Prompt, id: &str) -> Result<()> {
         if state.contents.is_empty() {
             for message in prompt.transcript() {
-                let model = message.role() == PromptMessageRole::Assistant;
-                state.push(match model {
-                    true => Content::model(vec![Part::text(message.content().to_owned())]),
-                    false => Content::user(vec![Part::text(message.content().to_owned())]),
+                let parts = vec![Part::text(message.content().to_owned())];
+                state.push(if message.role() == PromptMessageRole::Assistant {
+                    Content::model(parts)
+                } else {
+                    Content::user(parts)
                 });
             }
         }
@@ -1467,13 +1317,12 @@ impl Inner {
         if !state.contents.is_empty() {
             state.step += 1;
         }
-        let profile = self.profile.get();
-        let settings = (!state.settings_sent).then(|| profile.display.clone());
+        let settings = (!state.settings_sent).then(|| self.profile.get().display.clone());
         state.settings_sent = true;
         state.requests.push(text.clone());
         let mut parts = vec![Part::text(prompts::user_request(
             &text,
-            &local_timestamp(Self::now()),
+            &local_timestamp(nanocode_platform::system_time()),
             settings.as_deref(),
         ))];
         parts.extend(attachments);
@@ -1492,22 +1341,29 @@ impl Inner {
     }
 
     pub(crate) async fn turn(
-        &self,
+        self: &Arc<Self>,
         mut state: State,
         prompt: &Prompt,
         turn: &Turn,
         id: &str,
     ) -> Result<TurnResult> {
-        let events = &turn.events;
-        self.notice(events);
+        if let Some(notice) = &self.config.notice
+            && !self.noticed.swap(true, Ordering::SeqCst)
+        {
+            emit(
+                &turn.events,
+                AgentEventKind::RunError,
+                json!({"error": notice, "source": "antigravity", "observational": true}),
+            );
+        }
         let mut recovering = state.operation.as_deref() == Some(id);
         if !recovering {
             self.open(&mut state, prompt, id).await?;
             self.persist(&state).await?;
-        } else if crate::sim::mutated(crate::sim::Mutation::RevisionForgotten) {
+        } else if mutated(Mutation::RevisionForgotten) {
             state.progress.instruction_revision = None;
         }
-        if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
+        if !mutated(Mutation::SteerBoundaryPerProcess) {
             turn.calls.fetch_max(state.progress.calls, Ordering::SeqCst);
         }
         self.retain_steers(&mut state, turn).await?;
@@ -1536,14 +1392,12 @@ impl Inner {
     async fn run_compaction(&self, state: &mut State, turn: &Turn, advance: bool) -> Result<()> {
         self.compact(state, &turn.events, None).await?;
         self.fact_compacted(&turn.id, state, true).await?;
-        assert!(state.prompt_tokens == 0);
-        assert!(state.contents.len() == 1);
-        if advance || crate::sim::mutated(crate::sim::Mutation::CompactionAdvancesOnResume) {
-            self.persist(state).await?;
+        if advance || mutated(Mutation::CompactionAdvancesOnResume) {
+            self.persist(state).await
         } else {
             self.save(state);
+            Ok(())
         }
-        Ok(())
     }
 
     async fn rounds(&self, state: &mut State, turn: &Turn, mut recovering: bool) -> Result<()> {
@@ -1570,10 +1424,8 @@ impl Inner {
                 let outcome = match self.reply(state, turn, advance).await {
                     Ok(outcome) => outcome,
                     Err(error)
-                        if refused_media(&error)
-                            && !crate::sim::mutated(
-                                crate::sim::Mutation::RefusedPdfRecoverySkipped,
-                            )
+                        if model_failure(&error).is_some_and(|failure| failure.refused_media)
+                            && !mutated(Mutation::RefusedPdfRecoverySkipped)
                             && crate::images::omit_refused_pdfs(&mut state.contents) =>
                     {
                         self.reply(state, turn, false).await?
@@ -1581,19 +1433,16 @@ impl Inner {
                     Err(error)
                         if is_context_overflow(&error)
                             && !state.contents.is_empty()
-                            && !crate::sim::mutated(
-                                crate::sim::Mutation::OverflowCompactionSkipped,
-                            ) =>
+                            && !mutated(Mutation::OverflowCompactionSkipped) =>
                     {
                         self.run_compaction(state, turn, false).await?;
                         self.reply(state, turn, false).await?
                     }
                     Err(error) => return Err(error),
                 };
-                if crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
+                if mutated(Mutation::SteerBoundaryPerProcess) {
                     turn.calls.store(state.progress.calls, Ordering::SeqCst);
                 }
-                assert!(turn.calls.load(Ordering::SeqCst) >= state.progress.calls);
                 if matches!(outcome, ReplyOutcome::Called | ReplyOutcome::Preempted)
                     || !turn.steers.get().is_empty()
                 {
@@ -1611,13 +1460,17 @@ impl Inner {
                 pending = self.config.nano.notices(true).await;
             }
             self.finish_execution(state);
-            if !Self::deliver_idle(state, pending.notices) {
+            if pending.notices.is_empty() {
                 if turn.steers.get().is_empty() {
                     return Ok(());
                 }
                 continue;
             }
-            if self.reminds() && state.streak >= 2 {
+            for notice in pending.notices {
+                state.step += 1;
+                state.push(Content::user(vec![Part::text(notice)]));
+            }
+            if !self.config.nano.has_code_mode() && state.streak >= 2 {
                 state.streak = 0;
                 state.step += 1;
                 state.push(Content::user(vec![Part::text(system_message(REMINDER))]));
@@ -1648,14 +1501,13 @@ impl Inner {
                 StepRecovery::Rerun,
             )
         };
-        let begun = match advance {
-            true => {
-                self.write(state, |continuation| {
-                    admit(vec![OwnerWrite::Advance { continuation }])
-                })
-                .await?
-            }
-            false => admit(Vec::new()).await,
+        let begun = if advance {
+            self.write(state, |continuation| {
+                admit(vec![OwnerWrite::Advance { continuation }])
+            })
+            .await?
+        } else {
+            admit(Vec::new()).await
         }
         .map_err(agent_error)?;
         let BeginStep::Replay(output) = begun else {
@@ -1670,27 +1522,25 @@ impl Inner {
         if output.get("refused").is_some() {
             return Ok(Replayed::Preempted);
         }
-        let parts = serde_json::from_value(output["parts"].clone())
-            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
-        let usage = serde_json::from_value(output["usage"].clone())
-            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
-        let priority = output
-            .get("priority")
-            .and_then(Value::as_bool)
-            .unwrap_or_default();
-        let recovery_usage = output
-            .get("recovery_usage")
-            .map(|usage| serde_json::from_value(usage.clone()))
-            .transpose()
+        #[derive(serde::Deserialize)]
+        struct ReplayedReply {
+            parts: Vec<Part>,
+            usage: nanocode_backend_antigravity_client::Usage,
+            #[serde(default)]
+            priority: bool,
+            #[serde(default)]
+            recovery_usage: Option<Box<crate::driver::Usage>>,
+        }
+        let saved: ReplayedReply = serde_json::from_value(output)
             .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
         Ok(Replayed::Reply {
             reply: Reply {
-                parts,
-                usage,
+                parts: saved.parts,
+                usage: saved.usage,
                 ..Reply::default()
             },
-            priority,
-            recovery_usage,
+            priority: saved.priority,
+            recovery_usage: saved.recovery_usage,
         })
     }
 
@@ -1721,8 +1571,7 @@ impl Inner {
         let events = &turn.events;
         let index = state.progress.calls + 1;
         let step = format!("model-{index}");
-        let started = turn.calls.load(Ordering::SeqCst);
-        let (replayed, binds) = if started >= index {
+        let (replayed, binds) = if turn.calls.load(Ordering::SeqCst) >= index {
             let replayed = self.begin_model(state, &step, index, advance).await?;
             let only_bound = !matches!(replayed, Replayed::None);
             let binds = self.inject_steers(state, turn, index, only_bound).await?;
@@ -1732,7 +1581,7 @@ impl Inner {
             (replayed, binds)
         } else {
             let binds = self.inject_steers(state, turn, index, false).await?;
-            if !crate::sim::mutated(crate::sim::Mutation::SteerBoundaryPerProcess) {
+            if !mutated(Mutation::SteerBoundaryPerProcess) {
                 turn.calls.fetch_max(index, Ordering::SeqCst);
             }
             let replayed = self
@@ -1741,7 +1590,7 @@ impl Inner {
             (replayed, binds)
         };
         self.bind_steers(turn, &binds, index).await?;
-        if !crate::sim::mutated(crate::sim::Mutation::RunSteeredEarly) {
+        if !mutated(Mutation::RunSteeredEarly) {
             Self::report_steers(turn, &binds);
         }
         let call_index = state.calls;
@@ -1750,7 +1599,9 @@ impl Inner {
         if !recorded {
             self.sync_inherited(&turn.id, state).await?;
             self.sync_facts(&turn.id, &state.contents).await?;
-            self.pin_facts().await?;
+            if let Some(facts) = self.only_facts() {
+                facts.pin().await?;
+            }
         }
         let (reply, priority, recovery_usage, metadata) = match replayed {
             Replayed::Preempted => {
@@ -1771,7 +1622,7 @@ impl Inner {
             Replayed::None => {
                 let max_output_tokens = self.profile.get().max_output_tokens;
                 let mut preempt = (self.config.steer_preempts_model
-                    && !crate::sim::mutated(crate::sim::Mutation::ModelSteerWaits))
+                    && !mutated(Mutation::ModelSteerWaits))
                 .then(|| {
                     let mut receiver = turn.preempt.subscribe();
                     if !turn.steers.get().is_empty() {
@@ -1779,8 +1630,10 @@ impl Inner {
                     }
                     receiver
                 });
+                let contents = self.rendered_contents(state);
                 match self
-                    .request(
+                    .request_contents(
+                        contents,
                         state,
                         RequestKind::Reply { turn_id: &turn.id },
                         max_output_tokens,
@@ -1829,35 +1682,24 @@ impl Inner {
                 json!({"model_call_index": call_index, "item_id": format!("call-{call_index}"), "text": message}),
             );
         }
-        if !called && self.reminds() {
+        if !called && !self.config.nano.has_code_mode() {
             state.streak += 1;
         }
         if !recorded {
             let ids = crate::record::call_ids(&turn.id, call_index, &parts);
-            let call_cost = if self.fast_mode() || call_usage.priority.is_some() {
-                reported(self.config.model.as_str(), call_usage)
-                    .estimated_cost()
-                    .map(|cost| cost.amount())
-            } else {
-                None
-            };
-            let counters = crate::fold::Counters {
-                call_cost,
-                step: state.step,
-                calls: state.calls,
-                executions: state.executions,
-                streak: state.streak,
-                prompt_tokens: state.prompt_tokens,
-                settings_sent: state.settings_sent,
-                usage: state.progress.usage,
-                instruction_revision: state.progress.instruction_revision,
-            };
+            let call_cost = (self.fast_mode() || call_usage.priority.is_some())
+                .then(|| {
+                    reported(self.config.model.as_str(), call_usage)
+                        .estimated_cost()
+                        .map(|cost| cost.amount())
+                })
+                .flatten();
             self.fact_model(
                 &turn.id,
                 index,
                 &parts,
                 &ids,
-                (counters, output_tokens),
+                (state.counters(call_cost), output_tokens),
                 metadata.as_ref().map(|t| t.duration_ns),
                 metadata.as_ref().and_then(|t| t.time_to_first_event_ns),
                 metadata.as_ref().and_then(|t| t.time_to_first_output_ns),
@@ -1875,53 +1717,11 @@ impl Inner {
             state.push(Content::model(parts));
         }
         self.finish_model(state, &step, &output).await?;
-        Ok(match called {
-            true => ReplyOutcome::Called,
-            false => ReplyOutcome::Answered,
+        Ok(if called {
+            ReplyOutcome::Called
+        } else {
+            ReplyOutcome::Answered
         })
-    }
-
-    async fn dispatch_call(
-        &self,
-        batch: &CallBatch<'_>,
-        call: &FunctionCall,
-        context: ToolContext<'_>,
-        allow_intended: bool,
-        preempt: &mut nanocode_sync::watch::Receiver<u64>,
-    ) -> Result<Ran> {
-        let turn = batch.turn;
-        let events = &turn.events;
-        let call_id = context.call_id();
-        emit(
-            events,
-            AgentEventKind::ToolCall,
-            json!({
-                "call_id": call_id,
-                "tool": call.name,
-                "arguments": call.args,
-                "model_call_index": batch.call_index,
-            }),
-        );
-        self.fact_intent(&turn.id, call_id, &call.name, allow_intended)
-            .await?;
-        self.pin_facts().await?;
-        let execution = self.execute(&call.name, &call.args, context, events, batch.call_index);
-        let mut execution = std::pin::pin!(execution);
-        loop {
-            nanocode_sync::select! {
-                ran = &mut execution => return Ok(ran),
-                changed = preempt.changed() => {
-                    if changed.is_err() {
-                        return Ok(execution.await);
-                    }
-                    if !turn.steers.get().is_empty()
-                        && !crate::sim::mutated(crate::sim::Mutation::ToolSteerWaits)
-                    {
-                        self.config.nano.preempt_turn().await;
-                    }
-                }
-            }
-        }
     }
 
     async fn resolve_call(
@@ -1933,22 +1733,17 @@ impl Inner {
         preempt: &mut nanocode_sync::watch::Receiver<u64>,
     ) -> Result<Ran> {
         if recover && let Some(settled) = self.settled_result(call_id).await? {
-            if settled.raw && self.facts_only() {
-                let (key, body, truncated) = self.formatted(&call.name, settled.key, settled.body);
-                return Ok(Ran {
-                    key,
-                    body,
-                    parts: settled.parts,
-                    wrapped: None,
-                    truncated,
-                });
-            }
+            let (key, body, truncated) = if settled.raw && self.facts_only() {
+                self.formatted(&call.name, settled.key, settled.body)
+            } else {
+                (settled.key, settled.body, false)
+            };
             return Ok(Ran {
-                key: settled.key,
-                body: settled.body,
+                key,
+                body,
                 parts: settled.parts,
                 wrapped: None,
-                truncated: false,
+                truncated,
             });
         }
         let replayed = self.config.nano.is_code_mode(&call.name)
@@ -1962,24 +1757,58 @@ impl Inner {
                 RecoveredTool::Unsent => allow_intended = true,
             }
         }
-        self.dispatch_call(batch, call, context, allow_intended, preempt)
-            .await
+        let turn = batch.turn;
+        emit(
+            &turn.events,
+            AgentEventKind::ToolCall,
+            json!({
+                "call_id": call_id,
+                "tool": call.name,
+                "arguments": call.args,
+                "model_call_index": batch.call_index,
+            }),
+        );
+        self.fact_intent(&turn.id, call_id, &call.name, allow_intended)
+            .await?;
+        if let Some(facts) = self.only_facts() {
+            facts.pin().await?;
+        }
+        let mut execution = std::pin::pin!(self.execute(
+            &call.name,
+            &call.args,
+            context,
+            &turn.events,
+            batch.call_index,
+        ));
+        loop {
+            nanocode_sync::select! {
+                ran = &mut execution => return Ok(ran),
+                changed = preempt.changed() => {
+                    if changed.is_err() {
+                        return Ok(execution.await);
+                    }
+                    if !turn.steers.get().is_empty()
+                        && !mutated(Mutation::ToolSteerWaits)
+                    {
+                        self.config.nano.preempt_turn().await;
+                    }
+                }
+            }
+        }
     }
 
     async fn calls(&self, state: &mut State, turn: &Turn, recovering: bool) -> Result<()> {
-        let events = &turn.events;
-        let id = &turn.id;
-        let calls = state
+        let calls: Vec<_> = state
             .contents
             .last()
-            .map(|content| content.calls().cloned().collect::<Vec<_>>())
+            .map(|content| content.calls().cloned().collect())
             .unwrap_or_default();
         let call_index = state.calls.saturating_sub(1);
         let start = state.progress.responses.len();
         let ids = state
             .contents
             .last()
-            .map(|content| crate::record::call_ids(id, call_index, &content.parts))
+            .map(|content| crate::record::call_ids(&turn.id, call_index, &content.parts))
             .unwrap_or_default();
         assert_eq!(calls.len(), ids.len());
         let batch = CallBatch {
@@ -1991,14 +1820,14 @@ impl Inner {
         preempt.mark_unchanged();
         for (index, call) in calls.iter().enumerate().skip(start) {
             state.step += 1;
-            let call_id = ids[index].clone();
+            let call_id = &ids[index];
             let recover = recovering && (index == start || self.facts_only());
             let mut ran = self
-                .resolve_call(&batch, call, &call_id, recover, &mut preempt)
+                .resolve_call(&batch, call, call_id, recover, &mut preempt)
                 .await?;
             crate::images::offload_parts(&self.config.images, &mut ran.parts).await?;
             self.fact_result(
-                &call_id,
+                call_id,
                 (ran.key, &ran.body),
                 &ran.parts,
                 ran.wrapped.as_ref(),
@@ -2017,14 +1846,12 @@ impl Inner {
             {
                 object.insert("truncated".to_owned(), Value::Bool(true));
             }
-            emit(events, AgentEventKind::ToolResult, event);
+            emit(&turn.events, AgentEventKind::ToolResult, event);
             state
                 .progress
                 .responses
                 .push(response_with_parts(call, ran.key, ran.body, ran.parts));
-            if index + 1 < calls.len()
-                && !crate::sim::mutated(crate::sim::Mutation::MovedForgetsResults)
-            {
+            if index + 1 < calls.len() && !mutated(Mutation::MovedForgetsResults) {
                 self.persist(state).await?;
             }
         }
@@ -2035,31 +1862,22 @@ impl Inner {
                 append(last, &notice);
             }
         }
-        self.remind(state, &calls, &mut responses);
-        state.push(Content::user(responses));
-        self.persist(state).await
-    }
-
-    fn reminds(&self) -> bool {
-        !self.config.nano.has_code_mode()
-    }
-
-    fn remind(&self, state: &mut State, calls: &[FunctionCall], responses: &mut [Part]) {
-        if !self.reminds() {
-            return;
-        }
-        state.streak = match calls.iter().filter(|call| !passive(call)).count() {
-            0 => state.streak,
-            1 => state.streak + 1,
-            _ => 0,
-        };
-        if state.streak >= 2 {
-            state.streak = 0;
-            state.step += 1;
-            if let Some(last) = responses.last_mut() {
-                append(last, &system_message(REMINDER));
+        if !self.config.nano.has_code_mode() {
+            state.streak = match calls.iter().filter(|call| !passive(call)).count() {
+                0 => state.streak,
+                1 => state.streak + 1,
+                _ => 0,
+            };
+            if state.streak >= 2 {
+                state.streak = 0;
+                state.step += 1;
+                if let Some(last) = responses.last_mut() {
+                    append(last, &system_message(REMINDER));
+                }
             }
         }
+        state.push(Content::user(responses));
+        self.persist(state).await
     }
 
     pub(crate) async fn generate_title(
@@ -2088,7 +1906,7 @@ impl Inner {
             ),
             (
                 "systemInstruction",
-                crate::request::Prefix::new(nanocode_agent_core::title::INSTRUCTIONS, &[]).system,
+                Prefix::new(nanocode_agent_core::title::INSTRUCTIONS, &[]).system,
             ),
             ("generationConfig", generation),
         ])
@@ -2108,7 +1926,7 @@ impl Inner {
                 "a side question requires a completed turn".into(),
             ));
         }
-        let mut parts = state
+        let mut parts: Vec<_> = state
             .contents
             .last()
             .filter(|content| content.role == "model")
@@ -2116,7 +1934,7 @@ impl Inner {
                 content
                     .calls()
                     .map(|call| response(call, "output", RUNNING.to_owned()))
-                    .collect::<Vec<_>>()
+                    .collect()
             })
             .unwrap_or_default();
         parts.push(Part::text(
@@ -2126,9 +1944,11 @@ impl Inner {
         let (runtime, _events) =
             nanocode_agent_core::backend::BackendRuntime::new(self.config.session.clone());
         let max_output_tokens = self.profile.get().max_output_tokens;
-        let reply = self
+        let contents = self.rendered_contents(&state);
+        let RequestOutcome::Reply(reply, meta) = self
             .origin(None)
-            .scope(self.request(
+            .scope(self.request_contents(
+                contents,
                 &state,
                 RequestKind::Extra(&extra),
                 max_output_tokens,
@@ -2137,8 +1957,8 @@ impl Inner {
                 &runtime.events(),
                 None,
             ))
-            .await?;
-        let RequestOutcome::Reply(reply, meta) = reply else {
+            .await?
+        else {
             return Err(NanocodeError::TurnCancelled);
         };
         if let Some(error) = finish_reason_error(reply.finish_reason.as_deref(), false) {
@@ -2147,11 +1967,10 @@ impl Inner {
         let text = visible(&reply.parts);
         if text.trim().is_empty() {
             return Err(NanocodeError::InvalidRequest(
-                match reply.parts.iter().any(|part| part.function_call.is_some()) {
-                    true => {
-                        "the side question response called a tool instead of answering directly"
-                    }
-                    false => "the side question response contained no text",
+                if has_calls(&reply.parts) {
+                    "the side question response called a tool instead of answering directly"
+                } else {
+                    "the side question response contained no text"
                 }
                 .into(),
             ));
@@ -2176,10 +1995,7 @@ fn intact_tool_results(contents: &[Content], turn_id: &str, prev_call: u64) -> V
         .unwrap_or_default();
     let mut ids = Vec::new();
     let mut pos = 0usize;
-    for content in &contents[tail_start..] {
-        if content.role != "user" {
-            continue;
-        }
+    for content in contents[tail_start..].iter().filter(|c| c.role == "user") {
         for resp in content
             .parts
             .iter()

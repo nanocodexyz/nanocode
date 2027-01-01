@@ -6,14 +6,13 @@ use nanocode_gates::{Decided, Extract, GateFacts, used};
 use nanocode_subagents::facts::{Calls, Host, Probe, Use};
 use serde_json::{Value, value::RawValue};
 
+use crate::gate_log::sim::{Mutation, mutated};
+
 struct Extracted(Arc<GateFacts>);
 
 impl Extracted {
     fn extract(&self, state: Option<&str>) -> Arc<dyn Extract> {
-        if crate::gate_log::sim::mutated(crate::gate_log::sim::Mutation::ChildrenExtractDefault) {
-            return self.0.extract();
-        }
-        match state {
+        match state.filter(|_| !mutated(Mutation::ChildrenExtractDefault)) {
             Some(state) => self.0.extract_for(state),
             None => self.0.extract(),
         }
@@ -23,10 +22,7 @@ impl Extracted {
         let blocks = extract.blocks(response)?.blocks;
         (0..blocks.len())
             .filter_map(|at| {
-                if matches!(blocks[at], Block::Native(_))
-                    && crate::gate_log::sim::mutated(
-                        crate::gate_log::sim::Mutation::UnlistedUsesDropped,
-                    )
+                if matches!(blocks[at], Block::Native(_)) && mutated(Mutation::UnlistedUsesDropped)
                 {
                     return None;
                 }
@@ -82,9 +78,7 @@ impl Calls for Extracted {
     }
 }
 
-struct Tips(Arc<GateFacts>);
-
-impl Probe for Tips {
+impl Probe for Extracted {
     fn holds<'a>(&'a self, state: &'a str) -> StoreFuture<'a, Result<bool, StoreError>> {
         Box::pin(self.0.holds(state))
     }
@@ -92,9 +86,10 @@ impl Probe for Tips {
 
 #[must_use]
 pub fn gate_children(facts: &Arc<GateFacts>) -> Host {
+    let extracted = Arc::new(Extracted(Arc::clone(facts)));
     Host {
         logs: Arc::clone(facts) as Arc<dyn nanocode_durability::facts::FactLogs>,
-        calls: Arc::new(Extracted(Arc::clone(facts))),
-        probe: Some(Arc::new(Tips(Arc::clone(facts)))),
+        calls: Arc::clone(&extracted) as Arc<dyn Calls>,
+        probe: Some(extracted),
     }
 }

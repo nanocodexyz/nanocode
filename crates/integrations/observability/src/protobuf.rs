@@ -2,274 +2,138 @@ use crate::{
     metrics::{
         HISTOGRAM_BOUNDS, HistogramPoint, Metric, MetricData, NumberPoint, Point, ResourceMetrics,
     },
-    model::{KeyValue, Resource, Scope, SpanContext, SpanData, Value},
+    model::{KeyValue, Resource, Scope, SpanData, Value},
     otlp::{self, unix_nanos},
 };
 
-const WIRE_VARINT: u64 = 0;
-const WIRE_FIXED64: u64 = 1;
-const WIRE_LENGTH_DELIMITED: u64 = 2;
-const WIRE_FIXED32: u64 = 5;
-const WIRE_TYPE_BITS: u32 = 3;
-const VARINT_GROUP_BITS: u32 = 7;
-const VARINT_CONTINUATION: u8 = 0x80;
-const VARINT_BYTES_MAX: usize = u64::BITS.div_ceil(VARINT_GROUP_BITS) as usize;
+struct Pb<'a>(&'a mut Vec<u8>);
 
-mod request {
-    pub const RESOURCE: u32 = 1;
-}
-
-mod resource_group {
-    pub const RESOURCE: u32 = 1;
-    pub const SCOPES: u32 = 2;
-    pub const SCHEMA_URL: u32 = 3;
-}
-
-mod scope_group {
-    pub const SCOPE: u32 = 1;
-    pub const ITEMS: u32 = 2;
-}
-
-mod resource {
-    pub const ATTRIBUTES: u32 = 1;
-}
-
-mod scope {
-    pub const NAME: u32 = 1;
-    pub const VERSION: u32 = 2;
-}
-
-mod key_value {
-    pub const KEY: u32 = 1;
-    pub const VALUE: u32 = 2;
-}
-
-mod any_value {
-    pub const STRING: u32 = 1;
-    pub const BOOL: u32 = 2;
-    pub const INT: u32 = 3;
-    pub const DOUBLE: u32 = 4;
-    pub const ARRAY: u32 = 5;
-}
-
-mod array_value {
-    pub const VALUES: u32 = 1;
-}
-
-mod span {
-    pub const TRACE_ID: u32 = 1;
-    pub const SPAN_ID: u32 = 2;
-    pub const PARENT_SPAN_ID: u32 = 4;
-    pub const NAME: u32 = 5;
-    pub const KIND: u32 = 6;
-    pub const START_TIME_UNIX_NANO: u32 = 7;
-    pub const END_TIME_UNIX_NANO: u32 = 8;
-    pub const ATTRIBUTES: u32 = 9;
-    pub const DROPPED_ATTRIBUTES_COUNT: u32 = 10;
-    pub const EVENTS: u32 = 11;
-    pub const DROPPED_EVENTS_COUNT: u32 = 12;
-    pub const LINKS: u32 = 13;
-    pub const DROPPED_LINKS_COUNT: u32 = 14;
-    pub const STATUS: u32 = 15;
-    pub const FLAGS: u32 = 16;
-}
-
-mod event {
-    pub const TIME_UNIX_NANO: u32 = 1;
-    pub const NAME: u32 = 2;
-    pub const ATTRIBUTES: u32 = 3;
-    pub const DROPPED_ATTRIBUTES_COUNT: u32 = 4;
-}
-
-mod link {
-    pub const TRACE_ID: u32 = 1;
-    pub const SPAN_ID: u32 = 2;
-    pub const FLAGS: u32 = 6;
-}
-
-mod status {
-    pub const MESSAGE: u32 = 2;
-    pub const CODE: u32 = 3;
-}
-
-mod metric {
-    pub const NAME: u32 = 1;
-    pub const GAUGE: u32 = 5;
-    pub const SUM: u32 = 7;
-    pub const HISTOGRAM: u32 = 9;
-}
-
-mod aggregation {
-    pub const DATA_POINTS: u32 = 1;
-    pub const AGGREGATION_TEMPORALITY: u32 = 2;
-    pub const IS_MONOTONIC: u32 = 3;
-}
-
-mod number_point {
-    pub const START_TIME_UNIX_NANO: u32 = 2;
-    pub const TIME_UNIX_NANO: u32 = 3;
-    pub const AS_DOUBLE: u32 = 4;
-    pub const AS_INT: u32 = 6;
-    pub const ATTRIBUTES: u32 = 7;
-    pub const FLAGS: u32 = 8;
-}
-
-mod histogram_point {
-    pub const START_TIME_UNIX_NANO: u32 = 2;
-    pub const TIME_UNIX_NANO: u32 = 3;
-    pub const COUNT: u32 = 4;
-    pub const SUM: u32 = 5;
-    pub const BUCKET_COUNTS: u32 = 6;
-    pub const EXPLICIT_BOUNDS: u32 = 7;
-    pub const ATTRIBUTES: u32 = 9;
-    pub const FLAGS: u32 = 10;
-    pub const MIN: u32 = 11;
-    pub const MAX: u32 = 12;
-}
-
-fn varint_bytes(mut value: u64) -> ([u8; VARINT_BYTES_MAX], usize) {
-    let mut bytes = [0_u8; VARINT_BYTES_MAX];
-    let mut length = 0;
-    while value >= u64::from(VARINT_CONTINUATION) {
-        bytes[length] = value as u8 | VARINT_CONTINUATION;
-        value >>= VARINT_GROUP_BITS;
-        length += 1;
+fn varint_bytes(mut v: u64) -> ([u8; 10], usize) {
+    let mut buf = [0_u8; 10];
+    let mut n = 0;
+    while v >= 0x80 {
+        buf[n] = v as u8 | 0x80;
+        v >>= 7;
+        n += 1;
     }
-    bytes[length] = value as u8;
-    (bytes, length + 1)
+    buf[n] = v as u8;
+    (buf, n + 1)
 }
 
-fn varint(out: &mut Vec<u8>, value: u64) {
-    let (bytes, length) = varint_bytes(value);
-    out.extend_from_slice(&bytes[..length]);
-}
-
-fn key(out: &mut Vec<u8>, field: u32, wire: u64) {
-    varint(out, (u64::from(field) << WIRE_TYPE_BITS) | wire);
-}
-
-fn message(out: &mut Vec<u8>, field: u32, body: impl FnOnce(&mut Vec<u8>)) {
-    key(out, field, WIRE_LENGTH_DELIMITED);
-    let start = out.len();
-    body(out);
-    let length = out.len() - start;
-    let (prefix, prefix_length) = varint_bytes(length as u64);
-    out.extend_from_slice(&prefix[..prefix_length]);
-    out.copy_within(start..start + length, start + prefix_length);
-    out[start..start + prefix_length].copy_from_slice(&prefix[..prefix_length]);
-    assert_eq!(out.len(), start + prefix_length + length);
-}
-
-fn length_delimited(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
-    key(out, field, WIRE_LENGTH_DELIMITED);
-    varint(out, bytes.len() as u64);
-    out.extend_from_slice(bytes);
-}
-
-fn string(out: &mut Vec<u8>, field: u32, text: &str) {
-    if !text.is_empty() {
-        length_delimited(out, field, text.as_bytes());
+impl Pb<'_> {
+    fn varint(&mut self, v: u64) {
+        let (buf, n) = varint_bytes(v);
+        self.0.extend_from_slice(&buf[..n]);
     }
-}
 
-fn bytes(out: &mut Vec<u8>, field: u32, bytes: &[u8]) {
-    if !bytes.is_empty() {
-        length_delimited(out, field, bytes);
+    fn key(&mut self, field: u32, wire: u64) {
+        self.varint((u64::from(field) << 3) | wire);
     }
-}
 
-fn uint32(out: &mut Vec<u8>, field: u32, value: u32) {
-    if value != 0 {
-        key(out, field, WIRE_VARINT);
-        varint(out, u64::from(value));
+    fn msg(&mut self, field: u32, body: impl FnOnce(&mut Pb<'_>)) {
+        self.key(field, 2);
+        let start = self.0.len();
+        body(self);
+        let len = self.0.len() - start;
+        let (prefix, plen) = varint_bytes(len as u64);
+        self.0.extend_from_slice(&prefix[..plen]);
+        self.0.copy_within(start..start + len, start + plen);
+        self.0[start..start + plen].copy_from_slice(&prefix[..plen]);
     }
-}
 
-fn enumeration(out: &mut Vec<u8>, field: u32, value: i32) {
-    if value != 0 {
-        key(out, field, WIRE_VARINT);
-        varint(out, i64::from(value) as u64);
+    fn ld(&mut self, field: u32, bytes: &[u8]) {
+        self.key(field, 2);
+        self.varint(bytes.len() as u64);
+        self.0.extend_from_slice(bytes);
     }
-}
 
-fn boolean(out: &mut Vec<u8>, field: u32, value: bool) {
-    if value {
-        key(out, field, WIRE_VARINT);
-        varint(out, u64::from(value));
-    }
-}
-
-fn fixed64_always(out: &mut Vec<u8>, field: u32, value: u64) {
-    key(out, field, WIRE_FIXED64);
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn fixed64(out: &mut Vec<u8>, field: u32, value: u64) {
-    if value != 0 {
-        fixed64_always(out, field, value);
-    }
-}
-
-fn fixed32(out: &mut Vec<u8>, field: u32, value: u32) {
-    if value != 0 {
-        key(out, field, WIRE_FIXED32);
-        out.extend_from_slice(&value.to_le_bytes());
-    }
-}
-
-fn packed<T>(
-    out: &mut Vec<u8>,
-    field: u32,
-    values: impl Iterator<Item = T>,
-    mut each: impl FnMut(&mut Vec<u8>, T),
-) {
-    let mut values = values.peekable();
-    if values.peek().is_none() {
-        return;
-    }
-    message(out, field, |out| values.for_each(|value| each(out, value)));
-}
-
-fn any_string(out: &mut Vec<u8>, value: &str) {
-    length_delimited(out, any_value::STRING, value.as_bytes());
-}
-
-fn any(out: &mut Vec<u8>, value: &Value) {
-    match value {
-        Value::Bool(value) => {
-            key(out, any_value::BOOL, WIRE_VARINT);
-            varint(out, u64::from(*value));
+    fn str(&mut self, field: u32, s: &str) {
+        if !s.is_empty() {
+            self.ld(field, s.as_bytes());
         }
-        Value::I64(value) => {
-            key(out, any_value::INT, WIRE_VARINT);
-            varint(out, *value as u64);
+    }
+
+    fn bytes(&mut self, field: u32, b: &[u8]) {
+        if !b.is_empty() {
+            self.ld(field, b);
         }
-        Value::F64(value) => fixed64_always(out, any_value::DOUBLE, value.to_bits()),
-        Value::String(value) => any_string(out, value),
-        Value::Strings(values) => message(out, any_value::ARRAY, |out| {
-            for value in values {
-                message(out, array_value::VALUES, |out| any_string(out, value));
+    }
+
+    fn varint_nz(&mut self, field: u32, v: u64) {
+        if v != 0 {
+            self.key(field, 0);
+            self.varint(v);
+        }
+    }
+
+    fn fixed64_always(&mut self, field: u32, v: u64) {
+        self.key(field, 1);
+        self.0.extend_from_slice(&v.to_le_bytes());
+    }
+
+    fn fixed64(&mut self, field: u32, v: u64) {
+        if v != 0 {
+            self.fixed64_always(field, v);
+        }
+    }
+
+    fn fixed32(&mut self, field: u32, v: u32) {
+        if v != 0 {
+            self.key(field, 5);
+            self.0.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    fn any(&mut self, value: &Value) {
+        match value {
+            Value::Bool(v) => {
+                self.key(2, 0);
+                self.varint(u64::from(*v));
             }
-        }),
+            Value::I64(v) => {
+                self.key(3, 0);
+                self.varint(*v as u64);
+            }
+            Value::F64(v) => self.fixed64_always(4, v.to_bits()),
+            Value::String(v) => self.ld(1, v.as_bytes()),
+            Value::Strings(vs) => self.msg(5, |p| {
+                for v in vs {
+                    p.msg(1, |p| p.ld(1, v.as_bytes()));
+                }
+            }),
+        }
     }
-}
 
-fn attributes<'a>(out: &mut Vec<u8>, field: u32, pairs: impl IntoIterator<Item = &'a KeyValue>) {
-    for pair in pairs {
-        message(out, field, |out| {
-            string(out, key_value::KEY, &pair.key);
-            message(out, key_value::VALUE, |out| any(out, &pair.value));
+    fn attrs<'a>(&mut self, field: u32, pairs: impl IntoIterator<Item = &'a KeyValue>) {
+        for kv in pairs {
+            self.msg(field, |p| {
+                p.str(1, &kv.key);
+                p.msg(2, |p| p.any(&kv.value));
+            });
+        }
+    }
+
+    fn scope(&mut self, sc: &Scope) {
+        self.str(1, &sc.name);
+        self.str(2, sc.version.as_deref().unwrap_or_default());
+    }
+
+    fn envelope(
+        &mut self,
+        res: impl FnOnce(&mut Pb<'_>),
+        sc: &Scope,
+        schema_url: &str,
+        items: impl FnOnce(&mut Pb<'_>),
+    ) {
+        self.msg(1, |p| {
+            p.msg(1, res);
+            p.msg(2, |p| {
+                p.msg(1, |p| p.scope(sc));
+                items(p);
+            });
+            p.str(3, schema_url);
         });
     }
-}
-
-fn scope(out: &mut Vec<u8>, held: &Scope) {
-    string(out, scope::NAME, &held.name);
-    string(
-        out,
-        scope::VERSION,
-        held.version.as_deref().unwrap_or_default(),
-    );
 }
 
 #[derive(Debug)]
@@ -280,119 +144,93 @@ pub(crate) struct Origin {
 }
 
 impl Origin {
-    pub(crate) fn of(held: &Resource, held_scope: &Scope) -> Self {
-        let mut encoded = Vec::new();
-        attributes(&mut encoded, resource::ATTRIBUTES, &held.attributes);
+    pub(crate) fn of(res: &Resource, sc: &Scope) -> Self {
+        let mut resource = Vec::new();
+        Pb(&mut resource).attrs(1, &res.attributes);
         Self {
-            resource: encoded,
-            schema_url: held.schema_url.as_deref().unwrap_or_default().to_owned(),
-            scope: held_scope.clone(),
+            resource,
+            schema_url: res.schema_url.as_deref().unwrap_or_default().to_owned(),
+            scope: sc.clone(),
         }
     }
 }
 
 pub(crate) fn traces(out: &mut Vec<u8>, origin: &Origin, batch: &[SpanData]) {
-    message(out, request::RESOURCE, |out| {
-        message(out, resource_group::RESOURCE, |out| {
-            out.extend_from_slice(&origin.resource);
-        });
-        message(out, resource_group::SCOPES, |out| {
-            message(out, scope_group::SCOPE, |out| scope(out, &origin.scope));
+    Pb(out).envelope(
+        |p| p.0.extend_from_slice(&origin.resource),
+        &origin.scope,
+        &origin.schema_url,
+        |p| {
             for data in batch {
-                message(out, scope_group::ITEMS, |out| span(out, data));
+                p.msg(2, |p| span(p, data));
             }
-        });
-        string(out, resource_group::SCHEMA_URL, &origin.schema_url);
-    });
-}
-
-fn link(out: &mut Vec<u8>, linked: &SpanContext) {
-    message(out, span::LINKS, |out| {
-        bytes(out, link::TRACE_ID, &linked.trace_id.to_be_bytes());
-        bytes(out, link::SPAN_ID, &linked.span_id.to_be_bytes());
-        fixed32(out, link::FLAGS, otlp::flags(linked));
-    });
-}
-
-fn span(out: &mut Vec<u8>, data: &SpanData) {
-    let context = &data.context;
-    bytes(out, span::TRACE_ID, &context.trace_id.to_be_bytes());
-    bytes(out, span::SPAN_ID, &context.span_id.to_be_bytes());
-    if data.parent_span_id != 0 {
-        bytes(
-            out,
-            span::PARENT_SPAN_ID,
-            &data.parent_span_id.to_be_bytes(),
-        );
-    }
-    string(out, span::NAME, &data.name);
-    enumeration(out, span::KIND, otlp::kind(data.kind));
-    fixed64(out, span::START_TIME_UNIX_NANO, unix_nanos(data.start_time));
-    fixed64(out, span::END_TIME_UNIX_NANO, unix_nanos(data.end_time));
-    attributes(out, span::ATTRIBUTES, &data.attributes);
-    uint32(
-        out,
-        span::DROPPED_ATTRIBUTES_COUNT,
-        data.dropped_attributes_count,
+        },
     );
-    for held in &data.events {
-        message(out, span::EVENTS, |out| {
-            fixed64(out, event::TIME_UNIX_NANO, unix_nanos(held.timestamp));
-            string(out, event::NAME, &held.name);
-            attributes(out, event::ATTRIBUTES, &held.attributes);
-            uint32(
-                out,
-                event::DROPPED_ATTRIBUTES_COUNT,
-                held.dropped_attributes_count,
-            );
+}
+
+fn span(p: &mut Pb<'_>, data: &SpanData) {
+    let ctx = &data.context;
+    p.bytes(1, &ctx.trace_id.to_be_bytes());
+    p.bytes(2, &ctx.span_id.to_be_bytes());
+    if data.parent_span_id != 0 {
+        p.bytes(4, &data.parent_span_id.to_be_bytes());
+    }
+    p.str(5, &data.name);
+    p.varint_nz(6, i64::from(otlp::kind(data.kind)) as u64);
+    p.fixed64(7, unix_nanos(data.start_time));
+    p.fixed64(8, unix_nanos(data.end_time));
+    p.attrs(9, &data.attributes);
+    p.varint_nz(10, u64::from(data.dropped_attributes_count));
+    for ev in &data.events {
+        p.msg(11, |p| {
+            p.fixed64(1, unix_nanos(ev.timestamp));
+            p.str(2, &ev.name);
+            p.attrs(3, &ev.attributes);
+            p.varint_nz(4, u64::from(ev.dropped_attributes_count));
         });
     }
-    uint32(out, span::DROPPED_EVENTS_COUNT, data.dropped_events_count);
+    p.varint_nz(12, u64::from(data.dropped_events_count));
     for linked in &data.links {
-        link(out, linked);
+        p.msg(13, |p| {
+            p.bytes(1, &linked.trace_id.to_be_bytes());
+            p.bytes(2, &linked.span_id.to_be_bytes());
+            p.fixed32(6, otlp::flags(linked));
+        });
     }
-    uint32(out, span::DROPPED_LINKS_COUNT, data.dropped_links_count);
-    let (description, code) = otlp::status(&data.status);
-    message(out, span::STATUS, |out| {
-        string(out, status::MESSAGE, description);
-        enumeration(out, status::CODE, code);
+    p.varint_nz(14, u64::from(data.dropped_links_count));
+    let (desc, code) = otlp::status(&data.status);
+    p.msg(15, |p| {
+        p.str(2, desc);
+        p.varint_nz(3, i64::from(code) as u64);
     });
-    fixed32(out, span::FLAGS, otlp::flags(context));
+    p.fixed32(16, otlp::flags(ctx));
 }
 
-pub(crate) fn metrics(out: &mut Vec<u8>, metrics: &ResourceMetrics<'_>) {
-    message(out, request::RESOURCE, |out| {
-        message(out, resource_group::RESOURCE, |out| {
-            attributes(out, resource::ATTRIBUTES, &metrics.resource.attributes);
-        });
-        message(out, resource_group::SCOPES, |out| {
-            message(out, scope_group::SCOPE, |out| scope(out, metrics.scope));
-            for held in &metrics.metrics {
-                message(out, scope_group::ITEMS, |out| metric(out, held));
+pub(crate) fn metrics(out: &mut Vec<u8>, m: &ResourceMetrics<'_>) {
+    Pb(out).envelope(
+        |p| p.attrs(1, &m.resource.attributes),
+        m.scope,
+        m.resource.schema_url.as_deref().unwrap_or_default(),
+        |p| {
+            for item in &m.metrics {
+                p.msg(2, |p| metric(p, item));
             }
-        });
-        string(
-            out,
-            resource_group::SCHEMA_URL,
-            metrics.resource.schema_url.as_deref().unwrap_or_default(),
-        );
-    });
+        },
+    );
 }
 
-fn metric(out: &mut Vec<u8>, held: &Metric) {
-    string(out, metric::NAME, &held.name);
-    match &held.data {
+fn metric(p: &mut Pb<'_>, m: &Metric) {
+    p.str(1, &m.name);
+    match &m.data {
         MetricData::Gauge {
             points,
             start,
             time,
         } => {
             let times = (unix_nanos(*start), unix_nanos(*time));
-            message(out, metric::GAUGE, |out| {
-                for point in points {
-                    message(out, aggregation::DATA_POINTS, |out| {
-                        number_point(out, point, times);
-                    });
+            p.msg(5, |p| {
+                for pt in points {
+                    p.msg(1, |p| number_point(p, pt, times));
                 }
             });
         }
@@ -404,18 +242,12 @@ fn metric(out: &mut Vec<u8>, held: &Metric) {
             monotonic,
         } => {
             let times = (unix_nanos(*start), unix_nanos(*time));
-            message(out, metric::SUM, |out| {
-                for point in points {
-                    message(out, aggregation::DATA_POINTS, |out| {
-                        number_point(out, point, times);
-                    });
+            p.msg(7, |p| {
+                for pt in points {
+                    p.msg(1, |p| number_point(p, pt, times));
                 }
-                enumeration(
-                    out,
-                    aggregation::AGGREGATION_TEMPORALITY,
-                    otlp::temporality(*delta),
-                );
-                boolean(out, aggregation::IS_MONOTONIC, *monotonic);
+                p.varint_nz(2, i64::from(otlp::temporality(*delta)) as u64);
+                p.varint_nz(3, u64::from(*monotonic));
             });
         }
         MetricData::Histogram {
@@ -425,52 +257,42 @@ fn metric(out: &mut Vec<u8>, held: &Metric) {
             delta,
         } => {
             let times = (unix_nanos(*start), unix_nanos(*time));
-            message(out, metric::HISTOGRAM, |out| {
-                for point in points {
-                    message(out, aggregation::DATA_POINTS, |out| {
-                        histogram_point(out, point, times);
-                    });
+            p.msg(9, |p| {
+                for pt in points {
+                    p.msg(1, |p| histogram_point(p, pt, times));
                 }
-                enumeration(
-                    out,
-                    aggregation::AGGREGATION_TEMPORALITY,
-                    otlp::temporality(*delta),
-                );
+                p.varint_nz(2, i64::from(otlp::temporality(*delta)) as u64);
             });
         }
     }
 }
 
-fn number_point(out: &mut Vec<u8>, point: &NumberPoint, (start, time): (u64, u64)) {
-    fixed64(out, number_point::START_TIME_UNIX_NANO, start);
-    fixed64(out, number_point::TIME_UNIX_NANO, time);
-    match point.value {
-        Point::Double(value) => fixed64_always(out, number_point::AS_DOUBLE, value.to_bits()),
-        Point::Int(value) => fixed64_always(out, number_point::AS_INT, value as u64),
+fn number_point(p: &mut Pb<'_>, pt: &NumberPoint, (start, time): (u64, u64)) {
+    p.fixed64(2, start);
+    p.fixed64(3, time);
+    match pt.value {
+        Point::Double(v) => p.fixed64_always(4, v.to_bits()),
+        Point::Int(v) => p.fixed64_always(6, v as u64),
     }
-    attributes(out, number_point::ATTRIBUTES, &point.attributes);
-    uint32(out, number_point::FLAGS, otlp::DATA_POINT_FLAGS_NONE);
+    p.attrs(7, &pt.attributes);
 }
 
-fn histogram_point(out: &mut Vec<u8>, point: &HistogramPoint, (start, time): (u64, u64)) {
-    fixed64(out, histogram_point::START_TIME_UNIX_NANO, start);
-    fixed64(out, histogram_point::TIME_UNIX_NANO, time);
-    fixed64(out, histogram_point::COUNT, point.count);
-    fixed64_always(out, histogram_point::SUM, point.sum.to_bits());
-    packed(
-        out,
-        histogram_point::BUCKET_COUNTS,
-        point.bucket_counts.iter(),
-        |out, count| out.extend_from_slice(&count.to_le_bytes()),
-    );
-    packed(
-        out,
-        histogram_point::EXPLICIT_BOUNDS,
-        HISTOGRAM_BOUNDS.iter(),
-        |out, bound| out.extend_from_slice(&bound.to_bits().to_le_bytes()),
-    );
-    attributes(out, histogram_point::ATTRIBUTES, &point.attributes);
-    uint32(out, histogram_point::FLAGS, otlp::DATA_POINT_FLAGS_NONE);
-    fixed64_always(out, histogram_point::MIN, point.min.to_bits());
-    fixed64_always(out, histogram_point::MAX, point.max.to_bits());
+fn histogram_point(p: &mut Pb<'_>, pt: &HistogramPoint, (start, time): (u64, u64)) {
+    p.fixed64(2, start);
+    p.fixed64(3, time);
+    p.fixed64(4, pt.count);
+    p.fixed64_always(5, pt.sum.to_bits());
+    p.msg(6, |p| {
+        for c in &pt.bucket_counts {
+            p.0.extend_from_slice(&c.to_le_bytes());
+        }
+    });
+    p.msg(7, |p| {
+        for b in &HISTOGRAM_BOUNDS {
+            p.0.extend_from_slice(&b.to_bits().to_le_bytes());
+        }
+    });
+    p.attrs(9, &pt.attributes);
+    p.fixed64_always(11, pt.min.to_bits());
+    p.fixed64_always(12, pt.max.to_bits());
 }

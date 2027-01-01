@@ -1,19 +1,37 @@
+use crate::driver::{Config, Driver, Inner};
+use crate::fold::PinnedTemplate;
+use crate::nanotools::NanoTools;
+use crate::profile::{Ids, Prefix, Profile};
+use crate::sim::{Mutation, mutated};
 use nanocode_agent_config::{
     HarnessRequest,
-    configuration::{AgentResult, RuntimeBackend, RuntimeRequest},
+    configuration::{
+        AgentResult, AgentTools, BuiltinFormats, DelegationAuthority, DelegationTools,
+        HostServices, RuntimeBackend, RuntimeRequest, Settings,
+    },
 };
 use nanocode_agent_core::{
-    BackendId, HarnessFamily, Lineage, ModelSelection, NanocodeError, Result, ServiceTier,
-    Thinking, backend::BackendFuture,
+    Agent, AgentEvents, AgentHandle, BackendId, ForkPoint, ForkRequest, HarnessFamily, Lineage,
+    ModelSelection, ModelTransport, NanocodeError, Origin, Result, ServiceTier, SessionCheckpoint,
+    SpawnOptions, Thinking,
+    backend::{AgentFactory, BackendFuture, BackendRuntime, ChildJournal},
 };
-use nanocode_backend_antigravity_client::{Endpoint, GoogleConfig, RetryPolicy, Sender};
-use nanocode_durability::CheckpointFormat;
+use nanocode_backend_antigravity_client::{Client, Endpoint, GoogleConfig, RetryPolicy, Sender};
+use nanocode_durability::{
+    CheckpointFormat, DurableOwner, DurableSession, FactLog, InitialSettings, MemoryStore,
+    SessionRecord, SharedStore, agent_error,
+};
 use nanocode_process_contracts::ShellExecutor;
+use nanocode_sync::{Atom, OnceCell};
+use nanocode_tool_contracts::ToolCollection as _;
+use nanocode_tool_host::{ToolExposure, runtime::ToolRuntime};
+use serde_json::Value;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 pub const FAMILY: &str = "antigravity";
 pub const DEFAULT_MODEL: &str = "gemini-4-neon";
+const MAINTENANCE_KINDS: &[&str] = &["compact"];
 
 type Direct = Arc<dyn Fn(&HarnessRequest) -> bool + Send + Sync>;
 type ResolveGoogle = Arc<dyn Fn() -> BackendFuture<Result<GoogleConfig>> + Send + Sync>;
@@ -37,15 +55,6 @@ impl Default for Google {
     }
 }
 
-impl Google {
-    async fn resolve(&self) -> Result<GoogleConfig> {
-        match self {
-            Self::Fixed(config) => Ok(config.clone()),
-            Self::Deferred(resolve) => resolve().await,
-        }
-    }
-}
-
 #[derive(Clone, Default)]
 pub struct AntigravityHarness {
     endpoint: Option<Endpoint>,
@@ -53,7 +62,7 @@ pub struct AntigravityHarness {
     retry: Option<RetryPolicy>,
     model: Option<String>,
     workspace: Option<Arc<Path>>,
-    app_data: Option<std::path::PathBuf>,
+    app_data: Option<PathBuf>,
     nanocode_home: Option<PathBuf>,
     sender: Option<Arc<dyn Sender>>,
     direct_tools_for: Option<Direct>,
@@ -65,25 +74,11 @@ pub struct AntigravityHarness {
     compaction_hooks: CompactionHooks,
 }
 
-struct ConnectionCell {
-    cell: nanocode_sync::Atom<Arc<nanocode_sync::OnceCell<Connection>>>,
-}
+struct ConnectionCell(Atom<Arc<OnceCell<Connection>>>);
 
 impl Default for ConnectionCell {
     fn default() -> Self {
-        Self {
-            cell: nanocode_sync::Atom::new(Arc::new(nanocode_sync::OnceCell::new())),
-        }
-    }
-}
-
-impl ConnectionCell {
-    fn current(&self) -> Arc<nanocode_sync::OnceCell<Connection>> {
-        self.cell.read(Arc::clone)
-    }
-
-    fn reset(&self) {
-        self.cell.set(Arc::new(nanocode_sync::OnceCell::new()));
+        Self(Atom::new(Arc::new(OnceCell::new())))
     }
 }
 
@@ -145,7 +140,7 @@ impl AntigravityHarness {
     }
 
     #[must_use]
-    pub fn app_data(mut self, path: impl Into<std::path::PathBuf>) -> Self {
+    pub fn app_data(mut self, path: impl Into<PathBuf>) -> Self {
         self.app_data = Some(path.into());
         self
     }
@@ -214,8 +209,8 @@ impl AntigravityHarness {
     }
 
     pub fn reset_connection(&self) {
-        if !crate::sim::mutated(crate::sim::Mutation::SubscriptionHarnessResetSkipped) {
-            self.connection.reset();
+        if !mutated(Mutation::SubscriptionHarnessResetSkipped) {
+            self.connection.0.set(Arc::new(OnceCell::new()));
         }
     }
 
@@ -230,8 +225,7 @@ pub fn level(model: &ModelSelection, thinking: Thinking) -> Option<&'static str>
         Thinking::Low => Some("LOW"),
         Thinking::Medium => Some("MEDIUM"),
         Thinking::Xhigh
-            if model.supports_thinking(Thinking::Xhigh)
-                && !crate::sim::mutated(crate::sim::Mutation::XhighAsHigh) =>
+            if model.supports_thinking(Thinking::Xhigh) && !mutated(Mutation::XhighAsHigh) =>
         {
             Some("XHIGH")
         }
@@ -239,7 +233,7 @@ pub fn level(model: &ModelSelection, thinking: Thinking) -> Option<&'static str>
     }
 }
 
-impl nanocode_agent_config::configuration::BuiltinFormats for AntigravityHarness {
+impl BuiltinFormats for AntigravityHarness {
     fn builtin_formats() -> Vec<Arc<dyn CheckpointFormat>> {
         vec![Arc::new(crate::durability::AntigravityCheckpointFormat)]
     }
@@ -270,16 +264,17 @@ impl RuntimeBackend for AntigravityHarness {
     }
 
     fn default_thinking(&self) -> Option<Thinking> {
-        crate::sim::mutated(crate::sim::Mutation::HarnessDefaultsHigh).then_some(Thinking::High)
+        mutated(Mutation::HarnessDefaultsHigh).then_some(Thinking::High)
     }
 
     fn validate_model(&self, model: &str) -> Result<()> {
         let lower = model.to_ascii_lowercase();
-        match lower.starts_with("gemini") || lower.starts_with("claude") {
-            true => Ok(()),
-            false => Err(NanocodeError::InvalidRequest(format!(
+        if lower.starts_with("gemini") || lower.starts_with("claude") {
+            Ok(())
+        } else {
+            Err(NanocodeError::InvalidRequest(format!(
                 "the antigravity harness runs gemini-* models (or claude-* through an Antigravity gateway), not {model:?}"
-            ))),
+            )))
         }
     }
 
@@ -293,60 +288,40 @@ impl RuntimeBackend for AntigravityHarness {
 
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
         let harness = self.clone();
-        Box::pin(async move { harness.assemble(request).await })
+        Box::pin(async move { harness.assemble_child(request, None, None, false).await })
     }
 }
 
 impl AntigravityHarness {
-    async fn assemble(&self, request: RuntimeRequest) -> AgentResult {
-        self.assemble_child(request, None, None, false).await
-    }
-
-    pub(crate) async fn assemble_child(
+    async fn assemble_child(
         &self,
         request: RuntimeRequest,
         explicit: Option<Lineage>,
-        parent_template: Option<crate::fold::PinnedTemplate>,
+        parent_template: Option<PinnedTemplate>,
         inherited_fast: bool,
     ) -> AgentResult {
-        use crate::driver::{Config, Driver};
-        use crate::nanotools::NanoTools;
-        use crate::profile::Profile;
-        use crate::request::{Ids, Prefix};
-        use nanocode_agent_config::configuration::{AgentTools, DelegationAuthority};
-        use nanocode_agent_core::{AgentHandle, backend::BackendRuntime};
-        use nanocode_backend_antigravity_client::Client;
-        use nanocode_tool_contracts::ToolCollection as _;
-        use nanocode_tool_host::{ToolExposure, runtime::ToolRuntime};
         let invalid = |error: String| NanocodeError::InvalidRequest(error);
         let RuntimeRequest {
             request: mut spec,
-            settings,
-            defaults,
+            settings: recipe_settings,
+            defaults: recipe_defaults,
             workspace,
-            subagents,
+            subagents: recipe_subagents,
             services,
         } = request;
         let workspace = match &self.workspace {
-            Some(path) if !crate::sim::mutated(crate::sim::Mutation::IgnoreWorkspaceOverride) => {
-                Arc::clone(path)
-            }
+            Some(path) if !mutated(Mutation::IgnoreWorkspaceOverride) => Arc::clone(path),
             _ => workspace,
         };
-        let recipe_settings = settings.clone();
-        let recipe_defaults = defaults.clone();
-        let recipe_subagents = subagents.clone();
-        let settings = settings.or(&defaults);
-        let direct = !crate::sim::mutated(crate::sim::Mutation::DirectToolsIgnored)
-            && self
-                .direct_tools_for
-                .as_ref()
-                .is_some_and(|direct_tools_for| direct_tools_for(&spec));
+        let settings = recipe_settings.clone().or(&recipe_defaults);
+        let direct = !mutated(Mutation::DirectToolsIgnored)
+            && self.direct_tools_for.as_ref().is_some_and(|f| f(&spec));
         let remote = settings
             .tools
             .as_ref()
             .is_some_and(AgentTools::has_code_mode_host);
-        let subagents = subagents
+        let subagents = recipe_subagents
+            .clone()
             .filter(|_| !direct || remote || self.direct_subagents || spec.parent.is_some());
         let model = spec.model.clone();
         let session = spec
@@ -354,11 +329,7 @@ impl AntigravityHarness {
             .as_ref()
             .map(|state| state.state_id().to_owned())
             .or_else(|| spec.options.session_id.clone())
-            .or_else(|| {
-                spec.checkpoint
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.session_id().to_owned())
-            })
+            .or_else(|| spec.checkpoint.as_ref().map(|c| c.session_id().to_owned()))
             .unwrap_or_else(|| {
                 new_id(&format!(
                     "{}{:?}",
@@ -372,8 +343,8 @@ impl AntigravityHarness {
             .working_directory(&session)?
             .map_or(workspace, Arc::from);
         let mut fresh = false;
-        let cell = self.connection.current();
-        let connection = cell
+        let cell = self.connection.0.read(Arc::clone);
+        let Connection { sender, endpoint } = cell
             .get_or_try_init(|| async {
                 fresh = true;
                 let sender = match self.sender.clone() {
@@ -382,32 +353,52 @@ impl AntigravityHarness {
                 };
                 let endpoint = match self.endpoint.clone() {
                     Some(endpoint) => endpoint,
-                    None => Endpoint::discover(
-                        &self.google.resolve().await?,
-                        &|name: &str| std::env::var(name).ok(),
-                        Arc::clone(&sender),
-                        model.as_str(),
-                    )
-                    .await
-                    .map_err(invalid)?,
+                    None => {
+                        let google = match &self.google {
+                            Google::Fixed(config) => config.clone(),
+                            Google::Deferred(resolve) => resolve().await?,
+                        };
+                        Endpoint::discover(
+                            &google,
+                            &|name: &str| std::env::var(name).ok(),
+                            Arc::clone(&sender),
+                            model.as_str(),
+                        )
+                        .await
+                        .map_err(invalid)?
+                    }
                 };
                 Ok::<_, NanocodeError>(Connection { sender, endpoint })
             })
             .await?
             .clone();
-        let notice = connection.endpoint.notice.clone().filter(|_| fresh);
-        let Connection { sender, endpoint } = connection;
+        let notice = endpoint.notice.clone().filter(|_| fresh);
         if endpoint.route.is_vertex() && model.as_str().to_ascii_lowercase().starts_with("claude") {
             return Err(invalid(format!(
-                "{model} on Vertex AI is served by Anthropic's Model Garden publisher (streamRawPredict with the Messages API), not the Gemini generateContent API the antigravity harness speaks; run it with --harness claude and CLAUDE_CODE_USE_VERTEX=1 (ANTHROPIC_VERTEX_PROJECT_ID, CLOUD_ML_REGION), which uses the same Application Default Credentials",
-                model = model.as_str()
+                "{} on Vertex AI is served by Anthropic's Model Garden publisher (streamRawPredict with the Messages API), not the Gemini generateContent API the antigravity harness speaks; run it with --harness claude and CLAUDE_CODE_USE_VERTEX=1 (ANTHROPIC_VERTEX_PROJECT_ID, CLOUD_ML_REGION), which uses the same Application Default Credentials",
+                model.as_str()
             )));
         }
         let mut client = Client::new(endpoint, sender);
         if let Some(retry) = self.retry {
             client = client.with_retry(retry);
         }
-        let initial_notice = self.initial_notice(&spec, &settings, services.as_ref());
+        let initial_notice = (!remote
+            && spec.checkpoint.is_none()
+            && !matches!(settings.tools, Some(AgentTools::PerAgent(_))))
+        .then(|| spec.durable_state.as_ref())
+        .flatten()
+        .filter(|state| {
+            state
+                .described_record()
+                .is_some_and(|r| r.initial.is_none())
+        })
+        .and_then(|state| {
+            services.initial_notice(
+                state.state_id(),
+                spec.parent.as_ref().map(AgentHandle::session_id),
+            )
+        });
         let mut durable = match spec.durable_state.take() {
             Some(state) if state.facts_only() && state.facts().is_some() => {
                 Some(acquire_facts(state).await?)
@@ -415,23 +406,21 @@ impl AntigravityHarness {
             Some(state) => Some(acquire(state, spec.thinking, inherited_fast).await?),
             None => None,
         };
-        let stored = durable.as_ref().and_then(|durable| durable.stored.clone());
-        let pages = durable.as_mut().and_then(|durable| durable.pages.take());
+        let stored = durable.as_ref().and_then(|d| d.stored.clone());
+        let pages = durable.as_mut().and_then(|d| d.pages.take());
         let imported = match (&stored, &spec.checkpoint) {
             (None, Some(checkpoint)) => Some(
                 checkpoint
                     .payload()
-                    .decode::<serde_json::Value>()
+                    .decode::<Value>()
                     .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?,
             ),
             _ => None,
         };
-        let only = durable.as_ref().is_some_and(|durable| durable.only);
-        let forked = only
-            && explicit.is_some()
-            && stored.is_none()
-            && !crate::sim::mutated(crate::sim::Mutation::FactsForkBased);
-        let facts = match durable.as_ref().and_then(|durable| durable.log.clone()) {
+        let only = durable.as_ref().is_some_and(|d| d.only);
+        let forked =
+            only && explicit.is_some() && stored.is_none() && !mutated(Mutation::FactsForkBased);
+        let facts = match durable.as_ref().and_then(|d| d.log.clone()) {
             Some(log) => {
                 let facts = crate::facts::AntigravityFacts::open(log, only).await?;
                 if let Some(payload) = stored.as_ref().or(imported.as_ref()).filter(|_| !forked) {
@@ -450,44 +439,53 @@ impl AntigravityHarness {
             (None, Some(facts)) => facts.read(|fold| fold.template().cloned()).await?,
             (None, None) => None,
         };
-        let child = explicit.is_some()
-            && !crate::sim::mutated(crate::sim::Mutation::FactsChildModelUnrestored);
+        let child = explicit.is_some() && !mutated(Mutation::FactsChildModelUnrestored);
         let folded_settings = folded.as_ref().filter(|_| explicit.is_none() || child);
         let model = stored
             .as_ref()
             .or(imported.as_ref())
             .and_then(crate::driver::payload_model)
-            .or_else(|| folded_settings.and_then(|folded| folded.model.clone()))
+            .or_else(|| folded_settings.and_then(|f| f.model.clone()))
             .filter(|stored| stored.family() == model.family())
             .unwrap_or(model);
         let thinking = durable
             .as_ref()
-            .and_then(|durable| durable.initial.map(|initial| initial.thinking))
+            .and_then(|d| d.initial.map(|i| i.thinking))
             .or_else(|| {
                 let thinking = folded_settings?.thinking?;
-                let explicit = !child
+                let explicit_set = !child
                     && spec.thinking != model.default_thinking()
-                    && !crate::sim::mutated(crate::sim::Mutation::FoldedSettingsOverride);
-                (!explicit).then_some(thinking)
+                    && !mutated(Mutation::FoldedSettingsOverride);
+                (!explicit_set).then_some(thinking)
             })
             .unwrap_or(spec.thinking);
         let fast_mode = if let Some(payload) = stored.as_ref().or(imported.as_ref()) {
-            crate::durability::checkpoint_fast_mode(payload)
-                .map_err(nanocode_durability::agent_error)?
-        } else if let Some(initial) = durable.as_ref().and_then(|durable| durable.initial) {
+            crate::durability::checkpoint_fast_mode(payload).map_err(agent_error)?
+        } else if let Some(initial) = durable.as_ref().and_then(|d| d.initial) {
             model
-                .capabilities(nanocode_agent_core::ModelTransport::Native)
+                .capabilities(ModelTransport::Native)
                 .check_service_tier(initial.service_tier)?;
             initial.service_tier != ServiceTier::Standard
         } else {
             folded_settings
-                .and_then(|folded| folded.fast_mode)
+                .and_then(|f| f.fast_mode)
                 .unwrap_or(inherited_fast)
         };
         let fresh = folded
             .as_ref()
-            .is_none_or(|folded| folded.resumed.contents.is_empty());
-        refuse_held_fork(explicit.as_ref(), forked && imported.is_some() && !fresh)?;
+            .is_none_or(|f| f.resumed.contents.is_empty());
+        if explicit
+            .as_ref()
+            .is_some_and(|l| matches!(l.origin, Origin::Fork | Origin::SideConversation))
+            && forked
+            && imported.is_some()
+            && !fresh
+            && !mutated(Mutation::FactsForkOverHistory)
+        {
+            return Err(NanocodeError::InvalidCheckpoint(
+                "a fork opened on a session that already holds history".into(),
+            ));
+        }
         let initial_notice =
             initial_notice.filter(|_| stored.is_none() && imported.is_none() && fresh);
         let committed = stored.is_some() || imported.is_some() || !fresh;
@@ -495,32 +493,28 @@ impl AntigravityHarness {
             .or_else(|| {
                 durable
                     .as_ref()
-                    .and_then(|durable| durable.record.as_ref())
-                    .map(|record| record.lineage.clone())
+                    .and_then(|d| d.record.as_ref())
+                    .map(|r| r.lineage.clone())
             })
-            .or_else(|| {
-                spec.checkpoint
-                    .as_ref()
-                    .map(|checkpoint| checkpoint.lineage().clone())
-            })
+            .or_else(|| spec.checkpoint.as_ref().map(|c| c.lineage().clone()))
             .or_else(|| {
                 spec.parent.as_ref().map(|parent| {
                     Lineage::new(
                         parent.root_session_id(),
                         Some(parent.session_id().to_owned()),
-                        nanocode_agent_core::Origin::Subagent,
+                        Origin::Subagent,
                         1,
                     )
                 })
             })
             .unwrap_or_else(|| Lineage::root(session.clone()));
         let profile = Profile::for_model(model.as_str()).with_level(level(&model, thinking));
-        let root = spec.parent.as_ref().map_or_else(
-            || session.clone(),
-            |parent| parent.root_session_id().to_owned(),
-        );
-        let factory = Arc::new(crate::factory::AntigravityFactory::new(
-            crate::factory::Recipe {
+        let root = spec
+            .parent
+            .as_ref()
+            .map_or_else(|| session.clone(), |p| p.root_session_id().to_owned());
+        let factory = Arc::new(AntigravityFactory {
+            recipe: Arc::new(Recipe {
                 harness: self.clone(),
                 settings: recipe_settings,
                 defaults: recipe_defaults,
@@ -528,33 +522,28 @@ impl AntigravityHarness {
                 subagents: recipe_subagents,
                 services: Arc::clone(&services),
                 routed: spec.spawn_factory.clone(),
-                branches: durable.as_ref().and_then(|durable| {
-                    durable
-                        .record
-                        .clone()
-                        .map(|record| (durable.store.clone(), record))
-                }),
+                branches: durable
+                    .as_ref()
+                    .and_then(|d| d.record.clone().map(|r| (d.store.clone(), r))),
                 facts: durable
                     .as_ref()
-                    .filter(|durable| durable.only)
-                    .map(|durable| durable.store.clone())
+                    .filter(|d| d.only)
+                    .map(|d| d.store.clone())
                     .filter(|_| {
-                        initial_notice.is_none()
-                            || !crate::sim::mutated(
-                                crate::sim::Mutation::FactsDeferredChildInMemory,
-                            )
+                        initial_notice.is_none() || !mutated(Mutation::FactsDeferredChildInMemory)
                     }),
-            },
-        ));
+            }),
+            parent: Atom::new(None),
+        });
         let handle = AgentHandle::new(
             session.clone(),
             model.clone(),
-            Arc::clone(&factory) as Arc<dyn nanocode_agent_core::backend::AgentFactory>,
+            Arc::clone(&factory) as Arc<dyn AgentFactory>,
         )
         .with_root_session_id(root)
         .with_origin(lineage.origin)
         .with_spawn_factory(spec.spawn_factory.clone())
-        .with_child_journal(durable.as_ref().map(|durable| durable.journal.clone()));
+        .with_child_journal(durable.as_ref().map(|d| d.journal.clone()));
         let app_data = self
             .app_data
             .clone()
@@ -562,59 +551,54 @@ impl AntigravityHarness {
         let brain = app_data.join("brain").join(&session);
         let selected = match &settings.tools {
             Some(tools) => tools.materialize(handle.clone()),
-            None if crate::sim::mutated(crate::sim::Mutation::DefaultToolsMissing) => {
-                nanocode_tool_host::Tools::builder()
-                    .without_defaults()
-                    .build()
-            }
+            None if mutated(Mutation::DefaultToolsMissing) => nanocode_tool_host::Tools::builder()
+                .without_defaults()
+                .build(),
             None => crate::tools::default_tools(
                 workspace.to_path_buf(),
                 app_data.clone(),
                 default_shell(services.as_ref())?,
-                Arc::new(crate::search::GoogleSearch {
+                Arc::new(crate::tools::GoogleSearch {
                     client: client.clone(),
                     model: profile.model.clone(),
                 }),
             ),
         }
-        .map_err(|error| invalid(error.to_string()))?;
+        .map_err(|e| invalid(e.to_string()))?;
         let selected = services
-            .prepare_tools(
-                &handle,
-                selected,
-                durable.as_ref().map(|durable| durable.store.clone()),
-            )
-            .map_err(|error| invalid(error.to_string()))?;
+            .prepare_tools(&handle, selected, durable.as_ref().map(|d| d.store.clone()))
+            .map_err(|e| invalid(e.to_string()))?;
         let mut additive = services.shared_tools(remote).await?;
         if let Some(subagents) = &subagents {
-            additive.extend(match direct {
-                true => subagents.direct_tools(handle.clone(), DelegationAuthority::Turn),
-                false => subagents.tools(handle.clone(), DelegationAuthority::Turn),
+            additive.extend(if direct {
+                subagents.direct_tools(handle.clone(), DelegationAuthority::Turn)
+            } else {
+                subagents.tools(handle.clone(), DelegationAuthority::Turn)
             });
         }
-        let selected = match direct {
-            true => selected
+        let selected = if direct {
+            selected
                 .into_builder()
                 .exposure(ToolExposure::DirectOnly)
                 .build()
-                .map_err(|error| invalid(error.to_string()))?,
-            false => selected,
+                .map_err(|e| invalid(e.to_string()))?
+        } else {
+            selected
         };
         #[cfg(not(target_family = "wasm"))]
-        let selected = if settings.providers.is_empty()
-            || crate::sim::mutated(crate::sim::Mutation::ConfiguredProvidersMissing)
-        {
-            selected
-        } else {
-            settings
-                .providers
-                .iter()
-                .fold(selected.into_builder(), |builder, provider| {
-                    builder.shared_provider(Arc::clone(provider))
-                })
-                .build()
-                .map_err(|error| invalid(error.to_string()))?
-        };
+        let selected =
+            if settings.providers.is_empty() || mutated(Mutation::ConfiguredProvidersMissing) {
+                selected
+            } else {
+                settings
+                    .providers
+                    .iter()
+                    .fold(selected.into_builder(), |builder, provider| {
+                        builder.shared_provider(Arc::clone(provider))
+                    })
+                    .build()
+                    .map_err(|e| invalid(e.to_string()))?
+            };
         let selected = selected
             .add_shared_tools(additive)?
             .for_session(&handle.session_environment())
@@ -632,46 +616,47 @@ impl AntigravityHarness {
             .instructions
             .as_deref()
             .filter(|extra| !extra.trim().is_empty());
-        let before_instructions = crate::sim::mutated(crate::sim::Mutation::SessionPrefixUnique)
-            || (local_paths
-                && crate::sim::mutated(crate::sim::Mutation::SessionPathsBeforeInstructions));
-        if before_instructions {
-            system.push('\n');
-            system.push_str(&crate::prompts::session_information(&app_data, &session));
-        }
-        let rules = if crate::sim::mutated(crate::sim::Mutation::UserRulesDropped) {
-            None
-        } else {
-            user_rules(self.nanocode_home.as_deref(), &workspace)
+        let before_instructions = mutated(Mutation::SessionPrefixUnique)
+            || (local_paths && mutated(Mutation::SessionPathsBeforeInstructions));
+        let push_section = |out: &mut String, part: &str| {
+            out.push('\n');
+            out.push_str(part);
         };
+        if before_instructions {
+            push_section(
+                &mut system,
+                &crate::prompts::session_information(&app_data, &session),
+            );
+        }
+        let rules = (!mutated(Mutation::UserRulesDropped))
+            .then(|| user_rules(self.nanocode_home.as_deref(), &workspace))
+            .flatten();
         if let Some(rules) = &rules {
-            system.push('\n');
-            system.push_str(rules);
+            push_section(&mut system, rules);
         }
         if let Some(extra) = extra {
-            system.push('\n');
-            system.push_str(extra);
+            push_section(&mut system, extra);
         }
         if local_paths && !before_instructions {
-            system.push('\n');
-            system.push_str(&crate::prompts::session_information(&app_data, &session));
+            push_section(
+                &mut system,
+                &crate::prompts::session_information(&app_data, &session),
+            );
         }
-        let is_fork = matches!(
-            lineage.origin,
-            nanocode_agent_core::Origin::Fork | nanocode_agent_core::Origin::SideConversation
-        );
-        let resumed_pinned = folded_template
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ResumeRebuildsPrefix));
-        let fork_pinned = parent_template
-            .filter(|_| is_fork && !crate::sim::mutated(crate::sim::Mutation::ForkPrefixDiverges));
+        let is_fork = matches!(lineage.origin, Origin::Fork | Origin::SideConversation);
+        let pinned_source = folded_template
+            .filter(|_| !mutated(Mutation::ResumeRebuildsPrefix))
+            .or_else(|| {
+                parent_template.filter(|_| is_fork && !mutated(Mutation::ForkPrefixDiverges))
+            });
         let (pinned_template, tool_result_clearing, pending_system_notice) =
-            if let Some(pinned) = resumed_pinned.or(fork_pinned) {
+            if let Some(pinned) = pinned_source {
                 let notice = if system != pinned.system {
                     Some(crate::prompts::template_drift_notice(
                         &pinned.system,
                         &system,
                     ))
-                } else if crate::sim::mutated(crate::sim::Mutation::ReopenDropsRestoredContext) {
+                } else if mutated(Mutation::ReopenDropsRestoredContext) {
                     None
                 } else {
                     Some(crate::prompts::template_restore_notice(
@@ -682,12 +667,15 @@ impl AntigravityHarness {
                 let clearing = pinned.clearing;
                 (pinned, clearing, notice)
             } else {
-                let pinned = crate::fold::PinnedTemplate {
-                    system,
-                    declarations: nano.declarations.clone(),
-                    clearing: self.tool_result_clearing,
-                };
-                (pinned, self.tool_result_clearing, None)
+                (
+                    PinnedTemplate {
+                        system,
+                        declarations: nano.declarations.clone(),
+                        clearing: self.tool_result_clearing,
+                    },
+                    self.tool_result_clearing,
+                    None,
+                )
             };
         let prefix = Prefix::new(&pinned_template.system, &pinned_template.declarations);
         let ids = Ids {
@@ -700,7 +688,7 @@ impl AntigravityHarness {
             .is_none()
             .then(|| brain.join(".system_generated").join("logs"));
         let (owner, keep) = match durable {
-            Some(durable) => (Some(durable.owner), Some(durable.session)),
+            Some(d) => (Some(d.owner), Some(d.session)),
             None => (None, None),
         };
         let mut images = settings.images.unwrap_or_default();
@@ -739,7 +727,7 @@ impl AntigravityHarness {
             compaction_hooks: self.compaction_hooks.clone(),
         });
         driver.inner.set_fast_mode(fast_mode)?;
-        factory.bind(&driver.inner);
+        factory.parent.set(Some(Arc::downgrade(&driver.inner)));
         let driver = match folded {
             Some(folded) => driver.restore_facts(folded.resumed),
             None => driver,
@@ -747,7 +735,9 @@ impl AntigravityHarness {
         let driver = match (stored, imported) {
             (Some(stored), _) => {
                 let driver = driver.restore_payload(&stored)?;
-                driver.inner.keep_pages(pages);
+                if let Some(pages) = pages {
+                    drop(driver.inner.pages.put(pages));
+                }
                 driver
             }
             (None, Some(imported)) => {
@@ -764,47 +754,314 @@ impl AntigravityHarness {
             return Ok((runtime.bind(driver), events));
         };
         driver.seed_notice(&text);
-        let built =
-            nanocode_agent_core::Agent::persist_created(Ok((runtime.bind(driver), events))).await?;
+        let built = Agent::persist_created(Ok((runtime.bind(driver), events))).await?;
         services.initial_notice_committed(&built.0, text);
         Ok(built)
     }
+}
 
-    fn initial_notice(
-        &self,
-        spec: &nanocode_agent_config::HarnessRequest,
-        settings: &nanocode_agent_config::configuration::Settings,
-        services: &dyn nanocode_agent_config::configuration::HostServices,
-    ) -> Option<String> {
-        use nanocode_agent_config::configuration::AgentTools;
-        let remote = settings
-            .tools
-            .as_ref()
-            .is_some_and(AgentTools::has_code_mode_host);
-        let folds = !remote
-            && spec.checkpoint.is_none()
-            && !matches!(settings.tools, Some(AgentTools::PerAgent(_)));
-        let state = spec.durable_state.as_ref().filter(|_| folds)?;
-        state
-            .described_record()
-            .filter(|record| record.initial.is_none())?;
-        services.initial_notice(
-            state.state_id(),
-            spec.parent
-                .as_ref()
-                .map(nanocode_agent_core::AgentHandle::session_id),
-        )
+struct Recipe {
+    harness: AntigravityHarness,
+    settings: Settings,
+    defaults: Settings,
+    workspace: Arc<Path>,
+    subagents: Option<Arc<dyn DelegationTools>>,
+    services: Arc<dyn HostServices>,
+    routed: Arc<dyn AgentFactory>,
+    branches: Option<(SharedStore, SessionRecord)>,
+    facts: Option<SharedStore>,
+}
+
+struct AntigravityFactory {
+    recipe: Arc<Recipe>,
+    parent: Atom<Option<Weak<Inner>>>,
+}
+
+impl Clone for AntigravityFactory {
+    fn clone(&self) -> Self {
+        Self {
+            recipe: Arc::clone(&self.recipe),
+            parent: Atom::new(self.parent.get().as_ref().clone()),
+        }
     }
 }
 
-const MAINTENANCE_KINDS: &[&str] = &["compact"];
+struct Child {
+    model: ModelSelection,
+    thinking: Thinking,
+    session: String,
+    lineage: Lineage,
+    checkpoint: Option<SessionCheckpoint>,
+    host_context: Option<Arc<str>>,
+    minted: bool,
+    parent_template: Option<PinnedTemplate>,
+}
+
+impl AntigravityFactory {
+    fn owner(&self) -> Result<Arc<Inner>> {
+        self.parent
+            .get()
+            .as_ref()
+            .as_ref()
+            .and_then(Weak::upgrade)
+            .filter(|inner| inner.life() == crate::driver::OPEN)
+            .ok_or(NanocodeError::AgentStopped)
+    }
+
+    async fn durable(&self, child: &Child) -> Result<Option<DurableSession>> {
+        use crate::sim::{Mutation, mutated};
+        if let Some(store) = &self.recipe.facts {
+            let fork = matches!(
+                child.lineage.origin,
+                Origin::Fork | Origin::SideConversation
+            );
+            let in_memory = match (fork, child.minted) {
+                (true, _) => mutated(Mutation::FactsForkInMemory),
+                (false, true) => mutated(Mutation::FactsBatchInMemory),
+                (false, false) => mutated(Mutation::FactsChildInMemory),
+            };
+            if in_memory {
+                return Ok(None);
+            }
+            let record = (!mutated(Mutation::FactsChildUnrecorded)).then(|| {
+                SessionRecord::root(
+                    child.session.clone(),
+                    child.model.clone(),
+                    Some(self.recipe.workspace.to_path_buf()),
+                )
+                .with_lineage(child.lineage.clone())
+            });
+            return DurableSession::open_shared_described(
+                store.clone(),
+                child.session.clone(),
+                None,
+                record,
+            )
+            .await
+            .map(Some)
+            .map_err(agent_error);
+        }
+        let Some((store, record)) = &self.recipe.branches else {
+            return Ok(None);
+        };
+        let record = record
+            .derive(child.session.clone(), child.lineage.origin)
+            .with_lineage(child.lineage.clone());
+        DurableSession::prepare_shared_described(
+            store.clone(),
+            child.session.clone(),
+            None,
+            Some(record),
+        )
+        .await
+        .map(Some)
+        .map_err(agent_error)
+    }
+
+    async fn build(&self, parent: AgentHandle, child: Child) -> Result<(Agent, AgentEvents)> {
+        let inherited_fast = child.model.supports_fast_mode() && self.owner()?.fast_mode();
+        let durable_state = self.durable(&child).await?;
+        let recipe = &self.recipe;
+        let request = RuntimeRequest {
+            request: HarnessRequest {
+                model: child.model,
+                thinking: child.thinking,
+                options: SpawnOptions::new().session_id(child.session),
+                parent: Some(parent),
+                host_context: child.host_context,
+                checkpoint: child.checkpoint,
+                durable_state,
+                spawn_factory: Arc::clone(&recipe.routed),
+            },
+            settings: recipe.settings.clone(),
+            defaults: recipe.defaults.clone(),
+            workspace: Arc::clone(&recipe.workspace),
+            subagents: recipe.subagents.clone(),
+            services: Arc::clone(&recipe.services),
+        };
+        recipe
+            .harness
+            .assemble_child(
+                request,
+                Some(child.lineage),
+                child.parent_template,
+                inherited_fast,
+            )
+            .await
+    }
+
+    fn fork_payload(inner: &Inner, point: ForkPoint) -> Result<Value> {
+        let invalid =
+            |error: serde_json::Error| NanocodeError::InvalidCheckpoint(error.to_string());
+        let payload = match point {
+            ForkPoint::Latest => inner.at_latest_boundary(|state| inner.payload(state)),
+            ForkPoint::Turn(result) => result
+                .checkpoint()
+                .ok_or(NanocodeError::ReplayedCheckpointUnavailable)?
+                .payload()
+                .decode()
+                .map_err(invalid)?,
+            ForkPoint::Checkpoint(checkpoint) => {
+                checkpoint.require_family(HarnessFamily::new(FAMILY))?;
+                checkpoint.payload().decode().map_err(invalid)?
+            }
+            _ => {
+                return Err(NanocodeError::UnsupportedCapability {
+                    capability: "fork_point",
+                });
+            }
+        };
+        if payload
+            .get("contents")
+            .and_then(Value::as_array)
+            .is_none_or(Vec::is_empty)
+        {
+            return Err(NanocodeError::ForkBeforeCompletedTurn);
+        }
+        Ok(payload)
+    }
+}
+
+impl AgentFactory for AntigravityFactory {
+    fn ensure_available(&self, _parent: AgentHandle) -> BackendFuture<Result<()>> {
+        let available = self.owner().map(drop);
+        Box::pin(async move { available })
+    }
+
+    fn settings(&self, _parent: AgentHandle) -> BackendFuture<Result<(ModelSelection, Thinking)>> {
+        let settings = self
+            .owner()
+            .map(|inner| (inner.config.model.clone(), inner.thinking()));
+        Box::pin(async move { settings })
+    }
+
+    fn spawn(
+        &self,
+        parent: AgentHandle,
+        options: SpawnOptions,
+        host_context: Option<Arc<str>>,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+        let (owner, this) = (self.owner(), self.clone());
+        Box::pin(async move {
+            let inner = owner?;
+            let minted = options.session_id.is_none();
+            let session = options
+                .session_id
+                .clone()
+                .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
+            let options = options.resolve(inner.config.model.clone(), inner.thinking())?;
+            let model = options
+                .selected_harness_model()
+                .ok_or(NanocodeError::BackendContract {
+                    detail: "resolved spawn options carry a model",
+                })?;
+            if model.family() != HarnessFamily::new(FAMILY) {
+                return Err(NanocodeError::UnsupportedCapability {
+                    capability: "cross_family_spawn",
+                });
+            }
+            let child = Child {
+                thinking: options.thinking.unwrap_or_else(|| inner.thinking()),
+                model,
+                lineage: Lineage::child_of(
+                    &inner.config.lineage,
+                    inner.config.session.clone(),
+                    Origin::Subagent,
+                ),
+                session,
+                checkpoint: None,
+                host_context,
+                minted,
+                parent_template: None,
+            };
+            this.build(parent, child).await
+        })
+    }
+
+    fn fork(
+        &self,
+        parent: AgentHandle,
+        request: ForkRequest,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+        let (owner, this) = (self.owner(), self.clone());
+        Box::pin(async move {
+            let inner = owner?;
+            let requested = request.requested_session_id().map(str::to_owned);
+            let (point, origin) = request.into_parts();
+            if !matches!(origin, Origin::Fork | Origin::SideConversation) {
+                return Err(NanocodeError::InvalidRequest(
+                    "a fork must be a fork or a side conversation".into(),
+                ));
+            }
+            let mut payload = Self::fork_payload(&inner, point)?;
+            if let Some(map) = payload.as_object_mut() {
+                map.insert("operation".to_owned(), Value::Null);
+                map.insert("progress".to_owned(), Value::Null);
+            }
+            let session = requested
+                .filter(|_| !mutated(Mutation::ForkIdMinted))
+                .unwrap_or_else(|| nanocode_platform::uuid_v7().to_string());
+            let lineage =
+                Lineage::child_of(&inner.config.lineage, inner.config.session.clone(), origin);
+            let thinking = inner.thinking();
+            let checkpoint = SessionCheckpoint::native(
+                session.clone(),
+                inner.config.model.clone(),
+                thinking,
+                lineage.clone(),
+                session.clone(),
+                None,
+                true,
+                payload,
+            );
+            let parent_template = (!mutated(Mutation::ForkPrefixDiverges))
+                .then(|| inner.config.pinned_template.clone());
+            let child = Child {
+                model: inner.config.model.clone(),
+                thinking,
+                session,
+                lineage,
+                checkpoint: Some(checkpoint),
+                host_context: None,
+                minted: true,
+                parent_template,
+            };
+            this.build(parent, child).await
+        })
+    }
+
+    fn restore(
+        &self,
+        parent: AgentHandle,
+        checkpoint: SessionCheckpoint,
+        host_context: Option<Arc<str>>,
+    ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+        let (owner, this) = (self.owner(), self.clone());
+        Box::pin(async move {
+            owner?;
+            checkpoint.validate()?;
+            checkpoint.require_family(HarnessFamily::new(FAMILY))?;
+            let child = Child {
+                model: checkpoint.model(),
+                thinking: checkpoint.thinking(),
+                session: checkpoint.session_id().to_owned(),
+                lineage: checkpoint.lineage().clone(),
+                checkpoint: Some(checkpoint),
+                host_context,
+                minted: false,
+                parent_template: None,
+            };
+            this.build(parent, child).await
+        })
+    }
+}
 
 struct Folded {
     model: Option<ModelSelection>,
     thinking: Option<Thinking>,
     fast_mode: Option<bool>,
     resumed: crate::fold::Resumed,
-    template: Option<crate::fold::PinnedTemplate>,
+    template: Option<PinnedTemplate>,
 }
 
 impl Folded {
@@ -821,28 +1078,22 @@ impl Folded {
 }
 
 struct Acquired {
-    log: Option<Arc<dyn nanocode_durability::FactLog>>,
+    log: Option<Arc<dyn FactLog>>,
     only: bool,
-    owner: nanocode_durability::DurableOwner,
-    session: nanocode_durability::DurableSession,
-    journal: nanocode_agent_core::backend::ChildJournal,
-    store: nanocode_durability::SharedStore,
-    stored: Option<serde_json::Value>,
+    owner: DurableOwner,
+    session: DurableSession,
+    journal: ChildJournal,
+    store: SharedStore,
+    stored: Option<Value>,
     pages: Option<crate::pages::Pages>,
-    initial: Option<nanocode_durability::InitialSettings>,
-    record: Option<nanocode_durability::SessionRecord>,
+    initial: Option<InitialSettings>,
+    record: Option<SessionRecord>,
 }
 
-async fn acquire(
-    state: nanocode_durability::DurableSession,
-    thinking: Thinking,
-    fast_mode: bool,
-) -> Result<Acquired> {
-    use nanocode_durability::agent_error;
-    let journal = state.child_journal();
-    let store = state.shared_store();
+async fn acquire(state: DurableSession, thinking: Thinking, fast_mode: bool) -> Result<Acquired> {
+    let (journal, store) = (state.child_journal(), state.shared_store());
     let (owner, stored) = state
-        .acquire_agent_with_initial(nanocode_durability::InitialSettings {
+        .acquire_agent_with_initial(InitialSettings {
             thinking,
             service_tier: ServiceTier::from_fast_mode(fast_mode),
         })
@@ -859,23 +1110,19 @@ async fn acquire(
                 .load_payload(payload)
                 .await
                 .map_err(agent_error)?
-                .decode::<serde_json::Value>()
+                .decode::<Value>()
                 .map_err(agent_error)?;
-            let (stored, pages) = crate::pages::hydrate(
-                nanocode_durability::PayloadReader::from(&owner),
-                stored,
-                &mut std::collections::HashSet::new(),
-            )
-            .await
-            .map_err(agent_error)?;
+            let (stored, pages) = crate::control::hydrate_payload(&owner, stored)
+                .await
+                .map_err(agent_error)?;
             (Some(stored), pages)
         }
         None => (None, None),
     };
-    let initial = match &stored {
-        Some(_) => None,
-        None => record.as_ref().and_then(|record| record.initial),
-    };
+    let initial = stored
+        .is_none()
+        .then(|| record.as_ref().and_then(|record| record.initial))
+        .flatten();
     Ok(Acquired {
         log: state.facts(),
         only: false,
@@ -890,30 +1137,18 @@ async fn acquire(
     })
 }
 
-fn refuse_held_fork(lineage: Option<&Lineage>, held: bool) -> Result<()> {
-    use nanocode_agent_core::Origin;
-    let fork = lineage
-        .is_some_and(|lineage| matches!(lineage.origin, Origin::Fork | Origin::SideConversation));
-    if fork && held && !crate::sim::mutated(crate::sim::Mutation::FactsForkOverHistory) {
-        return Err(NanocodeError::InvalidCheckpoint(
-            "a fork opened on a session that already holds history".into(),
-        ));
-    }
-    Ok(())
-}
-
-async fn acquire_facts(state: nanocode_durability::DurableSession) -> Result<Acquired> {
-    use nanocode_durability::agent_error;
-    let scratch = nanocode_durability::DurableSession::open_scratch(
-        nanocode_durability::MemoryStore::owned().map_err(agent_error)?,
+async fn acquire_facts(state: DurableSession) -> Result<Acquired> {
+    let scratch = DurableSession::open_scratch(
+        MemoryStore::owned().map_err(agent_error)?,
         state.state_id().to_owned(),
         None,
     )
     .await
     .map_err(agent_error)?;
-    let journal = match crate::sim::mutated(crate::sim::Mutation::FactsJournalOnStore) {
-        true => &state,
-        false => &scratch,
+    let journal = if mutated(Mutation::FactsJournalOnStore) {
+        &state
+    } else {
+        &scratch
     };
     let (owner, _) = journal.acquire_agent().await.map_err(agent_error)?;
     Ok(Acquired {
@@ -932,14 +1167,12 @@ async fn acquire_facts(state: nanocode_durability::DurableSession) -> Result<Acq
 
 #[cfg(not(target_family = "wasm"))]
 const OS: &str = std::env::consts::OS;
-
 #[cfg(target_family = "wasm")]
 const OS: &str = "linux";
 
 #[cfg(not(target_family = "wasm"))]
 fn native_sender() -> Result<Arc<dyn Sender>> {
-    nanocode_backend_antigravity_client::Client::native_sender()
-        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
+    Client::native_sender().map_err(|error| NanocodeError::InvalidRequest(error.to_string()))
 }
 
 #[cfg(target_family = "wasm")]
@@ -950,30 +1183,26 @@ fn native_sender() -> Result<Arc<dyn Sender>> {
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn home(_workspace: &std::path::Path) -> std::path::PathBuf {
-    std::env::var_os("HOME").map_or_else(std::env::temp_dir, std::path::PathBuf::from)
+fn home(_workspace: &Path) -> PathBuf {
+    std::env::var_os("HOME").map_or_else(std::env::temp_dir, PathBuf::from)
+}
+
+#[cfg(target_family = "wasm")]
+fn home(workspace: &Path) -> PathBuf {
+    workspace.to_path_buf()
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn default_shell(
-    services: &dyn nanocode_agent_config::configuration::HostServices,
-) -> Result<Arc<dyn ShellExecutor>> {
+fn default_shell(services: &dyn HostServices) -> Result<Arc<dyn ShellExecutor>> {
     Ok(services.process_executors().shell(Vec::new()))
 }
 
 #[cfg(target_family = "wasm")]
-fn default_shell(
-    _services: &dyn nanocode_agent_config::configuration::HostServices,
-) -> Result<Arc<dyn ShellExecutor>> {
+fn default_shell(_services: &dyn HostServices) -> Result<Arc<dyn ShellExecutor>> {
     Err(NanocodeError::InvalidRequest(
         "the antigravity harness on wasm needs its tools from the host: antigravity::host_tools"
             .into(),
     ))
-}
-
-#[cfg(target_family = "wasm")]
-fn home(workspace: &std::path::Path) -> std::path::PathBuf {
-    workspace.to_path_buf()
 }
 
 #[cfg(target_family = "wasm")]
@@ -983,33 +1212,18 @@ const fn user_rules(_nanocode_home: Option<&Path>, _workspace: &Path) -> Option<
 
 #[cfg(not(target_family = "wasm"))]
 fn user_rules(nanocode_home: Option<&Path>, workspace: &Path) -> Option<String> {
-    assert!(!workspace.as_os_str().is_empty());
     let global = match nanocode_home {
-        Some(path) => {
-            assert!(!path.as_os_str().is_empty());
-            Some(nanocode_home::global_instructions_cached(path))
-        }
+        Some(path) => Some(nanocode_home::global_instructions_cached(path)),
         None => nanocode_home::AgentHome::from_env()
             .ok()
             .map(|home| home.global_instructions_cached()),
     };
     let project = nanocode_home::project_instructions_cached(workspace);
-    report_instruction_diagnostics(
-        global
-            .iter()
-            .flat_map(|instructions| instructions.diagnostics.iter())
-            .chain(project.diagnostics.iter()),
-    );
-    let global_text = global.and_then(|instructions| instructions.combined());
-    let project_text = project.combined();
-    crate::prompts::user_rules(global_text.as_deref(), project_text.as_deref())
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn report_instruction_diagnostics<'a>(
-    diagnostics: impl Iterator<Item = &'a nanocode_home::Diagnostic>,
-) {
-    for diagnostic in diagnostics {
+    for diagnostic in global
+        .iter()
+        .flat_map(|i| i.diagnostics.iter())
+        .chain(project.diagnostics.iter())
+    {
         if matches!(diagnostic.level, nanocode_home::Level::Warning) {
             nanocode_trace::warn!(
                 path = %diagnostic.path.display(),
@@ -1018,15 +1232,19 @@ fn report_instruction_diagnostics<'a>(
             );
         }
     }
+    crate::prompts::user_rules(
+        global.and_then(|i| i.combined()).as_deref(),
+        project.combined().as_deref(),
+    )
 }
 
 #[cfg(target_family = "wasm")]
-const fn skills(_workspace: &std::path::Path) -> Vec<(String, String, String)> {
+const fn skills(_workspace: &Path) -> Vec<(String, String, String)> {
     Vec::new()
 }
 
 #[cfg(not(target_family = "wasm"))]
-fn skills(workspace: &std::path::Path) -> Vec<(String, String, String)> {
+fn skills(workspace: &Path) -> Vec<(String, String, String)> {
     let Ok(home) = nanocode_home::AgentHome::from_env() else {
         return Vec::new();
     };
@@ -1038,12 +1256,7 @@ fn skills(workspace: &std::path::Path) -> Vec<(String, String, String)> {
             let text = std::fs::read_to_string(&skill.skill_md).unwrap_or_default();
             let description = text
                 .strip_prefix("---")
-                .and_then(|rest| {
-                    rest.split_once(
-                        "
----",
-                    )
-                })
+                .and_then(|rest| rest.split_once("\n---"))
                 .and_then(|(front, _)| {
                     front
                         .lines()

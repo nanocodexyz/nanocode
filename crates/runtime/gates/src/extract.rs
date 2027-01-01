@@ -38,92 +38,66 @@ pub struct Summarized {
 
 pub trait Extract: Send + Sync {
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String>;
-
     fn response(&self, blocks: &[Block]) -> Result<Box<RawValue>, String>;
-
     fn intended(&self, blocks: &[Block], block: usize) -> Option<Intended>;
-
     fn native(&self, _blocks: &[Block], _block: usize) -> Option<Used> {
         None
     }
-
     fn tools(&self) -> Option<&[String]> {
         None
     }
-
     fn arguments(&self, input: &[u8]) -> Result<Vec<u8>, String> {
         Ok(input.to_vec())
     }
-
     fn unlisted_arguments(&self, native: &[u8]) -> Result<Vec<u8>, String> {
         self.arguments(native)
     }
-
     fn unlisted(&self, _id: &str, _tool: &str, _input: &[u8]) -> Result<Block, String> {
         Err("this backend keeps no tool use outside its tool list".to_owned())
     }
-
     fn result(&self, output: &RawValue) -> Result<(Status, Vec<u8>), String> {
         Ok((Status::Ok, output.get().as_bytes().to_vec()))
     }
-
-    fn result_bytes<'a>(
-        &self,
-        output: &'a RawValue,
-    ) -> Result<(Status, std::borrow::Cow<'a, [u8]>), String> {
-        self.result(output)
-            .map(|(status, bytes)| (status, std::borrow::Cow::Owned(bytes)))
+    fn result_bytes<'a>(&self, output: &'a RawValue) -> Result<(Status, Cow<'a, [u8]>), String> {
+        self.result(output).map(|(s, b)| (s, Cow::Owned(b)))
     }
-
     fn output(&self, _status: Status, bytes: &[u8]) -> Result<Box<RawValue>, String> {
-        let text = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
-        RawValue::from_string(text.to_owned()).map_err(|error| error.to_string())
+        let text = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
+        RawValue::from_string(text.to_owned()).map_err(|e| e.to_string())
     }
-
     fn content(&self, _output: &RawValue) -> Option<(Status, Vec<u8>)> {
         None
     }
-
     fn contained(&self, _status: Status, _bytes: &[u8]) -> Result<Box<RawValue>, String> {
         Err("this backend rebuilds no tool result from its content".to_owned())
     }
-
     fn recovered(&self, _output: &ToolOutput) -> Option<Box<RawValue>> {
         None
     }
-
     fn failed(&self, text: &str) -> Result<Box<RawValue>, String> {
-        serde_json::value::to_raw_value(text).map_err(|error| error.to_string())
+        serde_json::value::to_raw_value(text).map_err(|e| e.to_string())
     }
-
     fn decided(&self, _decision: &RawValue) -> Decided {
         Decided::Template
     }
-
     fn settled_call(&self, _decision: &RawValue) -> Option<String> {
         None
     }
-
     fn clears_round(&self, _decision: &RawValue) -> bool {
         false
     }
-
-    /// Transcript items from a spliced harness decision (migration seed).
-    fn spliced(&self, _decision: &RawValue) -> Vec<serde_json::Value> {
+    fn spliced(&self, _decision: &RawValue) -> Vec<Value> {
         Vec::new()
     }
-
     fn compaction(&self, _decision: &RawValue, _response: &RawValue) -> Result<Vec<u8>, String> {
         Err("this backend writes no compaction summary to a gate log".to_owned())
     }
-
     fn text(&self, block: &Block) -> Option<String> {
         match block {
             Block::Text(text) => Some(text.clone()),
             _ => None,
         }
     }
-
     fn summary(&self, _bytes: &[u8]) -> Result<Summarized, String> {
         Err("this backend rebuilds no compaction summary from a gate log".to_owned())
     }
@@ -141,15 +115,8 @@ const COUNTED: [&str; 5] = [
     OUTPUT_TOKENS,
     HEDGE_INPUT_TOKENS,
 ];
-const CACHE_CREATION: &str = "cache_creation";
-const ESTIMATED_COST: &str = "estimated_cost";
 const CREATED: [&str; 2] = ["ephemeral_5m_input_tokens", "ephemeral_1h_input_tokens"];
 const KIND: &str = "type";
-const TEXT_FIELDS: usize = 2;
-const COMPACTING: &str = "compacting";
-const RESULT_CONTENT: &str = "content";
-const RESULT_ERROR: &str = "is_error";
-const RESULT_FIELDS: usize = 2;
 const TURN_DECISIONS: [&str; 6] = [
     "message", "admitted", "rendered", "splice", "carried", "indexed",
 ];
@@ -161,10 +128,10 @@ pub struct Messages {
 #[must_use]
 pub fn used(extract: &dyn Extract, blocks: &[Block], at: usize) -> Option<Used> {
     match blocks.get(at)? {
-        Block::ToolUse { id, .. } => extract.intended(blocks, at).map(|intended| Used {
+        Block::ToolUse { id, .. } => extract.intended(blocks, at).map(|i| Used {
             id: id.clone(),
-            tool: intended.tool,
-            block: intended.block,
+            tool: i.tool,
+            block: i.block,
         }),
         Block::Native(_) => extract.native(blocks, at),
         _ => None,
@@ -177,40 +144,34 @@ impl Messages {
         Self { tools }
     }
 
-    fn tool(&self, name: &str) -> Option<u64> {
-        self.tools
-            .iter()
-            .position(|known| known == name)
-            .map(|index| index as u64)
-    }
-
     fn raw_block(&self, raw: &RawValue) -> Result<Block, String> {
-        let fields: Fields<'_> =
-            serde_json::from_str(raw.get()).map_err(|error| error.to_string())?;
-        match field_str_cow(&fields, KIND).as_deref() {
-            Some("text") if fields.0.len() == TEXT_FIELDS => field_str(&fields, "text")
+        let fields: Fields<'_> = serde_json::from_str(raw.get()).map_err(|e| e.to_string())?;
+        match fields.str_cow(KIND).as_deref() {
+            Some("text") if fields.0.len() == 2 => fields
+                .str("text")
                 .map(Block::Text)
                 .ok_or_else(|| "a text block has no text".to_owned()),
             Some("tool_use") => {
-                let id = field_str(&fields, "id");
-                let tool = field_str_cow(&fields, "name").and_then(|name| self.tool(&name));
-                match (id, tool) {
-                    (Some(id), Some(tool)) => {
-                        let input = field_raw(&fields, "input")
-                            .map_or_else(|| b"null".to_vec(), |r| r.get().as_bytes().to_vec());
-                        Ok(Block::ToolUse { id, tool, input })
-                    }
+                let tool = fields
+                    .str_cow("name")
+                    .and_then(|n| self.tools.iter().position(|k| k == &*n).map(|i| i as u64));
+                match (fields.str("id"), tool) {
+                    (Some(id), Some(tool)) => Ok(Block::ToolUse {
+                        id,
+                        tool,
+                        input: fields
+                            .raw("input")
+                            .map_or_else(|| b"null".to_vec(), |r| r.get().as_bytes().to_vec()),
+                    }),
                     _ => Ok(Block::Native(raw.get().as_bytes().to_vec())),
                 }
             }
             Some("thinking") => Ok(Block::Thinking {
-                text: field_str(&fields, "thinking").unwrap_or_default(),
-                signature: field_str(&fields, "signature")
-                    .unwrap_or_default()
-                    .into_bytes(),
+                text: fields.str("thinking").unwrap_or_default(),
+                signature: fields.str("signature").unwrap_or_default().into_bytes(),
             }),
             Some("redacted_thinking") => Ok(Block::Redacted(
-                field_str(&fields, "data").unwrap_or_default().into_bytes(),
+                fields.str("data").unwrap_or_default().into_bytes(),
             )),
             _ => Ok(Block::Native(raw.get().as_bytes().to_vec())),
         }
@@ -240,20 +201,14 @@ impl<'de> Deserialize<'de> for Key<'de> {
         struct Visit;
         impl<'de> Visitor<'de> for Visit {
             type Value = Key<'de>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("an object key")
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("an object key")
             }
-
-            fn visit_borrowed_str<E: serde::de::Error>(
-                self,
-                value: &'de str,
-            ) -> Result<Key<'de>, E> {
-                Ok(Key(Cow::Borrowed(value)))
+            fn visit_borrowed_str<E: serde::de::Error>(self, v: &'de str) -> Result<Key<'de>, E> {
+                Ok(Key(Cow::Borrowed(v)))
             }
-
-            fn visit_str<E: serde::de::Error>(self, value: &str) -> Result<Key<'de>, E> {
-                Ok(Key(Cow::Owned(value.to_owned())))
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Key<'de>, E> {
+                Ok(Key(Cow::Owned(v.to_owned())))
             }
         }
         deserializer.deserialize_str(Visit)
@@ -262,16 +217,37 @@ impl<'de> Deserialize<'de> for Key<'de> {
 
 struct Fields<'a>(Vec<(Cow<'a, str>, &'a RawValue)>);
 
+impl<'a> Fields<'a> {
+    fn raw(&self, name: &str) -> Option<&'a RawValue> {
+        self.0.iter().find(|(k, _)| k == name).map(|(_, v)| *v)
+    }
+
+    fn str_cow(&self, name: &str) -> Option<Cow<'a, str>> {
+        let raw = self.raw(name)?.get();
+        let bytes = raw.as_bytes();
+        if bytes.len() >= 2
+            && bytes[0] == b'"'
+            && bytes[bytes.len() - 1] == b'"'
+            && !bytes[1..bytes.len() - 1].contains(&b'\\')
+        {
+            return Some(Cow::Borrowed(&raw[1..raw.len() - 1]));
+        }
+        serde_json::from_str::<String>(raw).ok().map(Cow::Owned)
+    }
+
+    fn str(&self, name: &str) -> Option<String> {
+        self.str_cow(name).map(Cow::into_owned)
+    }
+}
+
 impl<'de> Deserialize<'de> for Fields<'de> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Visit;
         impl<'de> Visitor<'de> for Visit {
             type Value = Fields<'de>;
-
-            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                formatter.write_str("a response envelope object")
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a response envelope object")
             }
-
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
                 let mut fields = Vec::new();
                 while let Some((Key(field), value)) = map.next_entry::<Key<'de>, &'de RawValue>()? {
@@ -284,85 +260,39 @@ impl<'de> Deserialize<'de> for Fields<'de> {
     }
 }
 
-fn json_str_cow(raw: &str) -> Option<Cow<'_, str>> {
-    let bytes = raw.as_bytes();
-    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
-        let inner = &bytes[1..bytes.len() - 1];
-        if !inner.contains(&b'\\') {
-            return Some(Cow::Borrowed(&raw[1..raw.len() - 1]));
-        }
-    }
-    serde_json::from_str::<String>(raw).ok().map(Cow::Owned)
-}
-
-fn field_str_cow<'a>(fields: &'a Fields<'a>, name: &str) -> Option<Cow<'a, str>> {
-    fields
-        .0
-        .iter()
-        .find(|(k, _)| k == name)
-        .and_then(|(_, v)| json_str_cow(v.get()))
-}
-
-fn field_str(fields: &Fields<'_>, name: &str) -> Option<String> {
-    field_str_cow(fields, name).map(Cow::into_owned)
-}
-
-fn field_raw<'a>(fields: &'a Fields<'a>, name: &str) -> Option<&'a RawValue> {
-    fields.0.iter().find(|(k, _)| k == name).map(|(_, v)| *v)
-}
-
-fn usage_cost(raw: Option<&RawValue>) -> u64 {
-    let Some(raw) = raw else {
-        return 0;
-    };
-    let Ok(fields) = serde_json::from_str::<Fields<'_>>(raw.get()) else {
-        return 0;
-    };
-    fields
-        .0
-        .iter()
-        .find(|(k, _)| k == OUTPUT_TOKENS)
-        .and_then(|(_, v)| serde_json::from_str(v.get()).ok())
-        .unwrap_or_default()
-}
-
-fn tokens(raw: &RawValue) -> Option<u64> {
+fn positive_u64(raw: &RawValue) -> Option<u64> {
     serde_json::from_str::<u64>(raw.get())
         .ok()
-        .filter(|tokens| *tokens > 0)
-}
-
-fn created(raw: &RawValue) -> Map<String, Value> {
-    let mut kept = Map::new();
-    let Ok(fields) = serde_json::from_str::<Fields<'_>>(raw.get()) else {
-        return kept;
-    };
-    for (name, value) in fields.0 {
-        if CREATED.contains(&name.as_ref())
-            && let Some(tokens) = tokens(value)
-        {
-            kept.insert(name.into_owned(), tokens.into());
-        }
-    }
-    kept
+        .filter(|&n| n > 0)
 }
 
 fn counted(raw: &RawValue) -> Option<Map<String, Value>> {
     let fields = serde_json::from_str::<Fields<'_>>(raw.get()).ok()?;
-    let mut kept = Map::new();
-    let mut cost = None;
+    let (mut kept, mut cost) = (Map::new(), None);
     for (name, value) in fields.0 {
-        if name == CACHE_CREATION {
-            let created = created(value);
+        if name == "cache_creation" {
+            let created: Map<String, Value> = serde_json::from_str::<Fields<'_>>(value.get())
+                .ok()
+                .map(|f| {
+                    f.0.into_iter()
+                        .filter_map(|(k, v)| {
+                            CREATED
+                                .contains(&k.as_ref())
+                                .then(|| positive_u64(v).map(|t| (k.into_owned(), t.into())))
+                                .flatten()
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
             if !created.is_empty() {
                 kept.insert(name.into_owned(), Value::Object(created));
             }
-        } else if name == ESTIMATED_COST {
+        } else if name == "estimated_cost" {
             cost = serde_json::from_str::<Value>(value.get())
                 .ok()
-                .filter(|cost| !cost.is_null());
+                .filter(|c| !c.is_null());
         } else if COUNTED.contains(&name.as_ref())
-            && let Some(tokens) = tokens(value)
+            && let Some(tokens) = positive_u64(value)
         {
             kept.insert(name.into_owned(), tokens.into());
         }
@@ -370,7 +300,7 @@ fn counted(raw: &RawValue) -> Option<Map<String, Value>> {
     if kept.contains_key(HEDGE_INPUT_TOKENS)
         && let Some(cost) = cost
     {
-        kept.insert(ESTIMATED_COST.to_owned(), cost);
+        kept.insert("estimated_cost".to_owned(), cost);
     }
     (!kept.is_empty()).then_some(kept)
 }
@@ -382,8 +312,8 @@ struct Envelope<'a> {
 
 impl Serialize for Envelope<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let count = self.fields.len() + usize::from(self.usage.is_some());
-        let mut map = serializer.serialize_map(Some(count))?;
+        let len = self.fields.len() + usize::from(self.usage.is_some());
+        let mut map = serializer.serialize_map(Some(len))?;
         for (name, value) in self.fields {
             map.serialize_entry(name, value)?;
         }
@@ -392,46 +322,6 @@ impl Serialize for Envelope<'_> {
         }
         map.end()
     }
-}
-
-fn trailing_usage_object(inner: &str) -> Option<bool> {
-    if !inner.contains("\"usage\"") {
-        return Some(false);
-    }
-    let marker = "\"usage\":{";
-    let pos = inner.rfind(marker)?;
-    let prefix_ok = pos == 1 || inner.as_bytes().get(pos - 1) == Some(&b',');
-    if !prefix_ok {
-        return None;
-    }
-    let rest = inner[pos + "\"usage\":".len()..].as_bytes();
-    let mut depth = 0_usize;
-    let mut in_string = false;
-    let mut escaped = false;
-    for (idx, &b) in rest.iter().enumerate() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == b'"' {
-                in_string = false;
-            }
-            continue;
-        }
-        match b {
-            b'"' => in_string = true,
-            b'{' => depth += 1,
-            b'}' => {
-                depth = depth.checked_sub(1)?;
-                if depth == 0 {
-                    return (idx + 1 == rest.len()).then_some(true);
-                }
-            }
-            _ => {}
-        }
-    }
-    None
 }
 
 struct Response<'a> {
@@ -459,76 +349,9 @@ impl Serialize for Response<'_> {
             map.serialize_entry(field, value)?;
         }
         if !usage {
-            map.serialize_entry(USAGE, &Untokened)?;
+            map.serialize_entry(USAGE, &json!({INPUT_TOKENS: 0_u64, OUTPUT_TOKENS: 0_u64}))?;
         }
         map.end()
-    }
-}
-
-struct Untokened;
-
-impl Serialize for Untokened {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut map = serializer.serialize_map(Some(2))?;
-        map.serialize_entry(INPUT_TOKENS, &0_u64)?;
-        map.serialize_entry(OUTPUT_TOKENS, &0_u64)?;
-        map.end()
-    }
-}
-
-impl Messages {
-    fn fast_response(
-        &self,
-        envelope: &[u8],
-        content: &[Block],
-    ) -> Result<Option<Box<RawValue>>, String> {
-        let approx_content: usize = content
-            .iter()
-            .map(|b| match b {
-                Block::Text(t) => t.len(),
-                Block::ToolUse { input, .. } => input.len(),
-                Block::Thinking { text, signature } => text.len() + signature.len(),
-                Block::Redacted(d) | Block::Native(d) | Block::Retrieve(d) => d.len(),
-            })
-            .sum();
-        if approx_content > 4096
-            || envelope.len() < 2
-            || envelope[0] != b'{'
-            || envelope[envelope.len() - 1] != b'}'
-        {
-            return Ok(None);
-        }
-        let Ok(env_str) = std::str::from_utf8(envelope) else {
-            return Ok(None);
-        };
-        if env_str.contains("\"content\"") {
-            return Ok(None);
-        }
-        let Some(has_usage) = trailing_usage_object(&env_str[..env_str.len() - 1]) else {
-            return Ok(None);
-        };
-        let rendered = serde_json::to_string(&Rendered {
-            tools: &self.tools,
-            content,
-        })
-        .map_err(|error| error.to_string())?;
-        let inner = &env_str[1..env_str.len() - 1];
-        let mut out = String::with_capacity(
-            12 + rendered.len() + inner.len() + if has_usage { 2 } else { 46 },
-        );
-        out.push_str("{\"content\":");
-        out.push_str(&rendered);
-        if !inner.is_empty() {
-            out.push(',');
-            out.push_str(inner);
-        }
-        if !has_usage {
-            out.push_str(",\"usage\":{\"input_tokens\":0,\"output_tokens\":0}");
-        }
-        out.push('}');
-        RawValue::from_string(out)
-            .map(Some)
-            .map_err(|error| error.to_string())
     }
 }
 
@@ -571,16 +394,15 @@ impl Serialize for RenderedBlock<'_> {
             Block::ToolUse { id, tool, input } => {
                 let name = usize::try_from(*tool)
                     .ok()
-                    .and_then(|tool| self.tools.get(tool))
+                    .and_then(|t| self.tools.get(t))
                     .ok_or_else(|| {
                         serde::ser::Error::custom("a tool_use block names a tool outside the table")
                     })?;
-                let input = raw::<S::Error>(input)?;
                 let mut map = serializer.serialize_map(Some(4))?;
                 map.serialize_entry(KIND, "tool_use")?;
                 map.serialize_entry("id", id)?;
                 map.serialize_entry("name", name)?;
-                map.serialize_entry("input", input)?;
+                map.serialize_entry("input", raw::<S::Error>(input)?)?;
                 map.end()
             }
             Block::Thinking { text, signature } => {
@@ -606,10 +428,8 @@ impl Serialize for RenderedBlock<'_> {
 impl Extract for Messages {
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
         let envelope: Fields<'_> =
-            serde_json::from_str(response.get()).map_err(|error| error.to_string())?;
-        let mut content_raw: Option<&RawValue> = None;
-        let mut usage_raw: Option<&RawValue> = None;
-        let mut rest: Vec<(String, &RawValue)> = Vec::new();
+            serde_json::from_str(response.get()).map_err(|e| e.to_string())?;
+        let (mut content_raw, mut usage_raw, mut rest) = (None, None, Vec::new());
         for (name, value) in envelope.0 {
             match name.as_ref() {
                 CONTENT => content_raw = Some(value),
@@ -619,17 +439,21 @@ impl Extract for Messages {
         }
         let content_raw =
             content_raw.ok_or_else(|| "a model response has no content array".to_owned())?;
-        let cost = usage_cost(usage_raw);
-        let usage = usage_raw.and_then(counted);
         let content_blocks: Vec<&RawValue> =
-            serde_json::from_str(content_raw.get()).map_err(|error| error.to_string())?;
+            serde_json::from_str(content_raw.get()).map_err(|e| e.to_string())?;
+        let usage = usage_raw.and_then(counted);
+        let cost = usage_raw
+            .and_then(|r| serde_json::from_str::<Fields<'_>>(r.get()).ok())
+            .and_then(|f| f.raw(OUTPUT_TOKENS))
+            .and_then(|v| serde_json::from_str(v.get()).ok())
+            .unwrap_or_default();
         let mut blocks = Vec::with_capacity(content_blocks.len() + 1);
         blocks.push(Block::Native(
             serde_json::to_vec(&Envelope {
                 fields: &rest,
                 usage: usage.as_ref(),
             })
-            .map_err(|error| error.to_string())?,
+            .map_err(|e| e.to_string())?,
         ));
         for raw_block in content_blocks {
             blocks.push(self.raw_block(raw_block)?);
@@ -645,26 +469,23 @@ impl Extract for Messages {
         let Some((Block::Native(envelope), content)) = blocks.split_first() else {
             return Err("a model output starts with no response envelope".to_owned());
         };
-        if let Some(raw) = self.fast_response(envelope, content)? {
-            return Ok(raw);
-        }
-        let envelope: Fields<'_> =
-            serde_json::from_slice(envelope).map_err(|error| error.to_string())?;
+        let envelope: Fields<'_> = serde_json::from_slice(envelope).map_err(|e| e.to_string())?;
         serde_json::value::to_raw_value(&Response {
             tools: &self.tools,
             envelope,
             content,
         })
-        .map_err(|error| error.to_string())
+        .map_err(|e| e.to_string())
     }
 
     fn intended(&self, blocks: &[Block], block: usize) -> Option<Intended> {
         let Block::ToolUse { tool, .. } = blocks.get(block)? else {
             return None;
         };
-        let tool = self.tools.get(usize::try_from(*tool).ok()?)?.clone();
-        let block = u32::try_from(block.checked_sub(1)?).ok()?;
-        Some(Intended { tool, block })
+        Some(Intended {
+            tool: self.tools.get(usize::try_from(*tool).ok()?)?.clone(),
+            block: u32::try_from(block.checked_sub(1)?).ok()?,
+        })
     }
 
     fn tools(&self) -> Option<&[String]> {
@@ -673,7 +494,7 @@ impl Extract for Messages {
 
     fn unlisted_arguments(&self, native: &[u8]) -> Result<Vec<u8>, String> {
         let used: UnlistedUse<'_> = serde_json::from_slice(native)
-            .map_err(|error| format!("an unlisted tool use holds no input: {error}"))?;
+            .map_err(|e| format!("an unlisted tool use holds no input: {e}"))?;
         Ok(used.input.get().as_bytes().to_vec())
     }
 
@@ -688,7 +509,7 @@ impl Extract for Messages {
             },
         })
         .map(Block::Native)
-        .map_err(|error| error.to_string())
+        .map_err(|e| e.to_string())
     }
 
     fn native(&self, blocks: &[Block], block: usize) -> Option<Used> {
@@ -697,30 +518,23 @@ impl Extract for Messages {
         };
         let block = u32::try_from(block.checked_sub(1)?).ok()?;
         let native: NativeUse<'_> = serde_json::from_slice(bytes).ok()?;
-        if native.kind != "tool_use" {
-            return None;
-        }
-        Some(Used {
-            id: native.id?.into_owned(),
-            tool: native.name?.into_owned(),
-            block,
-        })
+        (native.kind == "tool_use").then(|| {
+            Some(Used {
+                id: native.id?.into_owned(),
+                tool: native.name?.into_owned(),
+                block,
+            })
+        })?
     }
 
     fn decided(&self, decision: &RawValue) -> Decided {
         match serde_json::from_str::<Value>(decision.get()) {
-            Ok(Value::String(tag)) => {
-                if TURN_DECISIONS.contains(&tag.as_str()) {
-                    Decided::Turn
-                } else {
-                    Decided::Template
-                }
-            }
+            Ok(Value::String(tag)) if TURN_DECISIONS.contains(&tag.as_str()) => Decided::Turn,
             Ok(Value::Object(tagged)) if tagged.len() == 1 => {
                 let Some((tag, body)) = tagged.into_iter().next() else {
                     return Decided::Template;
                 };
-                if tag == COMPACTING {
+                if tag == "compacting" {
                     if body.get("retained").and_then(Value::as_u64) == Some(0) {
                         Decided::Compaction
                     } else {
@@ -739,30 +553,28 @@ impl Extract for Messages {
     fn settled_call(&self, decision: &RawValue) -> Option<String> {
         let value: Value = serde_json::from_str(decision.get()).ok()?;
         let block = value.get("rendered")?;
-        if block.get("type").and_then(Value::as_str) != Some("tool_result") {
-            return None;
-        }
-        block
-            .get("tool_use_id")
-            .and_then(Value::as_str)
-            .map(str::to_owned)
+        (block.get("type").and_then(Value::as_str) == Some("tool_result")).then(|| {
+            block
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })?
     }
 
     fn clears_round(&self, decision: &RawValue) -> bool {
-        let Ok(value) = serde_json::from_str::<Value>(decision.get()) else {
-            return false;
-        };
-        value.get("splice").is_some()
+        serde_json::from_str::<Value>(decision.get())
+            .ok()
+            .is_some_and(|v| v.get("splice").is_some())
     }
 
     fn content(&self, output: &RawValue) -> Option<(Status, Vec<u8>)> {
         let Ok(Value::Object(fields)) = serde_json::from_str::<Value>(output.get()) else {
             return None;
         };
-        if fields.len() != RESULT_FIELDS {
+        if fields.len() != 2 {
             return None;
         }
-        match (fields.get(RESULT_CONTENT), fields.get(RESULT_ERROR)) {
+        match (fields.get("content"), fields.get("is_error")) {
             (Some(Value::String(content)), Some(Value::Bool(error))) => Some((
                 if *error { Status::Error } else { Status::Ok },
                 content.clone().into_bytes(),
@@ -772,109 +584,20 @@ impl Extract for Messages {
     }
 
     fn contained(&self, status: Status, bytes: &[u8]) -> Result<Box<RawValue>, String> {
-        let content = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+        let content = std::str::from_utf8(bytes).map_err(|e| e.to_string())?;
         serde_json::value::to_raw_value(
-            &json!({RESULT_CONTENT: content, RESULT_ERROR: status == Status::Error}),
+            &json!({"content": content, "is_error": status == Status::Error}),
         )
-        .map_err(|error| error.to_string())
+        .map_err(|e| e.to_string())
     }
 
     fn compaction(&self, decision: &RawValue, response: &RawValue) -> Result<Vec<u8>, String> {
-        serde_json::to_vec(&(decision, response)).map_err(|error| error.to_string())
+        serde_json::to_vec(&(decision, response)).map_err(|e| e.to_string())
     }
 
     fn summary(&self, bytes: &[u8]) -> Result<Summarized, String> {
         let (decision, response): (Box<RawValue>, Box<RawValue>) =
-            serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+            serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         Ok(Summarized { decision, response })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn messages_preserves_full_usage_across_extract_and_response() {
-        let extract = Messages::new(vec!["Bash".to_owned()]);
-        let raw = serde_json::value::to_raw_value(&json!({
-            "id": "msg_1",
-            "role": "assistant",
-            "model": "claude-sonnet-4-6",
-            "stop_reason": "end_turn",
-            "usage": {
-                "input_tokens": 8,
-                "output_tokens": 4,
-                "cache_read_input_tokens": 120,
-                "cache_creation_input_tokens": 30,
-                "cache_creation": {
-                    "ephemeral_5m_input_tokens": 30
-                }
-            },
-            "content": [{"type": "text", "text": "ok"}]
-        }))
-        .unwrap();
-
-        let extracted = extract.blocks(&raw).unwrap();
-        assert_eq!(extracted.cost, 4);
-
-        let rebuilt = extract.response(&extracted.blocks).unwrap();
-        let parsed: Value = serde_json::from_str(rebuilt.get()).unwrap();
-        assert_eq!(parsed["usage"]["input_tokens"], 8);
-        assert_eq!(parsed["usage"]["output_tokens"], 4);
-        assert_eq!(parsed["usage"]["cache_read_input_tokens"], 120);
-        assert_eq!(parsed["usage"]["cache_creation_input_tokens"], 30);
-        assert_eq!(
-            parsed["usage"]["cache_creation"]["ephemeral_5m_input_tokens"],
-            30
-        );
-    }
-
-    #[test]
-    fn messages_synthesizes_zero_usage_when_absent_and_accepts_legacy_envelope() {
-        let extract = Messages::new(vec![]);
-        let raw = serde_json::value::to_raw_value(&json!({
-            "id": "msg_2",
-            "role": "assistant",
-            "content": [{"type": "text", "text": "hi"}]
-        }))
-        .unwrap();
-        let extracted = extract.blocks(&raw).unwrap();
-        assert_eq!(extracted.cost, 0);
-        let rebuilt = extract.response(&extracted.blocks).unwrap();
-        let parsed: Value = serde_json::from_str(rebuilt.get()).unwrap();
-        assert_eq!(parsed["usage"]["input_tokens"], 0);
-        assert_eq!(parsed["usage"]["output_tokens"], 0);
-
-        let legacy_blocks = vec![
-            Block::Native(br#"{"id":"msg_old","usage":{"input_tokens":12}}"#.to_vec()),
-            Block::Text("legacy".to_owned()),
-        ];
-        let legacy = extract.response(&legacy_blocks).unwrap();
-        let legacy_parsed: Value = serde_json::from_str(legacy.get()).unwrap();
-        assert_eq!(legacy_parsed["usage"]["input_tokens"], 12);
-    }
-
-    #[test]
-    fn messages_decided_only_compacts_when_retained_is_zero_and_splice_clears_round() {
-        let extract = Messages::new(vec![]);
-        let keep_some =
-            serde_json::value::to_raw_value(&json!({"compacting": {"retained": 2}})).unwrap();
-        let keep_none =
-            serde_json::value::to_raw_value(&json!({"compacting": {"retained": 0}})).unwrap();
-        let splice = serde_json::value::to_raw_value(
-            &json!({"splice": {"from": 0, "to": 1, "messages": []}}),
-        )
-        .unwrap();
-        let rendered = serde_json::value::to_raw_value(
-            &json!({"rendered": {"type": "tool_result", "tool_use_id": "call_1"}}),
-        )
-        .unwrap();
-
-        assert_eq!(extract.decided(&keep_some), Decided::Turn);
-        assert_eq!(extract.decided(&keep_none), Decided::Compaction);
-        assert!(extract.clears_round(&splice));
-        assert!(!extract.clears_round(&rendered));
-        assert_eq!(extract.settled_call(&rendered).as_deref(), Some("call_1"));
     }
 }

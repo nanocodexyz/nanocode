@@ -1,15 +1,11 @@
-//! Switches the simulator flips to restore a journal bug its faults must catch.
-
+use std::cell::Cell;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum Mutation {
     None,
-    /// The subagent journal keeps its cached head revision after a write whose
-    /// outcome is unknown.
     SubagentJournalKeepsRevision,
-    /// The cell journals keep their cached head after a failed write.
     CellJournalKeepsHead,
     CarryIgnoresEarlierRead,
     CarryIgnoresPrunedReceipts,
@@ -18,14 +14,7 @@ pub enum Mutation {
     TurnRereadsSession,
     ResumableReadsHistory,
     FactsOnlyHidden,
-    /// The session keeps every committed record key as a string.
     CommittedKeysOwned,
-    /// The session never forgets a committed record key, so its set grows with the session.
-    /// A receipt lookup the sealed index cannot rule out hydrates every sealed page.
-    /// The migration keeps a turn that crashed after a tool round on the old store.
-    /// The migration keeps a turn with steers on the old store.
-    /// The migration drops the steers of an unfinished turn.
-    /// Spawning a facts-only session the store already holds fails instead of opening it.
     ExistingRefused,
     DroppedMarkerOrdered,
 }
@@ -42,14 +31,14 @@ pub fn mutated(mutation: Mutation) -> bool {
 }
 
 std::thread_local! {
-    static HYDRATED_RECEIPT_PAGES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static HYDRATED_RECEIPT_PAGES: Cell<u64> = const { Cell::new(0) };
 }
 
 #[must_use]
 pub fn hydrated_receipt_pages() -> u64 {
-    HYDRATED_RECEIPT_PAGES.with(std::cell::Cell::get)
+    HYDRATED_RECEIPT_PAGES.with(Cell::get)
 }
 
 pub(crate) fn hydrated(pages: usize) {
-    HYDRATED_RECEIPT_PAGES.with(|hydrated| hydrated.set(hydrated.get() + pages as u64));
+    HYDRATED_RECEIPT_PAGES.with(|h| h.set(h.get() + pages as u64));
 }

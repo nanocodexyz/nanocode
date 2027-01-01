@@ -3,8 +3,6 @@ use std::{
     time::Instant,
 };
 
-use nanocode_executor::AbortHandle;
-
 use nanocode::{
     PromptRequest, TurnControl,
     agent::{
@@ -13,15 +11,16 @@ use nanocode::{
     },
     subagents::AgentId,
 };
+use nanocode_executor::AbortHandle;
 use nanocode_tui::{
-    transcript::{CellKind, NoticeLevel, Transcript, TranscriptPolicy},
+    transcript::{CellKind, NoticeLevel, ToolStatus, Transcript},
     ui::layout::{Position, Rect},
 };
 
 use crate::{
     app::{
-        App, AppEvent, BtwUpdate, DIFF_PREVIEW_LINES, ESCAPE_INTERRUPT_WINDOW, PendingTurn,
-        QUIT_CONFIRMATION, Redraw, TOOL_PREVIEW_LINES,
+        App, AppEvent, BtwUpdate, ESCAPE_INTERRUPT_WINDOW, PendingTurn, QUIT_CONFIRMATION, Redraw,
+        new_transcript,
     },
     events::EventMapper,
     focus::{Scope, SubagentView},
@@ -34,23 +33,18 @@ that side question explicitly requests a mutation.
 
 BTW question:
 ";
-
 const COLLAPSED: &str = "Collapsed /btw";
-
 const COLLAPSE_INSTRUCTION: &str = "The user finished a /btw side conversation forked from this conversation. It ran separately while this thread continued, so its answers may reflect earlier context and any tool activity in it is not shown. Incorporate its relevant findings into the main task; do not repeat work it already settled unless current evidence contradicts it.";
-
 const EARLIER: &str = "Earlier questions and answers in this side conversation, for context:";
-
 pub const SIDE_AGENT: &str = "btw:";
-
 const SIDE_COMMANDS: [&str; 16] = [
     "btw", "collapse", "split", "close", "zoom", "copy", "id", "expand", "quiet", "mouse", "help",
     "keys", "quit", "exit", "reload", "restart",
 ];
 
 pub fn prompt_display(text: &str) -> &str {
-    if let Some(question) = text.strip_prefix(BTW_BOUNDARY) {
-        return question;
+    if let Some(q) = text.strip_prefix(BTW_BOUNDARY) {
+        return q;
     }
     match text.split_once("\n\n") {
         Some((display, rest))
@@ -122,19 +116,15 @@ impl SidePane {
     pub fn label(&self) -> &str {
         &self.label
     }
-
     pub const fn busy(&self) -> bool {
         self.busy
     }
-
     pub const fn since(&self) -> Option<Instant> {
         self.since
     }
-
     pub const fn waiting(&self) -> usize {
         self.waiting.len()
     }
-
     pub const fn kind(&self) -> &'static str {
         match self.mode {
             Mode::Forking => "forking…",
@@ -162,9 +152,9 @@ impl Panes {
         let mut waiting = side.waiting.clone();
         if side.busy
             && matches!(side.mode, Mode::Questions)
-            && let Some((true, question)) = exchanges.pop()
+            && let Some((true, q)) = exchanges.pop()
         {
-            waiting.insert(0, question);
+            waiting.insert(0, q);
         }
         Some(SavedSide {
             session: self.session().map(str::to_owned),
@@ -198,7 +188,7 @@ impl Panes {
     }
 
     pub fn busy(&self) -> bool {
-        self.side.as_ref().is_some_and(|side| side.busy)
+        self.side.as_ref().is_some_and(|s| s.busy)
     }
 }
 
@@ -216,44 +206,42 @@ fn conversation(exchanges: &[(bool, String)]) -> String {
 }
 
 fn collapse_prompt(exchanges: &[(bool, String)]) -> String {
-    let question = exchanges
+    let q = exchanges
         .iter()
         .find_map(|(user, text)| user.then(|| text.trim().lines().next().unwrap_or_default()))
         .unwrap_or_default();
     format!(
-        "{COLLAPSED}: {question}\n\n{COLLAPSE_INSTRUCTION}\n\n<btw_conversation>\n{}</btw_conversation>",
+        "{COLLAPSED}: {q}\n\n{COLLAPSE_INSTRUCTION}\n\n<btw_conversation>\n{}</btw_conversation>",
         conversation(exchanges)
     )
 }
 
 impl App {
     pub(crate) fn pane_transcript(&mut self, side: bool) -> &mut Transcript {
-        match self.panes.side.as_mut().filter(|_| side) {
-            Some(pane) => match pane.focus.and_then(|id| pane.views.get_mut(&id)) {
+        if side && self.panes.side.is_some() {
+            let pane = self.panes.side.as_mut().expect("checked");
+            return match pane.focus.and_then(|id| pane.views.get_mut(&id)) {
                 Some(view) => &mut view.transcript,
                 None => &mut pane.transcript,
-            },
-            None => match self.focus.and_then(|id| self.views.get_mut(&id)) {
-                Some(view) => &mut view.transcript,
-                None => &mut self.transcript,
-            },
+            };
         }
+        self.visible_transcript()
     }
 
     pub(crate) fn toggle_quiet(&mut self) {
         self.quiet = !self.quiet;
-        let quiet = self.quiet;
-        self.transcript.set_quiet(quiet);
-        for view in self.views.values_mut() {
-            view.transcript.set_quiet(quiet);
-        }
+        let q = self.quiet;
+        self.transcript.set_quiet(q);
+        self.views
+            .values_mut()
+            .for_each(|v| v.transcript.set_quiet(q));
         if let Some(pane) = self.panes.side.as_mut() {
-            pane.transcript.set_quiet(quiet);
-            for view in pane.views.values_mut() {
-                view.transcript.set_quiet(quiet);
-            }
+            pane.transcript.set_quiet(q);
+            pane.views
+                .values_mut()
+                .for_each(|v| v.transcript.set_quiet(q));
         }
-        self.flash(if quiet {
+        self.flash(if q {
             "quiet: one line per reasoning step and tool call · ctrl+o expands · /quiet restores"
         } else {
             "quiet off: tools and reasoning show their previews"
@@ -261,35 +249,27 @@ impl App {
     }
 
     pub(crate) fn active_transcript(&mut self) -> &mut Transcript {
-        let side = self.panes.active;
+        self.pane_transcript(self.panes.active)
+    }
+
+    pub(crate) fn transcript_at(&mut self, col: u16, row: u16) -> &mut Transcript {
+        let side = self.pane_at(col, row).unwrap_or(self.panes.active);
         self.pane_transcript(side)
     }
 
-    pub(crate) fn transcript_at(&mut self, column: u16, row: u16) -> &mut Transcript {
-        let position = Position::new(column, row);
-        let side = if self.panes.side_area.contains(position) {
-            true
-        } else if self.panes.main_area.contains(position) {
-            false
-        } else {
-            self.panes.active
-        };
-        self.pane_transcript(side)
-    }
-
-    pub(crate) const fn pane_at(&self, column: u16, row: u16) -> Option<bool> {
-        let position = Position::new(column, row);
-        if self.panes.side_area.contains(position) {
+    pub(crate) const fn pane_at(&self, col: u16, row: u16) -> Option<bool> {
+        let pos = Position::new(col, row);
+        if self.panes.side_area.contains(pos) {
             Some(true)
-        } else if self.panes.main_area.contains(position) {
+        } else if self.panes.main_area.contains(pos) {
             Some(false)
         } else {
             None
         }
     }
 
-    pub(crate) const fn click_pane(&mut self, column: u16, row: u16) -> bool {
-        let Some(side) = self.pane_at(column, row) else {
+    pub(crate) const fn click_pane(&mut self, col: u16, row: u16) -> bool {
+        let Some(side) = self.pane_at(col, row) else {
             return false;
         };
         let changed = self.panes.active != side;
@@ -306,11 +286,11 @@ impl App {
     }
 
     pub(crate) fn btw(&mut self, question: String) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "btw", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("btw");
         if self.btw_agent_command(&question) {
             return;
         }
-        if self.panes.side.is_none() && !self.open_side() {
+        if self.panes.side.is_none() && !self.open_side_session(None) {
             return;
         }
         self.panes.active = true;
@@ -319,15 +299,10 @@ impl App {
         }
     }
 
-    fn open_side(&mut self) -> bool {
-        self.open_side_session(None)
-    }
-
     pub(crate) fn restore_side(&mut self, saved: SavedSide) {
         let focused = self.focus;
         self.focus = saved.owner;
-        let restore = saved.session.map(|session| (session, saved.current));
-        let opened = self.open_side_session(restore);
+        let opened = self.open_side_session(saved.session.map(|s| (s, saved.current)));
         self.focus = focused;
         if !opened {
             return;
@@ -344,7 +319,7 @@ impl App {
     }
 
     fn open_side_session(&mut self, restore: Option<(String, Option<PendingTurn>)>) -> bool {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "open_side", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("open_side");
         let Some(agent) = self.agent.clone() else {
             self.flash("the agent is still starting");
             return false;
@@ -357,15 +332,11 @@ impl App {
                 "#{child} {}",
                 self.views
                     .get(&child)
-                    .map_or("subagent", |view| view.role.as_str())
+                    .map_or("subagent", |v| v.role.as_str())
             ),
             None => "main thread".to_owned(),
         };
-        let mut transcript = Transcript::new(TranscriptPolicy {
-            collapsed_preview_lines: TOOL_PREVIEW_LINES,
-            collapsed_diff_lines: DIFF_PREVIEW_LINES,
-        });
-        transcript.set_quiet(self.quiet);
+        let mut transcript = new_transcript(self.quiet);
         transcript.push(CellKind::Notice(
             NoticeLevel::Info,
             match owner {
@@ -397,7 +368,7 @@ impl App {
             since: None,
             current: None,
             resumes: Vec::new(),
-            session_hint: restore.as_ref().map(|(session, _)| session.clone()),
+            session_hint: restore.as_ref().map(|(s, _)| s.clone()),
             focus: None,
             views: HashMap::new(),
         });
@@ -407,12 +378,12 @@ impl App {
             let host = self.host.clone();
             nanocode_platform::spawn_task(async move {
                 let send = |update| tx.send(AppEvent::Side { pane: id, update }).is_ok();
-                if let Some((session, current)) = restore {
-                    let restored = async {
+                let opened = async {
+                    if let Some((session, current)) = restore {
                         let ready = crate::app::open_session(&host, &session, None, None).await?;
                         let mut pending = ready.pending;
                         if let Some(current) = current
-                            && !pending.iter().any(|turn| turn.id == current.id)
+                            && !pending.iter().any(|t| t.id == current.id)
                             && host
                                 .config
                                 .store
@@ -424,40 +395,22 @@ impl App {
                         {
                             pending.push(current);
                         }
-                        Ok::<_, crate::host::Error>((
-                            ready.agent,
-                            ready.events,
+                        let update = SideUpdate::Restored {
+                            agent: ready.agent.clone(),
                             pending,
-                            ready.history.unwrap_or_default(),
-                        ))
+                            history: ready.history.unwrap_or_default(),
+                        };
+                        Ok::<_, crate::host::Error>((ready.agent, ready.events, update))
+                    } else {
+                        let (side, events) = host.fork_side(&agent).await?;
+                        Ok((side.clone(), events, SideUpdate::Forked(side)))
                     }
-                    .await;
-                    match restored {
-                        Ok((agent, mut events, pending, history)) => {
-                            if !send(SideUpdate::Restored {
-                                agent: agent.clone(),
-                                pending,
-                                history,
-                            }) {
-                                drop(agent.shutdown().await);
-                                return;
-                            }
-                            while let Some(event) = events.recv().await {
-                                if !send(SideUpdate::Event(event)) {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(error) => {
-                            send(SideUpdate::ForkFailed(error.to_string()));
-                        }
-                    }
-                    return;
                 }
-                match host.fork_side(&agent).await {
-                    Ok((side, mut events)) => {
-                        if !send(SideUpdate::Forked(side.clone())) {
-                            drop(side.shutdown().await);
+                .await;
+                match opened {
+                    Ok((agent, mut events, update)) => {
+                        if !send(update) {
+                            drop(agent.shutdown().await);
                             return;
                         }
                         while let Some(event) = events.recv().await {
@@ -476,7 +429,7 @@ impl App {
     }
 
     fn side_ask(&mut self, question: String) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "side_ask", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("side_ask");
         let Some(side) = self.panes.side.as_mut() else {
             return;
         };
@@ -505,17 +458,14 @@ impl App {
         if !side.resumes.is_empty() {
             let next = side.resumes.remove(0);
             self.side_launch(next);
-            return;
+        } else if !side.waiting.is_empty() {
+            let next = side.waiting.remove(0);
+            self.side_ask(next);
         }
-        if side.waiting.is_empty() {
-            return;
-        }
-        let next = side.waiting.remove(0);
-        self.side_ask(next);
     }
 
     fn side_prompt(&mut self, question: String) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "side_prompt", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("side_prompt");
         let Some(side) = self.panes.side.as_mut() else {
             return;
         };
@@ -563,13 +513,13 @@ impl App {
                 .await
             {
                 Ok(turn) => {
-                    let acknowledged = agent.acknowledge().await;
+                    let ack = agent.acknowledge().await;
                     send(SideUpdate::Started(turn.control()));
-                    let result = match acknowledged {
+                    let result = match ack {
                         Ok(()) => turn.result().await.map(drop),
                         Err(error) => Err(error),
                     }
-                    .map_err(|error| error.to_string());
+                    .map_err(|e| e.to_string());
                     send(SideUpdate::Finished(result));
                 }
                 Err(error) => send(SideUpdate::PromptFailed(error.to_string())),
@@ -578,7 +528,7 @@ impl App {
     }
 
     fn side_question(&mut self, question: String) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "side_question", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("side_question");
         let root = self.agent.clone();
         let control = self.host.runtime.subagents().cloned();
         let Some(side) = self.panes.side.as_mut() else {
@@ -617,10 +567,7 @@ impl App {
                         .side_question(agent.session_id(), child, prompt)
                         .await
                 }
-                _ => {
-                    send(BtwUpdate::Failed("no session to ask".to_owned()));
-                    return;
-                }
+                _ => return send(BtwUpdate::Failed("no session to ask".to_owned())),
             };
             match answer {
                 Ok(answer) => {
@@ -637,11 +584,11 @@ impl App {
         self.panes
             .side
             .as_ref()
-            .is_some_and(|side| side.owner == owner && side.asks.contains(&id))
+            .is_some_and(|s| s.owner == owner && s.asks.contains(&id))
     }
 
     pub(crate) fn side_transcript_mut(&mut self) -> Option<&mut Transcript> {
-        self.panes.side.as_mut().map(|side| &mut side.transcript)
+        self.panes.side.as_mut().map(|s| &mut s.transcript)
     }
 
     pub(crate) fn side_answered(&mut self, id: u64, cell: usize, failed: bool) {
@@ -673,9 +620,9 @@ impl App {
         let native = self
             .agent
             .as_ref()
-            .is_some_and(|agent| agent.capabilities().side_question);
+            .is_some_and(|a| a.capabilities().side_question);
         let shown = self.panes.active || !self.panes.zoomed;
-        let Some(side) = self.panes.side.as_mut().filter(|side| side.id == pane) else {
+        let Some(side) = self.panes.side.as_mut().filter(|s| s.id == pane) else {
             if let SideUpdate::Forked(agent) = update {
                 nanocode_platform::spawn_task(async move { drop(agent.shutdown().await) });
             }
@@ -704,29 +651,31 @@ impl App {
                 side.mode = Mode::Fork(agent);
                 self.side_next();
             }
-            SideUpdate::ForkFailed(error) if native => {
-                side.transcript.push(CellKind::Notice(
-                    NoticeLevel::Warning,
-                    format!(
-                        "could not fork the main thread ({error}); answering one-off side questions without tools instead · /split needs a fork"
-                    ),
-                ));
-                side.mode = Mode::Questions;
-                self.side_next();
-            }
             SideUpdate::ForkFailed(error) => {
-                side.transcript.push(CellKind::Notice(
-                    NoticeLevel::Error,
-                    format!("could not fork the main thread: {error}"),
-                ));
-                side.waiting.clear();
+                let (level, msg) = if native {
+                    (
+                        NoticeLevel::Warning,
+                        format!(
+                            "could not fork the main thread ({error}); answering one-off side questions without tools instead · /split needs a fork"
+                        ),
+                    )
+                } else {
+                    side.waiting.clear();
+                    (
+                        NoticeLevel::Error,
+                        format!("could not fork the main thread: {error}"),
+                    )
+                };
+                side.transcript.push(CellKind::Notice(level, msg));
                 side.mode = Mode::Questions;
+                if native {
+                    self.side_next();
+                }
             }
             SideUpdate::Event(event) => {
                 if event.kind == AgentEventKind::AssistantMessage
-                    && let Ok(payload) =
-                        serde_json::from_str::<serde_json::Value>(event.payload.get())
-                    && let Some(text) = payload["text"].as_str()
+                    && let Ok(p) = serde_json::from_str::<serde_json::Value>(event.payload.get())
+                    && let Some(text) = p["text"].as_str()
                 {
                     side.exchanges.push((false, text.to_owned()));
                 }
@@ -748,8 +697,7 @@ impl App {
                 match result {
                     Ok(()) => side.completed = true,
                     Err(error) => {
-                        side.transcript
-                            .finish_running_tools(nanocode_tui::transcript::ToolStatus::Failed);
+                        side.transcript.finish_running_tools(ToolStatus::Failed);
                         if !side.mapper.reported() {
                             side.transcript
                                 .push(CellKind::Notice(NoticeLevel::Error, error));
@@ -774,13 +722,13 @@ impl App {
     }
 
     pub(crate) fn side_submit(&mut self, text: String) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "side_submit", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("side_submit");
         if let Some(command) = text.strip_prefix('/')
             && !command.starts_with('/')
         {
             let name = command.split_whitespace().next().unwrap_or_default();
             if name == "id"
-                && let Some(Mode::Fork(agent)) = self.panes.side.as_ref().map(|side| &side.mode)
+                && let Some(Mode::Fork(agent)) = self.panes.side.as_ref().map(|s| &s.mode)
             {
                 let session = agent.session_id().to_owned();
                 self.notice(NoticeLevel::Info, format!("side session {session}"));
@@ -796,13 +744,23 @@ impl App {
         }
         if let Some(id) = self.focus_of(Scope::Side) {
             self.message_focused(Scope::Side, id, text);
-            return;
+        } else {
+            self.side_ask(text);
         }
-        self.side_ask(text);
+    }
+
+    fn side_armed(&mut self, window: std::time::Duration, hint: &str) -> bool {
+        if self.panes.armed.is_some_and(|at| at.elapsed() < window) {
+            self.panes.armed = None;
+            return true;
+        }
+        self.panes.armed = Some(Instant::now());
+        self.confirm(hint, window);
+        false
     }
 
     pub(crate) fn side_escape(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "side_escape", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("side_escape");
         let Some(side) = self.panes.side.as_ref() else {
             return;
         };
@@ -812,61 +770,36 @@ impl App {
         let focus = side.focus;
         let control = side.control.clone();
         let asking = side.asking.as_ref().map(|(id, task)| (*id, task.clone()));
-        if self
-            .panes
-            .armed
-            .is_some_and(|armed| armed.elapsed() < ESCAPE_INTERRUPT_WINDOW)
-        {
-            self.panes.armed = None;
-            if let Some(id) = focus {
-                self.interrupt_focused(Scope::Side, id);
-                return;
-            }
-            self.flash("cancelling the side turn");
-            if let Some((id, task)) = asking {
-                task.abort();
-                self.btw_update(id, BtwUpdate::Failed("cancelled".to_owned()));
-                return;
-            }
-            let Some(control) = control else {
-                return;
-            };
-            let tx = self.tx.clone();
-            nanocode_platform::spawn_task(async move {
-                if let Err(error) = control.cancel().await {
-                    drop(tx.send(AppEvent::Notice(
-                        NoticeLevel::Error,
-                        format!("side cancel failed: {error}"),
-                    )));
-                }
-            });
+        let hint = if focus.is_some() {
+            "esc again to interrupt"
         } else {
-            self.panes.armed = Some(Instant::now());
-            self.confirm(
-                if focus.is_some() {
-                    "esc again to interrupt"
-                } else {
-                    "esc again to cancel the side turn"
-                },
-                ESCAPE_INTERRUPT_WINDOW,
-            );
+            "esc again to cancel the side turn"
+        };
+        if !self.side_armed(ESCAPE_INTERRUPT_WINDOW, hint) {
+            return;
+        }
+        if let Some(id) = focus {
+            self.interrupt_focused(Scope::Side, id);
+            return;
+        }
+        self.flash("cancelling the side turn");
+        if let Some((id, task)) = asking {
+            task.abort();
+            self.btw_update(id, BtwUpdate::Failed("cancelled".to_owned()));
+            return;
+        }
+        if let Some(control) = control {
+            self.spawn_err("side cancel failed", async move { control.cancel().await });
         }
     }
 
     pub(crate) fn side_ctrl_c(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "side_ctrl_c", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        if self
-            .panes
-            .armed
-            .is_some_and(|armed| armed.elapsed() < QUIT_CONFIRMATION)
-        {
+        let _span = self.action_span("side_ctrl_c");
+        if self.side_armed(
+            QUIT_CONFIRMATION,
+            "press ctrl+c again to close the side pane",
+        ) {
             self.close_side();
-        } else {
-            self.panes.armed = Some(Instant::now());
-            self.confirm(
-                "press ctrl+c again to close the side pane",
-                QUIT_CONFIRMATION,
-            );
         }
     }
 
@@ -887,7 +820,7 @@ impl App {
     }
 
     pub(crate) fn close_side(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "close_side", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("close_side");
         let Some(side) = self.take_side() else {
             self.flash("no /btw side pane is open");
             return;
@@ -905,7 +838,7 @@ impl App {
     }
 
     pub(crate) fn zoom_pane(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "zoom_pane", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("zoom_pane");
         if self.panes.side.is_some() {
             self.panes.zoomed = !self.panes.zoomed;
         } else {
@@ -929,7 +862,7 @@ impl App {
     }
 
     pub(crate) fn collapse_side(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "collapse_side", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("collapse_side");
         if !self.settled_side("collapse") {
             return;
         }
@@ -955,7 +888,7 @@ impl App {
     }
 
     pub(crate) fn split_side(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "split_side", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("split_side");
         if !self.settled_side("split") {
             return;
         }
@@ -963,82 +896,76 @@ impl App {
             return;
         };
         let agent = match (&side.mode, side.owner) {
-            (Mode::Fork(agent), _) => Ok(agent.clone()),
-            (_, Some(_)) => Err(format!(
-                "/split needs a forked side thread; side questions to {} are answered one-off and aren't saved; use /collapse",
-                side.label
-            )),
-            _ => Err("/split needs a forked side thread, but this pane answers one-off side questions; use /collapse".to_owned()),
-        };
-        let agent = match agent {
-            Ok(agent) => agent,
-            Err(reason) => {
-                self.side_notice(NoticeLevel::Warning, reason);
-                return;
+            (Mode::Fork(agent), _) => agent.clone(),
+            (_, Some(_)) => {
+                let msg = format!(
+                    "/split needs a forked side thread; side questions to {} are answered one-off and aren't saved; use /collapse",
+                    side.label
+                );
+                return self.side_notice(NoticeLevel::Warning, msg);
+            }
+            _ => {
+                return self.side_notice(
+                    NoticeLevel::Warning,
+                    "/split needs a forked side thread, but this pane answers one-off side questions; use /collapse",
+                );
             }
         };
         let session = agent.session_id().to_owned();
         let family = agent.harness_family();
         if self.host.config.store.is_none() {
-            self.side_notice(
+            return self.side_notice(
                 NoticeLevel::Warning,
                 "/split needs a saved session, but this side thread is ephemeral; use /collapse",
             );
-            return;
         }
         let split = match crate::split::Split::detect() {
             Ok(split) => split,
             Err(error) => {
-                self.side_notice(
+                return self.side_notice(
                     NoticeLevel::Error,
                     format!("/split: {error}; run `nc resume {session}` in another terminal"),
                 );
-                return;
             }
         };
         drop(self.take_side());
         let home = self.home.clone();
         let workspace = self.host.config.workspace.clone();
-        let tx = self.tx.clone();
-        nanocode_platform::spawn_task(async move {
-            let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
-            if let Err(error) = agent.flush().await {
+        self.spawn_event(async move {
+            let (level, msg) = if let Err(error) = agent.flush().await {
                 drop(agent.shutdown().await);
-                notice(
+                (
                     NoticeLevel::Error,
                     format!(
                         "/split stopped: could not save side thread {session}: {error}; the side pane was closed and its latest turns may be missing"
                     ),
-                );
-                return;
-            }
-            if let Err(error) = agent.shutdown().await {
-                notice(
+                )
+            } else if let Err(error) = agent.shutdown().await {
+                (
                     NoticeLevel::Error,
                     format!(
                         "could not hand off side thread {session}: {error}; run `nc resume {session}`"
                     ),
-                );
-                return;
-            }
-            let launched = {
-                let session = session.clone();
-                nanocode_platform::spawn_blocking(move || {
-                    split.launch(&session, &family, &home, &workspace)
+                )
+            } else {
+                let s = session.clone();
+                match nanocode_platform::spawn_blocking(move || {
+                    split.launch(&s, &family, &home, &workspace)
                 })
                 .await
+                {
+                    Ok(Ok(dest)) => (
+                        NoticeLevel::Info,
+                        format!("side thread {session} opened in {dest}"),
+                    ),
+                    Ok(Err(error)) => (
+                        NoticeLevel::Error,
+                        format!("{error}; side thread {session} is saved, run `nc resume {session}`"),
+                    ),
+                    Err(error) => (NoticeLevel::Error, format!("/split failed: {error}")),
+                }
             };
-            match launched {
-                Ok(Ok(destination)) => notice(
-                    NoticeLevel::Info,
-                    format!("side thread {session} opened in {destination}"),
-                ),
-                Ok(Err(error)) => notice(
-                    NoticeLevel::Error,
-                    format!("{error}; side thread {session} is saved, run `nc resume {session}`"),
-                ),
-                Err(error) => notice(NoticeLevel::Error, format!("/split failed: {error}")),
-            }
+            AppEvent::Notice(level, msg)
         });
     }
 }

@@ -1,15 +1,23 @@
-use std::{collections::BTreeSet, sync::Arc};
+use std::{borrow::Cow, collections::BTreeSet, pin::pin, sync::Arc};
 
 use nanocode_durability_core::{
     OwnedState, OwnerId, Settle, StateCommit, StateStore, StoreError, StoreRecord, StoredState,
     SummaryUpdate,
 };
 use nanocode_sync::{Atom, AtomMap, OnceCell, future, mpsc, oneshot};
+use serde::{Deserialize, Serialize};
 
 use crate::SharedStore;
 
 pub(crate) const POOL: &str = ":pool";
-const POOL_WRITER_STOPPED: &str = "the record pool's writer stopped";
+
+type Keys = Arc<BTreeSet<String>>;
+type CachedKeys = Atom<Option<Keys>>;
+type WriterState = Option<(OwnedState, BTreeSet<String>)>;
+
+fn writer_stopped() -> StoreError {
+    StoreError::Backend("the record pool's writer stopped".to_owned())
+}
 
 #[derive(Default)]
 pub(crate) struct Pools {
@@ -20,7 +28,7 @@ pub(crate) struct Pools {
 pub(crate) struct Pool {
     state: String,
     held: Atom<nanocode_sync::Map<String, Arc<str>>>,
-    listed: Arc<Atom<Option<Arc<BTreeSet<String>>>>>,
+    listed: Arc<CachedKeys>,
     writer: OnceCell<mpsc::UnboundedSender<Ensure>>,
 }
 
@@ -30,60 +38,46 @@ struct Ensure {
     reply: oneshot::Sender<Result<Vec<StoreRecord>, StoreError>>,
 }
 
-enum Writer {
-    Unread,
-    Owned {
-        owned: OwnedState,
-        keys: BTreeSet<String>,
-    },
-}
-
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct Head {
     pool: BTreeSet<String>,
 }
 
-#[derive(serde::Serialize)]
+#[derive(Serialize)]
 struct HeadRef<'a> {
     pool: &'a BTreeSet<String>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct Described<'a> {
     #[serde(borrow, default)]
     nanocode_session: Option<Session<'a>>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct Session<'a> {
     #[serde(borrow, default)]
     lineage: Option<Lineage<'a>>,
 }
 
-#[derive(serde::Deserialize)]
+#[derive(Deserialize)]
 struct Lineage<'a> {
     #[serde(borrow)]
-    root_session_id: std::borrow::Cow<'a, str>,
+    root_session_id: Cow<'a, str>,
     #[serde(borrow)]
-    origin: std::borrow::Cow<'a, str>,
+    origin: Cow<'a, str>,
 }
 
 pub fn pool_state(root: &str) -> String {
     format!("{root}{POOL}")
 }
 
-fn session_of(state_id: &str) -> &str {
-    state_id
-        .split_once(':')
-        .map_or(state_id, |(session, _)| session)
-}
-
 fn listed(payload: Option<&str>) -> Result<BTreeSet<String>, StoreError> {
     match payload {
         None => Ok(BTreeSet::new()),
         Some(payload) => serde_json::from_str::<Head>(payload)
-            .map(|head| head.pool)
-            .map_err(|error| StoreError::Backend(format!("invalid record pool: {error}"))),
+            .map(|h| h.pool)
+            .map_err(|e| StoreError::Backend(format!("invalid record pool: {e}"))),
     }
 }
 
@@ -95,22 +89,15 @@ impl Pools {
     }
 
     pub(crate) fn observe(&self, state_id: &str, payload: Option<&str>) {
-        let Some(payload) = payload else {
-            return;
-        };
-        if state_id.contains(':') || self.roots.contains_key(state_id) {
-            return;
-        }
-        let Ok(Described {
-            nanocode_session: Some(Session {
-                lineage: Some(lineage),
-            }),
-        }) = serde_json::from_str::<Described<'_>>(payload)
-        else {
-            return;
-        };
-        if lineage.origin == "subagent" {
-            self.adopt(state_id, &lineage.root_session_id);
+        if let Some(payload) = payload
+            && !state_id.contains(':')
+            && !self.roots.contains_key(state_id)
+            && let Ok(Described {
+                nanocode_session: Some(Session { lineage: Some(l) }),
+            }) = serde_json::from_str::<Described<'_>>(payload)
+            && l.origin == "subagent"
+        {
+            self.adopt(state_id, &l.root_session_id);
         }
     }
 
@@ -118,23 +105,22 @@ impl Pools {
         if state_id.ends_with(POOL) {
             return None;
         }
-        let session = session_of(state_id);
+        let session = state_id.split_once(':').map_or(state_id, |(s, _)| s);
         let root = self
             .roots
             .get(session)
             .unwrap_or_else(|| Arc::from(session));
-        if let Some(pool) = self.pools.get(&root) {
-            return Some(pool);
-        }
-        Some(self.pools.update(|pools| {
-            Arc::clone(pools.entry(Arc::clone(&root)).or_insert_with(|| {
-                Arc::new(Pool {
-                    state: pool_state(&root),
-                    held: Atom::default(),
-                    listed: Arc::default(),
-                    writer: OnceCell::new(),
-                })
-            }))
+        Some(self.pools.get(&root).unwrap_or_else(|| {
+            self.pools.update(|pools| {
+                Arc::clone(pools.entry(Arc::clone(&root)).or_insert_with(|| {
+                    Arc::new(Pool {
+                        state: pool_state(&root),
+                        held: Atom::default(),
+                        listed: Arc::default(),
+                        writer: OnceCell::new(),
+                    })
+                }))
+            })
         }))
     }
 }
@@ -142,28 +128,23 @@ impl Pools {
 impl Pool {
     pub(crate) fn held(&self, keys: &[String]) -> Vec<Option<Arc<str>>> {
         self.held
-            .read(|held| keys.iter().map(|key| held.get(key).cloned()).collect())
+            .read(|h| keys.iter().map(|k| h.get(k).cloned()).collect())
     }
 
     fn hold(&self, records: impl IntoIterator<Item = (String, Arc<str>)>) {
-        let records = records.into_iter().collect::<Vec<_>>();
-        if records.is_empty() {
-            return;
+        let records: Vec<_> = records.into_iter().collect();
+        if !records.is_empty() {
+            self.held.update(|h| {
+                for (k, v) in &records {
+                    h.insert(k.clone(), Arc::clone(v));
+                }
+            });
         }
-        self.held.update(|held| {
-            for (key, value) in &records {
-                held.insert(key.clone(), Arc::clone(value));
-            }
-        });
     }
 
-    async fn listing(
-        &self,
-        store: &SharedStore,
-        wanted: &[&String],
-    ) -> Result<Arc<BTreeSet<String>>, StoreError> {
+    async fn listing(&self, store: &SharedStore, wanted: &[&String]) -> Result<Keys, StoreError> {
         if let Some(listed) = Option::clone(&self.listed.get())
-            && wanted.iter().all(|key| listed.contains(*key))
+            && wanted.iter().all(|k| listed.contains(*k))
         {
             return Ok(listed);
         }
@@ -179,21 +160,20 @@ impl Pool {
         keys: &[String],
         values: &mut [Option<Arc<str>>],
     ) -> Result<(), StoreError> {
-        let missing = keys
+        let missing: Vec<&String> = keys
             .iter()
             .zip(values.iter())
-            .filter(|(_, value)| value.is_none())
-            .map(|(key, _)| key)
-            .collect::<Vec<_>>();
+            .filter_map(|(k, v)| v.is_none().then_some(k))
+            .collect();
         if missing.is_empty() {
             return Ok(());
         }
         let listed = self.listing(store, &missing).await?;
-        let pooled = missing
+        let pooled: Vec<String> = missing
             .into_iter()
-            .filter(|key| listed.contains(*key))
+            .filter(|k| listed.contains(*k))
             .cloned()
-            .collect::<Vec<_>>();
+            .collect();
         if pooled.is_empty() {
             return Ok(());
         }
@@ -201,16 +181,18 @@ impl Pool {
             .clone()
             .read_shared_records(&self.state, &pooled)
             .await?;
-        let found = pooled
+        let found: Vec<_> = pooled
             .into_iter()
             .zip(read)
-            .filter_map(|(key, value)| Some((key, value?)))
-            .collect::<Vec<_>>();
-        for (key, value) in keys.iter().zip(values.iter_mut()) {
-            if value.is_none()
-                && let Some((_, found)) = found.iter().find(|(pooled, _)| pooled == key)
-            {
-                *value = Some(Arc::clone(found));
+            .filter_map(|(k, v)| Some((k, v?)))
+            .collect();
+        for (k, slot) in keys
+            .iter()
+            .zip(values.iter_mut())
+            .filter(|(_, v)| v.is_none())
+        {
+            if let Some((_, val)) = found.iter().find(|(p, _)| p == k) {
+                *slot = Some(Arc::clone(val));
             }
         }
         self.hold(found);
@@ -222,28 +204,25 @@ impl Pool {
         store: &SharedStore,
         records: Vec<StoreRecord>,
     ) -> Result<(), StoreError> {
-        let keys = records
-            .iter()
-            .map(|record| record.key.clone())
-            .collect::<Vec<_>>();
-        let fresh = records
-            .into_iter()
-            .zip(self.held(&keys))
-            .filter_map(|(record, held)| held.is_none().then_some(record))
-            .collect::<Vec<_>>();
+        let fresh: Vec<_> = self.held.read(|h| {
+            records
+                .into_iter()
+                .filter(|r| !h.contains_key(&r.key))
+                .collect()
+        });
         if fresh.is_empty() {
             return Ok(());
         }
         let writer = self
             .writer
             .get_or_try_init(|| async {
-                let (jobs, received) = mpsc::unbounded_channel();
+                let (jobs, rx) = mpsc::unbounded_channel();
                 crate::shared_store::spawn_driver(write(
                     self.state.clone(),
                     Arc::clone(&self.listed),
-                    received,
+                    rx,
                 ))
-                .map_err(|error| StoreError::Backend(error.to_string()))?;
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
                 Ok::<_, StoreError>(jobs)
             })
             .await?;
@@ -254,25 +233,15 @@ impl Pool {
                 fresh,
                 reply,
             })
-            .map_err(|_| StoreError::Backend(POOL_WRITER_STOPPED.to_owned()))?;
-        let fresh = written
-            .await
-            .map_err(|_| StoreError::Backend(POOL_WRITER_STOPPED.to_owned()))??;
-        self.hold(
-            fresh
-                .into_iter()
-                .map(|record| (record.key, record.value.into_arc())),
-        );
+            .map_err(|_| writer_stopped())?;
+        let fresh = written.await.map_err(|_| writer_stopped())??;
+        self.hold(fresh.into_iter().map(|r| (r.key, r.value.into_arc())));
         Ok(())
     }
 }
 
-async fn write(
-    state: String,
-    cached: Arc<Atom<Option<Arc<BTreeSet<String>>>>>,
-    mut jobs: mpsc::UnboundedReceiver<Ensure>,
-) {
-    let mut writer = Writer::Unread;
+async fn write(state: String, cached: Arc<CachedKeys>, mut jobs: mpsc::UnboundedReceiver<Ensure>) {
+    let mut writer: WriterState = None;
     while let Some(Ensure {
         mut store,
         fresh,
@@ -282,13 +251,14 @@ async fn write(
         if reply.is_closed() {
             continue;
         }
-        let written = {
-            let work = std::pin::pin!(commit(&state, &cached, &mut writer, &mut store, &fresh));
-            let abandoned = std::pin::pin!(reply.closed());
-            match future::select(work, abandoned).await {
-                future::Either::Left((written, _)) => Some(written),
-                future::Either::Right(_) => None,
-            }
+        let written = match future::select(
+            pin!(commit(&state, &cached, &mut writer, &mut store, &fresh)),
+            pin!(reply.closed()),
+        )
+        .await
+        {
+            future::Either::Left((written, _)) => Some(written),
+            future::Either::Right(_) => None,
         };
         if let Some(written) = written {
             drop(reply.send(written.map(|()| fresh)));
@@ -298,46 +268,42 @@ async fn write(
 
 async fn commit(
     state: &str,
-    cached: &Atom<Option<Arc<BTreeSet<String>>>>,
-    writer: &mut Writer,
+    cached: &CachedKeys,
+    writer: &mut WriterState,
     store: &mut SharedStore,
     fresh: &[StoreRecord],
 ) -> Result<(), StoreError> {
     let mut fenced = false;
     loop {
-        if matches!(writer, Writer::Unread) {
-            let owned = store.acquire(state, OwnerId::new()).await?;
-            let keys = listed(owned.state.payload.as_deref())?;
-            *writer = Writer::Owned { owned, keys };
-        }
-        let Writer::Owned { owned, keys } = writer else {
-            continue;
+        let (owned, keys) = match writer {
+            Some(existing) => existing,
+            None => {
+                let owned = store.acquire(state, OwnerId::new()).await?;
+                let keys = listed(owned.state.payload.as_deref())?;
+                writer.insert((owned, keys))
+            }
         };
-        let added = fresh
+        let added: Vec<_> = fresh
             .iter()
-            .filter(|record| !keys.contains(&record.key))
+            .filter(|r| !keys.contains(&r.key))
             .cloned()
-            .collect::<Vec<_>>();
+            .collect();
         if added.is_empty() {
             break;
         }
         let mut all = keys.clone();
-        all.extend(added.iter().map(|record| record.key.clone()));
+        all.extend(added.iter().map(|r| r.key.clone()));
         let payload = serde_json::to_string(&HeadRef { pool: &all })
-            .map_err(|error| StoreError::Backend(error.to_string()))?;
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let req = StateCommit {
+            payload: &payload,
+            records: &added,
+            events: &[],
+            summary: &SummaryUpdate::Unchanged,
+            settle: Settle::Ordered,
+        };
         match store
-            .commit(
-                state,
-                &owned.owner,
-                owned.state.revision,
-                StateCommit {
-                    payload: &payload,
-                    records: &added,
-                    events: &[],
-                    summary: &SummaryUpdate::Unchanged,
-                    settle: Settle::Ordered,
-                },
-            )
+            .commit(state, &owned.owner, owned.state.revision, req)
             .await
         {
             Ok(committed) => {
@@ -350,12 +316,12 @@ async fn commit(
             }
             Err(StoreError::Fenced | StoreError::Conflict { .. }) if !fenced => {
                 fenced = true;
-                *writer = Writer::Unread;
+                *writer = None;
             }
             Err(error) => return Err(error),
         }
     }
-    if let Writer::Owned { keys, .. } = writer {
+    if let Some((_, keys)) = writer {
         cached.set(Some(Arc::new(keys.clone())));
     }
     Ok(())

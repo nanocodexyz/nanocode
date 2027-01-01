@@ -10,18 +10,18 @@ use std::{
 };
 
 use nanocode_sync::AtomMap;
-use nanocode_trace::level_filters::STATIC_MAX_LEVEL;
 use nanocode_trace::{
     Interest, Level, LevelFilter, Metadata,
     callsite::Identifier,
     field::{Field, Visit},
+    level_filters::STATIC_MAX_LEVEL,
     span::{Attributes, Id, Record},
 };
 
 use crate::{
     filter::{DirectiveSet, Match, ParseError, StaticDirective},
+    format::{Color, Style},
     pattern::Pattern,
-    style::{Color, Style},
     subscriber::Filter,
 };
 
@@ -41,7 +41,7 @@ pub struct EnvFilter {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Directive {
+struct Directive {
     in_span: Option<String>,
     fields: Vec<FieldMatch>,
     target: Option<String>,
@@ -61,45 +61,55 @@ enum ValueMatch {
     U64(u64),
     I64(i64),
     NaN,
-    Pattern(Arc<MatchPattern>),
+    Pattern(Arc<(Pattern, String)>),
 }
 
-#[derive(Debug)]
-struct MatchPattern {
-    matcher: Pattern,
-    pattern: String,
-}
+struct CallsiteMatcher(Vec<(HashMap<Field, ValueMatch>, LevelFilter)>, LevelFilter);
+struct SpanMatch(
+    HashMap<Field, (ValueMatch, AtomicBool)>,
+    LevelFilter,
+    AtomicBool,
+);
+struct SpanMatcher(Vec<SpanMatch>, LevelFilter);
 
-struct CallsiteMatch {
-    fields: HashMap<Field, ValueMatch>,
-    level: LevelFilter,
-}
+impl ValueMatch {
+    const fn rank(&self) -> u8 {
+        match self {
+            Self::Bool(_) => 0,
+            Self::F64(_) => 1,
+            Self::NaN => 2,
+            Self::U64(_) => 3,
+            Self::I64(_) => 4,
+            Self::Pattern(_) => 5,
+        }
+    }
 
-struct SpanMatch {
-    fields: HashMap<Field, (ValueMatch, AtomicBool)>,
-    level: LevelFilter,
-    has_matched: AtomicBool,
-}
-
-struct CallsiteMatcher {
-    field_matches: Vec<CallsiteMatch>,
-    base_level: LevelFilter,
-}
-
-struct SpanMatcher {
-    field_matches: Vec<SpanMatch>,
-    base_level: LevelFilter,
+    fn parse(s: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
+        if let Ok(v) = s.parse::<bool>() {
+            return Ok(Self::Bool(v));
+        }
+        if let Ok(v) = s.parse::<u64>() {
+            return Ok(Self::U64(v));
+        }
+        if let Ok(v) = s.parse::<i64>() {
+            return Ok(Self::I64(v));
+        }
+        if let Ok(v) = s.parse::<f64>() {
+            return Ok(if v.is_nan() { Self::NaN } else { Self::F64(v) });
+        }
+        Ok(Self::Pattern(Arc::new((Pattern::new(s)?, s.to_owned()))))
+    }
 }
 
 impl PartialEq for ValueMatch {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Bool(first), Self::Bool(second)) => first == second,
-            (Self::F64(first), Self::F64(second)) => first == second,
-            (Self::U64(first), Self::U64(second)) => first == second,
-            (Self::I64(first), Self::I64(second)) => first == second,
+            (Self::Bool(a), Self::Bool(b)) => a == b,
+            (Self::F64(a), Self::F64(b)) => a == b,
+            (Self::U64(a), Self::U64(b)) => a == b,
+            (Self::I64(a), Self::I64(b)) => a == b,
             (Self::NaN, Self::NaN) => true,
-            (Self::Pattern(first), Self::Pattern(second)) => first.pattern == second.pattern,
+            (Self::Pattern(a), Self::Pattern(b)) => a.1 == b.1,
             _ => false,
         }
     }
@@ -110,26 +120,13 @@ impl Eq for ValueMatch {}
 impl Ord for ValueMatch {
     fn cmp(&self, other: &Self) -> Ordering {
         match (self, other) {
-            (Self::Bool(this), Self::Bool(that)) => this.cmp(that),
-            (Self::Bool(_), _) => Ordering::Less,
-            (Self::F64(this), Self::F64(that)) => this
-                .partial_cmp(that)
-                .expect("ValueMatch::F64 holds no NaN"),
-            (Self::F64(_), Self::Bool(_)) => Ordering::Greater,
-            (Self::F64(_), _) => Ordering::Less,
+            (Self::Bool(a), Self::Bool(b)) => a.cmp(b),
+            (Self::F64(a), Self::F64(b)) => a.partial_cmp(b).expect("no NaN"),
             (Self::NaN, Self::NaN) => Ordering::Equal,
-            (Self::NaN, Self::Bool(_) | Self::F64(_)) => Ordering::Greater,
-            (Self::NaN, _) => Ordering::Less,
-            (Self::U64(this), Self::U64(that)) => this.cmp(that),
-            (Self::U64(_), Self::Bool(_) | Self::F64(_) | Self::NaN) => Ordering::Greater,
-            (Self::U64(_), _) => Ordering::Less,
-            (Self::I64(this), Self::I64(that)) => this.cmp(that),
-            (Self::I64(_), Self::Bool(_) | Self::F64(_) | Self::NaN | Self::U64(_)) => {
-                Ordering::Greater
-            }
-            (Self::I64(_), _) => Ordering::Less,
-            (Self::Pattern(this), Self::Pattern(that)) => this.pattern.cmp(&that.pattern),
-            (Self::Pattern(_), _) => Ordering::Greater,
+            (Self::U64(a), Self::U64(b)) => a.cmp(b),
+            (Self::I64(a), Self::I64(b)) => a.cmp(b),
+            (Self::Pattern(a), Self::Pattern(b)) => a.1.cmp(&b.1),
+            _ => self.rank().cmp(&other.rank()),
         }
     }
 }
@@ -141,52 +138,23 @@ impl PartialOrd for ValueMatch {
 }
 
 impl fmt::Display for ValueMatch {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Bool(value) => fmt::Display::fmt(value, formatter),
-            Self::F64(value) => fmt::Display::fmt(value, formatter),
-            Self::NaN => fmt::Display::fmt(&f64::NAN, formatter),
-            Self::I64(value) => fmt::Display::fmt(value, formatter),
-            Self::U64(value) => fmt::Display::fmt(value, formatter),
-            Self::Pattern(value) => fmt::Display::fmt(&value.pattern, formatter),
+            Self::Bool(v) => v.fmt(f),
+            Self::F64(v) => v.fmt(f),
+            Self::NaN => f64::NAN.fmt(f),
+            Self::I64(v) => v.fmt(f),
+            Self::U64(v) => v.fmt(f),
+            Self::Pattern(v) => v.1.fmt(f),
         }
-    }
-}
-
-impl ValueMatch {
-    fn parse(text: &str) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        if let Ok(value) = text.parse::<bool>() {
-            return Ok(Self::Bool(value));
-        }
-        if let Ok(value) = text.parse::<u64>() {
-            return Ok(Self::U64(value));
-        }
-        if let Ok(value) = text.parse::<i64>() {
-            return Ok(Self::I64(value));
-        }
-        if let Ok(value) = text.parse::<f64>() {
-            return Ok(if value.is_nan() {
-                Self::NaN
-            } else {
-                Self::F64(value)
-            });
-        }
-        let matcher = Pattern::new(text)?;
-        Ok(Self::Pattern(Arc::new(MatchPattern {
-            matcher,
-            pattern: text.to_owned(),
-        })))
     }
 }
 
 impl Ord for FieldMatch {
     fn cmp(&self, other: &Self) -> Ordering {
-        let has_value = match (&self.value, &other.value) {
-            (Some(_), None) => Ordering::Greater,
-            (None, Some(_)) => Ordering::Less,
-            _ => Ordering::Equal,
-        };
-        has_value
+        self.value
+            .is_some()
+            .cmp(&other.value.is_some())
             .then_with(|| self.name.cmp(&other.name))
             .then_with(|| self.value.cmp(&other.value))
     }
@@ -198,231 +166,133 @@ impl PartialOrd for FieldMatch {
     }
 }
 
-impl FieldMatch {
-    fn parse(text: &str) -> Result<Self, ParseError> {
-        let mut parts = text.split('=');
-        let name = parts.next().unwrap_or_default().to_owned();
-        let value = parts
-            .next()
-            .map(ValueMatch::parse)
-            .transpose()
-            .map_err(ParseError::field)?;
-        Ok(Self { name, value })
-    }
-}
-
 impl fmt::Display for FieldMatch {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.name, formatter)?;
-        if let Some(value) = &self.value {
-            write!(formatter, "={value}")?;
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.name)?;
+        if let Some(v) = &self.value {
+            write!(f, "={v}")?;
         }
         Ok(())
     }
 }
 
-#[derive(Clone, Copy)]
-enum ParseState {
-    Start,
-    LevelOrTarget { start: usize },
-    Span { span_start: usize },
-    Field { field_start: usize },
-    Fields,
-    Target,
-    Level { level_start: usize },
-    Complete,
-}
-
-fn piece(from: &str, start: usize, end: Option<usize>) -> Result<&str, ParseError> {
-    match end {
-        Some(end) => from.get(start..end),
-        None => from.get(start..),
-    }
-    .ok_or_else(ParseError::new)
-}
-
-fn level_or_target(text: &str) -> (LevelFilter, Option<String>) {
-    match text {
-        "" => (LevelFilter::TRACE, None),
-        level_or_target => match level_or_target.parse::<LevelFilter>() {
-            Ok(level) => (level, None),
-            Err(_) => (LevelFilter::TRACE, Some(level_or_target.to_owned())),
-        },
-    }
-}
-
-fn level(text: &str) -> Result<LevelFilter, ParseError> {
-    match text {
-        "" => Ok(LevelFilter::TRACE),
-        level => Ok(level.parse::<LevelFilter>()?),
+fn parse_level(s: &str) -> Result<LevelFilter, ParseError> {
+    if s.is_empty() {
+        Ok(LevelFilter::TRACE)
+    } else {
+        Ok(s.parse()?)
     }
 }
 
 impl Directive {
     fn parse(from: &str) -> Result<Self, ParseError> {
-        let mut directive = Self {
+        let s = from.trim();
+        let first = s.chars().next().ok_or_else(ParseError::new)?;
+        if first != '[' && !matches!(first, '-' | ':' | '_') && !first.is_alphanumeric() {
+            return Err(ParseError::new());
+        }
+        let open = s.find('[');
+        let eq = s.find('=');
+        if let Some(pos) = open
+            && eq.is_none_or(|e| pos < e)
+        {
+            let target = (!s[..pos].is_empty()).then(|| s[..pos].to_owned());
+            let (inside, after) = s[pos + 1..].split_once(']').ok_or_else(ParseError::new)?;
+            let level = if after.is_empty() {
+                LevelFilter::TRACE
+            } else if let Some(lvl) = after.strip_prefix('=') {
+                parse_level(lvl)?
+            } else {
+                return Err(ParseError::new());
+            };
+            let (in_span, fields) = if let Some((span_part, rest)) = inside.split_once('{') {
+                let inner = rest.strip_suffix('}').ok_or_else(ParseError::new)?;
+                let mut fields = Vec::new();
+                for part in inner.split(',') {
+                    if part.is_empty() {
+                        return Err(ParseError::new());
+                    }
+                    let mut p = part.split('=');
+                    let name = p.next().unwrap_or_default().to_owned();
+                    let value = p
+                        .next()
+                        .map(ValueMatch::parse)
+                        .transpose()
+                        .map_err(ParseError::field)?;
+                    fields.push(FieldMatch { name, value });
+                }
+                (
+                    (!span_part.is_empty()).then(|| span_part.to_owned()),
+                    fields,
+                )
+            } else {
+                (Some(inside.to_owned()), Vec::new())
+            };
+            return Ok(Self {
+                in_span,
+                fields,
+                target,
+                level,
+            });
+        }
+        if let Some((t, lvl)) = s.split_once('=') {
+            return Ok(Self {
+                in_span: None,
+                fields: Vec::new(),
+                target: Some(t.to_owned()),
+                level: parse_level(lvl)?,
+            });
+        }
+        let (level, target) = match s.parse::<LevelFilter>() {
+            Ok(level) => (level, None),
+            Err(_) => (LevelFilter::TRACE, Some(s.to_owned())),
+        };
+        Ok(Self {
             in_span: None,
             fields: Vec::new(),
-            target: None,
-            level: LevelFilter::TRACE,
-        };
-        let mut state = ParseState::Start;
-        for (index, character) in from.trim().char_indices() {
-            state = directive.advance(from, state, index, character)?;
-        }
-        match state {
-            ParseState::LevelOrTarget { start } => {
-                (directive.level, directive.target) = level_or_target(piece(from, start, None)?);
-            }
-            ParseState::Level { level_start } => {
-                directive.level = level(piece(from, level_start, None)?)?;
-            }
-            ParseState::Target | ParseState::Complete => {}
-            ParseState::Start
-            | ParseState::Span { .. }
-            | ParseState::Field { .. }
-            | ParseState::Fields => return Err(ParseError::new()),
-        }
-        Ok(directive)
-    }
-
-    fn advance(
-        &mut self,
-        from: &str,
-        state: ParseState,
-        index: usize,
-        character: char,
-    ) -> Result<ParseState, ParseError> {
-        Ok(match (state, character) {
-            (ParseState::Start, '[') => ParseState::Span {
-                span_start: index + 1,
-            },
-            (ParseState::Start, character)
-                if !['-', ':', '_'].contains(&character) && !character.is_alphanumeric() =>
-            {
-                return Err(ParseError::new());
-            }
-            (ParseState::Start, _) => ParseState::LevelOrTarget { start: index },
-            (ParseState::LevelOrTarget { start }, '=') => {
-                self.target = Some(piece(from, start, Some(index))?.to_owned());
-                ParseState::Level {
-                    level_start: index + 1,
-                }
-            }
-            (ParseState::LevelOrTarget { start }, '[') => {
-                self.target = Some(piece(from, start, Some(index))?.to_owned());
-                ParseState::Span {
-                    span_start: index + 1,
-                }
-            }
-            (ParseState::LevelOrTarget { start }, ',') => {
-                (self.level, self.target) = level_or_target(piece(from, start, None)?);
-                ParseState::Complete
-            }
-            (state @ ParseState::LevelOrTarget { .. }, _) => state,
-            (ParseState::Target, '=') => ParseState::Level {
-                level_start: index + 1,
-            },
-            (ParseState::Span { span_start }, ']') => {
-                self.in_span = Some(piece(from, span_start, Some(index))?.to_owned());
-                ParseState::Target
-            }
-            (ParseState::Span { span_start }, '{') => {
-                self.in_span = match piece(from, span_start, Some(index))? {
-                    "" => None,
-                    name => Some(name.to_owned()),
-                };
-                ParseState::Field {
-                    field_start: index + 1,
-                }
-            }
-            (state @ ParseState::Span { .. }, _) => state,
-            (ParseState::Field { field_start }, '}') => {
-                self.push_field(piece(from, field_start, Some(index))?)?;
-                ParseState::Fields
-            }
-            (ParseState::Field { field_start }, ',') => {
-                self.push_field(piece(from, field_start, Some(index))?)?;
-                ParseState::Field {
-                    field_start: index + 1,
-                }
-            }
-            (state @ ParseState::Field { .. }, _) => state,
-            (ParseState::Fields, ']') => ParseState::Target,
-            (ParseState::Level { level_start }, ',') => {
-                self.level = level(piece(from, level_start, Some(index))?)?;
-                ParseState::Complete
-            }
-            (state @ ParseState::Level { .. }, _) => state,
-            _ => return Err(ParseError::new()),
+            target,
+            level,
         })
     }
 
-    fn push_field(&mut self, text: &str) -> Result<(), ParseError> {
-        if text.is_empty() {
-            return Err(ParseError::new());
-        }
-        self.fields.push(FieldMatch::parse(text)?);
-        Ok(())
-    }
-
-    const fn has_name(&self) -> bool {
-        self.in_span.is_some()
-    }
-
-    fn is_static(&self) -> bool {
-        !self.has_name() && !self.fields.iter().any(|field| field.value.is_some())
-    }
-
-    const fn is_dynamic(&self) -> bool {
-        self.has_name() || !self.fields.is_empty()
-    }
-
     fn to_static(&self) -> Option<StaticDirective> {
-        if !self.is_static() {
+        if self.in_span.is_some() || self.fields.iter().any(|f| f.value.is_some()) {
             return None;
         }
         Some(StaticDirective {
             target: self.target.clone(),
-            field_names: self.fields.iter().map(|field| field.name.clone()).collect(),
+            field_names: self.fields.iter().map(|f| f.name.clone()).collect(),
             level: self.level,
         })
     }
 
-    fn field_matcher(&self, metadata: &Metadata<'_>) -> Option<CallsiteMatch> {
-        let fieldset = metadata.fields();
+    fn field_matcher(
+        &self,
+        meta: &Metadata<'_>,
+    ) -> Option<(HashMap<Field, ValueMatch>, LevelFilter)> {
+        let fs = meta.fields();
         let mut fields = HashMap::new();
         for FieldMatch { name, value } in &self.fields {
-            let field = fieldset.field(name)?;
+            let field = fs.field(name)?;
             if let Some(value) = value {
                 fields.insert(field, value.clone());
             }
         }
-        Some(CallsiteMatch {
-            fields,
-            level: self.level,
-        })
+        Some((fields, self.level))
     }
 }
 
 impl Match for Directive {
-    fn cares_about(&self, metadata: &Metadata<'_>) -> bool {
-        if let Some(target) = &self.target
-            && !metadata.target().starts_with(target.as_str())
-        {
-            return false;
-        }
-        if let Some(name) = &self.in_span
-            && name != metadata.name()
-        {
-            return false;
-        }
-        let fields = metadata.fields();
-        self.fields
-            .iter()
-            .all(|expected| fields.field(&expected.name).is_some())
+    fn cares_about(&self, meta: &Metadata<'_>) -> bool {
+        self.target
+            .as_deref()
+            .is_none_or(|t| meta.target().starts_with(t))
+            && self.in_span.as_deref().is_none_or(|n| n == meta.name())
+            && {
+                let fs = meta.fields();
+                self.fields.iter().all(|f| fs.field(&f.name).is_some())
+            }
     }
-
     fn level(&self) -> LevelFilter {
         self.level
     }
@@ -436,12 +306,9 @@ impl Ord for Directive {
             .cmp(&other.target.as_ref().map(String::len))
             .then_with(|| self.in_span.is_some().cmp(&other.in_span.is_some()))
             .then_with(|| self.fields.len().cmp(&other.fields.len()))
-            .then_with(|| {
-                self.target
-                    .cmp(&other.target)
-                    .then_with(|| self.in_span.cmp(&other.in_span))
-                    .then_with(|| self.fields[..].cmp(&other.fields[..]))
-            })
+            .then_with(|| self.target.cmp(&other.target))
+            .then_with(|| self.in_span.cmp(&other.in_span))
+            .then_with(|| self.fields[..].cmp(&other.fields[..]))
             .reverse()
     }
 }
@@ -453,339 +320,262 @@ impl PartialOrd for Directive {
 }
 
 impl fmt::Display for Directive {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut wrote_any = false;
-        if let Some(target) = &self.target {
-            fmt::Display::fmt(target, formatter)?;
-            wrote_any = true;
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut wrote = false;
+        if let Some(t) = &self.target {
+            f.write_str(t)?;
+            wrote = true;
         }
         if self.in_span.is_some() || !self.fields.is_empty() {
-            formatter.write_str("[")?;
-            if let Some(span) = &self.in_span {
-                fmt::Display::fmt(span, formatter)?;
+            f.write_str("[")?;
+            if let Some(s) = &self.in_span {
+                f.write_str(s)?;
             }
-            let mut fields = self.fields.iter();
-            if let Some(field) = fields.next() {
-                write!(formatter, "{{{field}")?;
-                for field in fields {
-                    write!(formatter, ",{field}")?;
+            if let Some((first, rest)) = self.fields.split_first() {
+                write!(f, "{{{first}")?;
+                for field in rest {
+                    write!(f, ",{field}")?;
                 }
-                formatter.write_str("}")?;
+                f.write_str("}")?;
             }
-            formatter.write_str("]")?;
-            wrote_any = true;
+            f.write_str("]")?;
+            wrote = true;
         }
-        if wrote_any {
-            formatter.write_str("=")?;
+        if wrote {
+            f.write_str("=")?;
         }
-        fmt::Display::fmt(&self.level, formatter)
+        self.level.fmt(f)
     }
 }
 
 impl DirectiveSet<Directive> {
-    fn matcher(&self, metadata: &Metadata<'_>) -> Option<CallsiteMatcher> {
-        let mut base_level = None;
-        let field_matches: Vec<CallsiteMatch> = self
-            .directives_for(metadata)
-            .filter_map(|directive| {
-                if let Some(matcher) = directive.field_matcher(metadata) {
-                    return Some(matcher);
+    fn matcher(&self, meta: &Metadata<'_>) -> Option<CallsiteMatcher> {
+        let mut base = None;
+        let matches: Vec<_> = self
+            .directives_for(meta)
+            .filter_map(|d| {
+                if let Some(m) = d.field_matcher(meta) {
+                    return Some(m);
                 }
-                match base_level {
-                    Some(base) if directive.level > base => base_level = Some(directive.level),
-                    None => base_level = Some(directive.level),
-                    Some(_) => {}
+                if base.is_none_or(|b| d.level > b) {
+                    base = Some(d.level);
                 }
                 None
             })
             .collect();
-        match base_level {
-            Some(base_level) => Some(CallsiteMatcher {
-                field_matches,
-                base_level,
-            }),
-            None if !field_matches.is_empty() => Some(CallsiteMatcher {
-                field_matches,
-                base_level: LevelFilter::OFF,
-            }),
-            None => None,
-        }
-    }
-
-    fn has_value_filters(&self) -> bool {
-        self.directives()
-            .any(|directive| directive.fields.iter().any(|field| field.value.is_some()))
+        (base.is_some() || !matches.is_empty())
+            .then(|| CallsiteMatcher(matches, base.unwrap_or(LevelFilter::OFF)))
     }
 }
 
 impl CallsiteMatcher {
-    fn to_span_match(&self, attributes: &Attributes<'_>) -> SpanMatcher {
-        let field_matches = self
-            .field_matches
+    fn to_span_match(&self, attrs: &Attributes<'_>) -> SpanMatcher {
+        let matches = self
+            .0
             .iter()
-            .map(|matcher| {
-                let span = SpanMatch {
-                    fields: matcher
-                        .fields
+            .map(|(fields, level)| {
+                let span = SpanMatch(
+                    fields
                         .iter()
-                        .map(|(field, value)| {
-                            (field.clone(), (value.clone(), AtomicBool::new(false)))
-                        })
+                        .map(|(f, v)| (f.clone(), (v.clone(), AtomicBool::new(false))))
                         .collect(),
-                    level: matcher.level,
-                    has_matched: AtomicBool::new(false),
-                };
-                attributes.record(&mut MatchVisitor(&span));
+                    *level,
+                    AtomicBool::new(false),
+                );
+                attrs.record(&mut MatchVisitor(&span));
                 span
             })
             .collect();
-        SpanMatcher {
-            field_matches,
-            base_level: self.base_level,
-        }
-    }
-}
-
-impl SpanMatcher {
-    fn level(&self) -> LevelFilter {
-        self.field_matches
-            .iter()
-            .filter_map(SpanMatch::filter)
-            .max()
-            .unwrap_or(self.base_level)
-    }
-
-    fn record_update(&self, record: &Record<'_>) {
-        for matcher in &self.field_matches {
-            record.record(&mut MatchVisitor(matcher));
-        }
+        SpanMatcher(matches, self.1)
     }
 }
 
 impl SpanMatch {
     fn is_matched(&self) -> bool {
-        if self.has_matched.load(Atomic::Acquire) {
+        if self.2.load(Atomic::Acquire) {
             return true;
         }
-        let matched = self
-            .fields
-            .values()
-            .all(|(_, matched)| matched.load(Atomic::Acquire));
-        if matched {
-            self.has_matched.store(true, Atomic::Release);
+        let ok = self.0.values().all(|(_, m)| m.load(Atomic::Acquire));
+        if ok {
+            self.2.store(true, Atomic::Release);
         }
-        matched
-    }
-
-    fn filter(&self) -> Option<LevelFilter> {
-        self.is_matched().then_some(self.level)
+        ok
     }
 }
 
 struct MatchVisitor<'a>(&'a SpanMatch);
 
-impl Visit for MatchVisitor<'_> {
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        match self.0.fields.get(field) {
-            Some((ValueMatch::NaN, matched)) if value.is_nan() => {
-                matched.store(true, Atomic::Release);
-            }
-            Some((ValueMatch::F64(expected), matched))
-                if (value - *expected).abs() < f64::EPSILON =>
-            {
-                matched.store(true, Atomic::Release);
-            }
-            _ => {}
-        }
-    }
-
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        match self.0.fields.get(field) {
-            Some((ValueMatch::I64(expected), matched)) if value == *expected => {
-                matched.store(true, Atomic::Release);
-            }
-            Some((ValueMatch::U64(expected), matched)) if Ok(value) == i64::try_from(*expected) => {
-                matched.store(true, Atomic::Release);
-            }
-            _ => {}
-        }
-    }
-
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        if let Some((ValueMatch::U64(expected), matched)) = self.0.fields.get(field)
-            && value == *expected
-        {
-            matched.store(true, Atomic::Release);
-        }
-    }
-
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        if let Some((ValueMatch::Bool(expected), matched)) = self.0.fields.get(field)
-            && value == *expected
-        {
-            matched.store(true, Atomic::Release);
-        }
-    }
-
-    fn record_str(&mut self, field: &Field, value: &str) {
-        if let Some((ValueMatch::Pattern(pattern), matched)) = self.0.fields.get(field)
-            && pattern.matcher.matches(value)
-        {
-            matched.store(true, Atomic::Release);
-        }
-    }
-
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
-        if let Some((ValueMatch::Pattern(pattern), matched)) = self.0.fields.get(field)
-            && pattern.matcher.debug_matches(&value)
+impl MatchVisitor<'_> {
+    fn check(&self, field: &Field, pred: impl FnOnce(&ValueMatch) -> bool) {
+        if let Some((exp, matched)) = self.0.0.get(field)
+            && pred(exp)
         {
             matched.store(true, Atomic::Release);
         }
     }
 }
 
+impl Visit for MatchVisitor<'_> {
+    fn record_f64(&mut self, f: &Field, v: f64) {
+        self.check(f, |e| match e {
+            ValueMatch::NaN => v.is_nan(),
+            ValueMatch::F64(exp) => (v - *exp).abs() < f64::EPSILON,
+            _ => false,
+        });
+    }
+    fn record_i64(&mut self, f: &Field, v: i64) {
+        self.check(f, |e| match e {
+            ValueMatch::I64(exp) => v == *exp,
+            ValueMatch::U64(exp) => Ok(v) == i64::try_from(*exp),
+            _ => false,
+        });
+    }
+    fn record_u64(&mut self, f: &Field, v: u64) {
+        self.check(f, |e| matches!(e, ValueMatch::U64(exp) if v == *exp));
+    }
+    fn record_bool(&mut self, f: &Field, v: bool) {
+        self.check(f, |e| matches!(e, ValueMatch::Bool(exp) if v == *exp));
+    }
+    fn record_str(&mut self, f: &Field, v: &str) {
+        self.check(f, |e| matches!(e, ValueMatch::Pattern(p) if p.0.matches(v)));
+    }
+    fn record_debug(&mut self, f: &Field, v: &dyn fmt::Debug) {
+        self.check(
+            f,
+            |e| matches!(e, ValueMatch::Pattern(p) if p.0.debug_matches(&v)),
+        );
+    }
+}
+
 impl EnvFilter {
     pub fn try_new(directives: &str) -> Result<Self, ParseError> {
-        if directives.is_empty() {
-            return Ok(Self::from_directives(Vec::new()));
-        }
         let directives = directives
             .split(',')
-            .filter(|directive| !directive.is_empty())
+            .filter(|d| !d.is_empty())
             .map(Directive::parse)
             .collect::<Result<Vec<_>, _>>()?;
-        Ok(Self::from_directives(directives))
-    }
-
-    fn from_directives(directives: Vec<Directive>) -> Self {
-        let disabled: Vec<&Directive> = directives
+        let disabled: Vec<_> = directives
             .iter()
-            .filter(|directive| directive.level > STATIC_MAX_LEVEL)
+            .filter(|d| d.level > STATIC_MAX_LEVEL)
             .collect();
         if !disabled.is_empty() {
             warn_statically_disabled(&disabled);
         }
-        let (dynamics, statics): (Vec<Directive>, Vec<Directive>) =
-            directives.into_iter().partition(Directive::is_dynamic);
-        let statics: DirectiveSet<StaticDirective> = statics
+        let (dynamics, statics): (Vec<_>, Vec<_>) = directives
+            .into_iter()
+            .partition(|d| d.in_span.is_some() || !d.fields.is_empty());
+        let statics = statics
             .iter()
+            .chain(dynamics.iter())
             .filter_map(Directive::to_static)
-            .chain(dynamics.iter().filter_map(Directive::to_static))
             .collect();
         let dynamics: DirectiveSet<Directive> = dynamics.into_iter().collect();
-        Self {
+        Ok(Self {
             has_dynamics: !dynamics.is_empty(),
             statics,
             dynamics,
             by_id: AtomMap::new(),
             by_callsite: AtomMap::new(),
             key: NEXT_FILTER.fetch_add(1, Atomic::Relaxed),
-        }
-    }
-
-    const fn base_interest(&self) -> Interest {
-        if self.has_dynamics {
-            Interest::sometimes()
-        } else {
-            Interest::never()
-        }
-    }
-
-    fn enabled_by_scope(&self, level: &Level) -> bool {
-        SCOPES.with(|scopes| {
-            scopes
-                .borrow()
-                .iter()
-                .find(|(key, _)| *key == self.key)
-                .is_some_and(|(_, scope)| scope.iter().any(|filter| filter >= level))
         })
     }
 
     fn with_scope(&self, change: impl FnOnce(&mut Vec<LevelFilter>)) {
         SCOPES.with(|scopes| {
             let mut scopes = scopes.borrow_mut();
-            let position = match scopes.iter().position(|(key, _)| *key == self.key) {
-                Some(position) => position,
-                None => {
+            let pos = scopes
+                .iter()
+                .position(|(k, _)| *k == self.key)
+                .unwrap_or_else(|| {
                     scopes.push((self.key, Vec::new()));
                     scopes.len() - 1
-                }
-            };
-            change(&mut scopes[position].1);
-            if scopes[position].1.is_empty() {
-                scopes.swap_remove(position);
+                });
+            change(&mut scopes[pos].1);
+            if scopes[pos].1.is_empty() {
+                scopes.swap_remove(pos);
             }
         });
     }
 }
 
 impl Filter for EnvFilter {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        let level = metadata.level();
-        if self.has_dynamics && self.dynamics.max_level >= *level {
-            if metadata.is_span() && self.by_callsite.contains_key(&metadata.callsite()) {
-                return true;
-            }
-            if self.enabled_by_scope(level) {
-                return true;
-            }
+    fn enabled(&self, meta: &Metadata<'_>) -> bool {
+        let level = meta.level();
+        if self.has_dynamics
+            && self.dynamics.max_level >= *level
+            && ((meta.is_span() && self.by_callsite.contains_key(&meta.callsite()))
+                || SCOPES.with(|s| {
+                    s.borrow()
+                        .iter()
+                        .find(|(k, _)| *k == self.key)
+                        .is_some_and(|(_, sc)| sc.iter().any(|f| f >= level))
+                }))
+        {
+            return true;
         }
-        if self.statics.max_level >= *level {
-            return self.statics.enabled(metadata);
-        }
-        false
+        self.statics.max_level >= *level && self.statics.enabled(meta)
     }
 
-    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
+    fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
         if self.has_dynamics
-            && metadata.is_span()
-            && let Some(matcher) = self.dynamics.matcher(metadata)
+            && meta.is_span()
+            && let Some(m) = self.dynamics.matcher(meta)
         {
-            self.by_callsite
-                .insert(metadata.callsite(), Arc::new(matcher));
+            self.by_callsite.insert(meta.callsite(), Arc::new(m));
             return Interest::always();
         }
-        if self.statics.enabled(metadata) {
+        if self.statics.enabled(meta) {
             Interest::always()
+        } else if self.has_dynamics {
+            Interest::sometimes()
         } else {
-            self.base_interest()
+            Interest::never()
         }
     }
 
     fn max_level_hint(&self) -> Option<LevelFilter> {
-        if self.dynamics.has_value_filters() {
-            return Some(LevelFilter::TRACE);
-        }
-        Some(std::cmp::max(
-            self.statics.max_level,
-            self.dynamics.max_level,
-        ))
+        let has_val = self
+            .dynamics
+            .directives()
+            .any(|d| d.fields.iter().any(|f| f.value.is_some()));
+        Some(if has_val {
+            LevelFilter::TRACE
+        } else {
+            self.statics.max_level.max(self.dynamics.max_level)
+        })
     }
 
-    fn on_new_span(&self, attributes: &Attributes<'_>, id: &Id) {
-        if let Some(matcher) = self.by_callsite.get(&attributes.metadata().callsite()) {
+    fn on_new_span(&self, attrs: &Attributes<'_>, id: &Id) {
+        if let Some(m) = self.by_callsite.get(&attrs.metadata().callsite()) {
             self.by_id
-                .insert(id.clone(), Arc::new(matcher.to_span_match(attributes)));
+                .insert(id.clone(), Arc::new(m.to_span_match(attrs)));
         }
     }
 
     fn on_record(&self, id: &Id, values: &Record<'_>) {
         if let Some(span) = self.by_id.get(id) {
-            span.record_update(values);
+            for m in &span.0 {
+                values.record(&mut MatchVisitor(m));
+            }
         }
     }
 
     fn on_enter(&self, id: &Id) {
         if let Some(span) = self.by_id.get(id) {
-            let level = span.level();
-            self.with_scope(|scope| scope.push(level));
+            let level = span
+                .0
+                .iter()
+                .filter_map(|m| m.is_matched().then_some(m.1))
+                .max()
+                .unwrap_or(span.1);
+            self.with_scope(|s| s.push(level));
         }
     }
 
     fn on_exit(&self, id: &Id) {
         if self.by_id.contains_key(id) {
-            self.with_scope(|scope| {
-                scope.pop();
+            self.with_scope(|s| {
+                s.pop();
             });
         }
     }
@@ -800,24 +590,20 @@ impl Filter for EnvFilter {
 fn warn_statically_disabled(disabled: &[&Directive]) {
     let bold = Style::new().bold();
     let blue = Color::Fixed(21).bold();
-    let warning = Color::Yellow.bold().paint("warning");
     eprintln!(
         "{}{} {}",
-        warning,
+        Color::Yellow.bold().paint("warning"),
         bold.paint(":"),
         bold.paint("some trace filter directives would enable traces that are disabled statically")
     );
-    for directive in disabled {
-        let target = directive.target.as_ref().map_or_else(
-            || "all targets".to_owned(),
-            |target| format!("the `{target}` target"),
-        );
-        let level = directive
-            .level
-            .into_level()
-            .expect("=off would not have enabled any filters");
+    for d in disabled {
+        let target = d
+            .target
+            .as_ref()
+            .map_or_else(|| "all targets".to_owned(), |t| format!("the `{t}` target"));
+        let level = d.level.into_level().expect("=off");
         eprintln!(
-            " {} `{directive}` would enable the {level} level for {target}",
+            " {} `{d}` would enable the {level} level for {target}",
             blue.paint("|")
         );
     }
@@ -826,18 +612,16 @@ fn warn_statically_disabled(disabled: &[&Directive]) {
         blue.paint("="),
         bold.paint("note:")
     );
-    let (feature, earlier_level) = match STATIC_MAX_LEVEL.into_level() {
-        Some(Level::TRACE) => {
-            unreachable!("if the max level is trace, no static filtering features are enabled")
-        }
-        Some(Level::DEBUG) => ("max_level_debug", format!("{} ", Level::TRACE)),
-        Some(Level::INFO) => ("max_level_info", format!("{} ", Level::DEBUG)),
-        Some(Level::WARN) => ("max_level_warn", format!("{} ", Level::INFO)),
-        Some(Level::ERROR) => ("max_level_error", format!("{} ", Level::WARN)),
-        None => ("max_level_off", String::new()),
+    let (feature, earlier) = match STATIC_MAX_LEVEL.into_level() {
+        Some(Level::TRACE) => unreachable!(),
+        Some(Level::DEBUG) => ("max_level_debug", "TRACE "),
+        Some(Level::INFO) => ("max_level_info", "DEBUG "),
+        Some(Level::WARN) => ("max_level_warn", "INFO "),
+        Some(Level::ERROR) => ("max_level_error", "WARN "),
+        None => ("max_level_off", ""),
     };
     eprintln!(
-        " {} {} to enable {earlier_level}logging, remove the `{feature}` feature from the `tracing` crate",
+        " {} {} to enable {earlier}logging, remove the `{feature}` feature from the `tracing` crate",
         blue.paint("="),
         bold.paint("help:")
     );

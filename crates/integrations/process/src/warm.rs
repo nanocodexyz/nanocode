@@ -1,3 +1,6 @@
+use super::{SessionEnvironment, process, selection::Shell};
+use nanocode_io::{AsyncReadExt, AsyncWriteExt};
+use nanocode_sync::{Atom, Inbox, Slot};
 use std::{
     ffi::OsString,
     io,
@@ -10,11 +13,6 @@ use std::{
     },
     time::Instant,
 };
-
-use nanocode_io::{AsyncReadExt, AsyncWriteExt};
-use nanocode_sync::{Atom, Inbox, Slot};
-
-use super::{SessionEnvironment, process, selection::Shell};
 
 static POOL: OnceLock<Pool> = OnceLock::new();
 
@@ -68,10 +66,8 @@ pub(super) async fn spawn(
     idle.start(&input).await.ok()
 }
 
-fn identity(directory: &Path) -> Option<(u64, u64)> {
-    std::fs::metadata(directory)
-        .ok()
-        .map(|metadata| (metadata.dev(), metadata.ino()))
+fn identity(dir: &Path) -> Option<(u64, u64)> {
+    std::fs::metadata(dir).ok().map(|m| (m.dev(), m.ino()))
 }
 
 struct Idle {
@@ -118,11 +114,7 @@ impl Idle {
         let mut stdout = nanocode_executor::process::ChildStdout::from_std(stdout)?;
         let stderr = nanocode_executor::process::ChildStderr::from_std(stderr)?;
         let waited = process::ProcessChild::new(
-            move || {
-                child
-                    .try_wait()
-                    .map(|status| status.map(process::Completion::piped))
-            },
+            move || child.try_wait().map(|s| s.map(process::Completion::piped)),
             pid,
             true,
         );
@@ -179,8 +171,7 @@ impl Lane {
     fn take(&self, pool: &Pool) -> (Option<Idle>, Vec<Idle>) {
         self.used.store(pool.now(), Ordering::Relaxed);
         let workdir = identity(&self.workdir);
-        let mut alive = Vec::new();
-        let mut discarded = Vec::new();
+        let (mut alive, mut discarded) = (Vec::new(), Vec::new());
         for entry in self.idle.drain() {
             let Some(mut idle) = entry.take() else {
                 continue;
@@ -192,8 +183,6 @@ impl Lane {
                 discarded.push(idle);
             }
         }
-        let limit = pool.limit;
-        let grow = |depth: usize| Some((depth + 1).min(limit));
         if alive.is_empty() {
             self.depth.fetch_max(1, Ordering::Relaxed);
             return (None, discarded);
@@ -201,14 +190,17 @@ impl Lane {
         let chosen = alive.remove(alive.iter().position(|idle| idle.ready).unwrap_or(0));
         pool.release(self);
         if !chosen.ready {
+            let limit = pool.limit;
             let _ = self
                 .depth
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, grow);
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| {
+                    Some((d + 1).min(limit))
+                });
         } else if alive.iter().any(|idle| idle.ready) {
             let _ = self
                 .depth
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |depth| {
-                    Some(depth.saturating_sub(1).max(1))
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| {
+                    Some(d.saturating_sub(1).max(1))
                 });
         }
         for idle in alive {
@@ -255,7 +247,7 @@ impl Lane {
         self.idle
             .drain()
             .into_iter()
-            .filter_map(|entry| entry.take())
+            .filter_map(|e| e.take())
             .inspect(|_| pool.release(self))
             .collect()
     }
@@ -297,7 +289,7 @@ impl Pool {
         let find = |lanes: &Vec<Arc<Lane>>| {
             lanes
                 .iter()
-                .find(|lane| lane.matches(shell, login, workdir, environment))
+                .find(|l| l.matches(shell, login, workdir, environment))
                 .cloned()
         };
         if let Some(lane) = self.lanes.read(find) {
@@ -324,15 +316,15 @@ impl Pool {
                     lanes
                         .iter()
                         .enumerate()
-                        .min_by_key(|(_, lane)| lane.used.load(Ordering::Relaxed))
-                        .map(|(index, _)| index)
+                        .min_by_key(|(_, l)| l.used.load(Ordering::Relaxed))
+                        .map(|(i, _)| i)
                 })
                 .flatten()
-                .map(|index| lanes.remove(index));
+                .map(|i| lanes.remove(i));
             lanes.push(Arc::clone(&fresh));
             (Arc::clone(&fresh), removed)
         });
-        let evicted = removed.map_or_else(Vec::new, |removed| removed.drain(self));
+        let evicted = removed.map_or_else(Vec::new, |r| r.drain(self));
         (lane, evicted)
     }
 
@@ -341,8 +333,8 @@ impl Pool {
             let depth = lane.depth.load(Ordering::Relaxed);
             if lane
                 .count
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |count| {
-                    (count < depth).then_some(count + 1)
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |c| {
+                    (c < depth).then_some(c + 1)
                 })
                 .is_err()
             {
@@ -350,8 +342,8 @@ impl Pool {
             }
             if self
                 .total
-                .try_update(Ordering::Relaxed, Ordering::Relaxed, |total| {
-                    (total < self.limit).then_some(total + 1)
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |t| {
+                    (t < self.limit).then_some(t + 1)
                 })
                 .is_err()
                 && !self.evict(lane)
@@ -368,7 +360,7 @@ impl Pool {
             }
             if !self
                 .lanes
-                .read(|lanes| lanes.iter().any(|listed| Arc::ptr_eq(listed, lane)))
+                .read(|lanes| lanes.iter().any(|l| Arc::ptr_eq(l, lane)))
             {
                 lane.drain(self).into_iter().for_each(Idle::kill);
                 return;
@@ -378,22 +370,21 @@ impl Pool {
 
     fn evict(&self, keep: &Arc<Lane>) -> bool {
         let used = keep.used.load(Ordering::Relaxed);
-        let victim = self.lanes.read(|lanes| {
+        let Some(victim) = self.lanes.read(|lanes| {
             lanes
                 .iter()
-                .filter(|lane| {
-                    !Arc::ptr_eq(lane, keep)
-                        && lane.count.load(Ordering::Relaxed) > 0
-                        && lane.used.load(Ordering::Relaxed) < used
+                .filter(|l| {
+                    !Arc::ptr_eq(l, keep)
+                        && l.count.load(Ordering::Relaxed) > 0
+                        && l.used.load(Ordering::Relaxed) < used
                 })
-                .min_by_key(|lane| lane.used.load(Ordering::Relaxed))
+                .min_by_key(|l| l.used.load(Ordering::Relaxed))
                 .cloned()
-        });
-        let Some(victim) = victim else {
+        }) else {
             return false;
         };
         let mut entries = victim.idle.drain().into_iter();
-        let Some(idle) = entries.find_map(|entry| entry.take()) else {
+        let Some(idle) = entries.find_map(|e| e.take()) else {
             return false;
         };
         for entry in entries {

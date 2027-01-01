@@ -4,34 +4,26 @@ use std::{
     str::FromStr,
     sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, TrySendError, sync_channel},
     },
-    time::{Duration, SystemTime},
+    time::{Duration, Instant, SystemTime},
 };
 
 use crate::model::{
     Event, ExportError, Exported, KeyValue, SpanContext, SpanData, SpanKind, Status, Text,
 };
 
-const OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT: &str = "OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT";
-const OTEL_SPAN_EVENT_COUNT_LIMIT: &str = "OTEL_SPAN_EVENT_COUNT_LIMIT";
-const OTEL_SPAN_LINK_COUNT_LIMIT: &str = "OTEL_SPAN_LINK_COUNT_LIMIT";
-const OTEL_TRACES_SAMPLER: &str = "OTEL_TRACES_SAMPLER";
-const OTEL_TRACES_SAMPLER_ARG: &str = "OTEL_TRACES_SAMPLER_ARG";
-const SPAN_ATTRIBUTES_DEFAULT: u32 = 128;
-const SPAN_EVENTS_DEFAULT: u32 = 128;
-const SPAN_LINKS_DEFAULT: u32 = 128;
 const EVENT_ATTRIBUTES_MAX: usize = 128;
-const RATIO_ALL: f64 = 1.0;
-const RATIO_SCALE: f64 = (1_u64 << 63) as f64;
-const XOSHIRO_ROTATE_OUTPUT: u32 = 23;
-const XOSHIRO_SHIFT: u32 = 17;
-const XOSHIRO_ROTATE_STATE: u32 = 45;
+const SHUTDOWN_CHANNEL_FULL: &str = "Shutdown cannot be performed as Control channel is full. This can occur if user repeatedly calls force_flush/shutdown without finishing the previous call.";
 
 pub trait SpanProcessor: Send + Sync {
     fn on_end(&self, span: SpanData);
-
     fn shutdown_with_timeout(&self, timeout: Duration) -> Exported;
+}
+
+pub trait SpanExporter: Send + 'static {
+    fn export(&self, batch: Vec<SpanData>) -> Exported;
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -49,41 +41,32 @@ struct Sampler {
 
 impl Sampler {
     fn from_env() -> Self {
-        let based = |root| Self {
-            parent_based: true,
-            root,
-        };
-        let alone = |root| Self {
-            parent_based: false,
-            root,
-        };
         let ratio = || {
-            env::var(OTEL_TRACES_SAMPLER_ARG)
+            env::var("OTEL_TRACES_SAMPLER_ARG")
                 .ok()
-                .and_then(|ratio| ratio.parse::<f64>().ok())
-                .unwrap_or(RATIO_ALL)
+                .and_then(|r| r.parse::<f64>().ok())
+                .unwrap_or(1.0)
         };
-        match env::var(OTEL_TRACES_SAMPLER).as_deref() {
-            Ok("always_on") => alone(Root::AlwaysOn),
-            Ok("always_off") => alone(Root::AlwaysOff),
-            Ok("traceidratio") => alone(Root::Ratio(ratio())),
-            Ok("parentbased_always_off") => based(Root::AlwaysOff),
-            Ok("parentbased_traceidratio") => based(Root::Ratio(ratio())),
-            _ => based(Root::AlwaysOn),
-        }
+        let (parent_based, root) = match env::var("OTEL_TRACES_SAMPLER").as_deref() {
+            Ok("always_on") => (false, Root::AlwaysOn),
+            Ok("always_off") => (false, Root::AlwaysOff),
+            Ok("traceidratio") => (false, Root::Ratio(ratio())),
+            Ok("parentbased_always_off") => (true, Root::AlwaysOff),
+            Ok("parentbased_traceidratio") => (true, Root::Ratio(ratio())),
+            _ => (true, Root::AlwaysOn),
+        };
+        Self { parent_based, root }
     }
 
     fn samples(self, parent: &Parent, trace_id: u128) -> bool {
         match parent {
-            Parent::Span(context) if self.parent_based => context.sampled,
+            Parent::Span(ctx) if self.parent_based => ctx.sampled,
             _ => match self.root {
                 Root::AlwaysOn => true,
                 Root::AlwaysOff => false,
-                Root::Ratio(ratio) if ratio >= RATIO_ALL => true,
-                Root::Ratio(ratio) => {
-                    let bound = (ratio.max(0.0) * RATIO_SCALE) as u64;
-                    let low = trace_id as u64;
-                    (low >> 1) < bound
+                Root::Ratio(r) if r >= 1.0 => true,
+                Root::Ratio(r) => {
+                    ((trace_id as u64) >> 1) < (r.max(0.0) * ((1_u64 << 63) as f64)) as u64
                 }
             },
         }
@@ -99,16 +82,16 @@ struct Limits {
 
 impl Limits {
     fn from_env() -> Self {
-        let read = |name: &str, default: u32| {
+        let read = |name: &str| {
             env::var(name)
                 .ok()
-                .and_then(|limit| u32::from_str(&limit).ok())
-                .unwrap_or(default) as usize
+                .and_then(|v| u32::from_str(&v).ok())
+                .unwrap_or(128) as usize
         };
         Self {
-            attributes: read(OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT, SPAN_ATTRIBUTES_DEFAULT),
-            events: read(OTEL_SPAN_EVENT_COUNT_LIMIT, SPAN_EVENTS_DEFAULT),
-            links: read(OTEL_SPAN_LINK_COUNT_LIMIT, SPAN_LINKS_DEFAULT),
+            attributes: read("OTEL_SPAN_ATTRIBUTE_COUNT_LIMIT"),
+            events: read("OTEL_SPAN_EVENT_COUNT_LIMIT"),
+            links: read("OTEL_SPAN_LINK_COUNT_LIMIT"),
         }
     }
 }
@@ -129,7 +112,7 @@ thread_local! {
 }
 
 pub(crate) fn suppress_on_this_thread() {
-    SUPPRESSED.with(|suppressed| suppressed.set(true));
+    SUPPRESSED.with(|s| s.set(true));
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -148,38 +131,34 @@ impl Parent {
         }
     }
 
-    const fn context(&self) -> SpanContext {
+    const fn span_id(&self) -> u64 {
         match self {
-            Self::Span(context) => *context,
-            Self::Root | Self::Suppressed => SpanContext::INVALID,
+            Self::Span(ctx) => ctx.span_id,
+            Self::Root | Self::Suppressed => 0,
         }
     }
 }
 
 fn next_random() -> u64 {
     RANDOM.with(|cell| {
-        let mut state = cell.get().unwrap_or_else(|| {
+        let mut s = cell.get().unwrap_or_else(|| {
             let mut seed = [0_u8; 32];
-            nanocode_platform::fill_random(&mut seed)
-                .expect("the operating system provides random bytes");
-            let words: [u64; 4] = std::array::from_fn(|index| {
-                u64::from_le_bytes(seed[index * 8..index * 8 + 8].try_into().expect("8 bytes"))
+            nanocode_platform::fill_random(&mut seed).expect("os random");
+            let words: [u64; 4] = std::array::from_fn(|i| {
+                u64::from_le_bytes(seed[i * 8..i * 8 + 8].try_into().expect("8 bytes"))
             });
-            assert!(words.iter().any(|word| *word != 0));
+            assert!(words.iter().any(|&w| w != 0));
             words
         });
-        let result = state[0]
-            .wrapping_add(state[3])
-            .rotate_left(XOSHIRO_ROTATE_OUTPUT)
-            .wrapping_add(state[0]);
-        let shifted = state[1] << XOSHIRO_SHIFT;
-        state[2] ^= state[0];
-        state[3] ^= state[1];
-        state[1] ^= state[2];
-        state[0] ^= state[3];
-        state[2] ^= shifted;
-        state[3] = state[3].rotate_left(XOSHIRO_ROTATE_STATE);
-        cell.set(Some(state));
+        let result = s[0].wrapping_add(s[3]).rotate_left(23).wrapping_add(s[0]);
+        let shifted = s[1] << 17;
+        s[2] ^= s[0];
+        s[3] ^= s[1];
+        s[1] ^= s[2];
+        s[0] ^= s[3];
+        s[2] ^= shifted;
+        s[3] = s[3].rotate_left(45);
+        cell.set(Some(s));
         result
     })
 }
@@ -194,38 +173,26 @@ pub(crate) struct Builder {
     pub(crate) links: Vec<SpanContext>,
 }
 
-#[derive(Clone, Debug)]
-struct Recording {
-    parent_span_id: u64,
-    kind: SpanKind,
-    name: Text,
-    start_time: SystemTime,
-    end_time: SystemTime,
-    attributes: Vec<KeyValue>,
-    dropped_attributes_count: u32,
-    events: Vec<Event>,
-    dropped_events_count: u32,
-    links: Vec<SpanContext>,
-    dropped_links_count: u32,
-    status: Status,
-}
-
 #[derive(Clone)]
 pub(crate) struct Started {
     context: SpanContext,
-    recording: Option<Recording>,
+    recording: Option<SpanData>,
     children: Parent,
     tracer: Tracer,
-}
-
-fn count(dropped: usize) -> u32 {
-    u32::try_from(dropped).expect("dropped items fit the OTLP count")
 }
 
 fn truncate<T>(items: &mut Vec<T>, limit: usize) -> u32 {
     let dropped = items.len().saturating_sub(limit);
     items.truncate(limit);
-    count(dropped)
+    u32::try_from(dropped).expect("dropped count")
+}
+
+fn push_capped<T>(items: &mut Vec<T>, dropped: &mut u32, limit: usize, item: T) {
+    if items.len() < limit {
+        items.push(item);
+    } else {
+        *dropped += 1;
+    }
 }
 
 impl Tracer {
@@ -239,25 +206,22 @@ impl Tracer {
         }))
     }
 
-    pub(crate) fn start(&self, builder: Builder, parent: &Parent) -> Started {
-        let shut = || Started {
-            context: SpanContext::INVALID,
-            recording: None,
-            children: match parent {
-                Parent::Suppressed => Parent::Suppressed,
-                Parent::Root | Parent::Span(_) => Parent::Span(SpanContext::INVALID),
-            },
-            tracer: self.clone(),
-        };
+    pub(crate) fn start(&self, mut b: Builder, parent: &Parent) -> Started {
         if matches!(parent, Parent::Suppressed) || self.0.shut_down.load(Ordering::Relaxed) {
-            return shut();
+            return Started {
+                context: SpanContext::INVALID,
+                recording: None,
+                children: match parent {
+                    Parent::Suppressed => Parent::Suppressed,
+                    _ => Parent::Span(SpanContext::INVALID),
+                },
+                tracer: self.clone(),
+            };
         }
         let span_id = next_random();
         let trace_id = match parent {
-            Parent::Span(context) => context.trace_id,
-            Parent::Root | Parent::Suppressed => {
-                u128::from(next_random()) | (u128::from(next_random()) << u64::BITS)
-            }
+            Parent::Span(ctx) => ctx.trace_id,
+            _ => u128::from(next_random()) | (u128::from(next_random()) << 64),
         };
         let sampled = self.0.sampler.samples(parent, trace_id);
         let context = SpanContext {
@@ -265,44 +229,35 @@ impl Tracer {
             span_id,
             sampled,
         };
-        let recording = sampled.then(|| self.recording(builder, parent));
+        let recording = sampled.then(|| {
+            let limits = self.0.limits;
+            let dropped_attributes_count = truncate(&mut b.attributes, limits.attributes);
+            let dropped_links_count = truncate(&mut b.links, limits.links);
+            let dropped_events_count = truncate(&mut b.events, limits.events);
+            for ev in &mut b.events {
+                ev.dropped_attributes_count = truncate(&mut ev.attributes, EVENT_ATTRIBUTES_MAX);
+            }
+            SpanData {
+                context,
+                parent_span_id: parent.span_id(),
+                kind: b.kind.unwrap_or(SpanKind::Internal),
+                name: b.name,
+                start_time: b.start_time,
+                end_time: b.start_time,
+                attributes: b.attributes,
+                dropped_attributes_count,
+                events: b.events,
+                dropped_events_count,
+                links: b.links,
+                dropped_links_count,
+                status: Status::Unset,
+            }
+        });
         Started {
             context,
             recording,
             children: Parent::Span(context),
             tracer: self.clone(),
-        }
-    }
-
-    fn recording(&self, builder: Builder, parent: &Parent) -> Recording {
-        let limits = self.0.limits;
-        let Builder {
-            name,
-            kind,
-            start_time,
-            mut attributes,
-            mut events,
-            mut links,
-        } = builder;
-        let dropped_attributes_count = truncate(&mut attributes, limits.attributes);
-        let dropped_links_count = truncate(&mut links, limits.links);
-        let dropped_events_count = truncate(&mut events, limits.events);
-        for event in &mut events {
-            event.dropped_attributes_count = truncate(&mut event.attributes, EVENT_ATTRIBUTES_MAX);
-        }
-        Recording {
-            parent_span_id: parent.context().span_id,
-            kind: kind.unwrap_or(SpanKind::Internal),
-            name,
-            start_time,
-            end_time: start_time,
-            attributes,
-            dropped_attributes_count,
-            events,
-            dropped_events_count,
-            links,
-            dropped_links_count,
-            status: Status::Unset,
         }
     }
 
@@ -315,11 +270,11 @@ impl Tracer {
         {
             return Err(ExportError::AlreadyShutdown);
         }
-        let errors: Vec<ExportError> = self
+        let errors: Vec<_> = self
             .0
             .processors
             .iter()
-            .filter_map(|processor| processor.shutdown_with_timeout(timeout).err())
+            .filter_map(|p| p.shutdown_with_timeout(timeout).err())
             .collect();
         if errors.is_empty() {
             Ok(())
@@ -341,56 +296,54 @@ impl Started {
     }
 
     pub(crate) fn set_status(&mut self, status: Status) {
-        if let Some(recording) = &mut self.recording
-            && status > recording.status
+        if let Some(rec) = &mut self.recording
+            && status > rec.status
         {
-            recording.status = status;
+            rec.status = status;
         }
     }
 
-    pub(crate) fn set_attributes(&mut self, attributes: impl IntoIterator<Item = KeyValue>) {
+    pub(crate) fn set_attributes(&mut self, attrs: impl IntoIterator<Item = KeyValue>) {
         let limit = self.tracer.0.limits.attributes;
-        if let Some(recording) = &mut self.recording {
-            for attribute in attributes {
-                if recording.attributes.len() < limit {
-                    recording.attributes.push(attribute);
-                } else {
-                    recording.dropped_attributes_count += 1;
-                }
+        if let Some(rec) = &mut self.recording {
+            for attr in attrs {
+                push_capped(
+                    &mut rec.attributes,
+                    &mut rec.dropped_attributes_count,
+                    limit,
+                    attr,
+                );
             }
         }
     }
 
     pub(crate) fn add_event(&mut self, name: Text, mut attributes: Vec<KeyValue>) {
         let limit = self.tracer.0.limits.events;
-        if let Some(recording) = &mut self.recording {
-            if recording.events.len() < limit {
-                let dropped_attributes_count = truncate(&mut attributes, EVENT_ATTRIBUTES_MAX);
-                recording.events.push(Event {
+        if let Some(rec) = &mut self.recording {
+            let dropped = truncate(&mut attributes, EVENT_ATTRIBUTES_MAX);
+            push_capped(
+                &mut rec.events,
+                &mut rec.dropped_events_count,
+                limit,
+                Event {
                     name,
                     timestamp: SystemTime::now(),
                     attributes,
-                    dropped_attributes_count,
-                });
-            } else {
-                recording.dropped_events_count += 1;
-            }
+                    dropped_attributes_count: dropped,
+                },
+            );
         }
     }
 
     pub(crate) fn add_link(&mut self, link: SpanContext) {
         let limit = self.tracer.0.limits.links;
-        if let Some(recording) = &mut self.recording {
-            if recording.links.len() < limit {
-                recording.links.push(link);
-            } else {
-                recording.dropped_links_count += 1;
-            }
+        if let Some(rec) = &mut self.recording {
+            push_capped(&mut rec.links, &mut rec.dropped_links_count, limit, link);
         }
     }
 
     pub(crate) fn end(self, timestamp: Option<SystemTime>) {
-        let Some(mut recording) = self.recording else {
+        let Some(mut data) = self.recording else {
             return;
         };
         let provider = &self.tracer.0;
@@ -398,32 +351,180 @@ impl Started {
             return;
         }
         match timestamp {
-            Some(timestamp) => recording.end_time = timestamp,
-            None if recording.end_time == recording.start_time => {
-                recording.end_time = SystemTime::now();
-            }
+            Some(ts) => data.end_time = ts,
+            None if data.end_time == data.start_time => data.end_time = SystemTime::now(),
             None => {}
         }
-        let data = SpanData {
-            context: self.context,
-            parent_span_id: recording.parent_span_id,
-            kind: recording.kind,
-            name: recording.name,
-            start_time: recording.start_time,
-            end_time: recording.end_time,
-            attributes: recording.attributes,
-            dropped_attributes_count: recording.dropped_attributes_count,
-            events: recording.events,
-            dropped_events_count: recording.dropped_events_count,
-            links: recording.links,
-            dropped_links_count: recording.dropped_links_count,
-            status: recording.status,
-        };
         if let Some((last, others)) = provider.processors.split_last() {
-            for processor in others {
-                processor.on_end(data.clone());
+            for p in others {
+                p.on_end(data.clone());
             }
             last.on_end(data);
+        }
+    }
+}
+
+enum BatchMsg {
+    Export,
+    Shutdown(SyncSender<()>),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BatchConfig {
+    pub max_queue_size: usize,
+    pub scheduled_delay: Duration,
+    pub max_export_batch_size: usize,
+}
+
+impl Default for BatchConfig {
+    fn default() -> Self {
+        Self {
+            max_queue_size: 2_048,
+            scheduled_delay: Duration::from_millis(5_000),
+            max_export_batch_size: 512,
+        }
+    }
+}
+
+impl BatchConfig {
+    #[must_use]
+    pub fn with_env(self) -> Self {
+        let read = |name: &str| env::var(name).ok().and_then(|v| usize::from_str(&v).ok());
+        let max_queue_size = read("OTEL_BSP_MAX_QUEUE_SIZE").unwrap_or(self.max_queue_size);
+        let scheduled_delay = env::var("OTEL_BSP_SCHEDULE_DELAY")
+            .ok()
+            .and_then(|d| u64::from_str(&d).ok())
+            .map_or(self.scheduled_delay, Duration::from_millis);
+        let max_export_batch_size = read("OTEL_BSP_MAX_EXPORT_BATCH_SIZE")
+            .unwrap_or(self.max_export_batch_size)
+            .min(max_queue_size);
+        Self {
+            max_queue_size,
+            scheduled_delay,
+            max_export_batch_size,
+        }
+    }
+}
+
+pub struct BatchSpanProcessor {
+    spans: SyncSender<SpanData>,
+    messages: SyncSender<BatchMsg>,
+    export_requested: Arc<AtomicBool>,
+    batch_size: Arc<AtomicUsize>,
+    max_export_batch_size: usize,
+}
+
+struct Worker<E> {
+    exporter: E,
+    spans: Receiver<SpanData>,
+    batch: Vec<SpanData>,
+    batch_size: Arc<AtomicUsize>,
+    export_requested: Arc<AtomicBool>,
+    config: BatchConfig,
+}
+
+impl<E: SpanExporter> Worker<E> {
+    fn run(mut self, messages: &Receiver<BatchMsg>) {
+        suppress_on_this_thread();
+        let mut last_export = Instant::now();
+        loop {
+            let remaining = self
+                .config
+                .scheduled_delay
+                .checked_sub(last_export.elapsed())
+                .unwrap_or(self.config.scheduled_delay);
+            match messages.recv_timeout(remaining) {
+                Ok(BatchMsg::Export) => {
+                    self.export_requested.store(false, Ordering::Relaxed);
+                    drop(self.export(&mut last_export));
+                }
+                Ok(BatchMsg::Shutdown(reply)) => {
+                    drop(self.export(&mut last_export));
+                    let _ = reply.send(());
+                    return;
+                }
+                Err(RecvTimeoutError::Timeout) => drop(self.export(&mut last_export)),
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        }
+    }
+
+    fn export(&mut self, last_export: &mut Instant) -> Exported {
+        let target = self.batch_size.load(Ordering::Acquire);
+        let mut result = Ok(());
+        let mut exported = 0;
+        while target > 0 && exported < target {
+            let limit = self.config.max_export_batch_size.min(target - exported);
+            while let Ok(span) = self.spans.try_recv() {
+                self.batch.push(span);
+                if self.batch.len() == limit {
+                    break;
+                }
+            }
+            let count = self.batch.len();
+            if count == 0 {
+                break;
+            }
+            exported += count;
+            *last_export = Instant::now();
+            result = self.exporter.export(self.batch.split_off(0));
+            self.batch_size.fetch_sub(count, Ordering::AcqRel);
+        }
+        result
+    }
+}
+
+impl BatchSpanProcessor {
+    pub fn new(exporter: impl SpanExporter, config: BatchConfig) -> Self {
+        let (spans, rx_spans) = sync_channel(config.max_queue_size);
+        let (messages, rx_msgs) = sync_channel(64);
+        let batch_size = Arc::new(AtomicUsize::new(0));
+        let export_requested = Arc::new(AtomicBool::new(false));
+        let worker = Worker {
+            exporter,
+            spans: rx_spans,
+            batch: Vec::with_capacity(config.max_export_batch_size),
+            batch_size: Arc::clone(&batch_size),
+            export_requested: Arc::clone(&export_requested),
+            config,
+        };
+        std::thread::Builder::new()
+            .name("OpenTelemetry.Traces.BatchProcessor".to_owned())
+            .spawn(move || worker.run(&rx_msgs))
+            .expect("Failed to spawn thread");
+        Self {
+            spans,
+            messages,
+            export_requested,
+            batch_size,
+            max_export_batch_size: config.max_export_batch_size,
+        }
+    }
+}
+
+impl SpanProcessor for BatchSpanProcessor {
+    fn on_end(&self, span: SpanData) {
+        if self.spans.try_send(span).is_ok()
+            && self.batch_size.fetch_add(1, Ordering::AcqRel) + 1 >= self.max_export_batch_size
+            && !self.export_requested.load(Ordering::Relaxed)
+            && !self.export_requested.swap(true, Ordering::Relaxed)
+            && self.messages.try_send(BatchMsg::Export).is_err()
+        {
+            self.export_requested.store(false, Ordering::Relaxed);
+        }
+    }
+
+    fn shutdown_with_timeout(&self, timeout: Duration) -> Exported {
+        let (reply, resp) = sync_channel(1);
+        match self.messages.try_send(BatchMsg::Shutdown(reply)) {
+            Ok(()) => resp.recv_timeout(timeout).map_err(|e| match e {
+                RecvTimeoutError::Timeout => ExportError::Timeout(timeout),
+                RecvTimeoutError::Disconnected => ExportError::InternalFailure(e.to_string()),
+            }),
+            Err(TrySendError::Full(_)) => Err(ExportError::InternalFailure(
+                SHUTDOWN_CHANNEL_FULL.to_owned(),
+            )),
+            Err(TrySendError::Disconnected(_)) => Err(ExportError::AlreadyShutdown),
         }
     }
 }

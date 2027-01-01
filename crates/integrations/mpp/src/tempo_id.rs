@@ -1,10 +1,9 @@
-use std::{
-    fmt, fs, io,
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::{fmt, fs, io, path::PathBuf, time::Duration};
 
-use nanocode_http::Url;
+use nanocode_http::{
+    Url,
+    header::{ACCEPT, CONTENT_TYPE},
+};
 use nanocode_tempo::{Address, hex};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -16,20 +15,12 @@ use super::tx::{self, PATH_USD, USDC};
 
 pub const TEMPO_ID_URL: &str = "https://id.tempo.xyz";
 pub const CLIENT_ID: &str = "nanocode";
-const DEVICE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
-const SCOPE: &str = "openid";
-const KEY_TYPE: &str = "secp256k1";
-const KEY_LIFETIME: Duration = Duration::from_secs(24 * 60 * 60);
-const MACH_ALLOWANCE: u64 = 2_000_000;
-const FEE_ALLOWANCE: u64 = 100_000;
-const FUNDING_HINT: &str = "2";
-const FUNDING_TOKEN: &str = "MACH";
-const SLOW_DOWN: Duration = Duration::from_secs(5);
-const SECRET: usize = 32;
-const REQUEST_CLOSE_SIGNATURE: &str =
-    "requestClose((address,address,address,address,bytes32,address,bytes32))";
-const WITHDRAW_SIGNATURE: &str =
-    "withdraw((address,address,address,address,bytes32,address,bytes32))";
+pub(crate) const CHANNEL_SIGNATURES: [&str; 4] = [
+    OPEN_SIGNATURE,
+    TOP_UP_SIGNATURE,
+    "requestClose((address,address,address,address,bytes32,address,bytes32))",
+    "withdraw((address,address,address,address,bytes32,address,bytes32))",
+];
 
 #[derive(Debug)]
 pub enum TempoIdError {
@@ -50,27 +41,29 @@ pub enum TempoIdError {
 impl fmt::Display for TempoIdError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Network(error) => write!(f, "cannot reach Tempo ID: {error}"),
+            Self::Network(e) => write!(f, "cannot reach Tempo ID: {e}"),
             Self::Refused {
                 status,
                 error,
-                description,
-            } => match description {
-                Some(description) => {
-                    write!(f, "Tempo ID refused ({status} {error}): {description}")
-                }
-                None => write!(f, "Tempo ID refused ({status} {error})"),
-            },
+                description: Some(d),
+            } => {
+                write!(f, "Tempo ID refused ({status} {error}): {d}")
+            }
+            Self::Refused {
+                status,
+                error,
+                description: None,
+            } => {
+                write!(f, "Tempo ID refused ({status} {error})")
+            }
             Self::Denied => f.write_str("the sign-in was denied in Tempo ID"),
             Self::Expired => f.write_str(
                 "the Tempo ID code expired before it was approved; run /login tempo again",
             ),
-            Self::Invalid(error) => write!(f, "Tempo ID answered unexpectedly: {error}"),
-            Self::Unsupported(chain_id) => {
-                write!(f, "nanocode has no MACH access key for chain {chain_id}")
-            }
-            Self::Store(error) => write!(f, "cannot save the Tempo ID sign-in: {error}"),
-            Self::Accounts(error) => error.fmt(f),
+            Self::Invalid(e) => write!(f, "Tempo ID answered unexpectedly: {e}"),
+            Self::Unsupported(id) => write!(f, "nanocode has no MACH access key for chain {id}"),
+            Self::Store(e) => write!(f, "cannot save the Tempo ID sign-in: {e}"),
+            Self::Accounts(e) => e.fmt(f),
         }
     }
 }
@@ -88,23 +81,13 @@ struct DeviceCode {
     device_code: String,
     user_code: String,
     verification_uri: String,
-    #[serde(default)]
     verification_uri_complete: Option<String>,
-    #[serde(default)]
     interval: Option<u64>,
     expires_in: u64,
 }
 
 #[derive(Deserialize)]
-struct Refusal {
-    error: String,
-    #[serde(default)]
-    error_description: Option<String>,
-}
-
-#[derive(Deserialize)]
 struct Grant {
-    #[serde(default)]
     account: Option<String>,
     key_authorization: Value,
 }
@@ -117,7 +100,7 @@ pub struct DeviceLogin {
     interval: Duration,
     deadline: u64,
     chain_id: u64,
-    secret: [u8; SECRET],
+    secret: [u8; 32],
     key_id: Address,
     path: PathBuf,
 }
@@ -133,88 +116,82 @@ impl fmt::Debug for DeviceLogin {
     }
 }
 
+fn inv(e: impl fmt::Display) -> TempoIdError {
+    TempoIdError::Invalid(e.to_string())
+}
+
 pub fn access_key_request(key_id: Address, chain_id: u64, now: u64) -> Result<Value, TempoIdError> {
-    let (Some(mach), Some(swapper)) = (tx::machine_token(chain_id), tx::machine_swapper(chain_id))
-    else {
-        return Err(TempoIdError::Unsupported(chain_id));
-    };
-    let selector = |signature: &str| hex::encode_prefixed(nanocode_tempo::abi::selector(signature));
-    let address = |address: Address| hex::encode_prefixed(address.as_bytes());
-    let quantity = |value: u64| format!("{value:#x}");
+    let mach = tx::machine_token(chain_id).ok_or(TempoIdError::Unsupported(chain_id))?;
+    let swapper = tx::machine_swapper(chain_id).ok_or(TempoIdError::Unsupported(chain_id))?;
+    let sel = |sig: &str| hex::encode_prefixed(nanocode_tempo::abi::selector(sig));
+    let addr = |a: Address| hex::encode_prefixed(a.as_bytes());
     let mut scopes = vec![
-        json!({ "address": address(mach), "selector": selector(tx::SIGNATURE_TRANSFER_WITH_MEMO) }),
-        json!({ "address": address(mach), "selector": selector(tx::SIGNATURE_APPROVE), "recipients": [address(swapper)] }),
-        json!({ "address": address(swapper), "selector": selector(tx::SIGNATURE_SWAP_TO) }),
+        json!({ "address": addr(mach), "selector": sel(tx::SIGNATURE_TRANSFER_WITH_MEMO) }),
+        json!({ "address": addr(mach), "selector": sel(tx::SIGNATURE_APPROVE), "recipients": [addr(swapper)] }),
+        json!({ "address": addr(swapper), "selector": sel(tx::SIGNATURE_SWAP_TO) }),
     ];
-    scopes.extend([OPEN_SIGNATURE, TOP_UP_SIGNATURE, REQUEST_CLOSE_SIGNATURE, WITHDRAW_SIGNATURE].map(|signature| {
-        json!({ "address": address(TIP20_CHANNEL_RESERVE_ADDRESS), "selector": selector(signature) })
-    }));
-    let fee_tokens: &[Address] = if chain_id == tx::CHAIN_ID {
+    scopes.extend(CHANNEL_SIGNATURES.map(
+        |sig| json!({ "address": addr(TIP20_CHANNEL_RESERVE_ADDRESS), "selector": sel(sig) }),
+    ));
+    let fees: &[Address] = if chain_id == tx::CHAIN_ID {
         &[USDC, PATH_USD]
     } else {
         &[PATH_USD]
     };
-    let mut limits = vec![json!({ "token": address(mach), "limit": quantity(MACH_ALLOWANCE) })];
-    limits.extend(
-        fee_tokens
-            .iter()
-            .map(|token| json!({ "token": address(*token), "limit": quantity(FEE_ALLOWANCE) })),
-    );
+    let limits: Vec<_> = std::iter::once((mach, 2_000_000u64))
+        .chain(fees.iter().map(|&t| (t, 100_000)))
+        .map(|(t, n)| json!({ "token": addr(t), "limit": format!("{n:#x}") }))
+        .collect();
     Ok(json!({
-        "address": address(key_id),
-        "chainId": quantity(chain_id),
-        "expiry": now + KEY_LIFETIME.as_secs(),
-        "keyType": KEY_TYPE,
+        "address": addr(key_id),
+        "chainId": format!("{chain_id:#x}"),
+        "expiry": now + 24 * 60 * 60,
+        "keyType": "secp256k1",
         "limits": limits,
         "scopes": scopes,
     }))
 }
 
-fn endpoint(base: &Url, path: &str) -> Result<Url, TempoIdError> {
-    base.join(path)
-        .map_err(|error| TempoIdError::Invalid(format!("{path}: {error}")))
-}
-
-fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
-    let mut url = Url::parse("http://form.invalid/").expect("static URL parses");
-    {
-        let mut query = url.query_pairs_mut();
-        for (name, value) in pairs {
-            query.append_pair(name, value);
-        }
-    }
-    url.query().unwrap_or_default().as_bytes().to_vec()
-}
-
 pub(crate) async fn post(url: Url, pairs: &[(&str, &str)]) -> Result<(u16, String), TempoIdError> {
-    let response = nanocode_http::client()
+    let mut form = Url::parse("http://form.invalid/").expect("static URL parses");
+    form.query_pairs_mut().extend_pairs(pairs);
+    let body = form.query().unwrap_or_default().as_bytes().to_vec();
+    let net = |e: nanocode_http::Error| TempoIdError::Network(e.to_string());
+    let resp = nanocode_http::client()
         .post(url)
-        .header(
-            nanocode_http::header::CONTENT_TYPE,
-            "application/x-www-form-urlencoded",
-        )
-        .header(nanocode_http::header::ACCEPT, "application/json")
-        .body(form(pairs))
+        .header(CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .header(ACCEPT, "application/json")
+        .body(body)
         .send()
         .await
         .map(nanocode_http::decode_flate_response)
-        .map_err(|error| TempoIdError::Network(error.to_string()))?;
-    let status = response.status().as_u16();
-    let text = response
-        .text()
-        .await
-        .map_err(|error| TempoIdError::Network(error.to_string()))?;
-    Ok((status, text))
+        .map_err(net)?;
+    Ok((resp.status().as_u16(), resp.text().await.map_err(net)?))
+}
+
+async fn post_path(
+    base: &Url,
+    path: &str,
+    pairs: &[(&str, &str)],
+) -> Result<(u16, String), TempoIdError> {
+    let url = base
+        .join(path)
+        .map_err(|e| inv(format_args!("{path}: {e}")))?;
+    post(url, pairs).await
 }
 
 fn refusal(status: u16, text: &str) -> TempoIdError {
-    match serde_json::from_str::<Refusal>(text) {
-        Ok(refusal) => TempoIdError::Refused {
+    let v = serde_json::from_str::<Value>(text).ok();
+    match v.as_ref().and_then(|v| v["error"].as_str()) {
+        Some(error) => TempoIdError::Refused {
             status,
-            error: refusal.error,
-            description: refusal.error_description,
+            error: error.to_owned(),
+            description: v
+                .as_ref()
+                .and_then(|v| v["error_description"].as_str())
+                .map(str::to_owned),
         },
-        Err(_) => TempoIdError::Refused {
+        None => TempoIdError::Refused {
             status,
             error: "unexpected_response".to_owned(),
             description: Some(text.chars().take(200).collect()),
@@ -222,55 +199,42 @@ fn refusal(status: u16, text: &str) -> TempoIdError {
     }
 }
 
-fn device_name() -> String {
-    let host = fs::read_to_string("/etc/hostname")
-        .ok()
-        .map(|name| name.trim().to_owned())
-        .filter(|name| !name.is_empty())
-        .or_else(|| {
-            std::env::var("HOSTNAME")
-                .ok()
-                .filter(|name| !name.is_empty())
-        });
-    match host {
-        Some(host) => format!("nanocode on {host}"),
-        None => "nanocode".to_owned(),
-    }
-}
-
 impl DeviceLogin {
     pub async fn start(chain_id: u64) -> Result<Self, TempoIdError> {
-        let base =
-            Url::parse(TEMPO_ID_URL).map_err(|error| TempoIdError::Invalid(error.to_string()))?;
+        let base = Url::parse(TEMPO_ID_URL).map_err(inv)?;
         Self::start_at(base, chain_id, accounts::default_credentials_path()?).await
     }
 
     pub async fn start_at(base: Url, chain_id: u64, path: PathBuf) -> Result<Self, TempoIdError> {
-        let mut secret = [0u8; SECRET];
+        let mut secret = [0u8; 32];
         nanocode_platform::fill_random(&mut secret).map_err(TempoIdError::Store)?;
-        let key_id = KeySigner::secp256k1(&secret)
-            .map_err(|error| TempoIdError::Invalid(error.to_string()))?
-            .address();
-        let request = access_key_request(key_id, chain_id, keys::unix_now())?;
-        let key_authorization = nanocode_tempo::base64::encode_url(request.to_string());
-        let device = device_name();
-        let (status, text) = post(
-            endpoint(&base, "/device/code")?,
+        let key_id = KeySigner::secp256k1(&secret).map_err(inv)?.address();
+        let auth = nanocode_tempo::base64::encode_url(
+            access_key_request(key_id, chain_id, keys::unix_now())?.to_string(),
+        );
+        let host = fs::read_to_string("/etc/hostname")
+            .ok()
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("HOSTNAME").ok().filter(|s| !s.is_empty()));
+        let device = host.map_or_else(|| "nanocode".to_owned(), |h| format!("nanocode on {h}"));
+        let (status, text) = post_path(
+            &base,
+            "/device/code",
             &[
                 ("client_id", CLIENT_ID),
                 ("device", &device),
-                ("scope", SCOPE),
-                ("key_authorization", &key_authorization),
-                ("funding_hint", FUNDING_HINT),
-                ("funding_token", FUNDING_TOKEN),
+                ("scope", "openid"),
+                ("key_authorization", &auth),
+                ("funding_hint", "2"),
+                ("funding_token", "MACH"),
             ],
         )
         .await?;
         if status != 200 {
             return Err(refusal(status, &text));
         }
-        let code: DeviceCode = serde_json::from_str(&text)
-            .map_err(|error| TempoIdError::Invalid(error.to_string()))?;
+        let code: DeviceCode = serde_json::from_str(&text).map_err(inv)?;
         Ok(Self {
             base,
             verification_url: code
@@ -300,10 +264,11 @@ impl DeviceLogin {
     }
 
     pub async fn poll(&self) -> Result<Option<Address>, TempoIdError> {
-        let (status, text) = post(
-            endpoint(&self.base, "/oauth2/token")?,
+        let (status, text) = post_path(
+            &self.base,
+            "/oauth2/token",
             &[
-                ("grant_type", DEVICE_GRANT),
+                ("grant_type", "urn:ietf:params:oauth:grant-type:device_code"),
                 ("client_id", CLIENT_ID),
                 ("device_code", &self.device_code),
             ],
@@ -312,130 +277,108 @@ impl DeviceLogin {
         if status == 200 {
             return self.save(&text).map(Some);
         }
-        match refusal(status, &text) {
-            TempoIdError::Refused { error, .. } if error == "authorization_pending" => Ok(None),
-            TempoIdError::Refused { error, .. } if error == "slow_down" => {
-                Err(TempoIdError::Refused {
-                    status,
-                    error,
-                    description: None,
-                })
-            }
-            TempoIdError::Refused { error, .. } if error == "access_denied" => {
-                Err(TempoIdError::Denied)
-            }
-            TempoIdError::Refused { error, .. } if error == "expired_token" => {
-                Err(TempoIdError::Expired)
-            }
-            other => Err(other),
+        let err = refusal(status, &text);
+        let TempoIdError::Refused { error, .. } = &err else {
+            return Err(err);
+        };
+        match error.as_str() {
+            "authorization_pending" => Ok(None),
+            "slow_down" => Err(TempoIdError::Refused {
+                status,
+                error: error.clone(),
+                description: None,
+            }),
+            "access_denied" => Err(TempoIdError::Denied),
+            "expired_token" => Err(TempoIdError::Expired),
+            _ => Err(err),
         }
     }
 
     pub async fn complete(mut self) -> Result<Address, TempoIdError> {
-        loop {
-            if keys::unix_now() >= self.deadline {
-                return Err(TempoIdError::Expired);
-            }
+        while keys::unix_now() < self.deadline {
             nanocode_platform::sleep(self.interval).await;
             match self.poll().await {
                 Ok(Some(account)) => return Ok(account),
                 Ok(None) => {}
                 Err(TempoIdError::Refused { error, .. }) if error == "slow_down" => {
-                    self.interval += SLOW_DOWN;
+                    self.interval += Duration::from_secs(5);
                 }
-                Err(error) => return Err(error),
+                Err(e) => return Err(e),
             }
         }
+        Err(TempoIdError::Expired)
     }
 
     fn save(&self, text: &str) -> Result<Address, TempoIdError> {
-        let grant: Grant =
-            serde_json::from_str(text).map_err(|error| TempoIdError::Invalid(error.to_string()))?;
-        let authorization = RpcKeyAuthorization::deserialize(&grant.key_authorization)
-            .map_err(|error| TempoIdError::Invalid(format!("key_authorization: {error}")))?;
-        let signed = keys::rpc_authorization(authorization)
-            .map_err(|error| TempoIdError::Invalid(format!("key_authorization: {error}")))?;
+        let grant: Grant = serde_json::from_str(text).map_err(inv)?;
+        let auth = RpcKeyAuthorization::deserialize(&grant.key_authorization)
+            .map_err(|e| inv(format_args!("key_authorization: {e}")))?;
+        let signed = keys::rpc_authorization(auth)
+            .map_err(|e| inv(format_args!("key_authorization: {e}")))?;
         if signed.authorization.key_id != self.key_id
             || signed.authorization.chain_id != self.chain_id
         {
-            return Err(TempoIdError::Invalid(
-                "key_authorization names another key or chain".to_owned(),
-            ));
+            return Err(inv("key_authorization names another key or chain"));
         }
         let grant_account = grant
             .account
-            .map(|account| {
-                account
-                    .parse()
-                    .map_err(|_| TempoIdError::Invalid(format!("account {account}")))
-            })
+            .map(|a| a.parse().map_err(|_| inv(format_args!("account {a}"))))
             .transpose()?;
         let account = match (signed.authorization.account, grant_account) {
-            (Some(signed), Some(granted)) if signed != granted => {
-                return Err(TempoIdError::Invalid(
-                    "key_authorization names another account".to_owned(),
-                ));
+            (Some(s), Some(g)) if s != g => {
+                return Err(inv("key_authorization names another account"));
             }
-            (Some(account), _) | (None, Some(account)) => account,
-            (None, None) => keys::recover_signer(&signed).ok_or_else(|| {
-                TempoIdError::Invalid("key_authorization names no account".to_owned())
-            })?,
+            (Some(a), _) | (None, Some(a)) => a,
+            (None, None) => keys::recover_signer(&signed)
+                .ok_or_else(|| inv("key_authorization names no account"))?,
         };
         let credentials = json!({
             "account": hex::encode_prefixed(account.as_bytes()),
             "chain_id": self.chain_id,
-            "key_type": KEY_TYPE,
+            "key_type": "secp256k1",
             "private_key": hex::encode_prefixed(self.secret),
             "key_authorization": grant.key_authorization,
         });
-        let parsed = PersistedCredentials::deserialize(&credentials)
-            .map_err(|error| TempoIdError::Invalid(error.to_string()))?;
-        if parsed.account.0 != account {
-            return Err(TempoIdError::Invalid(
-                "account does not round-trip".to_owned(),
-            ));
+        if PersistedCredentials::deserialize(&credentials)
+            .map_err(inv)?
+            .account
+            .0
+            != account
+        {
+            return Err(inv("account does not round-trip"));
         }
-        write_private(&self.path, credentials.to_string().as_bytes())
-            .map_err(TempoIdError::Store)?;
+        accounts::write_private(
+            &self.path,
+            &self.path.with_extension("json.tmp"),
+            credentials.to_string().as_bytes(),
+            false,
+            false,
+            false,
+        )
+        .map_err(TempoIdError::Store)?;
         Ok(account)
     }
-}
-
-fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("json.tmp");
-    let mut options = fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    io::Write::write_all(&mut options.open(&temporary)?, bytes)?;
-    fs::rename(&temporary, path)
 }
 
 pub fn deposit_url(account: Address, chain_id: u64, amount: Option<&str>) -> String {
     let mut url = Url::parse(TEMPO_ID_URL).expect("static URL parses");
     url.set_path("/deposit");
-    {
-        let mut query = url.query_pairs_mut();
-        query.append_pair("address", &hex::encode_prefixed(account.as_bytes()));
-        query.append_pair(
+    url.query_pairs_mut().extend_pairs([
+        ("address", hex::encode_prefixed(account.as_bytes()).as_str()),
+        (
             "chain",
             if chain_id == tx::CHAIN_ID {
                 "mainnet"
             } else {
                 "testnet"
             },
-        );
-        query.append_pair("client_id", CLIENT_ID);
-        query.append_pair("funding_token", FUNDING_TOKEN);
-        query.append_pair(
+        ),
+        ("client_id", CLIENT_ID),
+        ("funding_token", "MACH"),
+        (
             "funding_hint",
-            amount
-                .filter(|amount| !amount.is_empty())
-                .unwrap_or(FUNDING_HINT),
-        );
-    }
+            amount.filter(|s| !s.is_empty()).unwrap_or("2"),
+        ),
+    ]);
     url.to_string()
 }

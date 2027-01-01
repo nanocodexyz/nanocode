@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 pub const DEFAULT_MAX_LINES: usize = 2000;
 pub const DEFAULT_MAX_BYTES: usize = 50 * 1024;
 
@@ -22,7 +24,6 @@ pub struct TruncationResult {
     pub max_bytes: usize,
 }
 
-#[must_use]
 pub fn format_size(bytes: usize) -> String {
     if bytes < 1024 {
         format!("{bytes}B")
@@ -33,154 +34,87 @@ pub fn format_size(bytes: usize) -> String {
     }
 }
 
-#[must_use]
-pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> TruncationResult {
+fn truncate(
+    content: &str,
+    max_lines: usize,
+    max_bytes: usize,
+    from_tail: bool,
+) -> TruncationResult {
     let total_bytes = content.len();
     let lines: Vec<&str> = content.split('\n').collect();
     let total_lines = lines.len();
-
-    if total_lines <= max_lines && total_bytes <= max_bytes {
-        return TruncationResult {
-            content: content.to_owned(),
-            truncated: false,
-            truncated_by: None,
-            total_lines,
-            total_bytes,
-            output_lines: total_lines,
-            output_bytes: total_bytes,
-            last_line_partial: false,
-            first_line_exceeds_limit: false,
-            max_lines,
-            max_bytes,
-        };
-    }
-
-    let first_line_bytes = lines.first().map_or(0, |line| line.len());
-    if first_line_bytes > max_bytes {
-        return TruncationResult {
-            content: String::new(),
-            truncated: true,
-            truncated_by: Some(TruncatedBy::Bytes),
-            total_lines,
-            total_bytes,
-            output_lines: 0,
-            output_bytes: 0,
-            last_line_partial: false,
-            first_line_exceeds_limit: true,
-            max_lines,
-            max_bytes,
-        };
-    }
-
-    let mut output_lines: Vec<&str> = Vec::new();
-    let mut output_bytes = 0usize;
-    let mut truncated_by = TruncatedBy::Lines;
-
-    for (index, line) in lines.iter().enumerate() {
-        if index >= max_lines {
-            truncated_by = TruncatedBy::Lines;
-            break;
-        }
-        let line_bytes = line.len() + usize::from(index > 0);
-        if output_bytes + line_bytes > max_bytes {
-            truncated_by = TruncatedBy::Bytes;
-            break;
-        }
-        output_lines.push(line);
-        output_bytes += line_bytes;
-    }
-
-    let output_content = output_lines.join("\n");
-    let final_bytes = output_content.len();
-
-    TruncationResult {
-        content: output_content,
-        truncated: true,
-        truncated_by: Some(truncated_by),
+    let mut res = TruncationResult {
+        content: String::new(),
+        truncated: false,
+        truncated_by: None,
         total_lines,
         total_bytes,
-        output_lines: output_lines.len(),
-        output_bytes: final_bytes,
+        output_lines: total_lines,
+        output_bytes: total_bytes,
         last_line_partial: false,
         first_line_exceeds_limit: false,
         max_lines,
         max_bytes,
-    }
-}
-
-#[must_use]
-pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> TruncationResult {
-    let total_bytes = content.len();
-    let lines: Vec<&str> = content.split('\n').collect();
-    let total_lines = lines.len();
-
+    };
     if total_lines <= max_lines && total_bytes <= max_bytes {
-        return TruncationResult {
-            content: content.to_owned(),
-            truncated: false,
-            truncated_by: None,
-            total_lines,
-            total_bytes,
-            output_lines: total_lines,
-            output_bytes: total_bytes,
-            last_line_partial: false,
-            first_line_exceeds_limit: false,
-            max_lines,
-            max_bytes,
-        };
+        res.content = content.to_owned();
+        return res;
     }
-
-    let mut output_lines: Vec<String> = Vec::new();
-    let mut output_bytes = 0usize;
-    let mut truncated_by = TruncatedBy::Lines;
-    let mut last_line_partial = false;
-
-    for line in lines.iter().rev() {
-        if output_lines.len() >= max_lines {
-            truncated_by = TruncatedBy::Lines;
+    res.truncated = true;
+    if !from_tail && lines.first().map_or(0, |l| l.len()) > max_bytes {
+        res.truncated_by = Some(TruncatedBy::Bytes);
+        res.output_lines = 0;
+        res.output_bytes = 0;
+        res.first_line_exceeds_limit = true;
+        return res;
+    }
+    let (mut out, mut bytes, mut by): (Vec<Cow<'_, str>>, usize, TruncatedBy) =
+        (Vec::new(), 0, TruncatedBy::Lines);
+    let iter: Box<dyn Iterator<Item = &str>> = if from_tail {
+        Box::new(lines.into_iter().rev())
+    } else {
+        Box::new(lines.into_iter())
+    };
+    for line in iter {
+        if out.len() >= max_lines {
+            by = TruncatedBy::Lines;
             break;
         }
-        let line_bytes = line.len() + usize::from(!output_lines.is_empty());
-        if output_bytes + line_bytes > max_bytes {
-            truncated_by = TruncatedBy::Bytes;
-            if output_lines.is_empty() {
-                let partial = truncate_string_to_bytes_from_end(line, max_bytes);
-                output_lines.push(partial);
-                last_line_partial = true;
+        let line_bytes = line.len() + usize::from(!out.is_empty());
+        if bytes + line_bytes > max_bytes {
+            by = TruncatedBy::Bytes;
+            if from_tail && out.is_empty() {
+                out.push(Cow::Owned(truncate_string_to_bytes_from_end(
+                    line, max_bytes,
+                )));
+                res.last_line_partial = true;
             }
             break;
         }
-        output_lines.push((*line).to_owned());
-        output_bytes += line_bytes;
+        out.push(Cow::Borrowed(line));
+        bytes += line_bytes;
     }
-
-    output_lines.reverse();
-    let output_content = output_lines.join("\n");
-    let final_bytes = output_content.len();
-
-    TruncationResult {
-        content: output_content,
-        truncated: true,
-        truncated_by: Some(truncated_by),
-        total_lines,
-        total_bytes,
-        output_lines: output_lines.len(),
-        output_bytes: final_bytes,
-        last_line_partial,
-        first_line_exceeds_limit: false,
-        max_lines,
-        max_bytes,
+    if from_tail {
+        out.reverse();
     }
+    res.output_lines = out.len();
+    res.content = out.join("\n");
+    res.output_bytes = res.content.len();
+    res.truncated_by = Some(by);
+    res
 }
 
-#[must_use]
+pub fn truncate_head(content: &str, max_lines: usize, max_bytes: usize) -> TruncationResult {
+    truncate(content, max_lines, max_bytes, false)
+}
+
+pub fn truncate_tail(content: &str, max_lines: usize, max_bytes: usize) -> TruncationResult {
+    truncate(content, max_lines, max_bytes, true)
+}
+
 pub fn truncate_string_to_bytes_from_end(text: &str, max_bytes: usize) -> String {
     if text.len() <= max_bytes {
         return text.to_owned();
     }
-    let mut start = text.len().saturating_sub(max_bytes);
-    while start < text.len() && !text.is_char_boundary(start) {
-        start += 1;
-    }
-    text[start..].to_owned()
+    text[text.ceil_char_boundary(text.len() - max_bytes)..].to_owned()
 }

@@ -10,17 +10,18 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+use nanocode_sync::mpsc::{
+    UnboundedReceiver, UnboundedSender, error::TryRecvError, unbounded_channel,
+};
+
 use crate::{
     metrics::{self, ResourceMetrics, Temporality},
     model::{ExportError, Exported, Resource, Scope, SpanData},
     trace::SpanProcessor,
 };
-use nanocode_sync::mpsc::{
-    UnboundedReceiver, UnboundedSender, error::TryRecvError, unbounded_channel,
-};
 
 const OTEL_BSP_MAX_QUEUE_SIZE: &str = "OTEL_BSP_MAX_QUEUE_SIZE";
-const OTEL_BSP_MAX_QUEUE_SIZE_DEFAULT: usize = 2_048;
+const STOPPED: &str = "OTLP file exporter stopped";
 
 pub struct Exporters {
     pub traces: TraceProcessor,
@@ -35,67 +36,68 @@ impl Exporters {
         threads: &mut Vec<crate::Start>,
     ) -> io::Result<Self> {
         std::fs::create_dir_all(directory)?;
-        let timestamp = SystemTime::now()
+        let ts = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(io::Error::other)?
             .as_nanos();
-        let directory = directory.join(format!("{timestamp}-{}", std::process::id()));
+        let dir = directory.join(format!("{ts}-{}", std::process::id()));
         let mut builder = DirBuilder::new();
         #[cfg(unix)]
         {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.create(&directory)?;
+        builder.create(&dir)?;
         Ok(Self {
             traces: TraceProcessor::spawn(
-                create_file(&directory.join("traces.jsonl"))?,
+                create_file(&dir.join("traces.jsonl"))?,
                 max_queue_size()?,
                 crate::otlp::Origin::of(resource, scope).map_err(io::Error::from)?,
                 threads,
             ),
             metrics: MetricExporter {
-                output: Jsonl::create(&directory.join("metrics.jsonl"), threads)?,
+                output: Jsonl::create(&dir.join("metrics.jsonl"), threads)?,
                 json_bytes: AtomicUsize::new(0),
             },
         })
     }
 }
 
-#[derive(Debug)]
-struct Jsonl {
-    sender: Sender<JsonlMessage>,
-}
-
-#[derive(Debug)]
-enum JsonlMessage {
-    Write(Vec<u8>, SyncSender<io::Result<()>>),
-    Shutdown(SyncSender<()>),
+fn spawn_thread(
+    name: &'static str,
+    threads: &mut Vec<crate::Start>,
+    run: impl FnOnce() + Send + 'static,
+) {
+    threads.push(Box::new(move || {
+        if let Err(e) = std::thread::Builder::new().name(name.to_owned()).spawn(run) {
+            drop(write_failed(e));
+        }
+    }));
 }
 
 fn max_queue_size() -> io::Result<usize> {
-    let invalid = |error: &dyn std::fmt::Display| {
+    let invalid = |e: &dyn std::fmt::Display| {
         io::Error::new(
             io::ErrorKind::InvalidInput,
-            format!("invalid {OTEL_BSP_MAX_QUEUE_SIZE}: {error}"),
+            format!("invalid {OTEL_BSP_MAX_QUEUE_SIZE}: {e}"),
         )
     };
     match std::env::var(OTEL_BSP_MAX_QUEUE_SIZE) {
-        Ok(value) => value.parse().map_err(|error| invalid(&error)),
-        Err(std::env::VarError::NotPresent) => Ok(OTEL_BSP_MAX_QUEUE_SIZE_DEFAULT),
-        Err(error) => Err(invalid(&error)),
+        Ok(v) => v.parse().map_err(|e| invalid(&e)),
+        Err(std::env::VarError::NotPresent) => Ok(2_048),
+        Err(e) => Err(invalid(&e)),
     }
 }
 
 fn create_file(path: &Path) -> io::Result<File> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
+        opts.mode(0o600);
     }
-    options.open(path)
+    opts.open(path)
 }
 
 fn write_failed(error: impl std::fmt::Display) -> ExportError {
@@ -103,31 +105,35 @@ fn write_failed(error: impl std::fmt::Display) -> ExportError {
     ExportError::InternalFailure(error.to_string())
 }
 
+#[derive(Debug)]
+struct Jsonl(Sender<JsonlMessage>);
+
+#[derive(Debug)]
+enum JsonlMessage {
+    Write(Vec<u8>, SyncSender<io::Result<()>>),
+    Shutdown(SyncSender<()>),
+}
+
 impl Jsonl {
     fn create(path: &Path, threads: &mut Vec<crate::Start>) -> io::Result<Self> {
         let file = create_file(path)?;
-        let (sender, receiver) = mpsc::channel();
-        threads.push(Box::new(move || {
-            if let Err(error) = std::thread::Builder::new()
-                .name("nanocode-otlp-metrics".to_owned())
-                .spawn(move || Self::run(file, &receiver))
-            {
-                drop(write_failed(error));
-            }
-        }));
-        Ok(Self { sender })
+        let (tx, rx) = mpsc::channel();
+        spawn_thread("nanocode-otlp-metrics", threads, move || {
+            Self::run(file, &rx)
+        });
+        Ok(Self(tx))
     }
 
-    fn run(file: File, receiver: &Receiver<JsonlMessage>) {
+    fn run(file: File, rx: &Receiver<JsonlMessage>) {
         let mut file = Some(file);
-        while let Ok(message) = receiver.recv() {
-            match message {
+        while let Ok(msg) = rx.recv() {
+            match msg {
                 JsonlMessage::Write(encoded, reply) => {
-                    let result = file.as_mut().map_or_else(
+                    let res = file.as_mut().map_or_else(
                         || Err(io::Error::other("OTLP file exporter is shut down")),
-                        |file| file.write_all(&encoded),
+                        |f| f.write_all(&encoded),
                     );
-                    drop(reply.send(result));
+                    drop(reply.send(res));
                 }
                 JsonlMessage::Shutdown(reply) => {
                     drop(file.take());
@@ -138,26 +144,22 @@ impl Jsonl {
     }
 
     fn write(&self, mut encoded: Vec<u8>) -> Exported {
-        let result = (|| {
-            encoded.push(b'\n');
-            let (reply, response) = mpsc::sync_channel(1);
-            self.sender
-                .send(JsonlMessage::Write(encoded, reply))
-                .map_err(|_| io::Error::other("OTLP file exporter stopped"))?;
-            response
-                .recv()
-                .map_err(|_| io::Error::other("OTLP file exporter stopped"))?
-        })();
-        result.map_err(write_failed)
+        encoded.push(b'\n');
+        let (reply, resp) = mpsc::sync_channel(1);
+        self.0
+            .send(JsonlMessage::Write(encoded, reply))
+            .map_err(|_| io::Error::other(STOPPED))
+            .and_then(|()| resp.recv().map_err(|_| io::Error::other(STOPPED))?)
+            .map_err(write_failed)
     }
 
     fn shutdown(&self) -> Exported {
-        let stopped = || ExportError::InternalFailure("OTLP file exporter stopped".to_owned());
-        let (reply, response) = mpsc::sync_channel(1);
-        self.sender
+        let stopped = || ExportError::InternalFailure(STOPPED.to_owned());
+        let (reply, resp) = mpsc::sync_channel(1);
+        self.0
             .send(JsonlMessage::Shutdown(reply))
             .map_err(|_| stopped())?;
-        response.recv().map_err(|_| stopped())
+        resp.recv().map_err(|_| stopped())
     }
 }
 
@@ -196,33 +198,20 @@ impl TraceProcessor {
             ..TraceQueue::default()
         });
         let writer_queue = Arc::clone(&queue);
-        threads.push(Box::new(move || {
-            if let Err(error) = std::thread::Builder::new()
-                .name("nanocode-otlp-traces".to_owned())
-                .spawn(move || {
-                    TraceWriter {
-                        file,
-                        origin,
-                        batch: crate::otlp::Batch::default(),
-                        waiting: 0,
-                        line: Vec::new(),
-                        error: None,
-                        queue: writer_queue,
-                        dropped: 0,
-                    }
-                    .run(receiver);
-                })
-            {
-                drop(write_failed(error));
+        spawn_thread("nanocode-otlp-traces", threads, move || {
+            TraceWriter {
+                file,
+                origin,
+                batch: crate::otlp::Batch::default(),
+                waiting: 0,
+                line: Vec::new(),
+                error: None,
+                queue: writer_queue,
+                dropped: 0,
             }
-        }));
+            .run(receiver);
+        });
         Self { sender, queue }
-    }
-
-    fn closed(&self) {
-        if !self.queue.closed.swap(true, Ordering::Relaxed) {
-            write_failed("OTLP file exporter is shut down; later spans are not written");
-        }
     }
 }
 
@@ -231,45 +220,43 @@ impl SpanProcessor for TraceProcessor {
         if !span.context.sampled {
             return;
         }
-        let capacity = self.queue.capacity;
+        let cap = self.queue.capacity;
         if self
             .queue
             .queued
-            .try_update(Ordering::Relaxed, Ordering::Relaxed, |queued| {
-                (queued < capacity).then_some(queued + 1)
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |q| {
+                (q < cap).then_some(q + 1)
             })
-            .is_ok()
+            .is_err()
         {
-            let mut json = Vec::with_capacity(self.queue.span_bytes.load(Ordering::Relaxed));
-            let message = match crate::otlp::span(&span, &mut json) {
-                Ok(()) => {
-                    self.queue.span_bytes.store(json.len(), Ordering::Relaxed);
-                    TraceMessage::Span(json)
-                }
-                Err(error) => TraceMessage::Unencoded(error.to_string()),
-            };
-            if self.sender.send(message).is_err() {
-                self.queue.queued.fetch_sub(1, Ordering::Relaxed);
-                self.closed();
-            }
-        } else {
             self.queue.dropped.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let mut json = Vec::with_capacity(self.queue.span_bytes.load(Ordering::Relaxed));
+        let msg = match crate::otlp::span(&span, &mut json) {
+            Ok(()) => {
+                self.queue.span_bytes.store(json.len(), Ordering::Relaxed);
+                TraceMessage::Span(json)
+            }
+            Err(e) => TraceMessage::Unencoded(e.to_string()),
+        };
+        if self.sender.send(msg).is_err() {
+            self.queue.queued.fetch_sub(1, Ordering::Relaxed);
+            if !self.queue.closed.swap(true, Ordering::Relaxed) {
+                write_failed("OTLP file exporter is shut down; later spans are not written");
+            }
         }
     }
 
     fn shutdown_with_timeout(&self, timeout: Duration) -> Exported {
-        let (reply, response) = mpsc::sync_channel(1);
+        let (reply, resp) = mpsc::sync_channel(1);
         self.sender
             .send(TraceMessage::Shutdown(reply))
             .map_err(|_| ExportError::AlreadyShutdown)?;
-        response
-            .recv_timeout(timeout)
-            .map_err(|error| match error {
-                RecvTimeoutError::Timeout => ExportError::Timeout(timeout),
-                RecvTimeoutError::Disconnected => {
-                    ExportError::InternalFailure("OTLP file exporter stopped".to_owned())
-                }
-            })?
+        resp.recv_timeout(timeout).map_err(|e| match e {
+            RecvTimeoutError::Timeout => ExportError::Timeout(timeout),
+            RecvTimeoutError::Disconnected => ExportError::InternalFailure(STOPPED.to_owned()),
+        })?
     }
 }
 
@@ -285,42 +272,49 @@ struct TraceWriter {
 }
 
 impl TraceWriter {
-    fn run(mut self, mut receiver: UnboundedReceiver<TraceMessage>) {
-        while let Some(message) = waited(&mut receiver) {
-            let mut frontier = receiver.len();
-            let mut message = Some(message);
-            while let Some(next) = message.take() {
+    fn run(mut self, mut rx: UnboundedReceiver<TraceMessage>) {
+        while let Some(first) = match rx.try_recv() {
+            Ok(m) => Some(m),
+            Err(TryRecvError::Disconnected) => None,
+            Err(TryRecvError::Empty) => {
+                std::thread::yield_now();
+                rx.blocking_recv()
+            }
+        } {
+            let mut frontier = rx.len();
+            let mut msg = Some(first);
+            while let Some(next) = msg.take() {
                 match next {
                     TraceMessage::Span(json) => {
                         self.batch.push(&json);
                         self.waiting += 1;
                     }
-                    TraceMessage::Unencoded(error) => {
-                        self.error.get_or_insert(write_failed(error));
+                    TraceMessage::Unencoded(err) => {
+                        self.error.get_or_insert(write_failed(err));
                         self.waiting += 1;
                     }
                     TraceMessage::Shutdown(reply) => {
-                        let result = self.result();
+                        let res = self.finish();
                         drop(self);
-                        drop(reply.send(result));
-                        return reject_after_shutdown(receiver);
+                        drop(reply.send(res));
+                        return reject_after_shutdown(rx);
                     }
                 }
                 if frontier > 0 {
                     frontier -= 1;
-                    message = receiver.try_recv().ok();
+                    msg = rx.try_recv().ok();
                 }
             }
             self.write();
         }
     }
 
-    fn result(&mut self) -> Exported {
+    fn finish(&mut self) -> Exported {
         self.write();
         self.report_dropped();
         let dropped = std::mem::take(&mut self.dropped);
         match self.error.take() {
-            Some(error) => Err(error),
+            Some(e) => Err(e),
             None if dropped > 0 => Err(ExportError::InternalFailure(format!(
                 "dropped {dropped} spans because {} spans were waiting for the local OTLP file ({OTEL_BSP_MAX_QUEUE_SIZE})",
                 self.queue.capacity
@@ -349,29 +343,19 @@ impl TraceWriter {
         if !self.batch.is_empty() {
             self.line.clear();
             self.batch.line(&self.origin, &mut self.line);
-            if let Err(error) = self.file.write_all(&self.line) {
-                self.error.get_or_insert(write_failed(error));
+            if let Err(e) = self.file.write_all(&self.line) {
+                self.error.get_or_insert(write_failed(e));
             }
         }
         self.report_dropped();
     }
 }
 
-fn waited(receiver: &mut UnboundedReceiver<TraceMessage>) -> Option<TraceMessage> {
-    match receiver.try_recv() {
-        Ok(message) => return Some(message),
-        Err(TryRecvError::Disconnected) => return None,
-        Err(TryRecvError::Empty) => {}
-    }
-    std::thread::yield_now();
-    receiver.blocking_recv()
-}
-
-fn reject_after_shutdown(mut receiver: UnboundedReceiver<TraceMessage>) {
-    receiver.close();
+fn reject_after_shutdown(mut rx: UnboundedReceiver<TraceMessage>) {
+    rx.close();
     let mut late = 0_usize;
-    while let Ok(message) = receiver.try_recv() {
-        match message {
+    while let Ok(msg) = rx.try_recv() {
+        match msg {
             TraceMessage::Span(_) | TraceMessage::Unencoded(_) => late += 1,
             TraceMessage::Shutdown(reply) => {
                 drop(reply.send(Err(ExportError::AlreadyShutdown)));
@@ -394,7 +378,7 @@ impl metrics::MetricExporter for MetricExporter {
     fn export(&self, metrics: &ResourceMetrics<'_>) -> Exported {
         let mut json = Vec::with_capacity(self.json_bytes.load(Ordering::Relaxed));
         crate::otlp::metrics(metrics, &mut json)
-            .map_err(|error| ExportError::InternalFailure(error.to_string()))?;
+            .map_err(|e| ExportError::InternalFailure(e.to_string()))?;
         self.json_bytes.store(json.len(), Ordering::Relaxed);
         self.output.write(json)
     }

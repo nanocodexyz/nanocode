@@ -8,67 +8,54 @@ use nanocode_tui::transcript::NoticeLevel;
 
 use crate::app::{App, AppEvent};
 
+fn send(tx: &UnboundedSender<AppEvent>, level: NoticeLevel, text: impl Into<String>) {
+    drop(tx.send(AppEvent::Notice(level, text.into())));
+}
+
+fn finish(tx: &UnboundedSender<AppEvent>, prefix: &str, result: Result<String, String>) {
+    match result {
+        Ok(msg) => send(tx, NoticeLevel::Info, msg),
+        Err(e) => send(tx, NoticeLevel::Error, format!("{prefix}: {e}")),
+    }
+}
+
 impl App {
     pub(crate) fn login(&mut self, argument: &str) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "login", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let tx = self.tx.clone();
-        let (provider, rest) = argument
-            .trim()
+        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "login", session.id = self.agent.as_ref().map(|a| a.session_id())).entered();
+        let trimmed = argument.trim();
+        let (provider, rest) = trimmed
             .split_once(char::is_whitespace)
-            .unwrap_or((argument.trim(), ""));
+            .unwrap_or((trimmed, ""));
         let (provider, account) = match provider.split_once('@') {
-            Some((provider, account)) => (provider, Some(account.to_owned())),
+            Some((p, a)) => (p, Some(a.to_owned())),
             None => (provider, None),
         };
+        let rest = rest.trim();
         match provider {
-            "codex" | "chatgpt" | "openai" => {
-                self.login_pasting(Pasting::Codex, account, rest.trim());
-            }
-            "claude" | "anthropic" => self.login_pasting(Pasting::Claude, account, rest.trim()),
-            _ if account.is_some() => self.notice(
-                NoticeLevel::Info,
-                "named accounts work with /login claude@NAME and /login codex@NAME",
-            ),
+            "codex" | "chatgpt" | "openai" => self.login_pasting(Pasting::Codex, account, rest),
+            "claude" | "anthropic" => self.login_pasting(Pasting::Claude, account, rest),
+            _ if account.is_some() => self.notice(NoticeLevel::Info, "named accounts work with /login claude@NAME and /login codex@NAME"),
             "tempo" => self.wallet(""),
             "opencode" | "opencode-go" => {
-                nanocode_platform::spawn_task(opencode(tx));
+                let tx = self.tx.clone();
+                nanocode_platform::spawn_task(async move {
+                    let res = opencode(&tx).await;
+                    finish(&tx, "login opencode", res);
+                });
             }
-            "antigravity" => self.login_google(
-                rest.trim(),
-                Some(nanocode::antigravity::AuthMethod::Antigravity),
-            ),
-            "google-ai-plan" => self.login_google(
-                rest.trim(),
-                Some(nanocode::antigravity::AuthMethod::GoogleAiPlan),
-            ),
-            "vertex" => {
-                self.login_google(rest.trim(), Some(nanocode::antigravity::AuthMethod::Vertex))
-            }
+            "antigravity" => self.login_google(rest, Some(AuthMethod::Antigravity)),
+            "google-ai-plan" => self.login_google(rest, Some(AuthMethod::GoogleAiPlan)),
+            "vertex" => self.login_google(rest, Some(AuthMethod::Vertex)),
             "google" | "gemini" => {
-                let (method, callback) = rest
-                    .trim()
-                    .split_once(char::is_whitespace)
-                    .unwrap_or((rest.trim(), ""));
-                match method {
-                    "antigravity" => self.login_google(
-                        callback.trim(),
-                        Some(nanocode::antigravity::AuthMethod::Antigravity),
-                    ),
-                    "plan" | "google-ai-plan" => self.login_google(
-                        callback.trim(),
-                        Some(nanocode::antigravity::AuthMethod::GoogleAiPlan),
-                    ),
-                    "vertex" => self.login_google(
-                        callback.trim(),
-                        Some(nanocode::antigravity::AuthMethod::Vertex),
-                    ),
-                    _ => self.login_google(rest.trim(), None),
+                let (m, cb) = rest.split_once(char::is_whitespace).unwrap_or((rest, ""));
+                match m {
+                    "antigravity" => self.login_google(cb.trim(), Some(AuthMethod::Antigravity)),
+                    "plan" | "google-ai-plan" => self.login_google(cb.trim(), Some(AuthMethod::GoogleAiPlan)),
+                    "vertex" => self.login_google(cb.trim(), Some(AuthMethod::Vertex)),
+                    _ => self.login_google(rest, None),
                 }
             }
-            _ => self.notice(
-                NoticeLevel::Info,
-                "usage: /login codex[@NAME]|claude[@NAME]|google|antigravity|google-ai-plan|vertex|tempo|opencode",
-            ),
+            _ => self.notice(NoticeLevel::Info, "usage: /login codex[@NAME]|claude[@NAME]|google|antigravity|google-ai-plan|vertex|tempo|opencode"),
         }
     }
 
@@ -78,43 +65,38 @@ impl App {
             Pasting::Claude => &mut self.claude_callbacks,
         };
         let waiting = pending.as_ref().and_then(WeakSender::upgrade);
-        let (name, command) = (login.name(), login.command(account.as_deref()));
+        let (name, cmd) = (login.name(), login.command(account.as_deref()));
         match (waiting, callback.is_empty()) {
-            (Some(callbacks), false) => {
-                if callbacks.try_send(callback.to_owned()).is_err() {
-                    self.notice(
-                        NoticeLevel::Info,
-                        format!("{name} sign-in is processing a callback"),
-                    );
+            (Some(cbs), false) => {
+                if cbs.try_send(callback.to_owned()).is_err() {
+                    self.notice(NoticeLevel::Info, format!("{name} sign-in is processing a callback"));
                 }
             }
             (Some(_), true) => self.notice(
                 NoticeLevel::Info,
-                format!(
-                    "{name} sign-in is already running. Finish it in the browser or paste the \
-                     authorization response with {command}."
-                ),
+                format!("{name} sign-in is already running. Finish it in the browser or paste the authorization response with {cmd}."),
             ),
             (None, false) => self.notice(
                 NoticeLevel::Info,
-                format!("Start a {name} sign-in with {command} before pasting a response."),
+                format!("Start a {name} sign-in with {cmd} before pasting a response."),
             ),
             (None, true) => {
                 let (sender, receiver) = channel(1);
                 *pending = Some(sender.downgrade());
                 let tx = self.tx.clone();
                 nanocode_platform::spawn_task(async move {
-                    match login {
-                        Pasting::Codex => codex(tx, receiver, account).await,
-                        Pasting::Claude => claude(tx, receiver, account).await,
-                    }
+                    let (prefix, res) = match login {
+                        Pasting::Codex => ("login codex", codex(&tx, receiver, account).await),
+                        Pasting::Claude => ("login claude", claude(&tx, receiver, account).await),
+                    };
+                    finish(&tx, prefix, res);
                     drop(sender);
                 });
             }
         }
     }
 
-    fn login_google(&mut self, code: &str, method: Option<nanocode::antigravity::AuthMethod>) {
+    fn login_google(&mut self, code: &str, method: Option<AuthMethod>) {
         let waiting = self
             .google_codes
             .as_ref()
@@ -135,24 +117,18 @@ impl App {
             (None, true) => {
                 let (codes, waiting) = unbounded_channel();
                 self.google_codes = Some(codes.downgrade());
-                let antigravity = self.model.family().as_str() == nanocode::antigravity::FAMILY;
-                let model = match antigravity {
-                    true => self.model.as_str().to_owned(),
-                    false => nanocode::antigravity::DEFAULT_MODEL.to_owned(),
-                };
-                let next = match (antigravity, self.agent.is_none()) {
+                let ag = self.model.family().as_str() == nanocode::antigravity::FAMILY;
+                let model = if ag { self.model.as_str().to_owned() } else { DEFAULT_MODEL.to_owned() };
+                let next = match (ag, self.agent.is_none()) {
                     (true, true) => "/new starts a session that uses it".to_owned(),
                     (true, false) => "restart nanocode to use it in a new session".to_owned(),
                     (false, _) => format!("restart with nanocode -m {model} to use it"),
                 };
-                nanocode_platform::spawn_task(google(
-                    self.tx.clone(),
-                    self.host.clone(),
-                    method,
-                    model,
-                    next,
-                    (codes, waiting),
-                ));
+                let (tx, host) = (self.tx.clone(), self.host.clone());
+                nanocode_platform::spawn_task(async move {
+                    let res = google(&tx, host, method, model, next, (codes, waiting)).await;
+                    finish(&tx, "login google", res);
+                });
             }
         }
     }
@@ -186,25 +162,25 @@ impl App {
         } else {
             argument.split_whitespace().map(str::to_owned).collect()
         };
-        let clients = self.host.config.clients.clone();
-        let home = self.home.clone();
-        let tx = self.tx.clone();
+        let (clients, home, tx) = (
+            self.host.config.clients.clone(),
+            self.home.clone(),
+            self.tx.clone(),
+        );
         let task = async move {
             let report = match selection {
-                Some((model, thinking, tier, route)) => {
-                    crate::defaults::save_selection(&model, route, thinking, tier, &clients, &home)
-                        .await
+                Some((m, t, tier, r)) => {
+                    crate::defaults::save_selection(&m, r, t, tier, &clients, &home).await
                 }
                 None => crate::defaults::run(&words, &clients, &home).await,
             };
-            let notice = match report {
-                Ok(report) => AppEvent::Notice(
-                    NoticeLevel::Info,
-                    format!("defaults for new sessions:\n{}", report.trim_end()),
-                ),
-                Err(error) => AppEvent::Notice(NoticeLevel::Error, format!("default: {error}")),
-            };
-            drop(tx.send(notice));
+            finish(
+                &tx,
+                "default",
+                report
+                    .map(|r| format!("defaults for new sessions:\n{}", r.trim_end()))
+                    .map_err(|e| e.to_string()),
+            );
         };
         if argument.is_empty() {
             nanocode_platform::spawn_joined(&mut self.submissions, task);
@@ -229,20 +205,19 @@ impl Pasting {
     }
 
     fn command(self, account: Option<&str>) -> String {
-        let provider = match self {
+        let p = match self {
             Self::Codex => "codex",
             Self::Claude => "claude",
         };
         match account {
-            Some(account) => format!("/login {provider}@{account}"),
-            None => format!("/login {provider}"),
+            Some(a) => format!("/login {p}@{a}"),
+            None => format!("/login {p}"),
         }
     }
 
     fn instructions(self, url: &str, account: Option<&str>) -> String {
         format!(
-            "{}\nIf the browser cannot connect to localhost after sign-in, copy its address and \
-             paste it here with {} URL.",
+            "{}\nIf the browser cannot connect to localhost after sign-in, copy its address and paste it here with {} URL.",
             browse(&format!("{} sign-in", self.name()), url),
             self.command(account)
         )
@@ -250,167 +225,124 @@ impl Pasting {
 }
 
 async fn codex(
-    tx: UnboundedSender<AppEvent>,
+    tx: &UnboundedSender<AppEvent>,
     mut callbacks: Receiver<String>,
     account: Option<String>,
-) {
-    let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
+) -> Result<String, String> {
     let path = match &account {
-        Some(account) => chatgpt_account_file(account).map_err(|error| error.to_string()),
-        None => chatgpt_auth_file().map_err(|error| error.to_string()),
-    };
-    let path = match path {
-        Ok(path) => path,
-        Err(error) => return notice(NoticeLevel::Error, format!("login codex: {error}")),
-    };
-    let login = match ChatGptLogin::start_with_paste_fallback(path).await {
-        Ok(login) => login,
-        Err(error) => return notice(NoticeLevel::Error, format!("login codex: {error}")),
-    };
-    let instructions = if login.requires_paste() {
+        Some(a) => chatgpt_account_file(a).map_err(|e| e.to_string()),
+        None => chatgpt_auth_file().map_err(|e| e.to_string()),
+    }?;
+    let login = ChatGptLogin::start_with_paste_fallback(path)
+        .await
+        .map_err(|e| e.to_string())?;
+    let text = if login.requires_paste() {
         format!(
-            "{}\nLocal callback ports are unavailable. After sign-in, copy the localhost \
-             address from the browser and paste it here with {} URL.",
+            "{}\nLocal callback ports are unavailable. After sign-in, copy the localhost address from the browser and paste it here with {} URL.",
             browser_notice("ChatGPT sign-in", login.authorization_url(), false),
             Pasting::Codex.command(account.as_deref()),
         )
     } else {
         Pasting::Codex.instructions(login.authorization_url(), account.as_deref())
     };
-    notice(NoticeLevel::Info, instructions);
-    match login
+    send(tx, NoticeLevel::Info, text);
+    let status = login
         .complete_with_paste(async move { callbacks.recv().await })
         .await
-    {
-        Ok(status) => notice(
-            NoticeLevel::Info,
-            format!(
-                "signed in to ChatGPT as {}{}",
-                status.email.unwrap_or(status.account_id),
-                if account.is_some() {
-                    "; restart nanocode to add it to the ChatGPT credential pool"
-                } else {
-                    ""
-                }
-            ),
-        ),
-        Err(error) => notice(NoticeLevel::Error, format!("login codex: {error}")),
-    }
+        .map_err(|e| e.to_string())?;
+    let extra = if account.is_some() {
+        "; restart nanocode to add it to the ChatGPT credential pool"
+    } else {
+        ""
+    };
+    Ok(format!(
+        "signed in to ChatGPT as {}{extra}",
+        status.email.unwrap_or(status.account_id)
+    ))
 }
 
 async fn claude(
-    tx: UnboundedSender<AppEvent>,
+    tx: &UnboundedSender<AppEvent>,
     mut callbacks: Receiver<String>,
     account: Option<String>,
-) {
-    let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
-    let started = match &account {
-        Some(account) => ClaudeHomeLogin::start_account_with_paste_fallback(account).await,
+) -> Result<String, String> {
+    let login = match &account {
+        Some(a) => ClaudeHomeLogin::start_account_with_paste_fallback(a).await,
         None => ClaudeHomeLogin::start_with_paste_fallback().await,
-    };
-    let login = match started {
-        Ok(login) => login,
-        Err(error) => return notice(NoticeLevel::Error, format!("login claude: {error}")),
-    };
-    let instructions = if login.requires_paste() {
+    }
+    .map_err(|e| e.to_string())?;
+    let text = if login.requires_paste() {
         format!(
-            "{}\nThe local callback listener is unavailable. After sign-in, paste the full \
-             code shown in the browser with {} CODE.",
+            "{}\nThe local callback listener is unavailable. After sign-in, paste the full code shown in the browser with {} CODE.",
             browse("Claude sign-in", login.authorization_url()),
             Pasting::Claude.command(account.as_deref()),
         )
     } else {
         Pasting::Claude.instructions(login.authorization_url(), account.as_deref())
     };
-    notice(NoticeLevel::Info, instructions);
+    send(tx, NoticeLevel::Info, text);
     match login
         .complete_with_paste(async move { callbacks.recv().await })
         .await
+        .map_err(|e| e.to_string())?
     {
-        Ok(ClaudeSubscriptionStatus::Authenticated { .. }) => notice(
-            NoticeLevel::Info,
-            match &account {
-                Some(account) => {
-                    format!("signed in to Claude as {account}; it joins the Claude credential pool")
-                }
-                None => "signed in to Claude".to_owned(),
-            },
-        ),
-        Ok(status) => notice(
-            NoticeLevel::Error,
-            format!("login claude ended as {status:?}"),
-        ),
-        Err(error) => notice(NoticeLevel::Error, format!("login claude: {error}")),
+        ClaudeSubscriptionStatus::Authenticated { .. } => Ok(match &account {
+            Some(a) => format!("signed in to Claude as {a}; it joins the Claude credential pool"),
+            None => "signed in to Claude".to_owned(),
+        }),
+        status => Err(format!("ended as {status:?}")),
     }
 }
 
 async fn google(
-    tx: UnboundedSender<AppEvent>,
+    tx: &UnboundedSender<AppEvent>,
     host: crate::host::Host,
-    method: Option<nanocode::antigravity::AuthMethod>,
+    method: Option<AuthMethod>,
     model: String,
     next: String,
     codes: (
         UnboundedSender<String>,
         nanocode_sync::mpsc::UnboundedReceiver<String>,
     ),
-) {
-    let args = &host.config.google;
+) -> Result<String, String> {
     let mut report = crate::setup::Report::Notices {
         events: tx.clone(),
         codes: Some(codes),
     };
-    let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
     let config = match method {
-        Some(method) => {
-            let mut config = args.config();
-            config.method = Some(method);
-            config
+        Some(m) => {
+            let mut c = host.config.google.config();
+            c.method = Some(m);
+            c
         }
-        None => match args.resolved_config().await {
-            Ok(config) => crate::setup::login_config(config),
-            Err(error) => {
-                notice(NoticeLevel::Error, format!("login google: {error}"));
-                return;
-            }
-        },
+        None => crate::setup::login_config(host.config.google.resolved_config().await?),
     };
-    match crate::setup::google(&config, &model, &mut report).await {
-        Ok(account) => {
-            host.reset_google_connection();
-            let text = match config.method {
-                Some(AuthMethod::GoogleAiPlan) => format!(
-                    "signed in to the Google AI plan; restart with nanocode -m {model} \
-                     --google-auth google-ai-plan to use it"
-                ),
-                Some(AuthMethod::Antigravity) => format!(
-                    "signed in to Antigravity; choose {DEFAULT_MODEL} in /model for a new session; \
-                     restart with --google-auth antigravity to override another Google route"
-                ),
-                _ => {
-                    let next = if method == Some(AuthMethod::Vertex) {
-                        format!("restart with nanocode -m {model} --google-auth vertex to use it")
-                    } else {
-                        next
-                    };
-                    format!(
-                        "signed in to Google Cloud: Vertex AI project {account} serves {model}; {next}"
-                    )
-                }
+    let account = crate::setup::google(&config, &model, &mut report)
+        .await
+        .map_err(|e| e.to_string())?;
+    host.reset_google_connection();
+    Ok(match config.method {
+        Some(AuthMethod::GoogleAiPlan) => format!(
+            "signed in to the Google AI plan; restart with nanocode -m {model} --google-auth google-ai-plan to use it"
+        ),
+        Some(AuthMethod::Antigravity) => format!(
+            "signed in to Antigravity; choose {DEFAULT_MODEL} in /model for a new session; restart with --google-auth antigravity to override another Google route"
+        ),
+        _ => {
+            let next = if method == Some(AuthMethod::Vertex) {
+                format!("restart with nanocode -m {model} --google-auth vertex to use it")
+            } else {
+                next
             };
-            notice(NoticeLevel::Info, text);
+            format!("signed in to Google Cloud: Vertex AI project {account} serves {model}; {next}")
         }
-        Err(error) => notice(NoticeLevel::Error, format!("login google: {error}")),
-    }
+    })
 }
 
-async fn opencode(tx: UnboundedSender<AppEvent>) {
-    let notice = |level, text| drop(tx.send(AppEvent::Notice(level, text)));
-    let login = match crate::opencode_console::DeviceLogin::start().await {
-        Ok(login) => login,
-        Err(error) => return notice(NoticeLevel::Error, format!("login opencode: {error}")),
-    };
-    notice(
+async fn opencode(tx: &UnboundedSender<AppEvent>) -> Result<String, String> {
+    let login = crate::opencode_console::DeviceLogin::start().await?;
+    send(
+        tx,
         NoticeLevel::Info,
         format!(
             "{}\nCheck that it shows {}",
@@ -418,13 +350,8 @@ async fn opencode(tx: UnboundedSender<AppEvent>) {
             login.user_code()
         ),
     );
-    match login.complete().await {
-        Ok(_) => notice(
-            NoticeLevel::Info,
-            "signed in to OpenCode; restart nanocode to run opencode-go/<model> on your OpenCode Go subscription".to_owned(),
-        ),
-        Err(error) => notice(NoticeLevel::Error, format!("login opencode: {error}")),
-    }
+    login.complete().await?;
+    Ok("signed in to OpenCode; restart nanocode to run opencode-go/<model> on your OpenCode Go subscription".to_owned())
 }
 
 pub(crate) fn opens_browser(no_browser: bool) -> bool {

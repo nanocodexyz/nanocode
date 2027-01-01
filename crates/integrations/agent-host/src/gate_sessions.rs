@@ -5,8 +5,6 @@ use nanocode_gatelog::{AtRisk, Codec, Dictionary, LEVEL_MIN, Level, Session, Thi
 use nanocode_gates::{Extract, GateConfig, GateFacts, GateStateStore, Policy, SharedGates, Window};
 use nanocode_tool_host::effects::{EffectClass, Effects};
 
-const RESENT_TURNS: u64 = 1;
-
 const LEVEL: Level = match Level::new(LEVEL_MIN) {
     Some(level) => level,
     None => panic!("the minimum zstd level is a level"),
@@ -18,7 +16,7 @@ pub(crate) const POLICY: Policy = Policy {
         dictionary: Dictionary::GATELOG_V1,
     },
     at_risk: AtRisk::STANDARD,
-    seen: Window::Turns(RESENT_TURNS),
+    seen: Window::Turns(1),
     thinking: ThinkingRetention::Session,
 };
 

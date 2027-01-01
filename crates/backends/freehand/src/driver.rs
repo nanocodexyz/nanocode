@@ -1,25 +1,27 @@
-use crate::durability::{FAMILY, FORMAT, FreehandCheckpoint};
+use crate::durability::{FAMILY, FORMAT, FreehandCheckpoint, prompt_messages};
 use crate::fold::{FreehandDecision, FreehandFold, StepOut, Synced, Template, ToolOut};
-use crate::machine::{Command, Fetched, Machine, Ran, transcript_path};
-use crate::meter::{Spend, SpendCapReached, admit, list_price, status_line};
+use crate::harness::FreehandHarness;
+use crate::machine::{Machine, Ran, adopt, parse_data_url, transcript_path};
 use crate::prompts::{
-    BASH, BASH_TIMEOUT_SECS, BASH_TIMEOUT_SECS_MAX, CUT_OFF_RESULT, EMPTY_REPLIES_MAX,
-    INTERRUPTED_NOTE, INTERRUPTED_RESULT, NO_RESULT, TURNS_MAX, bash_spec, no_result_note,
+    BASH, BASH_TIMEOUT_SECS, BASH_TIMEOUT_SECS_MAX, EMPTY_REPLIES_MAX, TURNS_MAX, bash_spec,
     system_prompt,
 };
 use crate::sim::{Mutation, mutated};
-use crate::transcript;
-use crate::wire::{Endpoints, StepRequest, Wire};
+use crate::wire::{StepRequest, Wire};
 use nanocode_agent_config::configuration::run_failure;
-use nanocode_agent_core::events::{
-    AgentEventKind, AgentEventPublisher, RunFailure, RunFailureKind,
-};
-use nanocode_agent_core::input::{Prompt, PromptInput, UserInput};
 use nanocode_agent_core::{
-    AgentHandle, CostStatus, EstimatedUsdCost, Lineage, ModelSelection, NanocodeError,
-    ReportedTurnUsage, Result, ServiceTier, SessionCheckpoint, Thinking, TurnResult, TurnUsage,
-    UsdAmount,
-    backend::{BackendPrompt, BackendTurn, BackendTurnKey},
+    Agent, AgentHandle, AgentSessionContext, Capabilities, ClaudeModel, ClaudeTokens, CostStatus,
+    EstimatedUsdCost, ExecutionPolicyDisposition, ForkRequest, GeminiTokens, HarnessFamily,
+    Lineage, Model, ModelSelection, Mutability, NanocodeError, Persistence, ReportedTurnUsage,
+    Result, ServiceTier, SessionCheckpoint, SideAnswer, SpawnOptions, Thinking, TurnResult,
+    TurnUsage, UsdAmount,
+    backend::{
+        BackendFuture, BackendPrompt, BackendPromptRoute, BackendTurn, BackendTurnKey,
+        LifecycleBackend,
+    },
+    estimate_gemini_cost,
+    events::{AgentEventKind, AgentEventPublisher, AgentEvents, RunFailure, RunFailureKind},
+    input::{Prompt, PromptInput, PromptMessage, UserInput},
 };
 use nanocode_durability::{
     DurableOwner, EncodedPayload, StoreError, agent_error,
@@ -39,74 +41,487 @@ use nanocode_tool_contracts::ToolContext;
 use nanocode_tool_host::deadline::{Deadline, Reminders};
 use nanocode_tool_host::runtime::ToolRuntime;
 use nanocode_types::events::EventPayload;
-use serde_json::value::{RawValue, to_raw_value};
-use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use nanocode_types::pricing::try_estimate_for_model;
+use nanocode_types::responses::{InputTokenDetails, Usage};
+use serde_json::{
+    Value, json,
+    value::{RawValue, to_raw_value},
+};
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering},
+};
 
-pub(crate) const OPEN: u8 = 0;
-pub(crate) const CLOSING: u8 = 1;
-pub(crate) const STOPPED: u8 = 2;
-const RECEIVED_ARGUMENT_CHARS: usize = 500;
-const REJECTION_CHARS: usize = 1_500;
+const OPEN: u8 = 0;
+const CLOSING: u8 = 1;
+const STOPPED: u8 = 2;
 const START_ATTEMPTS: u32 = 3;
 const EVENT_RESULT_BYTES: usize = 64 * 1024;
+const NANO_USD_PER_CENT: u64 = 10_000_000;
+const MS_PER_TENTH_MINUTE: u64 = 6_000;
 
-pub(crate) struct DriverConfig {
-    pub(crate) session_id: String,
-    pub(crate) lineage: Lineage,
-    pub(crate) workspace: PathBuf,
-    pub(crate) directory: String,
-    pub(crate) model: ModelSelection,
-    pub(crate) thinking: Thinking,
-    pub(crate) endpoints: Endpoints,
-    pub(crate) wire: Wire,
-    pub(crate) instructions: Option<String>,
-    pub(crate) max_output_tokens: Option<u32>,
-    pub(crate) window: Option<u64>,
-    pub(crate) cache_retention: CacheRetention,
-    pub(crate) headless: bool,
-    pub(crate) deadline: Option<Deadline>,
-    pub(crate) spend: Option<Arc<dyn Spend>>,
-    pub(crate) spend_cap: Option<UsdAmount>,
-    pub(crate) runtime: ToolRuntime,
-    pub(crate) handle: AgentHandle,
-    pub(crate) durable: Option<Arc<DurableOwner>>,
-    pub(crate) fact_log: Option<Arc<dyn FactLog>>,
-    pub(crate) initial: Folded<FreehandFold>,
+pub trait Spend: Send + Sync {
+    fn spent(&self) -> Option<UsdAmount>;
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SpendCapReached {
+    Exceeded {
+        cap: UsdAmount,
+        spent: UsdAmount,
+        next_step: UsdAmount,
+    },
+    Unpriced {
+        cap: UsdAmount,
+        model: String,
+    },
+}
+
+impl std::fmt::Display for SpendCapReached {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Exceeded {
+                cap,
+                spent,
+                next_step,
+            } => write!(
+                f,
+                "spend cap reached: ${} of ${} is spent and the next step is estimated at ${}",
+                spent.decimal(),
+                cap.decimal(),
+                next_step.decimal()
+            ),
+            Self::Unpriced { cap, model } => write!(
+                f,
+                "the ${} spend cap cannot be enforced: {model} has no list price and no payment \
+                 events report its cost",
+                cap.decimal()
+            ),
+        }
+    }
+}
+
+impl std::error::Error for SpendCapReached {}
+
+impl From<SpendCapReached> for NanocodeError {
+    fn from(reached: SpendCapReached) -> Self {
+        Self::ExecutionPolicy {
+            layer: "spend cap",
+            disposition: ExecutionPolicyDisposition::Fatal,
+            source: Arc::new(reached),
+        }
+    }
+}
+
+pub(crate) const fn input_tokens(u: &PiUsage) -> u64 {
+    u.input_tokens
+        .saturating_add(u.cached_input_tokens)
+        .saturating_add(u.cache_write_input_tokens)
+}
+
+#[must_use]
+pub fn list_price(model: &str, u: &PiUsage, retention: CacheRetention) -> Option<UsdAmount> {
+    let name = model.rsplit('/').next().unwrap_or(model);
+    if let Ok(claude) = name.replace('.', "-").parse::<ClaudeModel>() {
+        let (short, long) = match retention {
+            CacheRetention::Long => (0, u.cache_write_input_tokens),
+            CacheRetention::None | CacheRetention::Short => (u.cache_write_input_tokens, 0),
+        };
+        let tokens = ClaudeTokens {
+            input_tokens: u.input_tokens,
+            cache_read_input_tokens: u.cached_input_tokens,
+            cache_write_5m_input_tokens: short,
+            cache_write_1h_input_tokens: long,
+            output_tokens: u.output_tokens,
+        };
+        return claude.estimate_cost(tokens, false).map(|c| c.amount());
+    }
+    let total_in = input_tokens(u);
+    let gemini = GeminiTokens {
+        input_tokens: total_in,
+        cached_input_tokens: u.cached_input_tokens,
+        output_tokens: u.output_tokens,
+    };
+    if let Some(c) = estimate_gemini_cost(name, gemini) {
+        return Some(c.amount());
+    }
+    let reported = Usage {
+        input_tokens: total_in,
+        input_tokens_details: Some(InputTokenDetails {
+            cached_tokens: u.cached_input_tokens,
+            cache_write_tokens: u.cache_write_input_tokens,
+        }),
+        output_tokens: u.output_tokens,
+        ..Usage::default()
+    };
+    try_estimate_for_model(&reported, Model::known(name)?, ServiceTier::Standard)
+        .map(|c| c.amount())
+}
+
+fn grouped(value: u64) -> String {
+    let s = value.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, d) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i).is_multiple_of(3) {
+            out.push(',');
+        }
+        out.push(d);
+    }
+    out
+}
+
+fn status_line(fold: &FreehandFold, window: Option<u64>, now_ms: u64) -> String {
+    let win = window.map_or_else(String::new, |w| format!(" / {}", grouped(w)));
+    let cost = if fold.unpriced {
+        String::new()
+    } else {
+        let cents = fold.spent_nano_usd.saturating_add(NANO_USD_PER_CENT / 2) / NANO_USD_PER_CENT;
+        format!(" | ${}.{:02}", cents / 100, cents % 100)
+    };
+    let tenths = now_ms
+        .saturating_sub(fold.started_unix_ms.unwrap_or(now_ms))
+        .saturating_add(MS_PER_TENTH_MINUTE / 2)
+        / MS_PER_TENTH_MINUTE;
+    format!(
+        "[harness] turn {} | context {}{win} tokens | total in {} (cached {}) out {}{cost} | {}.{} min elapsed",
+        fold.turn,
+        grouped(fold.context_tokens),
+        grouped(input_tokens(&fold.usage)),
+        grouped(fold.usage.cached_input_tokens),
+        grouped(fold.usage.output_tokens),
+        tenths / 10,
+        tenths % 10,
+    )
 }
 
 #[derive(Clone)]
-pub(crate) struct ActiveTurn {
-    pub(crate) key: u64,
-    pub(crate) cancel: Arc<Signal>,
+struct ActiveTurn {
+    key: u64,
+    cancel: Arc<Signal>,
 }
 
 #[derive(Clone)]
-pub(crate) enum Queued {
+enum Queued {
     Steer { id: Option<String>, prompt: Prompt },
     Note(String),
     Thinking(Thinking),
 }
 
-pub(crate) struct Session {
+struct Session {
     folded: Folded<FreehandFold>,
     log: Option<Arc<dyn FactLog>>,
 }
 
-pub(crate) struct Inner {
-    pub(crate) config: DriverConfig,
-    pub(crate) life: AtomicU8,
-    pub(crate) busy: AtomicBool,
-    pub(crate) thinking: Atom<Thinking>,
-    pub(crate) active: Atom<Option<ActiveTurn>>,
-    pub(crate) queue: Atom<Vec<Queued>>,
-    pub(crate) published: Atom<Arc<FreehandFold>>,
+struct Inner {
+    h: FreehandHarness,
+    session_id: String,
+    lineage: Lineage,
+    workspace: PathBuf,
+    directory: String,
+    model: ModelSelection,
+    wire: Wire,
+    runtime: ToolRuntime,
+    handle: AgentHandle,
+    durable: Option<Arc<DurableOwner>>,
+    life: AtomicU8,
+    busy: AtomicBool,
+    thinking: Atom<Thinking>,
+    active: Atom<Option<ActiveTurn>>,
+    queue: Atom<Vec<Queued>>,
+    published: Atom<Arc<FreehandFold>>,
     session: Slot<Session>,
     model_calls: AtomicU32,
     deadline: Option<Reminders>,
+}
+
+#[derive(Clone)]
+pub(crate) struct Driver(Arc<Inner>);
+
+impl Driver {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        h: FreehandHarness,
+        session_id: String,
+        lineage: Lineage,
+        workspace: PathBuf,
+        directory: String,
+        model: ModelSelection,
+        wire: Wire,
+        runtime: ToolRuntime,
+        handle: AgentHandle,
+        durable: Option<Arc<DurableOwner>>,
+        thinking: Thinking,
+        deadline: Option<Deadline>,
+        log: Option<Arc<dyn FactLog>>,
+        folded: Folded<FreehandFold>,
+    ) -> Self {
+        Self(Arc::new(Inner {
+            h,
+            session_id,
+            lineage,
+            workspace,
+            directory,
+            model,
+            wire,
+            runtime,
+            handle,
+            durable,
+            life: AtomicU8::new(OPEN),
+            busy: AtomicBool::new(false),
+            thinking: Atom::new(thinking),
+            active: Atom::new(None),
+            queue: Atom::new(Vec::new()),
+            published: Atom::new(Arc::new(folded.state().clone())),
+            session: Slot::new(Some(Session { folded, log })),
+            model_calls: AtomicU32::new(0),
+            deadline: deadline.map(Reminders::new),
+        }))
+    }
+
+    fn steerable(&self, key: Option<&BackendTurnKey>) -> bool {
+        self.0.active.read(|a| {
+            a.as_ref()
+                .is_some_and(|a| !a.cancel.is_fired() && key.is_none_or(|k| a.key == k.0))
+        })
+    }
+
+    fn queue(&self, item: Queued) {
+        self.0.queue.update(|q| q.push(item.clone()));
+    }
+
+    fn steer_inner(
+        &self,
+        key: BackendTurnKey,
+        id: Option<String>,
+        prompt: Prompt,
+    ) -> BackendFuture<Result<()>> {
+        let d = self.clone();
+        Box::pin(async move {
+            if !d.steerable(Some(&key)) {
+                return Err(NanocodeError::TurnNotSteerable);
+            }
+            d.queue(Queued::Steer { id, prompt });
+            Ok(())
+        })
+    }
+
+    fn cancel_key(&self, key: Option<u64>) {
+        self.0.active.read(|a| {
+            if let Some(a) = a.as_ref().filter(|a| key.is_none_or(|k| a.key == k)) {
+                a.cancel.fire();
+            }
+        });
+    }
+
+    fn ctx(&self) -> AgentSessionContext {
+        AgentSessionContext::from_backend(
+            self.0.workspace.to_string_lossy().into_owned(),
+            Vec::new(),
+        )
+    }
+}
+
+fn ready<T: Send + 'static>(result: Result<T>) -> BackendFuture<Result<T>> {
+    Box::pin(async move { result })
+}
+
+pub(crate) fn unsupported<T: Send + 'static>(capability: &'static str) -> BackendFuture<Result<T>> {
+    ready(Err(NanocodeError::UnsupportedCapability { capability }))
+}
+
+impl LifecycleBackend for Driver {
+    fn harness_family(&self) -> HarnessFamily {
+        HarnessFamily::new(FAMILY)
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        let mut caps = Capabilities::NONE;
+        caps.checkpoint = true;
+        caps.resume = self.0.durable.is_some();
+        caps.steering = true;
+        caps.identified_steering = true;
+        caps.developer_messages = true;
+        caps.thinking = Mutability::BetweenTurns;
+        caps
+    }
+
+    fn persistence(&self) -> Option<Persistence> {
+        self.0
+            .durable
+            .as_ref()
+            .map(|_| Persistence::durable(self.0.session_id.clone()))
+    }
+
+    fn submit(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendTurn>> {
+        let inner = Arc::clone(&self.0);
+        Box::pin(async move { inner.start(prompt) })
+    }
+
+    fn route(&self, prompt: BackendPrompt) -> BackendFuture<Result<BackendPromptRoute>> {
+        let d = self.clone();
+        Box::pin(async move {
+            if d.0.life() != OPEN {
+                return Err(NanocodeError::AgentStopped);
+            }
+            if d.steerable(None) {
+                d.queue(Queued::Steer {
+                    id: prompt.request_id,
+                    prompt: prompt.prompt,
+                });
+                return Ok(BackendPromptRoute::Steered);
+            }
+            let begun = prompt.begun.clone();
+            let turn = d.0.start(prompt)?;
+            if let Some(begun) = begun {
+                begun().await?;
+            }
+            Ok(BackendPromptRoute::Started(turn))
+        })
+    }
+
+    fn steer(&self, key: BackendTurnKey, prompt: Prompt) -> BackendFuture<Result<()>> {
+        self.steer_inner(key, None, prompt)
+    }
+
+    fn steer_with_id(
+        &self,
+        key: BackendTurnKey,
+        id: String,
+        prompt: Prompt,
+    ) -> BackendFuture<Result<()>> {
+        self.steer_inner(key, Some(id), prompt)
+    }
+
+    fn withdraw_steer(&self, _key: BackendTurnKey, id: String) -> BackendFuture<Result<bool>> {
+        let ok = self.0.queue.update(|q| {
+            let n = q.len();
+            q.retain(|item| !matches!(item, Queued::Steer { id: Some(k), .. } if *k == id));
+            q.len() != n
+        });
+        ready(Ok(ok))
+    }
+
+    fn cancel(&self, key: BackendTurnKey) -> BackendFuture<Result<()>> {
+        self.cancel_key(Some(key.0));
+        ready(Ok(()))
+    }
+
+    fn cancel_active(&self) -> BackendFuture<Result<()>> {
+        self.cancel_key(None);
+        ready(Ok(()))
+    }
+
+    fn set_harness_model(&self, model: ModelSelection) -> BackendFuture<Result<()>> {
+        ready(if model == self.0.model {
+            Ok(())
+        } else {
+            Err(NanocodeError::InvalidRequest(
+                "the model is fixed for this freehand session; start a new session to change models".into(),
+            ))
+        })
+    }
+
+    fn set_thinking(&self, thinking: Thinking) -> BackendFuture<Result<()>> {
+        let d = self.clone();
+        Box::pin(async move {
+            d.0.thinking.set(thinking);
+            if !d
+                .0
+                .decide_idle(FreehandDecision::Settings { thinking })
+                .await?
+            {
+                d.queue(Queued::Thinking(thinking));
+            }
+            Ok(())
+        })
+    }
+
+    fn set_fast_mode(&self, _enabled: bool) -> BackendFuture<Result<()>> {
+        ready(Ok(()))
+    }
+
+    fn set_auto_compact_token_limit(&self, _limit: Option<u64>) -> BackendFuture<Result<()>> {
+        unsupported("compaction")
+    }
+
+    fn compact(&self) -> BackendFuture<Result<()>> {
+        unsupported("compaction")
+    }
+
+    fn compact_with(&self, _instructions: String) -> BackendFuture<Result<()>> {
+        unsupported("compaction")
+    }
+
+    fn generate_title_with_model(
+        &self,
+        content: String,
+        model: ModelSelection,
+    ) -> BackendFuture<Result<Option<String>>> {
+        let inner = Arc::clone(&self.0);
+        Box::pin(async move { inner.title(&content, &model, CacheRetention::None).await })
+    }
+
+    fn side_question(&self, _question: String) -> BackendFuture<Result<SideAnswer>> {
+        unsupported("side_question")
+    }
+
+    fn transcript(&self) -> BackendFuture<Result<Vec<PromptMessage>>> {
+        ready(Ok(self.0.published.read(|s| prompt_messages(s))))
+    }
+
+    fn append_developer_message(&self, text: String) -> BackendFuture<Result<AgentSessionContext>> {
+        let d = self.clone();
+        Box::pin(async move {
+            let items = vec![d.0.wire.note(&text)];
+            if !d
+                .0
+                .decide_idle(FreehandDecision::Appended { items })
+                .await?
+            {
+                d.queue(Queued::Note(text));
+            }
+            Ok(d.ctx())
+        })
+    }
+
+    fn context(&self) -> BackendFuture<Result<AgentSessionContext>> {
+        ready(Ok(self.ctx()))
+    }
+
+    fn checkpoint(&self) -> BackendFuture<Result<SessionCheckpoint>> {
+        ready(Ok(self.0.checkpoint()))
+    }
+
+    fn spawn(&self, options: SpawnOptions) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+        let h = self.0.handle.clone();
+        Box::pin(async move { h.spawn_with(options).await })
+    }
+
+    fn fork(&self, request: ForkRequest) -> BackendFuture<Result<(Agent, AgentEvents)>> {
+        let h = self.0.handle.clone();
+        Box::pin(async move { h.fork(request).await })
+    }
+
+    fn flush(&self) -> BackendFuture<Result<()>> {
+        let inner = Arc::clone(&self.0);
+        Box::pin(async move { inner.persist().await })
+    }
+
+    fn shutdown(&self) -> BackendFuture<Result<()>> {
+        let d = self.clone();
+        Box::pin(async move {
+            d.0.life.store(CLOSING, Ordering::Release);
+            d.cancel_key(None);
+            let res = d.0.persist().await;
+            d.0.life.store(STOPPED, Ordering::Release);
+            res
+        })
+    }
+
+    fn is_stopped(&self) -> bool {
+        self.0.life() == STOPPED
+    }
 }
 
 struct Turn<'a> {
@@ -128,12 +543,37 @@ enum Stepped {
     Empty,
 }
 
+struct Edit(
+    std::result::Result<Vec<Value>, String>,
+    String,
+    usize,
+    usize,
+);
+
+struct Done {
+    text: String,
+    is_error: bool,
+    synced: Option<Synced>,
+    edit: Option<Edit>,
+}
+
+impl Done {
+    const fn failed(text: String) -> Self {
+        Self {
+            text,
+            is_error: true,
+            synced: None,
+            edit: None,
+        }
+    }
+}
+
 fn raw(value: &impl serde::Serialize) -> Result<Box<RawValue>> {
     to_raw_value(value).map_err(NanocodeError::ExecutionPayload)
 }
 
-fn store_error(error: StoreError) -> NanocodeError {
-    agent_error(error.into())
+fn store_err(e: StoreError) -> NanocodeError {
+    agent_error(e.into())
 }
 
 impl Session {
@@ -147,36 +587,35 @@ impl Session {
             self.folded
                 .state_mut()
                 .apply(seq, fact.seen())
-                .map_err(|error| store_error(error.into()))?;
+                .map_err(|e| store_err(e.into()))?;
             return Ok(seq);
         };
+        let reload = || async {
+            fold_facts::<FreehandFold>(log.as_ref())
+                .await
+                .map_err(store_err)
+        };
         let folded = std::mem::take(&mut self.folded);
-        let committed = match commit_fact(log.as_ref(), folded, fact.clone()).await {
+        let res = match commit_fact(log.as_ref(), folded, fact.clone()).await {
             Err(StoreError::NotCommitted(_)) => {
-                let folded = fold_facts::<FreehandFold>(log.as_ref())
-                    .await
-                    .map_err(store_error)?;
-                commit_fact(log.as_ref(), folded, fact).await
+                commit_fact(log.as_ref(), reload().await?, fact).await
             }
             other => other,
         };
-        match committed {
+        match res {
             Ok((folded, seq)) => {
                 self.folded = folded;
                 Ok(seq)
             }
-            Err(error) => {
-                self.folded = fold_facts::<FreehandFold>(log.as_ref())
-                    .await
-                    .map_err(store_error)?;
-                Err(store_error(error))
+            Err(err) => {
+                self.folded = reload().await?;
+                Err(store_err(err))
             }
         }
     }
 
-    async fn decide(&mut self, decision: FreehandDecision) -> Result<u64> {
-        self.record(Fact::Decision(Decision::Backend(decision)))
-            .await
+    async fn decide(&mut self, d: FreehandDecision) -> Result<u64> {
+        self.record(Fact::Decision(Decision::Backend(d))).await
     }
 
     async fn append(&mut self, items: Vec<Value>) -> Result<()> {
@@ -214,7 +653,7 @@ impl Session {
             call_id: call.id.clone(),
             output,
             duration_ns: Some(duration_ns),
-            status: Some(if is_error { "failed" } else { "completed" }.to_owned()),
+            status: Some(if is_error { "failed" } else { "completed" }.into()),
             tool: Some(call.name.clone()),
             structured_result: None,
         }))
@@ -235,16 +674,16 @@ fn elapsed_ns(started: nanocode_platform::Instant) -> u64 {
 
 fn prompt_content(prompt: &Prompt) -> Vec<PiContent> {
     match &prompt.instruction {
-        PromptInput::Text(text) => vec![PiContent::Text { text: text.clone() }],
+        PromptInput::Text(t) => vec![PiContent::Text { text: t.clone() }],
         PromptInput::Content(items) => items
             .iter()
             .filter_map(|item| match item {
                 UserInput::Text { text } => Some(PiContent::Text { text: text.clone() }),
                 UserInput::Image { image_url, .. } => {
-                    let (mime, data) = image_url.strip_prefix("data:")?.split_once(";base64,")?;
+                    let (m, d) = parse_data_url(image_url)?;
                     Some(PiContent::Image {
-                        mime_type: mime.to_owned(),
-                        data: data.to_owned(),
+                        mime_type: m.to_owned(),
+                        data: d.to_owned(),
                     })
                 }
                 UserInput::File {
@@ -257,89 +696,39 @@ fn prompt_content(prompt: &Prompt) -> Vec<PiContent> {
     }
 }
 
-fn timeout_of(arguments: &Value) -> std::result::Result<u64, String> {
-    let Some(timeout) = arguments.get("timeout_s").filter(|value| !value.is_null()) else {
-        return Ok(BASH_TIMEOUT_SECS);
-    };
-    let secs = timeout
-        .as_f64()
-        .or_else(|| {
-            timeout
-                .as_str()?
-                .trim()
-                .parse::<u64>()
-                .ok()
-                .map(|secs| secs as f64)
-        })
-        .ok_or("bash: timeout_s must be a number of seconds; nothing was run")?;
-    if !(1.0..=BASH_TIMEOUT_SECS_MAX as f64).contains(&secs) {
-        return Err(format!(
-            "bash: timeout_s must be between 1 and {BASH_TIMEOUT_SECS_MAX} seconds, got {timeout}; the command was not run"
-        ));
-    }
-    Ok(secs as u64)
-}
-
 fn bash_call(call: &PiToolCall) -> std::result::Result<(String, u64), String> {
     if call.name != BASH {
         return Err(format!("unknown tool {}", call.name));
     }
-    if let Some(unparsed) = call.arguments.get(UNPARSED_TOOL_ARGUMENTS_KEY) {
-        let reason = unparsed
+    if let Some(u) = call.arguments.get(UNPARSED_TOOL_ARGUMENTS_KEY) {
+        let reason = u
             .get("error")
             .and_then(Value::as_str)
             .unwrap_or("not an object");
         return Err(format!("bash: arguments are not valid JSON ({reason})"));
     }
-    let Some(command) = call.arguments.get("command").and_then(Value::as_str) else {
-        let received: String = call
-            .arguments
-            .to_string()
-            .chars()
-            .take(RECEIVED_ARGUMENT_CHARS)
-            .collect();
+    let Some(cmd) = call.arguments.get("command").and_then(Value::as_str) else {
+        let got: String = call.arguments.to_string().chars().take(500).collect();
         return Err(format!(
-            "bash: missing or invalid argument(s) command; nothing was run. Received: {received}"
+            "bash: missing or invalid argument(s) command; nothing was run. Received: {got}"
         ));
     };
-    Ok((command.to_owned(), timeout_of(&call.arguments)?))
-}
-
-fn rejects_transcript(error: &NanocodeError) -> bool {
-    match answered_status(error) {
-        Some(status) => matches!(status, 400 | 422),
-        None => error.to_string().contains("invalid_request_error"),
-    }
-}
-
-fn failure(error: &NanocodeError) -> RunFailure {
-    answered_status(error).map_or_else(
-        || run_failure(error),
-        |status| RunFailure::new(RunFailureKind::from_http_status(status)),
-    )
-}
-
-fn spend_cap(error: &NanocodeError) -> Option<Value> {
-    let NanocodeError::ExecutionPolicy { source, .. } = error else {
-        return None;
+    let timeout = match call.arguments.get("timeout_s").filter(|v| !v.is_null()) {
+        None => BASH_TIMEOUT_SECS,
+        Some(t) => {
+            let secs = t
+                .as_f64()
+                .or_else(|| t.as_str()?.trim().parse::<u64>().ok().map(|s| s as f64))
+                .ok_or("bash: timeout_s must be a number of seconds; nothing was run")?;
+            if !(1.0..=BASH_TIMEOUT_SECS_MAX as f64).contains(&secs) {
+                return Err(format!(
+                    "bash: timeout_s must be between 1 and {BASH_TIMEOUT_SECS_MAX} seconds, got {t}; the command was not run"
+                ));
+            }
+            secs as u64
+        }
     };
-    Some(match source.downcast_ref::<SpendCapReached>()? {
-        SpendCapReached::Exceeded {
-            cap,
-            spent,
-            next_step,
-        } => json!({
-            "reached": "exceeded",
-            "cap_usd": cap.as_f64(),
-            "spent_usd": spent.as_f64(),
-            "next_step_usd": next_step.as_f64(),
-        }),
-        SpendCapReached::Unpriced { cap, model } => json!({
-            "reached": "unpriced",
-            "cap_usd": cap.as_f64(),
-            "model": model,
-        }),
-    })
+    Ok((cmd.to_owned(), timeout))
 }
 
 async fn unless_cancelled<T>(cancel: &Signal, work: impl Future<Output = T>) -> Result<T> {
@@ -349,15 +738,10 @@ async fn unless_cancelled<T>(cancel: &Signal, work: impl Future<Output = T>) -> 
     }
 }
 
-fn cut_off(response: &PiModelResponse) -> bool {
-    response
-        .stop_reason
+fn cut_off(res: &PiModelResponse) -> bool {
+    res.stop_reason
         .as_deref()
-        .is_some_and(|reason| ["max_tokens", "MAX_TOKENS", "incomplete"].contains(&reason))
-}
-
-fn paused(response: &PiModelResponse) -> bool {
-    response.stop_reason.as_deref() == Some("pause_turn")
+        .is_some_and(|r| ["max_tokens", "MAX_TOKENS", "incomplete"].contains(&r))
 }
 
 impl Turn<'_> {
@@ -365,21 +749,15 @@ impl Turn<'_> {
         self.cost_nano_usd = self
             .cost_nano_usd
             .zip(cost)
-            .map(|(total, cost)| total.saturating_add(cost));
+            .map(|(t, c)| t.saturating_add(c));
     }
 
     fn usage(&self, reported: bool) -> TurnUsage {
-        let zero = UsdAmount::default();
-        let cost = self.cost_nano_usd.map(|nano| {
-            EstimatedUsdCost::new(
-                UsdAmount::from_nano_usd(nano),
-                zero,
-                zero,
-                zero,
-                ServiceTier::Standard,
-            )
+        let z = UsdAmount::default();
+        let estimated_cost = self.cost_nano_usd.map(|n| {
+            EstimatedUsdCost::new(UsdAmount::from_nano_usd(n), z, z, z, ServiceTier::Standard)
         });
-        let cost_status = match (&cost, reported) {
+        let cost_status = match (&estimated_cost, reported) {
             (None, _) => CostStatus::Unpriced,
             (Some(_), true) => CostStatus::ReportedByProvider,
             (Some(_), false) => CostStatus::EstimatedFromUsage,
@@ -391,34 +769,14 @@ impl Turn<'_> {
             output_tokens: self.usage.output_tokens,
             reasoning_output_tokens: self.usage.reasoning_output_tokens,
             total_tokens: self.usage.context_tokens(),
-            estimated_cost: cost,
+            estimated_cost,
             cost_status,
         })
     }
 }
 
 impl Inner {
-    pub(crate) fn new(mut config: DriverConfig) -> Self {
-        let folded = std::mem::take(&mut config.initial);
-        let thinking = config.thinking;
-        Self {
-            life: AtomicU8::new(OPEN),
-            busy: AtomicBool::new(false),
-            thinking: Atom::new(thinking),
-            active: Atom::new(None),
-            queue: Atom::new(Vec::new()),
-            published: Atom::new(Arc::new(folded.state().clone())),
-            session: Slot::new(Some(Session {
-                folded,
-                log: config.fact_log.clone(),
-            })),
-            model_calls: AtomicU32::new(0),
-            deadline: config.deadline.map(Reminders::new),
-            config,
-        }
-    }
-
-    pub(crate) fn life(&self) -> u8 {
+    fn life(&self) -> u8 {
         self.life.load(Ordering::Acquire)
     }
 
@@ -427,20 +785,20 @@ impl Inner {
     }
 
     fn spent_now(&self) -> Option<u64> {
-        self.config
+        self.h
             .spend
             .as_ref()
-            .and_then(|spend| spend.spent())
+            .and_then(|s| s.spent())
             .map(UsdAmount::nano_usd)
     }
 
-    pub(crate) fn checkpoint(&self) -> SessionCheckpoint {
+    fn checkpoint(&self) -> SessionCheckpoint {
         SessionCheckpoint::native(
-            self.config.session_id.clone(),
-            self.config.model.clone(),
+            self.session_id.clone(),
+            self.model.clone(),
             *self.thinking.get(),
-            self.config.lineage.clone(),
-            self.config.session_id.clone(),
+            self.lineage.clone(),
+            self.session_id.clone(),
             None,
             true,
             self.checkpoint_value(),
@@ -449,16 +807,16 @@ impl Inner {
 
     fn checkpoint_value(&self) -> Value {
         serde_json::to_value(FreehandCheckpoint {
-            format: FORMAT.to_owned(),
-            model: self.config.model.as_str().to_owned(),
+            format: FORMAT.into(),
+            model: self.model.as_str().to_owned(),
             thinking: *self.thinking.get(),
-            state: self.published.read(|state| (**state).clone()),
+            state: self.published.read(|s| (**s).clone()),
         })
-        .unwrap_or_else(|error| unreachable!("a freehand checkpoint encodes: {error}"))
+        .unwrap_or_else(|e| unreachable!("a freehand checkpoint encodes: {e}"))
     }
 
-    pub(crate) async fn persist(&self) -> Result<()> {
-        let Some(durable) = &self.config.durable else {
+    async fn persist(&self) -> Result<()> {
+        let Some(durable) = &self.durable else {
             return Ok(());
         };
         let encoded = EncodedPayload::encode(&self.checkpoint_value()).map_err(agent_error)?;
@@ -473,7 +831,7 @@ impl Inner {
         self.persist().await
     }
 
-    pub(crate) async fn decide_idle(&self, decision: FreehandDecision) -> Result<bool> {
+    async fn decide_idle(&self, decision: FreehandDecision) -> Result<bool> {
         if self.busy.swap(true, Ordering::AcqRel) {
             return Ok(false);
         }
@@ -481,43 +839,43 @@ impl Inner {
             self.busy.store(false, Ordering::Release);
             return Ok(false);
         };
-        let decided = Self::decide_alone(&mut session, decision).await;
+        let decided = if session.log.is_none() {
+            session.decide(decision).await.map(drop)
+        } else {
+            async {
+                let turn = format!("idle-{}", nanocode_platform::uuid_v7());
+                session
+                    .record(Fact::Input(Input {
+                        turn: turn.clone(),
+                        kind: InputKind::Harness,
+                        value: raw(&Value::Null)?,
+                        metadata: raw(&Value::Null)?,
+                        hand: None,
+                        first: None,
+                        session_id: None,
+                        item_id: None,
+                    }))
+                    .await?;
+                let last = session.decide(decision).await?;
+                session
+                    .record(Fact::Marker(Marker::Status {
+                        turn,
+                        status: TurnStatus::Finished {
+                            last,
+                            outcome: Outcome::Completed,
+                            result: raw(&Value::Null)?,
+                            cost_usd: None,
+                        },
+                    }))
+                    .await
+                    .map(drop)
+            }
+            .await
+        };
         let published = self.publish(&session).await;
         self.session.put(session);
         self.busy.store(false, Ordering::Release);
         decided.and(published).map(|()| true)
-    }
-
-    async fn decide_alone(session: &mut Session, decision: FreehandDecision) -> Result<()> {
-        if session.log.is_none() {
-            return session.decide(decision).await.map(drop);
-        }
-        let turn = format!("idle-{}", nanocode_platform::uuid_v7());
-        session
-            .record(Fact::Input(Input {
-                turn: turn.clone(),
-                kind: InputKind::Harness,
-                value: raw(&Value::Null)?,
-                metadata: raw(&Value::Null)?,
-                hand: None,
-                first: None,
-                session_id: None,
-                item_id: None,
-            }))
-            .await?;
-        let last = session.decide(decision).await?;
-        session
-            .record(Fact::Marker(Marker::Status {
-                turn,
-                status: TurnStatus::Finished {
-                    last,
-                    outcome: Outcome::Completed,
-                    result: raw(&Value::Null)?,
-                    cost_usd: None,
-                },
-            }))
-            .await
-            .map(drop)
     }
 
     fn accepted(&self, turn: &Turn<'_>, item: &str, kind: &str, id: Option<&str>, prompt: &Prompt) {
@@ -525,7 +883,7 @@ impl Inner {
             &turn.prompt.events,
             AgentEventKind::InputAccepted,
             &json!({
-                "session_id": self.config.session_id,
+                "session_id": self.session_id,
                 "turn_id": turn.turn_id,
                 "item_id": format!("{}:{item}", turn.turn_id),
                 "kind": kind,
@@ -548,15 +906,15 @@ impl Inner {
     }
 
     fn payload(&self, extra: Value) -> Value {
-        let mut payload = json!({
-            "model": self.config.model.as_str(),
-            "transport": self.config.wire.protocol.transport_label(),
+        let mut p = json!({
+            "model": self.model.as_str(),
+            "transport": self.wire.protocol.transport_label(),
             "orchestration": FAMILY,
         });
-        if let (Some(payload), Value::Object(extra)) = (payload.as_object_mut(), extra) {
-            payload.extend(extra);
+        if let (Some(p), Value::Object(extra)) = (p.as_object_mut(), extra) {
+            p.extend(extra);
         }
-        payload
+        p
     }
 
     async fn run(
@@ -582,100 +940,114 @@ impl Inner {
         let outcome = match self.session.take() {
             Some(mut session) => {
                 let outcome = self.turn(&mut session, &mut turn).await;
-                let outcome = match self.close(&mut session, &turn, &outcome).await {
-                    Ok(()) => outcome,
-                    Err(error) => outcome.and(Err(error)),
-                };
+                let closed = async {
+                    let interrupted = turn.begun
+                        && self.life() == OPEN
+                        && matches!(outcome, Err(NanocodeError::TurnCancelled));
+                    if interrupted {
+                        session
+                            .settle_calls("[interrupted by the user before this finished]")
+                            .await?;
+                        session
+                            .append(vec![
+                                self.wire
+                                    .note("[harness] the user interrupted your previous turn."),
+                            ])
+                            .await?;
+                    }
+                    if interrupted || outcome.is_ok() {
+                        session
+                            .decide(FreehandDecision::TurnFinished {
+                                request_id: turn.request_id.clone(),
+                            })
+                            .await?;
+                    }
+                    self.publish(&session).await
+                }
+                .await;
                 self.session.put(session);
-                outcome
+                outcome.and_then(|res| closed.map(|()| res))
             }
             None => Err(NanocodeError::AgentStopped),
         };
         self.active.set(None);
         self.busy.store(false, Ordering::Release);
-        self.ended(&events, &turn, &outcome, elapsed_ns(started));
-        outcome
-    }
-
-    async fn close(
-        &self,
-        session: &mut Session,
-        turn: &Turn<'_>,
-        outcome: &Result<TurnResult>,
-    ) -> Result<()> {
-        let interrupted = turn.begun
-            && self.life() == OPEN
-            && matches!(outcome, Err(NanocodeError::TurnCancelled));
-        if interrupted {
-            session.settle_calls(INTERRUPTED_RESULT).await?;
-            let note = self.config.wire.note(INTERRUPTED_NOTE);
-            session.append(vec![note]).await?;
-        }
-        if interrupted || outcome.is_ok() {
-            session
-                .decide(FreehandDecision::TurnFinished {
-                    request_id: turn.request_id.clone(),
-                })
-                .await?;
-        }
-        self.publish(session).await
-    }
-
-    fn ended(
-        &self,
-        events: &AgentEventPublisher,
-        turn: &Turn<'_>,
-        outcome: &Result<TurnResult>,
-        duration_ns: u64,
-    ) {
+        let duration_ns = elapsed_ns(started);
         let usage = turn.usage(self.spent_now().is_some());
-        match outcome {
-            Ok(result) => emit(
-                events,
+        match &outcome {
+            Ok(res) => emit(
+                &events,
                 AgentEventKind::RunCompleted,
                 &self.payload(json!({
                     "status": "completed",
                     "duration_ns": duration_ns,
-                    "final_message": result.final_message,
+                    "final_message": res.final_message,
                     "estimated_cost": usage.estimated_cost(),
                 })),
             ),
-            Err(error) => {
-                let status = match error {
-                    NanocodeError::TurnCancelled | NanocodeError::TurnStopped => "cancelled",
-                    _ => "failed",
+            Err(err) => {
+                let status = if matches!(
+                    err,
+                    NanocodeError::TurnCancelled | NanocodeError::TurnStopped
+                ) {
+                    "cancelled"
+                } else {
+                    "failed"
+                };
+                let failure = answered_status(err).map_or_else(
+                    || run_failure(err),
+                    |s| RunFailure::new(RunFailureKind::from_http_status(s)),
+                );
+                let cap = match err {
+                    NanocodeError::ExecutionPolicy { source, .. } => {
+                        source.downcast_ref::<SpendCapReached>().map(|r| match r {
+                            SpendCapReached::Exceeded {
+                                cap,
+                                spent,
+                                next_step,
+                            } => json!({
+                                "reached": "exceeded", "cap_usd": cap.as_f64(),
+                                "spent_usd": spent.as_f64(), "next_step_usd": next_step.as_f64(),
+                            }),
+                            SpendCapReached::Unpriced { cap, model } => json!({
+                                "reached": "unpriced", "cap_usd": cap.as_f64(), "model": model,
+                            }),
+                        })
+                    }
+                    _ => None,
                 };
                 emit(
-                    events,
+                    &events,
                     AgentEventKind::RunError,
-                    &json!({ "message": error.to_string() }),
+                    &json!({ "message": err.to_string() }),
                 );
                 emit(
-                    events,
+                    &events,
                     AgentEventKind::RunFailed,
                     &self.payload(json!({
                         "status": status,
-                        "failure": failure(error),
+                        "failure": failure,
                         "duration_ns": duration_ns,
                         "estimated_cost": usage.estimated_cost(),
-                        "spend_cap": spend_cap(error),
+                        "spend_cap": cap,
                     })),
                 );
             }
         }
+        outcome
     }
 
     async fn begin(&self, session: &mut Session, turn: &mut Turn<'_>) -> Result<Option<String>> {
         if session.state().template.is_none() {
-            let wire = self.config.wire.clone();
-            let system_prompt = system_prompt(
-                &transcript_path(&self.config.directory),
+            let wire = self.wire.clone();
+            let sp = system_prompt(
+                &transcript_path(&self.directory),
                 wire.image_part(),
-                self.config.instructions.as_deref(),
+                self.h.instructions.as_deref(),
             );
             session
                 .decide(FreehandDecision::Template(Template {
-                    system_prompt,
+                    system_prompt: sp,
                     wire,
                 }))
                 .await?;
@@ -685,15 +1057,35 @@ impl Inner {
         if self.stopping(turn.cancel) {
             return Err(NanocodeError::TurnCancelled);
         }
-        let items = (!resuming).then(|| self.admitted(turn));
-        self.started(turn);
+        let items = (!resuming).then(|| {
+            let p = turn.prompt;
+            self.accepted(turn, "prompt", "prompt", p.request_id.as_deref(), &p.prompt);
+            let mut items = self.wire.user(prompt_content(&p.prompt));
+            for (id, steer) in &p.carried_steers {
+                self.steered(turn, Some(id), steer);
+                items.extend(self.wire.user(prompt_content(steer)));
+            }
+            items
+        });
+        let thinking = *self.thinking.get();
+        emit(
+            &turn.prompt.events,
+            AgentEventKind::RunStarted,
+            &self.payload(json!({
+                "effort": thinking.as_str(),
+                "reasoning_mode": if thinking == Thinking::None { "disabled" } else { "standard" },
+            })),
+        );
         let unanswered = if mutated(Mutation::OpenCallUnsettled) {
             0
         } else {
-            session.settle_calls(NO_RESULT).await?
+            session.settle_calls("[harness] this tool call has no result: the agent process stopped before it returned").await?
         };
         if unanswered > 0 {
-            turn.notes.push(no_result_note(unanswered));
+            turn.notes.push(format!(
+                "[harness] {unanswered} tool call(s) had no result because the agent process stopped before \
+                 they returned; each got an error result. Re-run them if still needed."
+            ));
         }
         if session.state().metered_turn < session.state().turn {
             self.meter(session, turn).await?;
@@ -712,38 +1104,16 @@ impl Inner {
         Ok(None)
     }
 
-    fn admitted(&self, turn: &mut Turn<'_>) -> Vec<Value> {
-        let prompt = turn.prompt;
-        self.accepted(
-            turn,
-            "prompt",
-            "prompt",
-            prompt.request_id.as_deref(),
-            &prompt.prompt,
-        );
-        let mut items = self.config.wire.user(prompt_content(&prompt.prompt));
-        for (id, steer) in &prompt.carried_steers {
-            self.steered(turn, Some(id), steer);
-            items.extend(self.config.wire.user(prompt_content(steer)));
-        }
-        items
-    }
-
-    fn started(&self, turn: &Turn<'_>) {
-        let thinking = *self.thinking.get();
-        emit(
-            &turn.prompt.events,
-            AgentEventKind::RunStarted,
-            &self.payload(json!({
-                "effort": thinking.as_str(),
-                "reasoning_mode": if thinking == Thinking::None { "disabled" } else { "standard" },
-            })),
-        );
-    }
-
     async fn turn(&self, session: &mut Session, turn: &mut Turn<'_>) -> Result<TurnResult> {
+        let replied = |t: &Turn<'_>, msg| TurnResult {
+            request_id: t.prompt.request_id.clone(),
+            turn_id: Some(t.turn_id.clone()),
+            final_message: msg,
+            usage: Some(t.usage(self.spent_now().is_some())),
+            boundary: None,
+        };
         if let Some(reply) = self.begin(session, turn).await? {
-            return Ok(self.replied(turn, reply));
+            return Ok(replied(turn, reply));
         }
         let mut empty_replies = 0;
         for _ in 0..TURNS_MAX {
@@ -751,24 +1121,40 @@ impl Inner {
                 return Err(NanocodeError::TurnCancelled);
             }
             self.drain(session, turn).await?;
-            admit(
-                self.config.spend_cap,
-                session.state(),
-                self.config.model.as_str(),
-            )?;
-            let before = self.spent_now();
-            let started = nanocode_platform::now();
+            if let Some(cap) = self.h.spend_cap {
+                let s = session.state();
+                if s.unpriced {
+                    return Err(SpendCapReached::Unpriced {
+                        cap,
+                        model: self.model.as_str().to_owned(),
+                    }
+                    .into());
+                }
+                let spent = UsdAmount::from_nano_usd(s.spent_nano_usd);
+                let next_step = UsdAmount::from_nano_usd(s.last_step_nano_usd);
+                if (spent >= cap || spent.saturating_add(next_step) > cap)
+                    && !mutated(Mutation::SpendCapIgnored)
+                {
+                    return Err(SpendCapReached::Exceeded {
+                        cap,
+                        spent,
+                        next_step,
+                    }
+                    .into());
+                }
+            }
+            let (before, started) = (self.spent_now(), nanocode_platform::now());
             let response = match self.step(session, turn).await {
-                Err(error) if session.state().before_edit.is_some() => {
-                    self.reject_edit(session, turn, error).await?;
+                Err(err) if session.state().before_edit.is_some() => {
+                    self.reject_edit(session, turn, err).await?;
                     continue;
                 }
-                stepped => stepped?,
+                res => res?,
             };
-            let stepped = self
+            let reply = match self
                 .stepped(session, turn, response, before, elapsed_ns(started))
-                .await?;
-            let reply = match stepped {
+                .await?
+            {
                 Stepped::Empty => {
                     empty_replies += 1;
                     if empty_replies >= EMPTY_REPLIES_MAX {
@@ -778,20 +1164,19 @@ impl Inner {
                     }
                     continue;
                 }
-                Stepped::Tools(response, seq) => {
-                    self.tools(session, turn, &response, seq).await?;
+                Stepped::Tools(res, seq) => {
+                    self.tools(session, turn, &res, seq).await?;
                     None
                 }
                 Stepped::Cut => None,
-                Stepped::Reply(reply) => Some(reply),
+                Stepped::Reply(r) => Some(r),
             };
             empty_replies = 0;
             self.meter(session, turn).await?;
-            match reply {
-                Some(reply) if self.queue.read(Vec::is_empty) => {
-                    return Ok(self.replied(turn, reply));
-                }
-                _ => {}
+            if let Some(reply) = reply
+                && self.queue.read(Vec::is_empty)
+            {
+                return Ok(replied(turn, reply));
             }
         }
         Err(NanocodeError::InvalidRequest(format!(
@@ -799,26 +1184,15 @@ impl Inner {
         )))
     }
 
-    fn replied(&self, turn: &Turn<'_>, final_message: String) -> TurnResult {
-        TurnResult {
-            request_id: turn.prompt.request_id.clone(),
-            turn_id: Some(turn.turn_id.clone()),
-            final_message,
-            usage: Some(turn.usage(self.spent_now().is_some())),
-            boundary: None,
-        }
-    }
-
     async fn drain(&self, session: &mut Session, turn: &mut Turn<'_>) -> Result<()> {
-        let queued = self.queue.update(std::mem::take);
         let mut items = Vec::new();
-        for queued in queued {
+        for queued in self.queue.update(std::mem::take) {
             match queued {
                 Queued::Steer { id, prompt } => {
                     self.steered(turn, id.as_deref(), &prompt);
-                    items.extend(self.config.wire.user(prompt_content(&prompt)));
+                    items.extend(self.wire.user(prompt_content(&prompt)));
                 }
-                Queued::Note(text) => items.push(self.config.wire.note(&text)),
+                Queued::Note(text) => items.push(self.wire.note(&text)),
                 Queued::Thinking(thinking) => {
                     session
                         .decide(FreehandDecision::Settings { thinking })
@@ -829,10 +1203,10 @@ impl Inner {
         if let Some(notice) = self.deadline.as_ref().and_then(Reminders::notice) {
             items.push(self.noticed(turn, &format!("[harness] {notice}")));
         }
-        if items.is_empty() {
-            return Ok(());
+        if !items.is_empty() {
+            session.append(items).await?;
         }
-        session.append(items).await
+        Ok(())
     }
 
     fn noticed(&self, turn: &Turn<'_>, text: &str) -> Value {
@@ -841,110 +1215,100 @@ impl Inner {
             AgentEventKind::ContextNotice,
             &json!({ "role": "user", "text": text }),
         );
-        self.config.wire.note(text)
+        self.wire.note(text)
     }
 
     async fn step(&self, session: &Session, turn: &Turn<'_>) -> Result<PiModelResponse> {
-        self.reachable()?;
+        let specs = self
+            .runtime
+            .try_model_specs(&self.session_id)
+            .map_err(NanocodeError::InvalidRequest)?;
+        if !specs.iter().any(|t| t.name() == BASH) {
+            let names: Vec<_> = specs.iter().map(|t| t.name()).collect();
+            return Err(NanocodeError::InvalidRequest(format!(
+                "the freehand harness runs commands through a hand's bash tool, and this session's tools are: {}",
+                names.join(", ")
+            )));
+        }
         let state = session.state();
         let tools = [bash_spec()];
-        let request = StepRequest {
-            session_id: &self.config.session_id,
+        let req = StepRequest {
+            session_id: &self.session_id,
             system_prompt: state
                 .template
                 .as_ref()
-                .map_or("", |template| template.system_prompt.as_str()),
+                .map_or("", |t| t.system_prompt.as_str()),
             items: &state.items,
             tools: &tools,
             thinking: *self.thinking.get(),
-            max_output_tokens: self.config.max_output_tokens,
-            cache_retention: self.config.cache_retention,
-            headless: self.config.headless,
+            max_output_tokens: self.h.max_output_tokens,
+            cache_retention: self.h.cache_retention.unwrap_or_default(),
+            headless: self.h.headless,
             model_call_index: self.model_calls.fetch_add(1, Ordering::AcqRel),
         };
-        let call = self
-            .config
-            .wire
-            .call(&self.config.endpoints, &request, &turn.prompt.events);
-        unless_cancelled(turn.cancel, call).await?
-    }
-
-    fn reachable(&self) -> Result<()> {
-        let tools = self
-            .config
-            .runtime
-            .try_model_specs(&self.config.session_id)
-            .map_err(NanocodeError::InvalidRequest)?;
-        if tools.iter().any(|tool| tool.name() == BASH) {
-            return Ok(());
-        }
-        let names: Vec<&str> = tools.iter().map(|tool| tool.name()).collect();
-        Err(NanocodeError::InvalidRequest(format!(
-            "the freehand harness runs commands through a hand's bash tool, and this session's tools are: {}",
-            names.join(", ")
-        )))
+        unless_cancelled(
+            turn.cancel,
+            self.wire.call(&self.h.endpoints, &req, &turn.prompt.events),
+        )
+        .await?
     }
 
     async fn reject_edit(
         &self,
         session: &mut Session,
         turn: &Turn<'_>,
-        error: NanocodeError,
+        err: NanocodeError,
     ) -> Result<()> {
-        if !rejects_transcript(&error) || mutated(Mutation::RejectedEditKept) {
-            return Err(error);
+        let status = answered_status(&err);
+        let rejects = status.map_or_else(
+            || err.to_string().contains("invalid_request_error"),
+            |s| matches!(s, 400 | 422),
+        );
+        if !rejects || mutated(Mutation::RejectedEditKept) {
+            return Err(err);
         }
         session.decide(FreehandDecision::EditRejected).await?;
-        let reason = answered_status(&error).map_or_else(
-            || "stream validation".to_owned(),
-            |status| format!("HTTP {status}"),
-        );
-        let detail: String = error.to_string().chars().take(REJECTION_CHARS).collect();
+        let reason = status.map_or_else(|| "stream validation".into(), |s| format!("HTTP {s}"));
+        let detail: String = err.to_string().chars().take(1_500).collect();
         let note = self.noticed(
             turn,
-            &format!(
-                "[harness] the API rejected your edited transcript ({reason}); the last accepted transcript was restored. Error: {detail}"
-            ),
+            &format!("[harness] the API rejected your edited transcript ({reason}); the last accepted transcript was restored. Error: {detail}"),
         );
         session.append(vec![note]).await
-    }
-
-    fn cost(&self, before: Option<u64>, usage: &PiUsage) -> Option<u64> {
-        match self.spent_now() {
-            Some(now) => Some(now.saturating_sub(before.unwrap_or_default())),
-            None => list_price(
-                self.config.model.as_str(),
-                usage,
-                self.config.cache_retention,
-            )
-            .map(UsdAmount::nano_usd),
-        }
     }
 
     async fn stepped(
         &self,
         session: &mut Session,
         turn: &mut Turn<'_>,
-        mut response: PiModelResponse,
+        mut res: PiModelResponse,
         before: Option<u64>,
         duration_ns: u64,
     ) -> Result<Stepped> {
-        let cost_nano_usd = self.cost(before, &response.usage);
-        turn.usage.accumulate(&response.usage);
-        turn.spent(cost_nano_usd);
-        response
-            .reported_model
-            .get_or_insert_with(|| self.config.model.as_str().to_owned());
-        response.provider.get_or_insert(self.config.wire.protocol);
-        if response.stop_reason.as_deref() == Some("refusal") {
-            response.content.clear();
+        let cost = match self.spent_now() {
+            Some(now) => Some(now.saturating_sub(before.unwrap_or_default())),
+            None => list_price(
+                self.model.as_str(),
+                &res.usage,
+                self.h.cache_retention.unwrap_or_default(),
+            )
+            .map(UsdAmount::nano_usd),
+        };
+        turn.usage.accumulate(&res.usage);
+        turn.spent(cost);
+        res.reported_model
+            .get_or_insert_with(|| self.model.as_str().to_owned());
+        res.provider.get_or_insert(self.wire.protocol);
+        let refused = res.stop_reason.as_deref() == Some("refusal");
+        if refused {
+            res.content.clear();
         }
         let seq = session
             .record(Fact::ModelOut(ModelOut {
                 turn: turn.request_id.clone(),
                 response: raw(&StepOut {
-                    response: response.clone(),
-                    cost_nano_usd,
+                    response: res.clone(),
+                    cost_nano_usd: cost,
                 })?,
                 content: None,
                 duration_ns: Some(duration_ns),
@@ -954,134 +1318,107 @@ impl Inner {
                 replayed: false,
             }))
             .await?;
-        if response.stop_reason.as_deref() == Some("refusal") {
+        if refused {
             return Err(NanocodeError::InvalidRequest(
                 "the model's safety classifier declined this turn; nothing from that response was kept or run".into(),
             ));
         }
-        let cut = cut_off(&response);
+        let cut = cut_off(&res);
         if cut {
             turn.notes.push(format!(
                 "[harness] the model response was cut off: {}",
-                json!({ "reason": response.stop_reason })
+                json!({ "reason": res.stop_reason })
             ));
         }
-        if !response.tool_calls().is_empty() {
-            return Ok(Stepped::Tools(response, seq));
+        if !res.tool_calls().is_empty() {
+            return Ok(Stepped::Tools(res, seq));
         }
-        if cut || paused(&response) {
+        if cut || res.stop_reason.as_deref() == Some("pause_turn") {
             return Ok(Stepped::Cut);
         }
-        Ok(match session.state().reply.clone() {
-            Some(reply) => Stepped::Reply(reply),
-            None => Stepped::Empty,
-        })
+        Ok(session
+            .state()
+            .reply
+            .clone()
+            .map_or(Stepped::Empty, Stepped::Reply))
     }
 
     async fn tools(
         &self,
         session: &mut Session,
         turn: &mut Turn<'_>,
-        response: &PiModelResponse,
+        res: &PiModelResponse,
         model_out: u64,
     ) -> Result<()> {
-        let cut = self.config.wire.protocol == ProviderKind::Anthropic && cut_off(response);
-        for (index, call) in response.tool_calls().iter().enumerate() {
+        let cut = self.wire.protocol == ProviderKind::Anthropic && cut_off(res);
+        for (i, call) in res.tool_calls().iter().enumerate() {
             if self.stopping(turn.cancel) {
                 return Err(NanocodeError::TurnCancelled);
             }
             let started = nanocode_platform::now();
             let parsed = if cut {
-                Err(CUT_OFF_RESULT.to_owned())
+                Err("the response was cut off before this call was complete; it was not run".into())
             } else {
                 bash_call(call)
             };
-            self.intend(session, turn, call, model_out, index).await?;
+            if call.name == BASH {
+                session
+                    .record(Fact::Intent(Intent {
+                        turn: turn.prompt.request_id.clone(),
+                        call_id: call.id.clone(),
+                        tool: call.name.clone(),
+                        target: IntentTarget::ToolUse(BlockRef {
+                            model_out,
+                            block: u32::try_from(i).unwrap_or(u32::MAX),
+                        }),
+                        cell: false,
+                    }))
+                    .await?;
+            }
+            emit(
+                &turn.prompt.events,
+                AgentEventKind::ToolCall,
+                &json!({ "call_id": call.id, "tool": call.name, "arguments": call.arguments }),
+            );
             let before = self.spent_now().unwrap_or_default();
             let done = match parsed {
                 Err(reason) => Done::failed(reason),
-                Ok((command, timeout_secs)) => {
-                    let command = Command {
-                        script: &command,
-                        timeout_secs,
-                        output_name: format!("t{:03}_c{}.txt", session.state().turn, index + 1),
-                    };
-                    self.bash(session, turn, call, &command).await?
+                Ok((script, timeout)) => {
+                    let out = format!("t{:03}_c{}.txt", session.state().turn, i + 1);
+                    self.bash(session, turn, call, &script, timeout, &out)
+                        .await?
                 }
             };
             let spent = self.spent_now().unwrap_or_default().saturating_sub(before);
+            let duration_ns = elapsed_ns(started);
             turn.spent(Some(spent));
-            self.finish_call(session, turn, call, done, spent, elapsed_ns(started))
-                .await?;
-        }
-        Ok(())
-    }
-
-    async fn intend(
-        &self,
-        session: &mut Session,
-        turn: &Turn<'_>,
-        call: &PiToolCall,
-        model_out: u64,
-        index: usize,
-    ) -> Result<()> {
-        if call.name == BASH {
+            let shown = done.text.floor_char_boundary(EVENT_RESULT_BYTES);
+            emit(
+                &turn.prompt.events,
+                AgentEventKind::ToolResult,
+                &json!({
+                    "call_id": call.id,
+                    "tool": call.name,
+                    "status": if done.is_error { "failed" } else { "completed" },
+                    "duration_ns": duration_ns,
+                    "result": &done.text[..shown],
+                }),
+            );
             session
-                .record(Fact::Intent(Intent {
-                    turn: turn.prompt.request_id.clone(),
-                    call_id: call.id.clone(),
-                    tool: call.name.clone(),
-                    target: IntentTarget::ToolUse(BlockRef {
-                        model_out,
-                        block: u32::try_from(index).unwrap_or(u32::MAX),
-                    }),
-                    cell: false,
-                }))
+                .answer(
+                    call,
+                    done.text,
+                    done.is_error,
+                    done.synced,
+                    spent,
+                    duration_ns,
+                )
                 .await?;
+            if let Some(edit) = done.edit {
+                self.adopt(session, turn, edit).await?;
+            }
         }
-        emit(
-            &turn.prompt.events,
-            AgentEventKind::ToolCall,
-            &json!({ "call_id": call.id, "tool": call.name, "arguments": call.arguments }),
-        );
         Ok(())
-    }
-
-    async fn finish_call(
-        &self,
-        session: &mut Session,
-        turn: &mut Turn<'_>,
-        call: &PiToolCall,
-        done: Done,
-        spent: u64,
-        duration_ns: u64,
-    ) -> Result<()> {
-        let shown = done.text.floor_char_boundary(EVENT_RESULT_BYTES);
-        emit(
-            &turn.prompt.events,
-            AgentEventKind::ToolResult,
-            &json!({
-                "call_id": call.id,
-                "tool": call.name,
-                "status": if done.is_error { "failed" } else { "completed" },
-                "duration_ns": duration_ns,
-                "result": &done.text[..shown],
-            }),
-        );
-        session
-            .answer(
-                call,
-                done.text,
-                done.is_error,
-                done.synced,
-                spent,
-                duration_ns,
-            )
-            .await?;
-        match done.edit {
-            Some(edit) => self.adopt(session, turn, edit).await,
-            None => Ok(()),
-        }
     }
 
     async fn bash(
@@ -1089,165 +1426,101 @@ impl Inner {
         session: &mut Session,
         turn: &mut Turn<'_>,
         call: &PiToolCall,
-        command: &Command<'_>,
+        script: &str,
+        timeout: u64,
+        out: &str,
     ) -> Result<Done> {
-        let turn_id = turn.turn_id.clone();
-        let context = ToolContext::new(
-            self.config.model.as_str(),
-            &self.config.session_id,
-            &call.id,
-            &[],
-            0,
-        )
-        .with_turn_id(Some(&turn_id))
-        .with_root_session_id(Some(&self.config.lineage.root_session_id));
-        let machine = Machine {
-            runtime: &self.config.runtime,
-            context,
-            directory: &self.config.directory,
+        let tid = turn.turn_id.clone();
+        let ctx = ToolContext::new(self.model.as_str(), &self.session_id, &call.id, &[], 0)
+            .with_turn_id(Some(&tid))
+            .with_root_session_id(Some(&self.lineage.root_session_id));
+        let m = Machine {
+            runtime: &self.runtime,
+            context: ctx,
+            directory: &self.directory,
         };
+        let proto = self.wire.protocol;
         let mut synced = session.state().synced.clone();
         for _ in 0..START_ATTEMPTS {
             let state = session.state();
-            let attempt = self.attempt(state, &machine, command, synced.as_ref());
-            match unless_cancelled(turn.cancel, attempt).await? {
-                Ok(Attempt::Done(done)) => return Ok(done),
-                Ok(Attempt::Stale(None)) => synced = None,
-                Ok(Attempt::Stale(Some(edit))) => {
-                    synced = Some(edit.covers.synced(edit.sum.clone(), false));
-                    let unedited = edit
-                        .items
-                        .as_ref()
-                        .is_ok_and(|items| state.items.starts_with(items));
-                    if !unedited {
-                        self.adopt(session, turn, edit).await?;
-                    }
-                }
-                Err(error) => {
-                    return Ok(Done::failed(format!(
-                        "bash: the tool call failed ({error})"
-                    )));
-                }
+            let ran = match unless_cancelled(
+                turn.cancel,
+                m.run(script, timeout, out, proto, &state.items, synced.as_ref()),
+            )
+            .await?
+            {
+                Ok(r) => r,
+                Err(e) => return Ok(Done::failed(format!("bash: the tool call failed ({e})"))),
+            };
+            if let Ran::Finished {
+                shown,
+                before,
+                after,
+            } = ran
+            {
+                let (on_disk, tail_start) = (state.items.len(), state.step_start);
+                let edit = if before == after {
+                    None
+                } else {
+                    let fetched =
+                        unless_cancelled(turn.cancel, m.fetch_edit(proto, &state.items)).await?;
+                    Some(match fetched {
+                        Ok((items, sum)) => Edit(items, sum, on_disk, tail_start),
+                        Err(e) => Edit(Err(e), after.clone(), on_disk, tail_start),
+                    })
+                };
+                let sum = edit.as_ref().map_or(after, |e| e.1.clone());
+                let synced = Some(Synced {
+                    sum,
+                    items: on_disk,
+                    tail_start,
+                    canonical: edit.is_none(),
+                });
+                return Ok(Done {
+                    text: shown,
+                    is_error: false,
+                    synced,
+                    edit,
+                });
+            }
+            let (on_disk, tail_start) = state
+                .synced
+                .as_ref()
+                .map_or((0, 0), |s| (s.items, s.tail_start));
+            let Ok((items, sum)) =
+                unless_cancelled(turn.cancel, m.fetch_edit(proto, &state.items)).await?
+            else {
+                synced = None;
+                continue;
+            };
+            synced = Some(Synced {
+                sum: sum.clone(),
+                items: on_disk,
+                tail_start,
+                canonical: false,
+            });
+            if !items.as_ref().is_ok_and(|it| state.items.starts_with(it)) {
+                self.adopt(session, turn, Edit(items, sum, on_disk, tail_start))
+                    .await?;
             }
         }
         Ok(Done::failed(
             "bash: the transcript kept changing while the command waited to start; it was not run"
-                .to_owned(),
+                .into(),
         ))
     }
 
-    async fn attempt(
+    async fn adopt(
         &self,
-        state: &FreehandFold,
-        machine: &Machine<'_>,
-        command: &Command<'_>,
-        synced: Option<&Synced>,
-    ) -> std::result::Result<Attempt, String> {
-        let protocol = self.config.wire.protocol;
-        let Ran::Finished {
-            shown,
-            before,
-            after,
-        } = machine.run(command, protocol, &state.items, synced).await?
-        else {
-            let covers = state
-                .synced
-                .as_ref()
-                .map_or_else(Covers::default, |synced| Covers {
-                    on_disk: synced.items,
-                    tail_start: synced.tail_start,
-                });
-            return Ok(Attempt::Stale(
-                self.fetch_edit(machine, state, covers).await.ok(),
-            ));
-        };
-        let covers = Covers {
-            on_disk: state.items.len(),
-            tail_start: state.step_start,
-        };
-        let edit = if before == after {
-            None
-        } else {
-            Some(match self.fetch_edit(machine, state, covers).await {
-                Ok(edit) => edit,
-                Err(error) => Edit {
-                    items: Err(error),
-                    sum: after.clone(),
-                    covers,
-                },
-            })
-        };
-        let canonical = edit.is_none();
-        let sum = edit.as_ref().map_or(after, |edit| edit.sum.clone());
-        Ok(Attempt::Done(Done {
-            text: shown,
-            is_error: false,
-            synced: Some(covers.synced(sum, canonical)),
-            edit,
-        }))
-    }
-
-    async fn fetch_edit(
-        &self,
-        machine: &Machine<'_>,
-        state: &FreehandFold,
-        covers: Covers,
-    ) -> std::result::Result<Edit, String> {
-        let protocol = self.config.wire.protocol;
-        let Fetched { bytes, sum } = machine
-            .fetch(&transcript_path(&self.config.directory))
-            .await?;
-        let mut items = match transcript::parse(&bytes) {
-            Ok(items) => items,
-            Err(error) => {
-                return Ok(Edit {
-                    items: Err(error),
-                    sum,
-                    covers,
-                });
-            }
-        };
-        let known = transcript::images(protocol, &state.items);
-        let mut images = BTreeMap::new();
-        for pointer in transcript::pointers(protocol, &mut items) {
-            if images.contains_key(&pointer) {
-                continue;
-            }
-            let image = match known.get(&pointer) {
-                Some(image) => Ok(image.clone()),
-                None => self.read_image(machine, &pointer).await,
-            };
-            images.insert(pointer, image);
-        }
-        transcript::hydrate(protocol, &mut items, &images);
-        Ok(Edit {
-            items: Ok(items),
-            sum,
-            covers,
-        })
-    }
-
-    async fn read_image(
-        &self,
-        machine: &Machine<'_>,
-        pointer: &str,
-    ) -> std::result::Result<transcript::Image, String> {
-        let path = pointer.strip_prefix("file://").unwrap_or(pointer);
-        let bytes = machine.fetch(path).await?.bytes;
-        let mime =
-            transcript::mime_of(&bytes).ok_or("not a supported PNG, JPEG, GIF or WEBP image.")?;
-        Ok(transcript::Image {
-            mime: mime.to_owned(),
-            data: nanocode_sys::base64::STANDARD.encode(&bytes),
-        })
-    }
-
-    async fn adopt(&self, session: &mut Session, turn: &mut Turn<'_>, edit: Edit) -> Result<()> {
-        let edited = match edit.items {
-            Ok(edited) => edited,
-            Err(error) => {
+        session: &mut Session,
+        turn: &mut Turn<'_>,
+        Edit(items, sum, on_disk, tail): Edit,
+    ) -> Result<()> {
+        let edited = match items {
+            Ok(it) => it,
+            Err(err) => {
                 turn.notes.push(format!(
-                    "[harness] transcript.json was edited but could not be loaded ({error}); the previous transcript is used."
+                    "[harness] transcript.json was edited but could not be loaded ({err}); the previous transcript is used."
                 ));
                 return Ok(());
             }
@@ -1256,31 +1529,27 @@ impl Inner {
             return Ok(());
         }
         let state = session.state();
-        let before = edit.covers.on_disk;
         let after = edited.len();
-        let adopted = transcript::adopt(
-            self.config.wire.protocol,
+        let (items, kept_n) = adopt(
+            self.wire.protocol,
             &state.items,
-            state.step_start.min(edit.covers.tail_start),
-            edit.covers.on_disk,
+            state.step_start.min(tail),
+            on_disk,
             edited,
         );
-        let kept = if adopted.kept > 0 {
-            format!(
-                "; the {} items of the current turn were appended after them",
-                adopted.kept
-            )
+        let kept = if kept_n > 0 {
+            format!("; the {kept_n} items of the current turn were appended after them")
         } else {
             String::new()
         };
         turn.notes.push(format!(
-            "[harness] loaded your edited transcript.json ({before} -> {after} items{kept})."
+            "[harness] loaded your edited transcript.json ({on_disk} -> {after} items{kept})."
         ));
         let decision = FreehandDecision::Edited {
-            items: adopted.items,
-            kept: adopted.kept,
+            items,
+            kept: kept_n,
             synced: Synced {
-                sum: edit.sum,
+                sum,
                 items: after,
                 tail_start: after,
                 canonical: false,
@@ -1291,7 +1560,7 @@ impl Inner {
                 .folded
                 .state_mut()
                 .apply(0, Fact::Decision(Decision::Backend(&decision)))
-                .map_err(|error| store_error(error.into()));
+                .map_err(|e| store_err(e.into()));
         }
         session.decide(decision).await.map(drop)
     }
@@ -1303,18 +1572,18 @@ impl Inner {
             items.push(self.noticed(turn, &notes));
         }
         if !mutated(Mutation::StatusLineOmitted) {
-            let line = status_line(
-                session.state(),
-                self.config.window,
-                nanocode_platform::unix_millis(),
-            );
+            let win = self
+                .h
+                .auto_compact_window_tokens
+                .or(self.h.context_window_tokens);
+            let line = status_line(session.state(), win, nanocode_platform::unix_millis());
             items.push(self.noticed(turn, &line));
         }
         session.decide(FreehandDecision::Metered { items }).await?;
         self.publish(session).await
     }
 
-    pub(crate) async fn title(
+    async fn title(
         &self,
         content: &str,
         model: &ModelSelection,
@@ -1323,11 +1592,10 @@ impl Inner {
         let Some(input) = nanocode_agent_core::title::input(content) else {
             return Ok(None);
         };
-        let wire = Wire::choose(model.as_str(), &self.config.endpoints)?;
+        let wire = Wire::choose(model.as_str(), &self.h.endpoints)?;
         let items = wire.user(vec![PiContent::Text { text: input }]);
-        let (runtime, _events) =
-            nanocode_agent_core::backend::BackendRuntime::new(self.config.session_id.clone());
-        let request = StepRequest {
+        let (rt, _ev) = nanocode_agent_core::backend::BackendRuntime::new(self.session_id.clone());
+        let req = StepRequest {
             session_id: "",
             system_prompt: nanocode_agent_core::title::INSTRUCTIONS,
             items: &items,
@@ -1335,16 +1603,14 @@ impl Inner {
             thinking: Thinking::Low,
             max_output_tokens: None,
             cache_retention,
-            headless: self.config.headless,
+            headless: self.h.headless,
             model_call_index: 0,
         };
-        let response = wire
-            .call(&self.config.endpoints, &request, &runtime.events())
-            .await?;
-        Ok(nanocode_agent_core::title::parse(&response.text()))
+        let res = wire.call(&self.h.endpoints, &req, &rt.events()).await?;
+        Ok(nanocode_agent_core::title::parse(&res.text()))
     }
 
-    pub(crate) fn start(self: &Arc<Self>, prompt: BackendPrompt) -> Result<BackendTurn> {
+    fn start(self: &Arc<Self>, prompt: BackendPrompt) -> Result<BackendTurn> {
         if self.life() != OPEN {
             return Err(NanocodeError::AgentStopped);
         }
@@ -1358,19 +1624,15 @@ impl Inner {
             return Ok(BackendTurn {
                 request_id: prompt.request_id,
                 result: Box::pin(async move {
-                    let error = NanocodeError::TurnCancelled;
+                    let err = NanocodeError::TurnCancelled;
                     emit(
                         &events,
                         AgentEventKind::RunError,
-                        &json!({ "message": error.to_string() }),
+                        &json!({ "message": err.to_string() }),
                     );
-                    let failed = inner.payload(json!({
-                        "status": "cancelled",
-                        "failure": run_failure(&error),
-                        "duration_ns": 0_u64,
-                    }));
+                    let failed = inner.payload(json!({ "status": "cancelled", "failure": run_failure(&err), "duration_ns": 0_u64 }));
                     emit(&events, AgentEventKind::RunFailed, &failed);
-                    Err(error)
+                    Err(err)
                 }),
             });
         }
@@ -1378,68 +1640,19 @@ impl Inner {
         if prompt.cancel_on_admission {
             cancel.fire();
         }
-        let BackendTurnKey(key) = prompt.key;
         self.active.set(Some(ActiveTurn {
-            key,
+            key: prompt.key.0,
             cancel: Arc::clone(&cancel),
         }));
         let request_id = prompt.request_id.clone();
-        let (finished, outcome) = nanocode_sync::oneshot::channel();
+        let (tx, rx) = nanocode_sync::oneshot::channel();
         let run = Arc::clone(self).run(prompt, cancel);
         nanocode_platform::spawn(async move {
-            drop(finished.send(run.await));
+            drop(tx.send(run.await));
         });
         Ok(BackendTurn {
             request_id,
-            result: Box::pin(
-                async move { outcome.await.unwrap_or(Err(NanocodeError::AgentStopped)) },
-            ),
+            result: Box::pin(async move { rx.await.unwrap_or(Err(NanocodeError::AgentStopped)) }),
         })
-    }
-}
-
-struct Edit {
-    items: std::result::Result<Vec<Value>, String>,
-    sum: String,
-    covers: Covers,
-}
-
-#[derive(Clone, Copy, Default)]
-struct Covers {
-    on_disk: usize,
-    tail_start: usize,
-}
-
-impl Covers {
-    const fn synced(self, sum: String, canonical: bool) -> Synced {
-        Synced {
-            sum,
-            items: self.on_disk,
-            tail_start: self.tail_start,
-            canonical,
-        }
-    }
-}
-
-enum Attempt {
-    Done(Done),
-    Stale(Option<Edit>),
-}
-
-struct Done {
-    text: String,
-    is_error: bool,
-    synced: Option<Synced>,
-    edit: Option<Edit>,
-}
-
-impl Done {
-    const fn failed(text: String) -> Self {
-        Self {
-            text,
-            is_error: true,
-            synced: None,
-            edit: None,
-        }
     }
 }

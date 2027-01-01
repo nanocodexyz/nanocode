@@ -23,9 +23,9 @@ impl Defaults {
     pub fn harness(&self) -> Result<Option<HarnessArg>> {
         self.harness
             .as_deref()
-            .map(|value| {
-                HarnessArg::named(value)
-                    .ok_or_else(|| format!("saved default harness {value:?} is unknown").into())
+            .map(|v| {
+                HarnessArg::named(v)
+                    .ok_or_else(|| format!("saved default harness {v:?} is unknown").into())
             })
             .transpose()
     }
@@ -53,15 +53,11 @@ pub async fn load(home: &Path) -> Result<Defaults> {
 
 fn read(path: &Path) -> Result<Defaults> {
     match std::fs::read(path) {
-        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|error| {
-            format!(
-                "{}: {error}; fix it or run 'nc default reset'",
-                path.display()
-            )
-            .into()
+        Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| {
+            format!("{}: {e}; fix it or run 'nc default reset'", path.display()).into()
         }),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Defaults::default()),
-        Err(error) => Err(format!("{}: {error}", path.display()).into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Defaults::default()),
+        Err(e) => Err(format!("{}: {e}", path.display()).into()),
     }
 }
 
@@ -74,22 +70,22 @@ fn write(home: &Path, defaults: &Defaults) -> Result<()> {
     let path = path(home);
     if *defaults == Defaults::default() {
         return match std::fs::remove_file(&path) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => {
-                Err(format!("{}: {error}", path.display()).into())
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(format!("{}: {e}", path.display()).into())
             }
             _ => Ok(()),
         };
     }
     let mut bytes = serde_json::to_vec_pretty(defaults)?;
     bytes.push(b'\n');
-    let written = (|| {
+    let res = (|| {
         std::fs::create_dir_all(home)?;
-        let mut file = nanocode_platform::TemporaryFile::new_in(home)?;
-        file.write_all(&bytes)?;
-        file.as_file().sync_all()?;
-        file.persist(&path).map(drop).map_err(|error| error.error)
+        let mut f = nanocode_platform::TemporaryFile::new_in(home)?;
+        f.write_all(&bytes)?;
+        f.as_file().sync_all()?;
+        f.persist(&path).map(drop).map_err(|e| e.error)
     })();
-    written.map_err(|error| format!("{}: {error}", path.display()).into())
+    res.map_err(|e| format!("{}: {e}", path.display()).into())
 }
 
 pub fn show_local(home: &Path, clients: &ModelClients) -> Result<Option<String>> {
@@ -103,8 +99,7 @@ pub fn show_local(home: &Path, clients: &ModelClients) -> Result<Option<String>>
 }
 
 pub async fn command(words: Vec<String>, clients: ModelClients, home: PathBuf) -> Result<()> {
-    let report = run(&words, &clients, &home).await?;
-    print!("{report}");
+    print!("{}", run(&words, &clients, &home).await?);
     Ok(())
 }
 
@@ -114,12 +109,9 @@ pub async fn run(words: &[String], clients: &ModelClients, home: &Path) -> Resul
     let shown = if words.is_empty() {
         load(home).await?
     } else {
-        let words = words
-            .iter()
-            .flat_map(|word| word.split_whitespace())
-            .collect::<Vec<_>>();
+        let words: Vec<_> = words.iter().flat_map(|w| w.split_whitespace()).collect();
         let (next, dropped) = match words.as_slice() {
-            [word] if word.eq_ignore_ascii_case("reset") => (Defaults::default(), Vec::new()),
+            [w] if w.eq_ignore_ascii_case("reset") => (Defaults::default(), Vec::new()),
             _ => edit(&words, &load(home).await?, clients)?,
         };
         for note in dropped {
@@ -140,9 +132,9 @@ pub(crate) async fn save_selection(
     clients: &ModelClients,
     home: &Path,
 ) -> Result<String> {
-    let capabilities = model.capabilities(nanocode::ModelTransport::Native);
-    capabilities.check_thinking(thinking)?;
-    capabilities.check_service_tier(tier)?;
+    let caps = model.capabilities(nanocode::ModelTransport::Native);
+    caps.check_thinking(thinking)?;
+    caps.check_service_tier(tier)?;
     let defaults = Defaults {
         harness: Some(harness_of(&model.family()).as_str().to_owned()),
         model: Some(route.label(model)),
@@ -172,52 +164,44 @@ fn edit(
         return Ok((current.clone(), Vec::new()));
     };
     let first = first.to_ascii_lowercase();
-    match (first.as_str(), rest) {
-        ("unset", []) => return Err(format!("name what to unset: {KEYS}").into()),
-        ("unset", keys) => {
-            let mut next = current.clone();
-            for key in keys {
-                match key.to_ascii_lowercase().as_str() {
-                    "harness" => {
-                        next.harness = None;
-                        next.model = None;
-                    }
-                    "model" => next.model = None,
-                    "thinking" => next.thinking = None,
-                    "tier" => next.tier = None,
-                    other => {
-                        return Err(
-                            format!("unknown default {other:?}; expected one of {KEYS}").into()
-                        );
-                    }
+    if first == "unset" {
+        if rest.is_empty() {
+            return Err(format!("name what to unset: {KEYS}").into());
+        }
+        let mut next = current.clone();
+        for key in rest {
+            match key.to_ascii_lowercase().as_str() {
+                "harness" => (next.harness, next.model) = (None, None),
+                "model" => next.model = None,
+                "thinking" => next.thinking = None,
+                "tier" => next.tier = None,
+                other => {
+                    return Err(format!("unknown default {other:?}; expected one of {KEYS}").into());
                 }
             }
-            return Ok((next, Vec::new()));
         }
-        _ => {}
+        return Ok((next, Vec::new()));
     }
     let mut update = Update::default();
     match (first.as_str(), rest) {
-        ("harness", [value]) => update.harness = Some(harness(value)?),
-        ("model", [value]) => update.model = Some(model(value, clients)?),
-        ("thinking", [value]) => update.thinking = Some(host::parse_thinking(value)?),
-        ("tier", [value]) => update.tier = Some(tier(value)?),
-        (key @ ("harness" | "model" | "thinking" | "tier"), _) => {
-            return Err(format!("nc default {key} takes one value").into());
+        ("harness", [v]) => {
+            update.harness = Some(HarnessArg::named(v).ok_or_else(|| {
+                format!("unknown harness {v:?}; expected codex (or openai, chatgpt), claude (or anthropic) or antigravity (or google, gemini)")
+            })?);
+        }
+        ("model", [v]) => update.model = Some(model(v, clients)?),
+        ("thinking", [v]) => update.thinking = Some(host::parse_thinking(v)?),
+        ("tier", [v]) => update.tier = Some(tier(v)?),
+        (k @ ("harness" | "model" | "thinking" | "tier"), _) => {
+            return Err(format!("nc default {k} takes one value").into());
         }
         _ => {
-            for word in words {
-                classify(&mut update, word, clients)?;
+            for w in words {
+                classify(&mut update, w, clients)?;
             }
         }
     }
     merge(update, current, clients)
-}
-
-fn harness(value: &str) -> Result<HarnessArg> {
-    HarnessArg::named(value).ok_or_else(|| {
-        format!("unknown harness {value:?}; expected codex (or openai, chatgpt), claude (or anthropic) or antigravity (or google, gemini)").into()
-    })
 }
 
 fn tier(value: &str) -> Result<ServiceTier> {
@@ -243,23 +227,20 @@ fn classify(update: &mut Update, word: &str, clients: &ModelClients) -> Result<(
         *slot = Some(value);
         Ok(())
     }
-    if let Some(value) = HarnessArg::named(word) {
-        return once(&mut update.harness, value, "harness", word);
+    if let Some(v) = HarnessArg::named(word) {
+        return once(&mut update.harness, v, "harness", word);
     }
-    if let Ok(value) = host::parse_thinking(word) {
-        return once(&mut update.thinking, value, "thinking level", word);
+    if let Ok(v) = host::parse_thinking(word) {
+        return once(&mut update.thinking, v, "thinking level", word);
     }
-    if let Ok(value) = tier(word) {
-        return once(&mut update.tier, value, "service tier", word);
+    if let Ok(v) = tier(word) {
+        return once(&mut update.tier, v, "service tier", word);
     }
     match model(word, clients) {
-        Ok(value) => once(&mut update.model, value, "model", word),
-        Err(error) => {
+        Ok(v) => once(&mut update.model, v, "model", word),
+        Err(e) => {
             let thinking = Thinking::ALL.map(Thinking::as_str).join(", ");
-            Err(format!(
-                "{word:?} is not a harness (codex, claude, antigravity, or openai, chatgpt, anthropic, google, gemini), a thinking level ({thinking}), a service tier ({TIER_NAMES}) or a model: {error}"
-            )
-            .into())
+            Err(format!("{word:?} is not a harness (codex, claude, antigravity, or openai, chatgpt, anthropic, google, gemini), a thinking level ({thinking}), a service tier ({TIER_NAMES}) or a model: {e}").into())
         }
     }
 }
@@ -271,75 +252,68 @@ fn merge(
 ) -> Result<(Defaults, Vec<String>)> {
     let mut next = current.clone();
     let chosen = match (update.model, update.harness) {
-        (Some((route, model)), Some(harness))
-            if host::follows_harness(clients, route, &model, &family(harness)) =>
-        {
-            Some((route, host::on_harness(&model, &family(harness))))
+        (Some((r, m)), Some(h)) if host::follows_harness(clients, r, &m, &family(h)) => {
+            Some((r, host::on_harness(&m, &family(h))))
         }
-        (model, _) => model,
+        (m, _) => m,
     };
     match (chosen, update.harness) {
-        (Some((route, model)), Some(harness)) if family(harness) != model.family() => {
+        (Some((r, m)), Some(h)) if family(h) != m.family() => {
             return Err(format!(
                 "model {} does not belong to the {} harness but to {}; 'nc models' lists each harness's models",
-                route.label(&model),
-                harness.as_str(),
-                harness_of(&model.family()).as_str(),
+                r.label(&m),
+                h.as_str(),
+                harness_of(&m.family()).as_str()
             )
             .into());
         }
-        (Some((route, model)), _) => {
-            next.model = Some(route.label(&model));
-            next.harness = Some(harness_of(&model.family()).as_str().to_owned());
+        (Some((r, m)), _) => {
+            next.model = Some(r.label(&m));
+            next.harness = Some(harness_of(&m.family()).as_str().to_owned());
         }
-        (None, Some(harness)) => {
+        (None, Some(h)) => {
             let keeps = current
                 .model
                 .as_deref()
-                .and_then(|saved| model(saved, clients).ok())
-                .is_some_and(|(_, model)| model.family() == family(harness));
+                .and_then(|s| model(s, clients).ok())
+                .is_some_and(|(_, m)| m.family() == family(h));
             if !keeps {
                 next.model = None;
             }
-            next.harness = Some(harness.as_str().to_owned());
+            next.harness = Some(h.as_str().to_owned());
         }
         (None, None) => {}
     }
     let (_, effective) = effective_model(&next, clients)?;
-    let capabilities = effective.capabilities(nanocode::ModelTransport::Native);
+    let caps = effective.capabilities(nanocode::ModelTransport::Native);
     let mut dropped = Vec::new();
     match update.thinking {
-        Some(thinking) => {
-            capabilities.check_thinking(thinking)?;
-            next.thinking = Some(thinking.as_str().to_owned());
+        Some(t) => {
+            caps.check_thinking(t)?;
+            next.thinking = Some(t.as_str().to_owned());
         }
-        None => {
-            if let Some(thinking) = next.thinking()?
-                && !capabilities.supports_thinking(thinking)
-            {
-                dropped.push(format!(
-                    "cleared the saved {thinking} thinking: {effective} does not support it"
-                ));
-                next.thinking = None;
-            }
+        None if next.thinking()?.is_some_and(|t| !caps.supports_thinking(t)) => {
+            dropped.push(format!(
+                "cleared the saved {} thinking: {effective} does not support it",
+                next.thinking()?.unwrap()
+            ));
+            next.thinking = None;
         }
+        None => {}
     }
     match update.tier {
-        Some(tier) => {
-            capabilities.check_service_tier(tier)?;
-            next.tier = Some(tier.as_str().to_owned());
+        Some(t) => {
+            caps.check_service_tier(t)?;
+            next.tier = Some(t.as_str().to_owned());
         }
-        None => {
-            if let Some(tier) = next.tier()?
-                && !capabilities.supports_service_tier(tier)
-            {
-                dropped.push(format!(
-                    "cleared the saved {} tier: {effective} does not support it",
-                    tier.as_str()
-                ));
-                next.tier = None;
-            }
+        None if next.tier()?.is_some_and(|t| !caps.supports_service_tier(t)) => {
+            dropped.push(format!(
+                "cleared the saved {} tier: {effective} does not support it",
+                next.tier()?.unwrap().as_str()
+            ));
+            next.tier = None;
         }
+        None => {}
     }
     Ok((next, dropped))
 }
@@ -384,8 +358,8 @@ fn effective_model(
     if let Some(saved) = &defaults.model {
         let (route, resolved) = model(saved, clients)?;
         let resolved = match defaults.harness()? {
-            Some(harness) if host::follows_harness(clients, route, &resolved, &family(harness)) => {
-                host::on_harness(&resolved, &family(harness))
+            Some(h) if host::follows_harness(clients, route, &resolved, &family(h)) => {
+                host::on_harness(&resolved, &family(h))
             }
             _ => resolved,
         };
@@ -402,10 +376,7 @@ fn effective_model(
             Source::Harness,
             nanocode::pi::PiHarness::selection(nanocode::pi::DEFAULT_MODEL),
         ),
-        Some(harness) => (
-            Source::Harness,
-            clients.default_model(Some(&family(harness)))?,
-        ),
+        Some(h) => (Source::Harness, clients.default_model(Some(&family(h)))?),
         None => (Source::BuiltIn, clients.default_model(None)?),
     };
     let source = if model.family() == nanocode::HarnessFamily::Codex
@@ -426,21 +397,21 @@ fn show(
     report: &mut String,
 ) -> Result<()> {
     let (source, model) = effective_model(defaults, clients)?;
-    let capabilities = model.capabilities(nanocode::ModelTransport::Native);
+    let caps = model.capabilities(nanocode::ModelTransport::Native);
     let harness = match defaults.harness()? {
-        Some(harness) => (harness, Source::Saved),
+        Some(h) => (h, Source::Saved),
         None => (harness_of(&model.family()), Source::BuiltIn),
     };
     let label = defaults.model.clone().unwrap_or_else(|| model.to_string());
     let thinking = match defaults.thinking()? {
-        Some(thinking) => (thinking, Source::Saved),
-        None if source == Source::BuiltIn && capabilities.supports_thinking(Thinking::Xhigh) => {
+        Some(t) => (t, Source::Saved),
+        None if source == Source::BuiltIn && caps.supports_thinking(Thinking::Xhigh) => {
             (Thinking::Xhigh, Source::BuiltIn)
         }
         None => (model.default_thinking(), Source::BuiltIn),
     };
     let tier = match defaults.tier()? {
-        Some(tier) => (tier, Source::Saved),
+        Some(t) => (t, Source::Saved),
         None => (ServiceTier::Standard, Source::BuiltIn),
     };
     let rows = [
@@ -449,9 +420,9 @@ fn show(
         ("thinking", thinking.0.as_str().to_owned(), thinking.1),
         ("tier", tier.0.as_str().to_owned(), tier.1),
     ];
-    let width = rows.iter().map(|row| row.1.len()).max().unwrap_or_default();
-    for (key, value, source) in rows {
-        writeln!(report, "{key:<9}{value:<width$}  {}", source.label())?;
+    let width = rows.iter().map(|r| r.1.len()).max().unwrap_or_default();
+    for (k, v, s) in rows {
+        writeln!(report, "{k:<9}{v:<width$}  {}", s.label())?;
     }
     let state = if *defaults == Defaults::default() {
         " (nothing saved)"
@@ -459,12 +430,10 @@ fn show(
         ""
     };
     writeln!(report, "file     {}{state}", path(home).display())?;
-    if let Ok(model) = std::env::var("NANOCODE_MODEL")
-        && !model.trim().is_empty()
-    {
+    if let Some(m) = crate::custom_endpoint::env("NANOCODE_MODEL") {
         writeln!(
             report,
-            "NANOCODE_MODEL={model} overrides the saved harness and model"
+            "NANOCODE_MODEL={m} overrides the saved harness and model"
         )?;
     }
     Ok(())

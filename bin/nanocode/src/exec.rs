@@ -6,24 +6,22 @@ pub(super) fn exec(
     clients: ModelClients,
 ) -> nanocode_sync::future::BoxFuture<'static, Result<ExitCode>> {
     Box::pin(async move {
-        let name = crate::naming::chosen_title(&args)?;
-        let piped = match clients.answering() {
-            Some(_) => None,
-            None => piped_prompt().await?,
+        let name = naming::chosen_title(&args)?;
+        let piped = if clients.answering().is_some() {
+            None
+        } else {
+            piped_prompt().await?
         };
         let prompt = [
-            args.prompt
-                .clone()
-                .filter(|prompt| !prompt.trim().is_empty()),
-            piped.clone().filter(|piped| !piped.trim().is_empty()),
+            args.prompt.clone().filter(|p| !p.trim().is_empty()),
+            piped.clone().filter(|p| !p.trim().is_empty()),
         ]
         .into_iter()
         .flatten()
-        .reduce(|prompt, piped| format!("{prompt}\n{piped}"))
+        .reduce(|a, b| format!("{a}\n{b}"))
         .ok_or("exec requires a prompt, as an argument or on stdin")?;
         if let Some(count) = args.attempts {
-            let piped = piped.filter(|piped| !piped.trim().is_empty());
-            return attempts::run(&args, count, piped)
+            return attempts::run(&args, count, piped.filter(|p| !p.trim().is_empty()))
                 .boxed()
                 .await
                 .map(|()| ExitCode::SUCCESS);
@@ -299,7 +297,6 @@ impl Signals {
     fn listen() -> std::io::Result<Self> {
         #[cfg(unix)]
         use nanocode_executor::signal::unix::{SignalKind, signal};
-
         Ok(Self {
             #[cfg(unix)]
             terminate: signal(SignalKind::terminate())?,
@@ -314,7 +311,6 @@ impl Signals {
         #[cfg(unix)]
         {
             use nanocode_sys::libc::{SIGHUP, SIGINT, SIGTERM};
-
             nanocode_sync::select! {
                 _ = self.terminate.recv() => ExitCode::from(128 + SIGTERM as u8),
                 _ = self.interrupt.recv() => ExitCode::from(128 + SIGINT as u8),

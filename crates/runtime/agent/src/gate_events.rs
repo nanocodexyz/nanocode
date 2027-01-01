@@ -153,13 +153,23 @@ impl Arrival {
     }
 }
 
+fn push_unlogged(
+    arrivals: impl IntoIterator<Item = Arrival>,
+    cursor: &Atom<Cursor>,
+    out: &mut Vec<LoggedEvent>,
+) {
+    out.extend(
+        arrivals
+            .into_iter()
+            .map(|arrival| arrival.at(cursor.update(Cursor::unlogged))),
+    );
+}
+
 pub(crate) fn key(event: &SessionEvent, turn: Option<&str>) -> Option<Key> {
-    #[cfg(feature = "full")]
+    #[allow(irrefutable_let_patterns)]
     let SessionEvent::Agent { event, .. } = event else {
         return None;
     };
-    #[cfg(not(feature = "full"))]
-    let SessionEvent::Agent { event, .. } = event;
     let payload = || serde_json::from_str::<Payload>(event.payload.get()).unwrap_or_default();
     let turn = || turn.map(str::to_owned);
     match event.kind {
@@ -260,11 +270,7 @@ impl Publishing {
         if sim::mutated(sim::Mutation::PublishedUnplaced)
             || (self.held.is_empty() && arrivals.iter().all(|arrival| arrival.key.is_none()))
         {
-            out.extend(
-                arrivals
-                    .into_iter()
-                    .map(|arrival| arrival.at(cursor.update(Cursor::unlogged))),
-            );
+            push_unlogged(arrivals, cursor, &mut out);
             return Ok(out);
         }
         self.follow(facts).await?;
@@ -304,21 +310,16 @@ impl Publishing {
                 }
             }
         }
-        let (late, fresh): (Vec<_>, Vec<_>) = waiting
+        let (mut late, mut fresh): (Vec<_>, Vec<_>) = waiting
             .into_iter()
             .partition(|arrival| arrival.waited && !arrival.early);
-        waiting = late;
-        self.settle(facts, cursor, &mut waiting, true, &mut out)
+        self.settle(facts, cursor, &mut late, true, &mut out)
             .await?;
-        out.extend(
-            waiting
-                .into_iter()
-                .map(|arrival| arrival.at(cursor.update(Cursor::unlogged))),
-        );
-        self.held = fresh;
-        for held in &mut self.held {
+        push_unlogged(late, cursor, &mut out);
+        for held in &mut fresh {
             held.waited = true;
         }
+        self.held = fresh;
         Ok(out)
     }
 
@@ -453,11 +454,7 @@ impl Publishing {
             None => (self.paging.open() == Some(turn))
                 .then(|| run_end(self.settle_open(cursor, failed, &mut waiting, out))),
         };
-        out.extend(
-            waiting
-                .into_iter()
-                .map(|held| held.at(cursor.update(Cursor::unlogged))),
-        );
+        push_unlogged(waiting, cursor, out);
         if closed.is_some() {
             self.logged.pop_front();
         }

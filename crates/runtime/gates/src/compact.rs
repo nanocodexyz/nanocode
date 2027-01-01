@@ -3,6 +3,7 @@ use serde_json::value::RawValue;
 
 use crate::extract::Extract;
 use crate::input::placed;
+use crate::sim::{Mutation, mutated};
 use crate::writer::{GateSession, GatesError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -19,10 +20,7 @@ impl Window {
 }
 
 pub(crate) const fn client(entry: &Entry) -> bool {
-    match entry {
-        Entry::Input { class, .. } => !matches!(class, InputClass::Harness),
-        _ => false,
-    }
+    matches!(entry, Entry::Input { class, .. } if !matches!(class, InputClass::Harness))
 }
 
 fn sort_and_dedup_seen(ids: &mut Vec<(u64, ClientId)>) {
@@ -35,33 +33,37 @@ fn sort_and_dedup_seen(ids: &mut Vec<(u64, ClientId)>) {
 impl GateSession {
     pub fn seen_window(&self) -> Result<Vec<(u64, ClientId)>, GatesError> {
         let writer = self.writer()?;
-        let now = writer.ordinal();
-        let window = self.policy().seen;
-        let mut ids: Vec<(u64, ClientId)> = writer
-            .live()
-            .iter()
-            .flat_map(|live| match &live.entry {
+        let (now, window) = (writer.ordinal(), self.policy().seen);
+        let dedup_harness = mutated(Mutation::HarnessDeduplicated);
+        let unaged = mutated(Mutation::SeenUnaged);
+        let mut ids = Vec::new();
+        for live in writer.live().iter() {
+            match &live.entry {
                 Entry::Input { class, id, .. }
-                    if *class != InputClass::Harness
-                        || crate::sim::mutated(crate::sim::Mutation::HarnessDeduplicated) =>
+                    if *class != InputClass::Harness || dedup_harness =>
                 {
-                    vec![(live.turn, *id)]
+                    if window.holds(live.turn, now) {
+                        ids.push((live.turn, *id));
+                    }
                 }
-                Entry::Seen(ids) if crate::sim::mutated(crate::sim::Mutation::SeenUnaged) => {
-                    ids.iter().map(|(_, id)| (live.turn, *id)).collect()
+                Entry::Seen(held) => {
+                    for &(turn, id) in held {
+                        let turn = if unaged { live.turn } else { turn };
+                        if window.holds(turn, now) {
+                            ids.push((turn, id));
+                        }
+                    }
                 }
-                Entry::Seen(ids) => ids.clone(),
-                _ => Vec::new(),
-            })
-            .filter(|(turn, _)| window.holds(*turn, now))
-            .collect();
+                _ => {}
+            }
+        }
         sort_and_dedup_seen(&mut ids);
         Ok(ids)
     }
 
     pub fn prompts_seen(&self) -> Result<Vec<(u64, ClientId)>, GatesError> {
         let writer = self.writer()?;
-        if crate::sim::mutated(crate::sim::Mutation::CompactionPromptsDropped) {
+        if mutated(Mutation::CompactionPromptsDropped) {
             return Ok(Vec::new());
         }
         let mut ids = Vec::new();
@@ -90,7 +92,7 @@ impl GateSession {
     ) -> Result<Committed, GatesError> {
         let origin = self.origin()?;
         let held = self.writer()?.live().len();
-        if !crate::sim::mutated(crate::sim::Mutation::EventAnchorDropped) {
+        if !mutated(Mutation::EventAnchorDropped) {
             retained.push(self.anchor()?);
         }
         let seen = self.seen_window()?;
@@ -116,9 +118,8 @@ impl GateSession {
         let origin = self.origin()?;
         let start = self.open_start()?;
         let writer = self.writer()?;
-        let turn = writer.ordinal();
         let open: Vec<(usize, Entry)> = (start..)
-            .zip(writer.live().turn_entries(turn))
+            .zip(writer.live().turn_entries(writer.ordinal()))
             .filter(|(_, live)| client(&live.entry))
             .map(|(index, live)| (index, live.into_owned().entry))
             .collect();
@@ -126,9 +127,8 @@ impl GateSession {
         for (index, mut entry) in open {
             if let Entry::Input { class, content, .. } = &mut entry {
                 let bytes = self.bytes(content).await?;
-                *content = Content::Inline(placed(*class, bytes, |known| {
-                    origin.first(index, known)
-                }));
+                *content =
+                    Content::Inline(placed(*class, bytes, |known| origin.first(index, known)));
             }
             retained.push(entry);
         }
@@ -137,8 +137,7 @@ impl GateSession {
 
     fn route(&self) -> Result<Option<Entry>, GatesError> {
         let writer = self.writer()?;
-        let turn = writer.ordinal();
-        let route = |entry: &Entry| {
+        let is_route = |entry: &Entry| {
             matches!(
                 entry,
                 Entry::Value {
@@ -149,16 +148,14 @@ impl GateSession {
         };
         let carried = writer
             .live()
-            .turn_entries(turn)
-            .any(|live| route(&live.entry))
-            || writer.pending().iter().any(route);
+            .turn_entries(writer.ordinal())
+            .any(|live| is_route(&live.entry))
+            || writer.pending().iter().any(is_route);
         Ok(self
             .facts
             .route
             .clone()
-            .filter(|_| {
-                !carried && !crate::sim::mutated(crate::sim::Mutation::CompactionRouteDropped)
-            })
+            .filter(|_| !carried && !mutated(Mutation::CompactionRouteDropped))
             .map(|bytes| Entry::Value {
                 what: ValueKind::Route,
                 bytes,
@@ -172,41 +169,29 @@ impl GateSession {
         response: &'a RawValue,
         extract: &'a dyn Extract,
     ) -> crate::GateFuture<'a, Result<Committed, GatesError>> {
-        Box::pin(self.compacted_inner(decision, response, extract))
-    }
-
-    async fn compacted_inner(
-        &mut self,
-        decision: &RawValue,
-        response: &RawValue,
-        extract: &dyn Extract,
-    ) -> Result<Committed, GatesError> {
-        let summary = extract
-            .compaction(decision, response)
-            .map_err(GatesError::Facts)?;
-        let template = self
-            .facts
-            .template
-            .or_else(|| {
-                self.writer()
-                    .ok()
-                    .and_then(|writer| writer.live().template())
-            })
-            .ok_or_else(|| GatesError::Facts("a compaction names no template".to_owned()))?;
-        let writer = self.writer()?;
-        let unplaced = writer
-            .pending()
-            .iter()
-            .any(|entry| entry.content().is_some());
-        if unplaced
-            && *writer.turn() == Turn::Pending
-            && crate::sim::mutated(crate::sim::Mutation::CompactionFlushed)
-        {
-            self.writing()?.at_risk()?;
-            self.flush().await?;
-        }
-        let mut retained = self.retained().await?;
-        retained.extend(self.route()?);
-        self.compact(template, &summary, retained).await
+        Box::pin(async move {
+            let summary = extract
+                .compaction(decision, response)
+                .map_err(GatesError::Facts)?;
+            let template = self
+                .facts
+                .template
+                .or_else(|| self.writer().ok().and_then(|w| w.live().template()))
+                .ok_or_else(|| GatesError::Facts("a compaction names no template".to_owned()))?;
+            let writer = self.writer()?;
+            if *writer.turn() == Turn::Pending
+                && writer
+                    .pending()
+                    .iter()
+                    .any(|entry| entry.content().is_some())
+                && mutated(Mutation::CompactionFlushed)
+            {
+                self.writing()?.at_risk()?;
+                self.flush().await?;
+            }
+            let mut retained = self.retained().await?;
+            retained.extend(self.route()?);
+            self.compact(template, &summary, retained).await
+        })
     }
 }

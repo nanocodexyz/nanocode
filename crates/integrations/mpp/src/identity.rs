@@ -1,38 +1,35 @@
-use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::{
+    collections::BTreeMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
-use nanocode_http::header::{HeaderMap, HeaderValue};
-use nanocode_http::{Request, Response, StatusCode, Url};
-use nanocode_sync::mpsc::{self, UnboundedReceiver, UnboundedSender};
-use nanocode_sync::{Atom, SingleFlight, Slot};
+use nanocode_http::{
+    Request, Response, StatusCode, Url,
+    header::{HeaderMap, HeaderValue},
+};
+use nanocode_sync::{
+    Atom, SingleFlight, Slot,
+    mpsc::{self, UnboundedReceiver, UnboundedSender},
+};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
-use super::flow::{Exchange, HttpFault};
-use super::protocol::{Challenge, PAYMENT_RECEIPT_HEADER, decode_url, now_seconds};
-use super::{Listeners, http_client, notify};
+use super::{
+    Listeners, accounts,
+    flow::{Exchange, HttpFault},
+    http_client, notify,
+    protocol::{Challenge, PAYMENT_RECEIPT_HEADER, decode_url, now_seconds},
+    provider::Boxed,
+};
 
-mod acquiring;
-
-pub(crate) const ATTESTATION_HEADER: &str = "identity-attestation";
-pub(crate) const REQUIRED_HEADER: &str = "identity-attestation-required";
-pub(crate) const DEFAULT_ISSUER: &str = "https://identity.mpp.tempo.xyz";
+const ATTESTATION_HEADER: &str = "identity-attestation";
+const REQUIRED_HEADER: &str = "identity-attestation-required";
+const DEFAULT_ISSUER: &str = "https://identity.mpp.tempo.xyz";
 const EMAIL: &str = "email";
-const OTP_PATH: &str = "/email/otp";
-const VERIFY_PATH: &str = "/email/verify";
-const VERIFICATION_REQUIRED: &str = "email_verification_required";
 const CODE_ATTEMPTS: u32 = 3;
 const CLOCK_TOLERANCE: i64 = 60;
-const REFRESH_MARGIN: i64 = 300;
-const MAX_LENGTH: usize = 8_192;
-const PASSES_DIRECTORY: &str = "mpp-passes";
-const PASS_EXTENSION: &str = "json";
-const TEMPORARY_EXTENSION: &str = "tmp";
-const PRIVATE_FILE_MODE: u32 = 0o600;
-const PRIVATE_DIRECTORY_MODE: u32 = 0o700;
 const UNASKED: &str = "nanocode exec asks for the code only on a terminal and with --identity-email: run nanocode and answer with /pass, run exec in a terminal with --identity-email <address>, or give --identity-attestation <pass>";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,29 +46,23 @@ struct Stored {
     email: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Requirement {
-    pub(crate) kind: String,
-    pub(crate) issuer: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct Claims {
-    pub(crate) audience: String,
-    pub(crate) issuer: String,
-    pub(crate) kind: String,
-    pub(crate) issued: i64,
-    pub(crate) expires: i64,
+#[derive(Clone)]
+struct Claims {
+    aud: String,
+    iss: String,
+    kind: String,
+    iat: i64,
+    exp: i64,
 }
 
 impl Claims {
     fn key(&self) -> String {
-        key(&self.audience, &self.issuer, &self.kind)
+        key(&self.aud, &self.iss, &self.kind)
     }
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct Held {
+#[derive(Clone)]
+struct Held {
     token: String,
     claims: Claims,
     received: i64,
@@ -79,36 +70,27 @@ pub(crate) struct Held {
 }
 
 impl Held {
-    pub(crate) fn decode(token: &str, received: Option<i64>) -> Result<Self, String> {
+    fn decode(token: &str, received: Option<i64>, owner: Option<String>) -> Result<Self, String> {
         let claims = claims(token).ok_or("the identity attestation is malformed")?;
+        let received = received.unwrap_or(claims.iat);
         Ok(Self {
             token: token.to_owned(),
-            received: received.unwrap_or(claims.issued),
             claims,
-            owner: None,
+            received,
+            owner,
         })
     }
 
-    fn owned_by(mut self, owner: &str) -> Self {
-        self.owner = Some(owner.to_owned());
-        self
-    }
-
     fn serves(&self, email: Option<&str>) -> bool {
-        email.is_none_or(|email| self.owner.as_deref().is_none_or(|owner| owner == email))
+        email.is_none_or(|e| self.owner.as_deref().is_none_or(|o| o == e))
     }
 
-    fn margin(&self) -> i64 {
-        REFRESH_MARGIN.min((self.claims.expires - self.received) / 2)
-    }
-
-    pub(crate) fn usable(&self, now: i64, paid: bool) -> bool {
-        self.claims.expires > now - CLOCK_TOLERANCE
-            && (paid || self.claims.expires - now > self.margin())
+    fn usable(&self, now: i64, paid: bool) -> bool {
+        let margin = 300.min((self.claims.exp - self.received) / 2);
+        self.claims.exp > now - CLOCK_TOLERANCE && (paid || self.claims.exp - now > margin)
     }
 }
 
-#[derive(Debug)]
 enum Answer {
     Email(String),
     Code(String),
@@ -117,21 +99,16 @@ enum Answer {
 
 impl Answer {
     fn parse(text: &str) -> Self {
-        let text = text.trim();
-        let text = text.strip_prefix("/pass").map_or(text, str::trim);
-        match text {
+        let t = text.trim();
+        match t.strip_prefix("/pass").map_or(t, str::trim) {
             "" => Self::Decline,
-            email if email.contains('@') => Self::Email(email.to_owned()),
-            code => Self::Code(code.to_owned()),
+            s if s.contains('@') => Self::Email(s.to_owned()),
+            s => Self::Code(s.to_owned()),
         }
     }
 }
 
-pub(crate) struct Rejected {
-    audience: String,
-    groups: Vec<Vec<Requirement>>,
-    sent: Vec<String>,
-}
+type Rejected = (String, Vec<Vec<String>>, Vec<String>);
 
 pub struct Identity {
     issuers: Vec<String>,
@@ -146,15 +123,15 @@ pub struct Identity {
     passes: Option<PathBuf>,
 }
 
-struct Lent<'a> {
-    inbox: Option<UnboundedReceiver<Answer>>,
-    slot: &'a Slot<UnboundedReceiver<Answer>>,
-}
+struct Lent<'a>(
+    Option<UnboundedReceiver<Answer>>,
+    &'a Slot<UnboundedReceiver<Answer>>,
+);
 
 impl Drop for Lent<'_> {
     fn drop(&mut self) {
-        if let Some(inbox) = self.inbox.take() {
-            drop(self.slot.put(inbox));
+        if let Some(rx) = self.0.take() {
+            drop(self.1.put(rx));
         }
     }
 }
@@ -168,29 +145,32 @@ impl Identity {
         attestations: &[String],
         asker: Asker,
     ) -> Result<Self, String> {
-        let issuers = match issuers.is_empty() {
-            true => vec![DEFAULT_ISSUER.to_owned()],
-            false => issuers
+        let issuers = if issuers.is_empty() {
+            vec![DEFAULT_ISSUER.to_owned()]
+        } else {
+            issuers
                 .iter()
-                .map(|issuer| issuer.trim().trim_end_matches('/').to_owned())
-                .collect(),
+                .map(|i| i.trim().trim_end_matches('/').to_owned())
+                .collect()
         };
-        if let Some(issuer) = issuers.iter().find(|issuer| !secure_text(issuer)) {
+        if let Some(iss) = issuers.iter().find(|i| !secure_text(i)) {
             return Err(format!(
-                "identity issuer {issuer} must be an https URL (http only on localhost)"
+                "identity issuer {iss} must be an https URL (http only on localhost)"
             ));
         }
-        let email = email.filter(|email| !email.trim().is_empty());
-        let passes = passes_directory();
+        let email = email.filter(|e| !e.trim().is_empty());
+        let passes = super::store::default_channel_database_path()
+            .ok()
+            .map(|p| p.with_file_name("mpp-passes"));
         let mut held: BTreeMap<String, Held> = passes
             .as_deref()
-            .map(|directory| load(directory, &issuers, email.as_deref(), now_seconds()))
+            .map(|dir| load(dir, &issuers, email.as_deref(), now_seconds()))
             .unwrap_or_default()
             .into_iter()
-            .map(|entry| (entry.claims.key(), entry))
+            .map(|e| (e.claims.key(), e))
             .collect();
-        for token in attestations.iter().flat_map(|value| tokens(value)) {
-            let entry = Held::decode(&token, None)?;
+        for token in attestations.iter().flat_map(|v| tokens(v)) {
+            let entry = Held::decode(&token, None, None)?;
             held.insert(entry.claims.key(), entry);
         }
         let (answers, inbox) = mpsc::unbounded_channel();
@@ -209,243 +189,428 @@ impl Identity {
     }
 
     pub fn answer(&self, text: &str) -> Option<String> {
-        let answer = Answer::parse(text);
-        if let Answer::Email(email) = &answer {
+        let ans = Answer::parse(text);
+        if let Answer::Email(email) = &ans {
             drop(self.email.set(Some(email.clone())));
             self.held
-                .update(|held| held.retain(|_, entry| entry.owner.as_deref() == Some(email)));
+                .update(|h| h.retain(|_, e| e.owner.as_deref() == Some(email)));
         }
         let waiting = self.inbox.is_empty();
-        let reply = match (&answer, waiting) {
+        let reply = match (&ans, waiting) {
             (Answer::Decline, true) => Some("declined the email pass".to_owned()),
             (Answer::Email(_) | Answer::Code(_), true) => None,
             (Answer::Decline, false) => Some(
                 "no email pass is waiting; /pass <email> sets the address the next one goes to"
                     .to_owned(),
             ),
-            (Answer::Email(email), false) => Some(format!(
-                "no email pass is waiting; the next one goes to {email}"
+            (Answer::Email(e), false) => Some(format!(
+                "no email pass is waiting; the next one goes to {e}"
             )),
             (Answer::Code(_), false) => {
                 Some("no email pass is waiting for a code; nothing was sent".to_owned())
             }
         };
         if waiting {
-            drop(self.answers.send(answer));
+            drop(self.answers.send(ans));
         }
         reply
     }
 
-    fn notice(&self, text: String) {
-        notify(&self.listeners, Some(text));
+    fn notice(&self, text: impl Into<String>) {
+        notify(&self.listeners, Some(text.into()));
     }
 
-    pub(crate) fn prove(&self, request: &mut Request) {
-        let url = request.url();
-        if !secure(url) {
+    fn prove(&self, req: &mut Request) {
+        if !secure(req.url()) {
             return;
         }
-        let origin = url.origin().ascii_serialization();
-        let paid = paid(request.headers());
-        let now = now_seconds();
-        let email = self.email.read(Clone::clone);
-        let tokens: Vec<String> = self.held.read(|held| {
-            held.values()
-                .filter(|entry| {
-                    entry.claims.audience == origin
-                        && entry.usable(now, paid)
-                        && entry.serves(email.as_deref())
+        let (aud, paid, now, email) = (
+            req.url().origin().ascii_serialization(),
+            paid(req.headers()),
+            now_seconds(),
+            self.email.read(Clone::clone),
+        );
+        let list: Vec<String> = self.held.read(|h| {
+            h.values()
+                .filter(|e| {
+                    e.claims.aud == aud && e.usable(now, paid) && e.serves(email.as_deref())
                 })
-                .map(|entry| entry.token.clone())
+                .map(|e| e.token.clone())
                 .collect()
         });
-        if tokens.is_empty() {
-            return;
-        }
-        if let Ok(value) = HeaderValue::from_str(&tokens.join(", ")) {
-            request.headers_mut().insert(ATTESTATION_HEADER, value);
+        if !list.is_empty()
+            && let Ok(v) = HeaderValue::from_str(&list.join(", "))
+        {
+            req.headers_mut().insert(ATTESTATION_HEADER, v);
         }
     }
 
-    pub(crate) async fn rejected(
-        &self,
-        response: Response,
-        sent: &Request,
-    ) -> (Response, Option<Rejected>) {
-        if response.status() != StatusCode::UNAUTHORIZED
-            && response.status() != StatusCode::FORBIDDEN
+    async fn rejected(&self, resp: Response, sent: &Request) -> (Response, Option<Rejected>) {
+        if !matches!(
+            resp.status(),
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+        ) || resp.url().origin() != sent.url().origin()
+            || !secure(sent.url())
         {
-            return (response, None);
+            return (resp, None);
         }
-        if response.url().origin() != sent.url().origin() || !secure(sent.url()) {
-            return (response, None);
-        }
-        let required = response
+        let (resp, groups) = match resp
             .headers()
             .get(REQUIRED_HEADER)
-            .map(|value| value.to_str().map(requirements));
-        let (response, groups) = match required {
-            Some(Ok(groups)) => (response, groups),
-            Some(Err(_)) => return (response, None),
+            .map(|v| v.to_str().map(requirements))
+        {
+            Some(Ok(g)) => (resp, g),
+            Some(Err(_)) => return (resp, None),
             None if super::sim::mutated(super::sim::Mutation::IdentityNeedsHeader) => {
-                return (response, None);
+                return (resp, None);
             }
-            None => refusal(response).await,
+            None => refusal(resp).await,
         };
         if groups.is_empty() {
-            return (response, None);
+            return (resp, None);
         }
-        let rejected = Rejected {
-            audience: sent.url().origin().ascii_serialization(),
-            groups,
-            sent: sent
-                .headers()
-                .get(ATTESTATION_HEADER)
-                .and_then(|value| value.to_str().ok())
-                .map(tokens)
-                .unwrap_or_default(),
-        };
-        (response, Some(rejected))
+        let sent_tokens = sent
+            .headers()
+            .get(ATTESTATION_HEADER)
+            .and_then(|v| v.to_str().ok())
+            .map(tokens)
+            .unwrap_or_default();
+        (
+            resp,
+            Some((
+                sent.url().origin().ascii_serialization(),
+                groups,
+                sent_tokens,
+            )),
+        )
     }
 
-    pub(crate) async fn retry(&self, rejected: Rejected) -> Option<HeaderValue> {
-        acquiring::retry(self, rejected).await
-    }
-
-    fn trusted(&self, group: &[Requirement], audience: &str) -> Vec<(String, String)> {
-        let mut trusted: Vec<(String, String)> = Vec::new();
-        for requirement in group {
-            let Some(issuer) = &requirement.issuer else {
-                continue;
-            };
-            let issuer = issuer.trim_end_matches('/');
-            if requirement.kind != EMAIL || !trusts(&self.issuers, issuer, audience) {
+    fn trusted(&self, group: &[String], aud: &str) -> Vec<(String, String)> {
+        let mut out: Vec<(String, String)> = Vec::new();
+        for raw in group {
+            let iss = raw.trim_end_matches('/');
+            if !trusts(&self.issuers, iss, aud) {
                 continue;
             }
-            let key = key(audience, issuer, &requirement.kind);
-            if !trusted.iter().any(|(known, _)| *known == key) {
-                trusted.push((key, issuer.to_owned()));
+            let k = key(aud, iss, EMAIL);
+            if !out.iter().any(|(known, _)| *known == k) {
+                out.push((k, iss.to_owned()));
             }
         }
-        trusted
-    }
-
-    async fn obtain(
-        &self,
-        key: &str,
-        issuer: &str,
-        audience: &str,
-        sent: &[String],
-    ) -> Result<Option<String>, String> {
-        acquiring::obtain(self, key, issuer, audience, sent).await
+        out
     }
 
     fn held(&self, key: &str) -> Option<Held> {
         let email = self.email.read(Clone::clone);
-        self.held.read(|held| {
-            held.get(key)
-                .filter(|entry| entry.serves(email.as_deref()))
-                .cloned()
+        self.held
+            .read(|h| h.get(key).filter(|e| e.serves(email.as_deref())).cloned())
+    }
+
+    #[inline(never)]
+    fn retry<'a>(&'a self, (aud, groups, sent): Rejected) -> Boxed<'a, Option<HeaderValue>> {
+        Box::pin(async move {
+            let (mut got, mut fail, mut untrusted) =
+                (Vec::<(String, String)>::new(), None, Vec::new());
+            for group in groups {
+                let alts = self.trusted(&group, &aud);
+                if alts.is_empty() {
+                    untrusted.extend(group);
+                    continue;
+                }
+                if alts.iter().any(|(k, _)| got.iter().any(|(g, _)| g == k)) {
+                    continue;
+                }
+                let keys: Vec<String> = alts.iter().map(|(k, _)| k.clone()).collect();
+                let mut met = false;
+                for (k, iss) in alts {
+                    match self.obtain(&k, &iss, &aud, &sent).await {
+                        Ok(Some(t)) => {
+                            got.push((k, t));
+                            met = true;
+                            break;
+                        }
+                        Ok(None) => {}
+                        Err(e) => {
+                            fail.get_or_insert(e);
+                        }
+                    }
+                }
+                if !met {
+                    let now = now_seconds();
+                    if let Some(found) = keys.into_iter().find_map(|k| {
+                        let e = self.held(&k)?;
+                        (e.claims.exp > now + CLOCK_TOLERANCE && !sent.contains(&e.token))
+                            .then_some((k, e.token))
+                    }) {
+                        got.push(found);
+                    }
+                }
+            }
+            if got.is_empty() {
+                match (fail, untrusted.first()) {
+                    (Some(e), _) => self.notice(format!("email pass for {aud}: {e}")),
+                    (None, Some(iss)) => self.notice(format!(
+                        "{aud} asks for an email pass from {}: nanocode sends your address only to an issuer on {aud} or one given with --identity-issuer, so run it with --identity-issuer {iss} to get one there",
+                        untrusted.join(" or ")
+                    )),
+                    (None, None) => {}
+                }
+                return None;
+            }
+            let mut value: Vec<String> = sent
+                .into_iter()
+                .filter(|t| claims(t).is_none_or(|c| !got.iter().any(|(k, _)| *k == c.key())))
+                .collect();
+            value.extend(got.into_iter().map(|(_, t)| t));
+            HeaderValue::from_str(&value.join(", ")).ok()
         })
     }
 
-    async fn acquire(
-        &self,
-        key: &str,
-        issuer: &str,
-        audience: &str,
-        rejected: Option<&str>,
-    ) -> Result<Option<String>, String> {
-        acquiring::acquire(self, key, issuer, audience, rejected).await
+    #[inline(never)]
+    fn obtain<'a>(
+        &'a self,
+        key: &'a str,
+        iss: &'a str,
+        aud: &'a str,
+        sent: &'a [String],
+    ) -> Boxed<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let now = now_seconds();
+            let rejected = match self.held(key) {
+                Some(e)
+                    if e.usable(now, true)
+                        && !sent.contains(&e.token)
+                        && (!sent.is_empty() || e.usable(now, false)) =>
+                {
+                    return Ok(Some(e.token));
+                }
+                Some(e) if !e.usable(now, true) || sent.contains(&e.token) => {
+                    self.forget(key, &e.token).await;
+                    Some(e.token)
+                }
+                _ => None,
+            };
+            loop {
+                let (ran, outcome) = self
+                    .flight
+                    .run(|| async {
+                        (
+                            key.to_owned(),
+                            self.acquire(key, iss, aud, rejected.as_deref()).await,
+                        )
+                    })
+                    .await;
+                if ran == key {
+                    return outcome;
+                }
+                if let Some(e) = self
+                    .held(key)
+                    .filter(|e| Some(&e.token) != rejected.as_ref())
+                {
+                    return Ok(Some(e.token));
+                }
+            }
+        })
+    }
+
+    #[inline(never)]
+    fn acquire<'a>(
+        &'a self,
+        key: &'a str,
+        iss: &'a str,
+        aud: &'a str,
+        rejected: Option<&'a str>,
+    ) -> Boxed<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            if let Some(entry) = self.recall(key, rejected).await {
+                let token = entry.token.clone();
+                self.held
+                    .update(|h| h.insert(key.to_owned(), entry.clone()));
+                return Ok(Some(token));
+            }
+            let mut lent = Lent(self.inbox.take(), &self.inbox);
+            let inbox = lent
+                .0
+                .as_mut()
+                .ok_or("another email pass is being asked for")?;
+            while inbox.try_recv().is_ok() {}
+            let email = match (self.email.read(Clone::clone), self.asker) {
+                (_, Asker::Nobody) | (None, Asker::Stdin) => return Err(UNASKED.to_owned()),
+                (Some(email), Asker::Pass | Asker::Stdin) => email,
+                (None, Asker::Pass) => {
+                    self.notice(format!("{aud} asks for an email pass from {iss}: /pass <email> to get a code, or /pass alone to decline"));
+                    loop {
+                        match inbox.recv().await {
+                            Some(Answer::Email(e)) => break e,
+                            Some(Answer::Code(_)) => self.notice(
+                                "an email pass needs an email address first: /pass <email>",
+                            ),
+                            Some(Answer::Decline) | None => return Ok(None),
+                        }
+                    }
+                }
+            };
+            let client = http_client(&self.client)?;
+            let id = post_field(
+                &client,
+                iss,
+                "/email/otp",
+                json!({ "email": email, "audience": aud }),
+                "id",
+                "the issuer returned a malformed code request",
+            )
+            .await?;
+            let mut failure = String::new();
+            for attempt in 1..=CODE_ATTEMPTS {
+                let how = match self.asker {
+                    Asker::Stdin => format!(
+                        "type it and press Enter (attempt {attempt} of {CODE_ATTEMPTS}), or an empty line to decline"
+                    ),
+                    Asker::Pass | Asker::Nobody => format!(
+                        "/pass <code> (attempt {attempt} of {CODE_ATTEMPTS}), or /pass alone to decline"
+                    ),
+                };
+                self.notice(format!(
+                    "{iss} sent a code to {email} for {aud}: {how}{failure}"
+                ));
+                let code = loop {
+                    match inbox.recv().await {
+                        Some(Answer::Code(c)) => break c,
+                        Some(Answer::Email(_)) => self.notice(format!("the code went to {email}: /pass <code>; the new address is used for the next email pass")),
+                        Some(Answer::Decline) | None => return Ok(None),
+                    }
+                };
+                let token = match post_field(
+                    &client,
+                    iss,
+                    "/email/verify",
+                    json!({ "id": id, "code": code }),
+                    "attestation",
+                    "the issuer returned a malformed attestation",
+                )
+                .await
+                {
+                    Ok(t) => t,
+                    Err(e) if e.starts_with("400 ") => {
+                        failure = format!("; {}", &e[4..]);
+                        continue;
+                    }
+                    Err(e) => return Err(e),
+                };
+                let entry = Held::decode(&token, Some(now_seconds()), Some(email.clone()))?;
+                if entry.claims.key() != key {
+                    return Err(
+                        "the issuer returned an attestation for another audience".to_owned()
+                    );
+                }
+                self.held
+                    .update(|h| h.insert(key.to_owned(), entry.clone()));
+                match self.remember(key, &entry, &email).await {
+                    Ok(()) => self.notice(format!("email pass for {aud} verified")),
+                    Err(e) => self.notice(format!(
+                        "email pass for {aud} verified, kept for this session only: {e}"
+                    )),
+                }
+                return Ok(Some(token));
+            }
+            Err(format!(
+                "the code was rejected {CODE_ATTEMPTS} times{failure}"
+            ))
+        })
     }
 
     async fn recall(&self, key: &str, rejected: Option<&str>) -> Option<Held> {
-        let directory = self.passes.clone()?;
+        let path = pass_path(&self.passes.clone()?, key);
         let (issuers, email) = (self.issuers.clone(), self.email.read(Clone::clone));
-        let path = pass_path(&directory, key);
-        let entry = nanocode_platform::spawn_blocking(move || read_pass(&path))
+        let (entry, owner) = nanocode_platform::spawn_blocking(move || read_pass(&path))
             .await
             .ok()?
             .ok()?;
-        let (entry, owner) = entry;
         let fresh = entry.usable(now_seconds(), false) && Some(entry.token.as_str()) != rejected;
         (fresh && admitted(&entry, &owner, &issuers, email.as_deref())).then_some(entry)
     }
 
     async fn remember(&self, key: &str, entry: &Held, email: &str) -> Result<(), String> {
-        let Some(directory) = self.passes.clone() else {
-            return Err("nanocode found no home directory to keep it in".to_owned());
-        };
+        let dir = self
+            .passes
+            .clone()
+            .ok_or("nanocode found no home directory to keep it in")?;
         let (key, entry, email) = (key.to_owned(), entry.clone(), email.to_owned());
-        nanocode_platform::spawn_blocking(move || save(&directory, &key, &entry, &email))
-            .await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())
+        nanocode_platform::spawn_blocking(move || {
+            assert_eq!(entry.claims.key(), key);
+            let bytes = serde_json::to_vec(&Stored {
+                token: entry.token,
+                received: entry.received,
+                email,
+            })?;
+            let path = pass_path(&dir, &key);
+            let temp = path.with_extension(format!("{}.tmp", std::process::id()));
+            accounts::write_private(&path, &temp, &bytes, false, true, false)
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .map_err(|e| e.to_string())
     }
 
     async fn forget(&self, key: &str, token: &str) {
-        acquiring::forget_held(self, key, token).await
+        let Some(dir) = self.passes.clone() else {
+            return;
+        };
+        let (path, token) = (pass_path(&dir, key), token.to_owned());
+        let res = nanocode_platform::spawn_blocking(move || match read_pass(&path) {
+            Ok((e, _)) if e.token == token => fs::remove_file(&path),
+            _ => Ok(()),
+        })
+        .await;
+        if let Ok(Err(error)) = res {
+            nanocode_trace::warn!(target: "nanocode", error = %error, "a refused email pass stays on disk");
+        }
     }
 }
 
-fn passes_directory() -> Option<PathBuf> {
-    super::store::default_channel_database_path()
-        .ok()
-        .map(|path| path.with_file_name(PASSES_DIRECTORY))
-}
-
-pub(crate) fn pass_path(directory: &Path, key: &str) -> PathBuf {
+fn pass_path(dir: &Path, key: &str) -> PathBuf {
     let name: String = key
         .chars()
         .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
         .collect();
-    directory.join(format!("{name}.{PASS_EXTENSION}"))
+    dir.join(format!("{name}.json"))
 }
 
-fn trusts(issuers: &[String], issuer: &str, audience: &str) -> bool {
-    issuers.iter().any(|known| known == issuer)
+fn trusts(issuers: &[String], iss: &str, aud: &str) -> bool {
+    issuers.iter().any(|k| k == iss)
         || (!super::sim::mutated(super::sim::Mutation::IdentityTrustsListedOnly)
-            && Url::parse(issuer)
-                .is_ok_and(|url| secure(&url) && url.origin().ascii_serialization() == audience))
+            && Url::parse(iss).is_ok_and(|u| secure(&u) && u.origin().ascii_serialization() == aud))
 }
 
 fn admitted(entry: &Held, owner: &str, issuers: &[String], email: Option<&str>) -> bool {
     entry.claims.kind == EMAIL
-        && trusts(issuers, &entry.claims.issuer, &entry.claims.audience)
-        && email.is_none_or(|email| email == owner)
+        && trusts(issuers, &entry.claims.iss, &entry.claims.aud)
+        && email.is_none_or(|e| e == owner)
 }
 
 fn read_pass(path: &Path) -> Result<(Held, String), String> {
-    let bytes = fs::read(path).map_err(|error| error.kind().to_string())?;
-    let stored: Stored =
+    let bytes = fs::read(path).map_err(|e| e.kind().to_string())?;
+    let s: Stored =
         serde_json::from_slice(&bytes).map_err(|_| "the stored email pass is malformed")?;
-    let entry = Held::decode(&stored.token, Some(stored.received))?.owned_by(&stored.email);
-    let directory = path
+    let entry = Held::decode(&s.token, Some(s.received), Some(s.email.clone()))?;
+    let dir = path
         .parent()
         .ok_or("the stored email pass has no directory")?;
-    if pass_path(directory, &entry.claims.key()) != path {
+    if pass_path(dir, &entry.claims.key()) != path {
         return Err("the stored email pass names another audience or issuer".to_owned());
     }
-    Ok((entry, stored.email))
+    Ok((entry, s.email))
 }
 
-pub(crate) fn load(
-    directory: &Path,
-    issuers: &[String],
-    email: Option<&str>,
-    now: i64,
-) -> Vec<Held> {
-    let Ok(entries) = fs::read_dir(directory) else {
+fn load(dir: &Path, issuers: &[String], email: Option<&str>, now: i64) -> Vec<Held> {
+    let Ok(entries) = fs::read_dir(dir) else {
         return Vec::new();
     };
     let mut held = Vec::new();
-    for path in entries.filter_map(|entry| Some(entry.ok()?.path())) {
-        if path
-            .extension()
-            .is_none_or(|extension| extension != PASS_EXTENSION)
-        {
-            continue;
-        }
+    for path in entries
+        .filter_map(|e| Some(e.ok()?.path()))
+        .filter(|p| p.extension().is_some_and(|e| e == "json"))
+    {
         let (entry, owner) = match read_pass(&path) {
             Ok(read) => read,
             Err(error) => {
@@ -466,73 +631,37 @@ pub(crate) fn load(
     held
 }
 
-pub(crate) fn save(directory: &Path, key: &str, entry: &Held, email: &str) -> std::io::Result<()> {
-    assert_eq!(entry.claims.key(), key);
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(PRIVATE_DIRECTORY_MODE);
-    }
-    builder.create(directory)?;
-    let bytes = serde_json::to_vec(&Stored {
-        token: entry.token.clone(),
-        received: entry.received,
-        email: email.to_owned(),
-    })?;
-    let path = pass_path(directory, key);
-    let temporary = path.with_extension(format!("{}.{TEMPORARY_EXTENSION}", std::process::id()));
-    let mut options = OpenOptions::new();
-    options.create(true).truncate(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(PRIVATE_FILE_MODE);
-    }
-    let mut file = options.open(&temporary)?;
-    file.write_all(&bytes)?;
-    file.sync_all()?;
-    drop(file);
-    fs::rename(&temporary, &path)
-}
-
-pub(crate) fn forget(directory: &Path, key: &str, token: &str) -> std::io::Result<()> {
-    let path = pass_path(directory, key);
-    match read_pass(&path) {
-        Ok((entry, _)) if entry.token == token => fs::remove_file(&path),
-        _ => Ok(()),
-    }
-}
-
-async fn post(
+async fn post_field(
     client: &nanocode_http::Client,
-    issuer: &str,
+    iss: &str,
     path: &str,
     body: Value,
-) -> Result<Value, String> {
-    let url = Url::parse(&format!("{issuer}{path}")).map_err(|error| error.to_string())?;
+    field: &str,
+    malformed: &str,
+) -> Result<String, String> {
+    let url = Url::parse(&format!("{iss}{path}")).map_err(|e| e.to_string())?;
     if !secure(&url) {
         return Err("the issuer must be an https URL (http only on localhost)".to_owned());
     }
-    let response = client
+    let resp = client
         .post(url)
         .json(&body)
         .send()
         .await
-        .map_err(|error| error.without_url().to_string())?;
-    let status = response.status();
-    let body: Value = response.json().await.unwrap_or(Value::Null);
-    match status.is_success() {
-        true => Ok(body),
-        false => Err(format!(
-            "{} {}",
-            status.as_u16(),
-            body["error"]
-                .as_str()
-                .map_or_else(|| format!("the issuer answered {status}"), str::to_owned)
-        )),
+        .map_err(|e| e.without_url().to_string())?;
+    let status = resp.status();
+    let body: Value = resp.json().await.unwrap_or(Value::Null);
+    if !status.is_success() {
+        let detail = body["error"]
+            .as_str()
+            .map_or_else(|| format!("the issuer answered {status}"), str::to_owned);
+        return Err(format!("{} {detail}", status.as_u16()));
     }
+    body[field]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| malformed.to_owned())
 }
 
 pub struct Proved<'a, X> {
@@ -551,65 +680,59 @@ impl<X: Exchange> Exchange for Proved<'_, X> {
         self.exchange.http_client()
     }
 
-    async fn send(&mut self, mut request: Request) -> Result<Response, X::Error> {
-        let Some(identity) = self.identity else {
-            return self.exchange.send(request).await;
+    async fn send(&mut self, mut req: Request) -> Result<Response, X::Error> {
+        let Some(id) = self.identity else {
+            return self.exchange.send(req).await;
         };
-        identity.prove(&mut request);
-        let resend = request.try_clone();
-        let response = self.exchange.send(request).await?;
+        id.prove(&mut req);
+        let resend = req.try_clone();
+        let resp = self.exchange.send(req).await?;
         let Some(mut resend) = resend else {
-            return Ok(response);
+            return Ok(resp);
         };
-        let paid = paid(resend.headers());
-        if paid && response.headers().contains_key(PAYMENT_RECEIPT_HEADER) {
-            return Ok(response);
+        let is_paid = paid(resend.headers());
+        if is_paid && resp.headers().contains_key(PAYMENT_RECEIPT_HEADER) {
+            return Ok(resp);
         }
-        let (response, rejected) = identity.rejected(response, &resend).await;
+        let (resp, rejected) = id.rejected(resp, &resend).await;
         let Some(rejected) = rejected else {
-            return Ok(response);
+            return Ok(resp);
         };
-        match identity.retry(rejected).await {
-            Some(value) => {
-                resend.headers_mut().insert(ATTESTATION_HEADER, value);
-                if paid {
-                    unpay(resend.headers_mut());
-                }
-                self.exchange.send(resend).await
+        let Some(value) = id.retry(rejected).await else {
+            return Ok(resp);
+        };
+        resend.headers_mut().insert(ATTESTATION_HEADER, value);
+        if is_paid {
+            let names: Vec<_> = resend
+                .headers()
+                .iter()
+                .filter(|(_, v)| is_payment(v))
+                .map(|(k, _)| k.clone())
+                .collect();
+            for name in names {
+                resend.headers_mut().remove(name);
             }
-            None => Ok(response),
         }
+        self.exchange.send(resend).await
     }
 }
 
-fn key(audience: &str, issuer: &str, kind: &str) -> String {
-    format!("{audience} {issuer} {kind}")
+fn key(aud: &str, iss: &str, kind: &str) -> String {
+    format!("{aud} {iss} {kind}")
 }
 
-fn unpay(headers: &mut HeaderMap) {
-    let credentials: Vec<_> = headers
-        .iter()
-        .filter(|(_, value)| is_payment(value))
-        .map(|(name, _)| name.clone())
-        .collect();
-    for name in credentials {
-        headers.remove(name);
-    }
-}
-
-fn is_payment(value: &HeaderValue) -> bool {
-    value
-        .to_str()
+fn is_payment(v: &HeaderValue) -> bool {
+    v.to_str()
         .ok()
-        .and_then(|value| value.get(..8))
-        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("payment "))
+        .and_then(|s| s.get(..8))
+        .is_some_and(|s| s.eq_ignore_ascii_case("payment "))
 }
 
 fn paid(headers: &HeaderMap) -> bool {
     headers.values().any(is_payment)
 }
 
-pub(crate) fn secure(url: &Url) -> bool {
+fn secure(url: &Url) -> bool {
     match url.scheme() {
         "https" => true,
         "http" => matches!(url.host_str(), Some("localhost" | "127.0.0.1")),
@@ -618,20 +741,19 @@ pub(crate) fn secure(url: &Url) -> bool {
 }
 
 fn secure_text(url: &str) -> bool {
-    Url::parse(url).is_ok_and(|url| secure(&url))
+    Url::parse(url).is_ok_and(|u| secure(&u))
 }
 
-pub(crate) fn tokens(value: &str) -> Vec<String> {
-    value
-        .split(',')
+fn tokens(v: &str) -> Vec<String> {
+    v.split(',')
         .map(str::trim)
-        .filter(|token| !token.is_empty())
+        .filter(|t| !t.is_empty())
         .map(str::to_owned)
         .collect()
 }
 
-pub(crate) fn claims(token: &str) -> Option<Claims> {
-    if token.len() > MAX_LENGTH {
+fn claims(token: &str) -> Option<Claims> {
+    if token.len() > 8_192 {
         return None;
     }
     let mut parts = token.split('.');
@@ -640,132 +762,125 @@ pub(crate) fn claims(token: &str) -> Option<Claims> {
     else {
         return None;
     };
-    let payload: Value = serde_json::from_slice(&decode_url(payload).ok()?).ok()?;
+    let p: Value = serde_json::from_slice(&decode_url(payload).ok()?).ok()?;
     Some(Claims {
-        audience: payload["aud"].as_str()?.to_owned(),
-        issuer: payload["iss"].as_str()?.to_owned(),
-        kind: payload["type"].as_str()?.to_owned(),
-        issued: payload["iat"].as_i64()?,
-        expires: payload["exp"].as_i64()?,
+        aud: p["aud"].as_str()?.to_owned(),
+        iss: p["iss"].as_str()?.to_owned(),
+        kind: p["type"].as_str()?.to_owned(),
+        iat: p["iat"].as_i64()?,
+        exp: p["exp"].as_i64()?,
     })
 }
 
-async fn refusal(response: Response) -> (Response, Vec<Vec<Requirement>>) {
-    let (status, headers, url) = (
-        response.status(),
-        response.headers().clone(),
-        response.url().clone(),
-    );
-    let body = response.bytes().await;
+async fn refusal(resp: Response) -> (Response, Vec<Vec<String>>) {
+    let (status, headers, url) = (resp.status(), resp.headers().clone(), resp.url().clone());
+    let body = resp.bytes().await;
     let groups = body.as_deref().map(named).unwrap_or_default();
-    let response = Response::from_stream(status, headers, url, nanocode_sync::stream::iter([body]));
-    (response, groups)
+    (
+        Response::from_stream(status, headers, url, nanocode_sync::stream::iter([body])),
+        groups,
+    )
 }
 
-fn named(body: &[u8]) -> Vec<Vec<Requirement>> {
+fn named(body: &[u8]) -> Vec<Vec<String>> {
     let Ok(body) = serde_json::from_slice::<Value>(body) else {
         return Vec::new();
     };
-    if body["error"]["code"].as_str() != Some(VERIFICATION_REQUIRED) {
+    if body["error"]["code"].as_str() != Some("email_verification_required") {
         return Vec::new();
     }
-    let mut group: Vec<Requirement> = Vec::new();
+    let mut group = Vec::new();
     for word in body["error"]["message"]
         .as_str()
         .unwrap_or_default()
         .split(|c: char| c.is_whitespace() || "(),".contains(c))
-        .map(|word| word.trim_end_matches(['.', ';', ':']))
-        .filter(|word| secure_text(word))
+        .map(|w| w.trim_end_matches(['.', ';', ':']))
+        .filter(|w| secure_text(w))
     {
-        if !group
-            .iter()
-            .any(|known| known.issuer.as_deref() == Some(word))
-        {
-            group.push(Requirement {
-                kind: EMAIL.to_owned(),
-                issuer: Some(word.to_owned()),
-            });
+        if !group.iter().any(|r| r == word) {
+            group.push(word.to_owned());
         }
     }
-    match group.is_empty() {
-        true => Vec::new(),
-        false => vec![group],
+    if group.is_empty() {
+        Vec::new()
+    } else {
+        vec![group]
     }
 }
 
-pub(crate) fn requirements(value: &str) -> Vec<Vec<Requirement>> {
-    let Some(members) = Fields::new(value).list() else {
-        return Vec::new();
-    };
-    members
-        .into_iter()
-        .map(|items| {
-            items
-                .into_iter()
-                .filter_map(|(item, issuer)| match (item, issuer) {
-                    (Bare::Token(kind), None) => Some(Requirement { kind, issuer: None }),
-                    (Bare::Token(kind), Some(Bare::String(issuer))) if secure_text(&issuer) => {
-                        Some(Requirement {
-                            kind,
-                            issuer: Some(issuer),
-                        })
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        })
-        .filter(|group| !group.is_empty())
-        .collect()
+fn requirements(value: &str) -> Vec<Vec<String>> {
+    Fields {
+        b: value.as_bytes(),
+        i: 0,
+    }
+    .list()
+    .unwrap_or_default()
+    .into_iter()
+    .map(|items| {
+        items
+            .into_iter()
+            .filter_map(|item| match item {
+                (Bare::Token(k), Some(Bare::Str(i))) if k == EMAIL && secure_text(&i) => Some(i),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    })
+    .filter(|g| !g.is_empty())
+    .collect()
 }
 
-#[derive(Debug, Clone, PartialEq)]
 enum Bare {
     Token(String),
-    String(String),
+    Str(String),
     Other,
 }
 
 type Item = (Bare, Option<Bare>);
 
 struct Fields<'a> {
-    input: &'a [u8],
-    at: usize,
+    b: &'a [u8],
+    i: usize,
 }
 
-impl<'a> Fields<'a> {
-    const fn new(input: &'a str) -> Self {
-        Self {
-            input: input.as_bytes(),
-            at: 0,
-        }
-    }
-
+impl Fields<'_> {
     fn peek(&self) -> Option<u8> {
-        self.input.get(self.at).copied()
+        self.b.get(self.i).copied()
     }
 
-    fn skip(&mut self, spaces: &[u8]) {
-        while self.peek().is_some_and(|byte| spaces.contains(&byte)) {
-            self.at += 1;
+    fn eat(&mut self, byte: u8) -> bool {
+        let ok = self.peek() == Some(byte);
+        self.i += usize::from(ok);
+        ok
+    }
+
+    fn skip_while(&mut self, pred: impl Fn(u8) -> bool) {
+        while self.peek().is_some_and(&pred) {
+            self.i += 1;
         }
+    }
+
+    fn skip(&mut self, set: &[u8]) {
+        self.skip_while(|c| set.contains(&c));
     }
 
     fn list(mut self) -> Option<Vec<Vec<Item>>> {
-        let mut members = Vec::new();
+        let mut out = Vec::new();
         self.skip(b" ");
         if self.peek().is_none() {
-            return Some(members);
+            return Some(out);
         }
         loop {
-            members.push(match self.peek()? {
-                b'(' => self.inner()?,
-                _ => vec![self.item()?],
+            out.push(if self.peek()? == b'(' {
+                self.inner()?
+            } else {
+                vec![self.item()?]
             });
             self.skip(b" \t");
-            match self.peek() {
-                None => return Some(members),
-                Some(b',') => self.at += 1,
-                Some(_) => return None,
+            if self.peek().is_none() {
+                return Some(out);
+            }
+            if !self.eat(b',') {
+                return None;
             }
             self.skip(b" \t");
             self.peek()?;
@@ -773,16 +888,15 @@ impl<'a> Fields<'a> {
     }
 
     fn inner(&mut self) -> Option<Vec<Item>> {
-        self.at += 1;
-        let mut items = Vec::new();
+        self.i += 1;
+        let mut out = Vec::new();
         loop {
             self.skip(b" ");
-            if self.peek()? == b')' {
-                self.at += 1;
-                self.parameters()?;
-                return Some(items);
+            if self.eat(b')') {
+                self.params()?;
+                return Some(out);
             }
-            items.push(self.item()?);
+            out.push(self.item()?);
             if !matches!(self.peek()?, b' ' | b')') {
                 return None;
             }
@@ -790,111 +904,84 @@ impl<'a> Fields<'a> {
     }
 
     fn item(&mut self) -> Option<Item> {
-        let bare = self.bare()?;
-        Some((bare, self.parameters()?))
+        Some((self.bare()?, self.params()?))
     }
 
-    fn parameters(&mut self) -> Option<Option<Bare>> {
-        let mut issuer = None;
-        while self.peek() == Some(b';') {
-            self.at += 1;
+    fn params(&mut self) -> Option<Option<Bare>> {
+        let mut iss = None;
+        while self.eat(b';') {
             self.skip(b" ");
-            let key = self.key()?;
-            let value = match self.peek() {
-                Some(b'=') => {
-                    self.at += 1;
-                    self.bare()?
-                }
-                _ => Bare::Other,
+            let start = self.i;
+            if !self
+                .peek()
+                .is_some_and(|c| c.is_ascii_lowercase() || c == b'*')
+            {
+                return None;
+            }
+            self.skip_while(|c| {
+                c.is_ascii_lowercase() || c.is_ascii_digit() || b"_-.*".contains(&c)
+            });
+            let key = std::str::from_utf8(&self.b[start..self.i]).ok()?;
+            let val = if self.eat(b'=') {
+                self.bare()?
+            } else {
+                Bare::Other
             };
             if key == "issuer" {
-                issuer = Some(value);
+                iss = Some(val);
             }
         }
-        Some(issuer)
-    }
-
-    fn key(&mut self) -> Option<&'a str> {
-        let start = self.at;
-        if !self
-            .peek()
-            .is_some_and(|byte| byte.is_ascii_lowercase() || byte == b'*')
-        {
-            return None;
-        }
-        while self.peek().is_some_and(|byte| {
-            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"_-.*".contains(&byte)
-        }) {
-            self.at += 1;
-        }
-        std::str::from_utf8(&self.input[start..self.at]).ok()
+        Some(iss)
     }
 
     fn bare(&mut self) -> Option<Bare> {
         match self.peek()? {
-            b'"' => self.string(),
-            byte if byte.is_ascii_alphabetic() || byte == b'*' => self.token(),
-            byte if byte.is_ascii_digit() || byte == b'-' => {
-                self.at += 1;
+            b'"' => {
+                self.i += 1;
+                let mut s = String::new();
+                loop {
+                    match self.peek()? {
+                        b'"' => {
+                            self.i += 1;
+                            return Some(Bare::Str(s));
+                        }
+                        b'\\' => {
+                            self.i += 1;
+                            let esc = self.peek()?;
+                            if !matches!(esc, b'"' | b'\\') {
+                                return None;
+                            }
+                            s.push(char::from(esc));
+                        }
+                        c @ 0x20..0x7f => s.push(char::from(c)),
+                        _ => return None,
+                    }
+                    self.i += 1;
+                }
+            }
+            c if c.is_ascii_alphabetic() || c == b'*' => {
+                let start = self.i;
+                self.skip_while(|c| c.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~:/".contains(&c));
+                Some(Bare::Token(
+                    std::str::from_utf8(&self.b[start..self.i]).ok()?.to_owned(),
+                ))
+            }
+            c if c.is_ascii_digit() || c == b'-' => {
+                self.i += 1;
                 self.skip(b"0123456789.");
                 Some(Bare::Other)
             }
             b'?' => {
-                self.at += 1;
-                matches!(self.peek()?, b'0' | b'1').then(|| self.at += 1)?;
+                self.i += 1;
+                matches!(self.peek()?, b'0' | b'1').then(|| self.i += 1)?;
                 Some(Bare::Other)
             }
             b':' => {
-                self.at += 1;
-                while self.peek()? != b':' {
-                    let byte = self.peek()?;
-                    if !(byte.is_ascii_alphanumeric() || b"+/=".contains(&byte)) {
-                        return None;
-                    }
-                    self.at += 1;
-                }
-                self.at += 1;
-                Some(Bare::Other)
+                self.i += 1;
+                self.skip_while(|c| c.is_ascii_alphanumeric() || b"+/=".contains(&c));
+                self.eat(b':').then_some(Bare::Other)
             }
             _ => None,
-        }
-    }
-
-    fn token(&mut self) -> Option<Bare> {
-        let start = self.at;
-        while self.peek().is_some_and(|byte| {
-            byte.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~:/".contains(&byte)
-        }) {
-            self.at += 1;
-        }
-        Some(Bare::Token(
-            std::str::from_utf8(&self.input[start..self.at])
-                .ok()?
-                .to_owned(),
-        ))
-    }
-
-    fn string(&mut self) -> Option<Bare> {
-        self.at += 1;
-        let mut text = String::new();
-        loop {
-            match self.peek()? {
-                b'"' => {
-                    self.at += 1;
-                    return Some(Bare::String(text));
-                }
-                b'\\' => {
-                    self.at += 1;
-                    let escaped = self.peek()?;
-                    if escaped != b'"' && escaped != b'\\' {
-                        return None;
-                    }
-                    text.push(char::from(escaped));
-                }
-                byte if (0x20..0x7f).contains(&byte) => text.push(char::from(byte)),
-                _ => return None,
-            }
-            self.at += 1;
         }
     }
 }

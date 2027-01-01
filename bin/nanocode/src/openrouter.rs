@@ -1,6 +1,13 @@
 use std::sync::Arc;
 
-use nanocode::{ClaudeModel, HarnessFamily, Model, ModelSelection};
+use nanocode::{ClaudeModel, HarnessFamily, ModelSelection, claude::ClaudeClient};
+use nanocode_http::types::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+use nanocode_sync::SetOnce;
+
+use crate::custom_endpoint::{
+    bearer_header, env, fetch_json, listed_offers, save_env_key, saved, saved_path, spawn_listing,
+    wait_listing,
+};
 
 const KEY: &str = "OPENROUTER_API_KEY";
 const SAVED_KEY: &str = "openrouter-api-key";
@@ -12,7 +19,6 @@ const ANTHROPIC: &str = "anthropic/";
 const OPENAI: &str = "openai/";
 const TITLE: &str = "Nanocode";
 const URL: &str = "https://nanocode.xyz";
-const LIST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Api {
@@ -27,7 +33,7 @@ pub(crate) struct Offer {
     window: Option<u64>,
 }
 
-type Listing = Arc<nanocode_sync::SetOnce<Result<Vec<Offer>, String>>>;
+type Listing = Arc<SetOnce<Result<Vec<Offer>, String>>>;
 
 #[derive(Clone)]
 pub(crate) struct OpenRouter {
@@ -49,13 +55,9 @@ impl OpenRouter {
             )
     }
 
-    pub(crate) fn claude(&self) -> Result<nanocode::claude::ClaudeClient, String> {
-        use nanocode_http::types::header::{AUTHORIZATION, HeaderMap, HeaderName, HeaderValue};
+    pub(crate) fn claude(&self) -> Result<ClaudeClient, String> {
         let mut headers = HeaderMap::new();
-        let mut bearer = HeaderValue::from_str(&format!("Bearer {}", self.key))
-            .map_err(|error| format!("{KEY}: {error}"))?;
-        bearer.set_sensitive(true);
-        headers.insert(AUTHORIZATION, bearer);
+        headers.insert(AUTHORIZATION, bearer_header(&self.key, KEY)?);
         headers.insert(
             HeaderName::from_static("x-openrouter-title"),
             HeaderValue::from_static(TITLE),
@@ -64,36 +66,23 @@ impl OpenRouter {
             HeaderName::from_static("http-referer"),
             HeaderValue::from_static(URL),
         );
-        Ok(nanocode::claude::ClaudeClient::with_auth_headers(
-            nanocode::claude::ClaudeClient::http_client(),
+        Ok(ClaudeClient::with_auth_headers(
+            ClaudeClient::http_client(),
             MESSAGES_URL.to_owned(),
             headers,
         ))
     }
 
     pub(crate) async fn load(&self) -> Result<(), String> {
-        self.listing
-            .wait()
-            .await
-            .as_ref()
-            .map(drop)
-            .map_err(Clone::clone)
+        wait_listing(&self.listing).await
     }
 
     fn offers(&self) -> Result<&[Offer], String> {
-        match self.listing.get() {
-            None => Err(format!("listing OpenRouter models from {MODELS_URL}…")),
-            Some(Err(error)) => Err(error.clone()),
-            Some(Ok(offers)) => Ok(offers),
-        }
+        listed_offers(&self.listing, "OpenRouter models", MODELS_URL)
     }
 
     pub(crate) fn window(&self, id: &str) -> Option<u64> {
-        self.offers()
-            .ok()?
-            .iter()
-            .find(|offer| offer.id == id)?
-            .window
+        self.offers().ok()?.iter().find(|o| o.id == id)?.window
     }
 
     pub(crate) fn model(&self, id: &str) -> Result<ModelSelection, String> {
@@ -107,7 +96,7 @@ impl OpenRouter {
         let offers = self.offers()?;
         offers
             .iter()
-            .find(|offer| offer.id == id || Self::selection(offer).as_str() == id)
+            .find(|o| o.id == id || Self::selection(o).as_str() == id)
             .map(Self::selection)
             .ok_or_else(|| {
                 format!(
@@ -119,24 +108,23 @@ impl OpenRouter {
 
     fn selection(offer: &Offer) -> ModelSelection {
         match offer.api {
-            Api::Messages => match offer
+            Api::Messages => offer
                 .id
                 .strip_prefix(ANTHROPIC)
-                .map(|name| name.replace('.', "-"))
-                .and_then(|name| {
-                    name.parse::<ClaudeModel>()
-                        .ok()
-                        .filter(|model| model.as_str() == name)
-                }) {
-                Some(model) => ModelSelection::Claude(model),
-                None => ModelSelection::new(HarnessFamily::Claude, &offer.id),
-            },
+                .map(|n| n.replace('.', "-"))
+                .and_then(|n| n.parse::<ClaudeModel>().ok().filter(|m| m.as_str() == n))
+                .map_or_else(
+                    || ModelSelection::new(HarnessFamily::Claude, &offer.id),
+                    ModelSelection::Claude,
+                ),
             Api::Responses => match offer.id.strip_prefix(OPENAI).and_then(|name| {
-                Model::known(name)
-                    .filter(|model| Model::ALL.contains(model) && model.as_str() == name)
+                nanocode::Model::known(name)
+                    .filter(|model| nanocode::Model::ALL.contains(model) && model.as_str() == name)
             }) {
                 Some(model) => ModelSelection::Codex(model),
-                None => ModelSelection::Codex(Model::Custom(nanocode::CustomModel::new(&offer.id))),
+                None => ModelSelection::Codex(nanocode::Model::Custom(nanocode::CustomModel::new(
+                    &offer.id,
+                ))),
             },
         }
     }
@@ -145,59 +133,39 @@ impl OpenRouter {
         Ok(self
             .offers()?
             .iter()
-            .map(|offer| {
-                let api = match offer.api {
+            .map(|o| {
+                let api = match o.api {
                     Api::Responses => "responses",
                     Api::Messages => "messages",
                 };
                 let about = [
-                    (offer.name != offer.id).then(|| offer.name.clone()),
+                    (o.name != o.id).then(|| o.name.clone()),
                     Some(api.to_owned()),
                 ]
                 .into_iter()
                 .flatten()
                 .collect::<Vec<_>>()
                 .join(" · ");
-                (Self::selection(offer), Some(about))
+                (Self::selection(o), Some(about))
             })
             .collect())
     }
 }
 
-fn env(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-}
-
 pub fn apply(clients: crate::host::ModelClients) -> Result<crate::host::ModelClients, String> {
-    let home = nanocode_home::AgentHome::from_env().map_err(|error| error.to_string())?;
-    let path = home.nanocode_home().join(SAVED_KEY);
+    let path = saved_path(SAVED_KEY)?;
     let key = match env(KEY) {
         Some(key) => {
-            if let Err(error) = crate::custom_endpoint::remember(&path, &key) {
-                eprintln!(
-                    "nanocode: could not save {KEY} to {}: {error}",
-                    path.display()
-                );
-            }
+            save_env_key(&path, KEY, &key);
             key
         }
-        None => match crate::custom_endpoint::saved(&path)? {
+        None => match saved(&path)? {
             Some(key) => key,
             None => return Ok(clients),
         },
     };
-    nanocode_http::types::header::HeaderValue::from_str(&format!("Bearer {key}"))
-        .map_err(|error| format!("{KEY}: {error}"))?;
-    nanocode::codex::transport::install_default_rustls_crypto_provider();
-    let listing = Listing::default();
-    let filled = Arc::clone(&listing);
-    std::thread::Builder::new()
-        .name("nanocode-openrouter".to_owned())
-        .spawn(move || drop(filled.set(list())))
-        .map_err(|error| format!("failed to start listing OpenRouter models: {error}"))?;
+    bearer_header(&key, KEY)?;
+    let listing = spawn_listing("nanocode-openrouter", "OpenRouter models", list)?;
     Ok(clients.openrouter(OpenRouter {
         key: Arc::from(key),
         listing,
@@ -217,53 +185,19 @@ fn list() -> Result<Vec<Offer>, String> {
         endpoints: Option<Vec<String>>,
         supported_parameters: Option<Vec<String>>,
     }
-    let runtime = nanocode_executor::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .map_err(|error| error.to_string())?;
-    let list: List = runtime.block_on(async {
-        let response = nanocode_http::client()
-            .get(MODELS_URL)
-            .timeout(LIST_TIMEOUT)
-            .send()
-            .await
-            .map(nanocode_http::decode_flate_response)
-            .map_err(|error| {
-                format!(
-                    "failed to list OpenRouter models from {MODELS_URL}: {}",
-                    nanocode_http::error_detail(&error)
-                )
-            })?;
-        let status = response.status();
-        if !status.is_success() {
-            return Err(format!(
-                "failed to list OpenRouter models from {MODELS_URL}: HTTP {status}"
-            ));
-        }
-        response
-            .json()
-            .await
-            .map_err(|error| format!("{MODELS_URL} did not return a model list: {error}"))
-    })?;
-    let offers = list
+    let list: List = fetch_json(MODELS_URL, "OpenRouter models", false, None)?;
+    let offers: Vec<Offer> = list
         .data
         .into_iter()
-        .filter(|entry| {
-            entry
-                .supported_parameters
+        .filter(|e| {
+            e.supported_parameters
                 .iter()
                 .flatten()
-                .any(|name| name == "tools")
+                .any(|n| n == "tools")
         })
-        .filter_map(|entry| {
-            let serves = |path: &str| {
-                entry
-                    .endpoints
-                    .iter()
-                    .flatten()
-                    .any(|endpoint| endpoint == path)
-            };
-            let api = if entry.id.starts_with(ANTHROPIC) && serves(MESSAGES) {
+        .filter_map(|e| {
+            let serves = |p: &str| e.endpoints.iter().flatten().any(|ep| ep == p);
+            let api = if e.id.starts_with(ANTHROPIC) && serves(MESSAGES) {
                 Api::Messages
             } else if serves(RESPONSES) {
                 Api::Responses
@@ -271,13 +205,13 @@ fn list() -> Result<Vec<Offer>, String> {
                 return None;
             };
             Some(Offer {
-                name: entry.name.unwrap_or_else(|| entry.id.clone()),
-                id: entry.id,
+                name: e.name.unwrap_or_else(|| e.id.clone()),
+                id: e.id,
                 api,
-                window: entry.context_length,
+                window: e.context_length,
             })
         })
-        .collect::<Vec<_>>();
+        .collect();
     if offers.is_empty() {
         return Err(format!("{MODELS_URL} lists no agent models"));
     }

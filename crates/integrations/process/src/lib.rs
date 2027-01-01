@@ -1,101 +1,78 @@
 #![cfg(not(target_family = "wasm"))]
 
-pub use nanocode_home::SessionEnvironment;
-
-#[cfg(unix)]
-mod bounded;
-#[cfg(unix)]
-pub use bounded::{Bounded, Input, bounded};
-mod foreground;
-pub use foreground::{ForegroundOutput, OutputSink, run_bash};
-#[cfg(unix)]
-mod handover;
-#[cfg(unix)]
-pub use handover::{TERMINATED, hand_over, leave_reader, read_outputs_if_requested};
-#[cfg(unix)]
-mod marked;
-#[cfg(unix)]
-pub use marked::terminate_marked;
 #[cfg(unix)]
 mod embedded;
-mod output;
-mod process;
-#[cfg(unix)]
-pub use embedded::{Contained, Embedded, Running, Sink, embed};
+mod foreground;
 #[cfg(unix)]
 mod login;
+mod process;
+#[cfg(unix)]
+mod unix;
 #[cfg(unix)]
 mod warm;
+
+use nanocode_executor::JoinHandle;
 use nanocode_home::shell as selection;
-
-pub use process::ProcessGroupGuard;
-
-pub use process::ambient_sensitive_environment;
-
+use nanocode_platform::timeout;
+use nanocode_process_contracts::{OutputCut, ProcessFuture, Redactor, effective_token_limit};
+use nanocode_sync::{Actor, Atom, Notify, Stopped};
 use std::{
-    collections::{BTreeMap, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     ffi::OsString,
+    future::Future,
     path::{Path, PathBuf},
+    pin::Pin,
     sync::{
-        Arc,
+        Arc, LazyLock, OnceLock,
         atomic::{AtomicI64, AtomicU64, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime},
 };
 
-use nanocode_executor::JoinHandle;
-use nanocode_platform::timeout;
-use nanocode_sync::Notify;
-use nanocode_sync::{Actor, Atom};
-
+#[cfg(unix)]
+pub use embedded::{Contained, Embedded, Running, Sink, embed};
+pub use foreground::{ForegroundOutput, OutputSink, run_bash};
+pub use nanocode_home::{SessionEnvironment, shell::default_shell_name};
 pub use nanocode_process_contracts::{
-    DEFAULT_EXEC_YIELD_MS, DEFAULT_POLL_YIELD_MS, DEFAULT_WRITE_YIELD_MS, MAX_EXEC_YIELD_MS,
-    MAX_POLL_YIELD_MS, MIN_POLL_YIELD_MS,
+    DEFAULT_EXEC_YIELD_MS, DEFAULT_POLL_YIELD_MS, DEFAULT_WRITE_YIELD_MS, ExecCommand,
+    ExecCommandResult, ForegroundCommand, ForegroundExecutor, LastActivity, MAX_EXEC_YIELD_MS,
+    MAX_POLL_YIELD_MS, MIN_POLL_YIELD_MS, OutputUnit, ProcessExecutors, RunningProcess,
+    ShellExecutor, WriteStdin,
+};
+pub use process::{ProcessGroupGuard, ambient_sensitive_environment};
+#[cfg(unix)]
+pub use unix::{
+    Bounded, Input, TERMINATED, bounded, hand_over, leave_reader, read_outputs_if_requested,
+    terminate_marked,
 };
 
-static COMMAND_ENVIRONMENT: std::sync::LazyLock<Atom<Vec<(OsString, OsString)>>> =
-    std::sync::LazyLock::new(|| Atom::new(Vec::new()));
+pub const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
+const UNSET_MIN_WAIT_MS: u64 = u64::MAX;
+const DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS: u64 = 4_000;
+const DRAIN_GRACE: Duration = Duration::from_secs(2);
+const MAX_SESSIONS: usize = 64;
+const PROTECTED_SESSIONS: usize = 8;
+const LOWERCASE_PROXY_VARIABLES: [&str; 4] = ["http_proxy", "https_proxy", "no_proxy", "all_proxy"];
+
+type Prepare = LazyLock<(), Box<dyn FnOnce() + Send>>;
+
+static COMMAND_ENVIRONMENT: LazyLock<Atom<Vec<(OsString, OsString)>>> =
+    LazyLock::new(|| Atom::new(Vec::new()));
+static MIN_WAIT_MS: AtomicU64 = AtomicU64::new(UNSET_MIN_WAIT_MS);
+static DEADLINE: OnceLock<Instant> = OnceLock::new();
+static PREPARE: OnceLock<Prepare> = OnceLock::new();
 
 pub fn set_command_environment(environment: Vec<(OsString, OsString)>) {
     COMMAND_ENVIRONMENT.set(environment);
 }
 
-const UNSET_MIN_WAIT_MS: u64 = u64::MAX;
-const DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS: u64 = 4_000;
-
-static MIN_WAIT_MS: AtomicU64 = AtomicU64::new(UNSET_MIN_WAIT_MS);
-
 pub fn set_min_wait_ms(value: u64) {
     MIN_WAIT_MS.store(value, Ordering::Relaxed);
 }
 
-static DEADLINE: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
-
 pub fn set_time_limit(limit: Duration) {
     let _ = DEADLINE.set(Instant::now() + limit);
 }
-
-fn time_left() -> Option<u64> {
-    DEADLINE
-        .get()
-        .map(|deadline| deadline.saturating_duration_since(Instant::now()).as_secs())
-}
-
-fn configured_min_wait_ms(min_wait_ms: Option<u64>) -> Option<u64> {
-    min_wait_ms.or_else(|| {
-        let global = MIN_WAIT_MS.load(Ordering::Relaxed);
-        (global != UNSET_MIN_WAIT_MS).then_some(global)
-    })
-}
-
-fn waited(yield_time: Duration, min_wait_ms: Option<u64>, default_floor_ms: u64) -> Duration {
-    let floor_ms = configured_min_wait_ms(min_wait_ms).unwrap_or(default_floor_ms);
-    yield_time.max(Duration::from_millis(floor_ms))
-}
-
-type Prepare = std::sync::LazyLock<(), Box<dyn FnOnce() + Send>>;
-
-static PREPARE: std::sync::OnceLock<Prepare> = std::sync::OnceLock::new();
 
 pub fn prepare_commands(prepare: impl FnOnce() + Send + 'static) {
     drop(PREPARE.set(Prepare::new(Box::new(prepare))));
@@ -108,7 +85,21 @@ pub(crate) fn command_environment() -> Arc<Vec<(OsString, OsString)>> {
     COMMAND_ENVIRONMENT.get()
 }
 
-pub(crate) fn redact(bytes: &[u8], redactor: &nanocode_process_contracts::Redactor) -> Vec<u8> {
+fn time_left() -> Option<u64> {
+    DEADLINE
+        .get()
+        .map(|d| d.saturating_duration_since(Instant::now()).as_secs())
+}
+
+fn waited(yield_time: Duration, min_wait_ms: Option<u64>, default_floor_ms: u64) -> Duration {
+    let global = MIN_WAIT_MS.load(Ordering::Relaxed);
+    let floor_ms = min_wait_ms
+        .or_else(|| (global != UNSET_MIN_WAIT_MS).then_some(global))
+        .unwrap_or(default_floor_ms);
+    yield_time.max(Duration::from_millis(floor_ms))
+}
+
+pub(crate) fn redact(bytes: &[u8], redactor: &Redactor) -> Vec<u8> {
     let mut output = bytes.to_vec();
     for (secret, placeholder) in redactor.forms() {
         let secret = secret.as_bytes();
@@ -128,16 +119,6 @@ pub(crate) fn redact(bytes: &[u8], redactor: &nanocode_process_contracts::Redact
     output
 }
 
-const DRAIN_GRACE: Duration = Duration::from_secs(2);
-const MAX_SESSIONS: usize = 64;
-pub const DEFAULT_OUTPUT_LIMIT_BYTES: usize = 1024 * 1024;
-const PROTECTED_SESSIONS: usize = 8;
-
-pub use nanocode_process_contracts::{
-    ExecCommand, ExecCommandResult, ForegroundCommand, ForegroundExecutor, LastActivity,
-    OutputUnit, ProcessExecutors, RunningProcess, ShellExecutor, WriteStdin,
-};
-
 #[derive(Clone, Default)]
 pub struct NativeProcessExecutors {
     environment: Arc<Vec<(OsString, OsString)>>,
@@ -154,21 +135,38 @@ impl NativeProcessExecutors {
 
 impl ProcessExecutors for NativeProcessExecutors {
     fn shell(&self, environment: Vec<(OsString, OsString)>) -> Arc<dyn ShellExecutor> {
-        let environment = self
+        let env = self
             .environment
             .iter()
             .cloned()
             .chain(environment)
             .collect();
-        Arc::new(ShellSessions::with_environment(Arc::new(environment)))
+        Arc::new(ShellSessions::with_environment(Arc::new(env)))
     }
 
     fn foreground(&self) -> Arc<dyn ForegroundExecutor> {
-        match self.environment.is_empty() {
-            true => Arc::new(NativeForeground),
-            false => Arc::new(EnvironmentForeground(Arc::clone(&self.environment))),
+        if self.environment.is_empty() {
+            Arc::new(NativeForeground)
+        } else {
+            Arc::new(EnvironmentForeground(Arc::clone(&self.environment)))
         }
     }
+}
+
+fn run_foreground<'a>(
+    request: ForegroundCommand<'a>,
+    environment: &'a [(OsString, OsString)],
+) -> ProcessFuture<'a, Result<ForegroundOutput, String>> {
+    foreground::run_bash_with_environment(
+        request.workspace,
+        request.command,
+        request.timeout,
+        request.max_stdout,
+        request.max_stderr,
+        request.session,
+        environment,
+        request.output,
+    )
 }
 
 struct EnvironmentForeground(Arc<Vec<(OsString, OsString)>>);
@@ -177,27 +175,27 @@ impl ForegroundExecutor for EnvironmentForeground {
     fn execute<'a>(
         &'a self,
         request: ForegroundCommand<'a>,
-    ) -> nanocode_process_contracts::ProcessFuture<'a, Result<ForegroundOutput, String>> {
-        foreground::run_bash_with_environment(
-            request.workspace,
-            request.command,
-            request.timeout,
-            request.max_stdout,
-            request.max_stderr,
-            request.session,
-            &self.0,
-            request.output,
-        )
+    ) -> ProcessFuture<'a, Result<ForegroundOutput, String>> {
+        run_foreground(request, &self.0)
+    }
+}
+
+pub struct NativeForeground;
+
+impl ForegroundExecutor for NativeForeground {
+    fn execute<'a>(
+        &'a self,
+        request: ForegroundCommand<'a>,
+    ) -> ProcessFuture<'a, Result<ForegroundOutput, String>> {
+        run_foreground(request, &[])
     }
 }
 
 struct Sessions {
-    shards: [Atom<HashMap<i64, Arc<Session>>>; SHARDS],
+    shards: [Atom<HashMap<i64, Arc<Session>>>; MAX_SESSIONS],
     count: AtomicUsize,
     exits: Arc<Notify>,
 }
-
-const SHARDS: usize = MAX_SESSIONS;
 
 impl Sessions {
     fn new() -> Self {
@@ -209,25 +207,23 @@ impl Sessions {
     }
 
     fn shard(&self, id: i64) -> &Atom<HashMap<i64, Arc<Session>>> {
-        let index = id.unsigned_abs() % SHARDS as u64;
-        &self.shards[usize::try_from(index).unwrap_or_default()]
+        &self.shards[usize::try_from(id.unsigned_abs() % MAX_SESSIONS as u64).unwrap_or_default()]
     }
 
     fn get(&self, id: i64) -> Option<Arc<Session>> {
-        self.shard(id).read(|sessions| sessions.get(&id).cloned())
+        self.shard(id).read(|s| s.get(&id).cloned())
     }
 
     fn insert(&self, session: &Arc<Session>) -> Option<Arc<Session>> {
         let pruned = self.prune();
-        self.shard(session.id).update(|sessions| {
-            sessions.insert(session.id, Arc::clone(session));
-        });
+        self.shard(session.id)
+            .update(|s| drop(s.insert(session.id, Arc::clone(session))));
         self.count.fetch_add(1, Ordering::SeqCst);
         pruned
     }
 
     fn remove(&self, id: i64) -> Option<Arc<Session>> {
-        let removed = self.shard(id).try_update(|sessions| sessions.remove(&id));
+        let removed = self.shard(id).try_update(|s| s.remove(&id));
         if removed.is_some() {
             self.count.fetch_sub(1, Ordering::SeqCst);
             self.exits.notify_waiters();
@@ -238,7 +234,7 @@ impl Sessions {
     fn prune(&self) -> Option<Arc<Session>> {
         while self.count.load(Ordering::SeqCst) >= MAX_SESSIONS {
             let shards: Vec<_> = self.shards.iter().map(Atom::get).collect();
-            let sessions: Vec<_> = shards.iter().flat_map(|shard| shard.values()).collect();
+            let sessions: Vec<_> = shards.iter().flat_map(|s| s.values()).collect();
             let victim = prune(&sessions)?;
             if let Some(pruned) = self.remove(victim) {
                 return Some(pruned);
@@ -249,7 +245,7 @@ impl Sessions {
 
     fn each(&self, mut visit: impl FnMut(&Arc<Session>)) {
         for shard in &self.shards {
-            shard.read(|sessions| sessions.values().for_each(&mut visit));
+            shard.read(|s| s.values().for_each(&mut visit));
         }
     }
 
@@ -267,8 +263,6 @@ impl Sessions {
 
 pub type SecretEnvironment = Arc<dyn Fn() -> Vec<(OsString, OsString)> + Send + Sync>;
 
-const LOWERCASE_PROXY_VARIABLES: [&str; 4] = ["http_proxy", "https_proxy", "no_proxy", "all_proxy"];
-
 #[must_use]
 pub fn file_secrets(file: PathBuf) -> SecretEnvironment {
     Arc::new(move || {
@@ -280,13 +274,13 @@ pub fn file_secrets(file: PathBuf) -> SecretEnvironment {
             .into_iter()
             .filter(|(name, _)| {
                 !name.is_empty()
+                    && !name.as_bytes()[0].is_ascii_digit()
                     && name
                         .bytes()
                         .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == b'_')
-                    && !name.as_bytes()[0].is_ascii_digit()
                     || LOWERCASE_PROXY_VARIABLES.contains(&name.as_str())
             })
-            .map(|(name, value)| (name.into(), value.into()))
+            .map(|(k, v)| (k.into(), v.into()))
             .collect()
     })
 }
@@ -297,7 +291,7 @@ pub struct ShellSessions {
     sessions: Arc<Sessions>,
     next_session_id: AtomicI64,
     #[cfg(unix)]
-    login_shell: std::sync::OnceLock<Option<PathBuf>>,
+    login_shell: OnceLock<Option<PathBuf>>,
     environment: Arc<Vec<(OsString, OsString)>>,
     secrets: Option<SecretEnvironment>,
     per_caller: bool,
@@ -307,7 +301,6 @@ pub struct ShellSessions {
 }
 
 struct CallEnds<'a>(&'a ShellSessions);
-
 impl Drop for CallEnds<'_> {
     fn drop(&mut self) {
         self.0.touch();
@@ -322,7 +315,7 @@ impl ShellSessions {
             sessions: Arc::new(Sessions::new()),
             next_session_id: AtomicI64::new(1),
             #[cfg(unix)]
-            login_shell: std::sync::OnceLock::new(),
+            login_shell: OnceLock::new(),
             environment,
             secrets: None,
             per_caller: false,
@@ -361,8 +354,7 @@ impl ShellSessions {
 
     fn active(&self) -> bool {
         let mut active = false;
-        self.sessions
-            .each(|session| active |= !session.exited.get());
+        self.sessions.each(|s| active |= !s.exited.get());
         active
     }
 
@@ -378,8 +370,7 @@ impl ShellSessions {
 
     pub async fn quiet(&self) {
         loop {
-            let exited = self.sessions.exits.notified();
-            let mut exited = std::pin::pin!(exited);
+            let mut exited = std::pin::pin!(self.sessions.exits.notified());
             exited.as_mut().enable();
             if !self.active() {
                 return;
@@ -396,8 +387,7 @@ impl ShellSessions {
         &'call self,
         command: ExecCommand,
         workspace: &'call Path,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecCommandResult> + Send + 'call>>
-    {
+    ) -> Pin<Box<dyn Future<Output = ExecCommandResult> + Send + 'call>> {
         Box::pin(async move {
             let _ends = CallEnds(self);
             let started_at = Instant::now();
@@ -413,19 +403,16 @@ impl ShellSessions {
                 );
             };
             if !command.tty {
-                let directory = workdir.join(".");
-                let entered =
-                    nanocode_platform::spawn_blocking(move || std::fs::metadata(directory))
+                let dir = workdir.join(".");
+                if let Err(error) =
+                    nanocode_platform::spawn_blocking(move || std::fs::metadata(dir))
                         .await
-                        .unwrap_or_else(|error| Err(std::io::Error::other(error)));
-                if let Err(error) = entered {
+                        .unwrap_or_else(|e| Err(std::io::Error::other(e)))
+                {
                     return create_process_failed(started_at, &error);
                 }
             }
-            let host_secrets = self
-                .secrets
-                .as_ref()
-                .map_or_else(Vec::new, |secrets| secrets());
+            let host_secrets = self.secrets.as_ref().map_or_else(Vec::new, |s| s());
             let overrides: Vec<_> = command
                 .session
                 .as_ref()
@@ -447,65 +434,55 @@ impl ShellSessions {
             if login && let Some(login_shell) = self.login_shell.get_or_init(selection::login_shell)
             {
                 let login_timeout = Duration::from_secs(10).max(yield_time);
-                let reported = timeout(
+                if let Ok(Ok(reported)) = timeout(
                     login_timeout,
                     login::environment(login_shell, &workdir, &environment, &host_secrets),
                 )
                 .await
-                .unwrap_or_else(|_| {
-                    Err(format!(
-                        "the login shell {} did not report its environment within {login_timeout:?}",
-                        login_shell.display()
-                    ))
-                });
-                if let Ok(reported) = reported {
+                {
                     environment = reported;
                 }
             }
             let search = environment
                 .iter()
-                .find(|(name, _)| name == "PATH")
-                .map(|(_, value)| value.clone());
+                .find(|(k, _)| k == "PATH")
+                .map(|(_, v)| v.clone());
             let requested = command
                 .shell
                 .as_deref()
-                .and_then(|requested| selection::requested(requested, search.as_deref()));
+                .and_then(|req| selection::requested(req, search.as_deref()));
             let stands_in = requested.is_none();
             if stands_in {
-                let bash = OsString::from(selection::default_shell_path());
-                if !environment.iter().any(|(name, _)| name == "SHELL") {
-                    environment.push((OsString::from("SHELL"), bash.clone()));
-                }
-                environment.push((OsString::from("PSH_NAME"), bash));
+                process::with_default_shell(&mut environment);
             }
             let shell = requested.unwrap_or(shell);
             let terminations = self.terminations.load(Ordering::SeqCst);
             let script = command.script.clone();
             #[cfg(unix)]
-            let warm = match command.tty || !stands_in {
-                true => None,
-                false => match embedded::spawn(
+            let warm = if command.tty || !stands_in {
+                None
+            } else {
+                process::spawn_fast(
                     &script,
                     &workdir,
-                    &environment,
+                    &shell,
                     login,
+                    &environment,
                     embedded::Streams::InOrder,
-                ) {
-                    Some(spawned) => Some(spawned),
-                    None => warm::spawn(&script, &workdir, &shell, login, &environment).await,
-                },
+                )
+                .await
             };
             #[cfg(not(unix))]
             let warm = None;
             let spawned = match warm {
                 Some(spawned) => Ok(spawned),
                 None => {
-                    let (directory, tty) = (workdir.clone(), command.tty);
+                    let (dir, tty) = (workdir.clone(), command.tty);
                     nanocode_platform::spawn_blocking(move || {
-                        process::spawn(&script, &directory, &shell, login, tty, &environment)
+                        process::spawn(&script, &dir, &shell, login, tty, &environment)
                     })
                     .await
-                    .unwrap_or_else(|error| Err(std::io::Error::other(error)))
+                    .unwrap_or_else(|e| Err(std::io::Error::other(e)))
                 }
             };
             let spawned = match spawned {
@@ -539,8 +516,6 @@ impl ShellSessions {
                 session: Some(Arc::clone(&session)),
                 sessions: Arc::clone(&self.sessions),
             };
-            let (max_output_tokens, output_unit) = (command.max_output_tokens, command.output_unit);
-            let min_wait_ms = command.min_wait_ms;
             let default_floor_ms = if command.tty || command.yield_time_ms == Some(0) {
                 0
             } else {
@@ -550,32 +525,27 @@ impl ShellSessions {
                 .last_used
                 .store(self.uses.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
             let busy = Busy::new(&session);
+            let (max_tokens, unit) = (command.max_output_tokens, command.output_unit);
+            let wait_for = waited(yield_time, command.min_wait_ms, default_floor_ms);
             let initial = session.owner.run(move |state| {
-                Box::pin(state.wait_for_output(
-                    waited(yield_time, min_wait_ms, default_floor_ms),
-                    max_output_tokens,
-                    output_unit,
-                    started_at,
-                ))
+                Box::pin(state.wait_for_output(wait_for, max_tokens, unit, started_at))
             });
-            let pruned = self.sessions.insert(&session);
-            if let Some(pruned) = pruned {
+            if let Some(pruned) = self.sessions.insert(&session) {
                 nanocode_platform::spawn_task(async move {
                     pruned.terminate().await;
                 });
             }
             if self.terminations.load(Ordering::SeqCst) != terminations {
-                self.forget(session_id);
+                self.sessions.remove(session_id);
                 session.process_group.terminate_and_disarm();
             }
-
             let result = initial
                 .await
                 .unwrap_or_else(|_| session.stopped(started_at));
             drop(busy);
             cancellation.session = None;
             if result.exit_code.is_some() {
-                self.forget(session_id);
+                self.sessions.remove(session_id);
             }
             result
         })
@@ -584,14 +554,12 @@ impl ShellSessions {
     pub fn write_stdin<'call>(
         &'call self,
         request: WriteStdin,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ExecCommandResult> + Send + 'call>>
-    {
+    ) -> Pin<Box<dyn Future<Output = ExecCommandResult> + Send + 'call>> {
         Box::pin(async move {
             let _ends = CallEnds(self);
             let started_at = Instant::now();
             let session_id = i64::from(request.session_id);
-            let session = self.sessions.get(session_id);
-            let Some(session) = session else {
+            let Some(session) = self.sessions.get(session_id) else {
                 return ExecCommandResult::failed(
                     started_at.elapsed(),
                     format!(
@@ -609,7 +577,6 @@ impl ShellSessions {
                     ),
                 );
             }
-
             if !request.chars.is_empty() && !session.tty && request.chars != "\u{3}" {
                 return ExecCommandResult::failed(
                     started_at.elapsed(),
@@ -626,14 +593,15 @@ impl ShellSessions {
             } else {
                 (DEFAULT_WRITE_YIELD_MS, 250, MAX_EXEC_YIELD_MS)
             };
-            let yield_time = duration_ms(request.yield_time_ms, default, minimum, maximum);
-            let yield_time = if request.chars.is_empty() {
-                waited(yield_time, request.min_wait_ms, MIN_POLL_YIELD_MS)
-            } else {
-                yield_time
-            };
-            let (max_output_tokens, output_unit) = (request.max_output_tokens, request.output_unit);
-            let chars = request.chars;
+            let mut yield_time = duration_ms(request.yield_time_ms, default, minimum, maximum);
+            if request.chars.is_empty() {
+                yield_time = waited(yield_time, request.min_wait_ms, MIN_POLL_YIELD_MS);
+            }
+            let (max_tokens, unit, chars) = (
+                request.max_output_tokens,
+                request.output_unit,
+                request.chars,
+            );
             if !chars.is_empty() {
                 session.activity.touch();
             }
@@ -669,7 +637,7 @@ impl ShellSessions {
                             }
                         }
                         state
-                            .wait_for_output(yield_time, max_output_tokens, output_unit, started_at)
+                            .wait_for_output(yield_time, max_tokens, unit, started_at)
                             .await
                     })
                 })
@@ -677,7 +645,7 @@ impl ShellSessions {
                 .unwrap_or_else(|_| session.stopped(started_at));
             drop(busy);
             if result.exit_code.is_some() {
-                self.forget(session_id);
+                self.sessions.remove(session_id);
             }
             result
         })
@@ -685,26 +653,24 @@ impl ShellSessions {
 
     pub fn running(&self) -> Vec<RunningProcess> {
         let mut running = Vec::new();
-        self.sessions.each(|session| {
-            if !session.exited.get() {
+        self.sessions.each(|s| {
+            if !s.exited.get() {
                 running.push(RunningProcess {
-                    session_id: session.id,
-                    caller: session.launch.caller.clone(),
-                    command: session.launch.command.clone(),
-                    workdir: session.launch.workdir.clone(),
-                    started_at: session.launch.started_at,
-                    in_call: session.busy.load(Ordering::SeqCst) > 0,
-                    silent_for: session.activity.silent_for(),
+                    session_id: s.id,
+                    caller: s.launch.caller.clone(),
+                    command: s.launch.command.clone(),
+                    workdir: s.launch.workdir.clone(),
+                    started_at: s.launch.started_at,
+                    in_call: s.busy.load(Ordering::SeqCst) > 0,
+                    silent_for: s.activity.silent_for(),
                 });
             }
         });
-        running.sort_unstable_by_key(|process| process.session_id);
+        running.sort_unstable_by_key(|p| p.session_id);
         running
     }
 
-    pub fn terminate_all<'call>(
-        &'call self,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'call>> {
+    pub fn terminate_all<'call>(&'call self) -> Pin<Box<dyn Future<Output = ()> + Send + 'call>> {
         Box::pin(async move {
             self.terminations.fetch_add(1, Ordering::SeqCst);
             for session in self.sessions.take() {
@@ -717,7 +683,7 @@ impl ShellSessions {
         &'call self,
         session_id: i64,
         caller: Option<String>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'call>> {
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'call>> {
         Box::pin(async move {
             self.terminate_with_outcome(session_id, caller).await;
         })
@@ -735,9 +701,27 @@ impl ShellSessions {
             None => false,
         }
     }
+}
 
-    fn forget(&self, session_id: i64) {
-        self.sessions.remove(session_id);
+impl ShellExecutor for ShellSessions {
+    fn execute<'a>(
+        &'a self,
+        command: ExecCommand,
+        workspace: &'a Path,
+    ) -> ProcessFuture<'a, ExecCommandResult> {
+        Self::execute(self, command, workspace)
+    }
+    fn write_stdin(&self, request: WriteStdin) -> ProcessFuture<'_, ExecCommandResult> {
+        Self::write_stdin(self, request)
+    }
+    fn terminate_all(&self) -> ProcessFuture<'_, ()> {
+        Self::terminate_all(self)
+    }
+    fn terminate(&self, session_id: i64, caller: Option<String>) -> ProcessFuture<'_, ()> {
+        Self::terminate(self, session_id, caller)
+    }
+    fn running(&self) -> Vec<RunningProcess> {
+        Self::running(self)
     }
 }
 
@@ -761,14 +745,12 @@ struct Session {
 }
 
 struct Busy<'a>(&'a Session);
-
 impl<'a> Busy<'a> {
     fn new(session: &'a Session) -> Self {
         session.busy.fetch_add(1, Ordering::SeqCst);
         Self(session)
     }
 }
-
 impl Drop for Busy<'_> {
     fn drop(&mut self) {
         self.0.busy.fetch_sub(1, Ordering::SeqCst);
@@ -776,37 +758,25 @@ impl Drop for Busy<'_> {
 }
 
 fn prune(sessions: &[&Arc<Session>]) -> Option<i64> {
-    if sessions.len() < MAX_SESSIONS
-        || sessions
-            .iter()
-            .all(|session| session.busy.load(Ordering::SeqCst) > 0)
-    {
+    if sessions.len() < MAX_SESSIONS || sessions.iter().all(|s| s.busy.load(Ordering::SeqCst) > 0) {
         return None;
     }
-    let by_id: HashMap<i64, &Arc<Session>> = sessions
+    let mut ranked: Vec<_> = sessions
         .iter()
-        .map(|session| (session.id, *session))
+        .map(|&s| (s.last_used.load(Ordering::Relaxed), s.id, s))
         .collect();
-    let sessions = &by_id;
-    let mut recent = sessions
-        .values()
-        .map(|session| (session.last_used.load(Ordering::Relaxed), session.id))
-        .collect::<Vec<_>>();
-    recent.sort_unstable_by(|left, right| right.cmp(left));
-    let protected = recent
-        .iter()
-        .take(PROTECTED_SESSIONS)
-        .map(|(_, id)| *id)
-        .collect::<HashSet<_>>();
+    ranked.sort_unstable_by(|a, b| (b.0, b.1).cmp(&(a.0, a.1)));
     let candidates = || {
-        recent.iter().rev().filter(|(_, id)| {
-            !protected.contains(id) && sessions[id].busy.load(Ordering::SeqCst) == 0
-        })
+        ranked
+            .iter()
+            .skip(PROTECTED_SESSIONS)
+            .rev()
+            .filter(|(_, _, s)| s.busy.load(Ordering::SeqCst) == 0)
     };
     candidates()
-        .find(|(_, id)| sessions[id].exited.get())
+        .find(|(_, _, s)| s.exited.get())
         .or_else(|| candidates().next())
-        .map(|(_, id)| *id)
+        .map(|(_, id, _)| *id)
 }
 
 struct SessionState {
@@ -816,76 +786,53 @@ struct SessionState {
     stdin: Option<process::ProcessStdin>,
     process_group: process::SharedProcessGroup,
     drains: Option<Vec<JoinHandle<()>>>,
-    output: output::Capture,
+    output: process::OutputCapture,
     output_bound: usize,
-    secrets: nanocode_process_contracts::Redactor,
+    secrets: Redactor,
 }
 
 impl Session {
     fn new(
         id: i64,
         spawned: process::SpawnedProcess,
-        secrets: nanocode_process_contracts::Redactor,
+        secrets: Redactor,
         launch: Launch,
         exits: &Arc<Notify>,
         output_limit: usize,
         output_token_budget: Option<usize>,
     ) -> std::io::Result<Arc<Self>> {
-        let tty = matches!(spawned.stdin.as_ref(), Some(process::ProcessStdin::Pty(_)));
-        let output_bound = match secrets.forms().next() {
-            Some(_) => usize::MAX,
-            None => match output_token_budget {
-                Some(tokens) => output::effective_token_limit(Some(tokens)),
-                None => output_limit,
-            },
+        let tty = spawned.stdin.is_some();
+        let output_bound = if secrets.forms().next().is_some() {
+            usize::MAX
+        } else {
+            output_token_budget.map_or(output_limit, |t| effective_token_limit(Some(t)))
         };
-        let output = output::Capture::new(output_limit, output_bound)?;
-        let chunks = output::Sender::Captured(output.clone());
+        let output = process::OutputCapture::new(output_limit, output_bound)?;
         let activity = Arc::new(LastActivity::new());
         let exited = spawned.child.exited();
         let drains = match spawned.output {
             process::ProcessOutput::Pipes { stdout, stderr } => vec![
-                nanocode_platform::spawn_task(output::drain(
-                    stdout,
-                    chunks.clone(),
-                    Arc::clone(&activity),
-                    Arc::clone(&exited),
-                )),
-                nanocode_platform::spawn_task(output::drain(
-                    stderr,
-                    chunks,
-                    Arc::clone(&activity),
-                    Arc::clone(&exited),
-                )),
+                process::spawn_drain(stdout, &output, &activity, &exited),
+                process::spawn_drain(stderr, &output, &activity, &exited),
             ],
-            process::ProcessOutput::Pty(reader) => vec![output::drain_blocking(
+            process::ProcessOutput::Pty(reader) => vec![process::drain_blocking(
                 reader,
-                chunks,
+                output.clone(),
                 Arc::clone(&activity),
             )],
             #[cfg(unix)]
             process::ProcessOutput::Streams { stdout, stderr } => vec![
-                nanocode_platform::spawn_task(output::drain(
-                    Some(stdout),
-                    chunks.clone(),
-                    Arc::clone(&activity),
-                    Arc::clone(&exited),
-                )),
-                nanocode_platform::spawn_task(output::drain(
-                    Some(stderr),
-                    chunks,
-                    Arc::clone(&activity),
-                    Arc::clone(&exited),
-                )),
+                process::spawn_drain(Some(stdout), &output, &activity, &exited),
+                process::spawn_drain(Some(stderr), &output, &activity, &exited),
             ],
             #[cfg(unix)]
             process::ProcessOutput::Stream(both) => {
-                vec![nanocode_platform::spawn_task(output::drain(
+                vec![process::spawn_drain(
                     Some(both),
-                    chunks,
-                    Arc::clone(&activity),
-                    Arc::clone(&exited),
-                ))]
+                    &output,
+                    &activity,
+                    &exited,
+                )]
             }
         };
         let process_group = spawned.process_group;
@@ -927,11 +874,7 @@ impl Session {
             .terminate()
             .await
             .unwrap_or_else(|error| {
-                nanocode_trace::warn!(
-                    shell.session.id = self.id,
-                    %error,
-                    "failed to terminate shell process group"
-                );
+                nanocode_trace::warn!(shell.session.id = self.id, %error, "failed to terminate shell process group");
                 false
             });
         let killed = self.owner.run(|state| Box::pin(state.close())).await;
@@ -944,11 +887,7 @@ impl SessionState {
         self.stdin.take();
         let killed = self.child.completion().await.map_or_else(
             |error| {
-                nanocode_trace::warn!(
-                    shell.session.id = self.id,
-                    %error,
-                    "failed to reap terminated shell process"
-                );
+                nanocode_trace::warn!(shell.session.id = self.id, %error, "failed to reap terminated shell process");
                 false
             },
             process::Completion::killed,
@@ -971,16 +910,17 @@ impl SessionState {
         output_unit: OutputUnit,
         started_at: Instant,
     ) -> ExecCommandResult {
-        let status = timeout(yield_time, self.child.wait()).await;
-        let exit_code = match status {
-            Ok(Ok(exit_code)) => {
+        let exit_code = match timeout(yield_time, self.child.wait()).await {
+            Ok(Ok(code)) => {
                 self.finish_drains().await;
-                Some(exit_code)
+                Some(code)
             }
             Ok(Err(error)) => {
                 self.process_group.terminate_and_disarm();
-                let message = format!("failed to wait for shell command: {error}");
-                let _ = self.output.push(message.into_bytes()).await;
+                let _ = self
+                    .output
+                    .push(format!("failed to wait for shell command: {error}").into_bytes())
+                    .await;
                 Some(1)
             }
             Err(_) => None,
@@ -1023,25 +963,30 @@ impl SessionState {
         &mut self,
         max_output_tokens: Option<usize>,
         output_unit: OutputUnit,
-    ) -> Result<(String, Option<usize>), nanocode_sync::Stopped> {
+    ) -> Result<(String, Option<usize>), Stopped> {
         let mut captured = self.output.take().await?;
-        let limit = output::effective_token_limit(max_output_tokens).min(self.output_bound);
+        let limit = effective_token_limit(max_output_tokens).min(self.output_bound);
         let original_token_count = captured.total_bytes.saturating_add(3) / 4;
         let output = captured.limit(&self.secrets, limit, output_unit, original_token_count);
         Ok((output, Some(original_token_count)))
     }
 }
 
-pub struct CapturedOutput {
+#[derive(Default)]
+struct CapturedBuf {
     head: Vec<u8>,
     head_len: usize,
     head_recent: VecDeque<u8>,
     head_rest: VecDeque<Piece>,
-    keep: usize,
     omitted_bytes: usize,
     settled: VecDeque<Piece>,
     settled_len: usize,
     tail: VecDeque<u8>,
+}
+
+pub struct CapturedOutput {
+    keep: usize,
+    buf: CapturedBuf,
 }
 
 enum Piece {
@@ -1070,7 +1015,7 @@ fn push_piece(pieces: &mut VecDeque<Piece>, bytes: &[u8]) {
         return;
     }
     if bytes.is_ascii() {
-        let count = bytes.iter().filter(|&&byte| byte == b'\n').count();
+        let count = bytes.iter().filter(|&&b| b == b'\n').count();
         if let Some(Piece::Ascii { len, newlines }) = pieces.back_mut() {
             *len += bytes.len();
             *newlines += count;
@@ -1087,12 +1032,6 @@ fn push_piece(pieces: &mut VecDeque<Piece>, bytes: &[u8]) {
     }
 }
 
-impl Default for CapturedOutput {
-    fn default() -> Self {
-        Self::new(usize::MAX)
-    }
-}
-
 fn settle(pieces: &mut VecDeque<Piece>, recent: &mut VecDeque<u8>, count: usize) {
     let (front, back) = recent.as_slices();
     let from_front = count.min(front.len());
@@ -1101,18 +1040,26 @@ fn settle(pieces: &mut VecDeque<Piece>, recent: &mut VecDeque<u8>, count: usize)
     drop(recent.drain(..count));
 }
 
+impl Default for CapturedOutput {
+    fn default() -> Self {
+        Self::new(usize::MAX)
+    }
+}
+
 impl CapturedOutput {
     pub const fn new(take_limit: usize) -> Self {
         Self {
-            head: Vec::new(),
-            head_len: 0,
-            head_recent: VecDeque::new(),
-            head_rest: VecDeque::new(),
             keep: (take_limit / 2).saturating_add(char::MAX_LEN_UTF8),
-            omitted_bytes: 0,
-            settled: VecDeque::new(),
-            settled_len: 0,
-            tail: VecDeque::new(),
+            buf: CapturedBuf {
+                head: Vec::new(),
+                head_len: 0,
+                head_recent: VecDeque::new(),
+                head_rest: VecDeque::new(),
+                omitted_bytes: 0,
+                settled: VecDeque::new(),
+                settled_len: 0,
+                tail: VecDeque::new(),
+            },
         }
     }
 
@@ -1120,135 +1067,110 @@ impl CapturedOutput {
         if bytes.is_empty() {
             return;
         }
+        let b = &mut self.buf;
         if limit == 0 {
-            self.omitted_bytes = self.omitted_bytes.saturating_add(bytes.len());
+            b.omitted_bytes = b.omitted_bytes.saturating_add(bytes.len());
             return;
         }
-
         let head_budget = limit / 2;
         let tail_budget = limit.saturating_sub(head_budget);
-        let head_len = head_budget.saturating_sub(self.head_len).min(bytes.len());
+        let head_len = head_budget.saturating_sub(b.head_len).min(bytes.len());
         let (head, tail_bytes) = bytes.split_at(head_len);
-        let raw = self.keep.saturating_sub(self.head.len()).min(head.len());
-        self.head.extend_from_slice(&head[..raw]);
-        self.head_recent.extend(&head[raw..]);
-        self.head_len += head_len;
+        let raw = self.keep.saturating_sub(b.head.len()).min(head.len());
+        b.head.extend_from_slice(&head[..raw]);
+        b.head_recent.extend(&head[raw..]);
+        b.head_len += head_len;
         if tail_bytes.len() >= tail_budget {
             let kept_from = tail_bytes.len().saturating_sub(tail_budget);
-            self.omitted_bytes = self
+            b.omitted_bytes = b
                 .omitted_bytes
-                .saturating_add(self.settled_len)
-                .saturating_add(self.tail.len())
+                .saturating_add(b.settled_len)
+                .saturating_add(b.tail.len())
                 .saturating_add(kept_from);
-            self.settled.clear();
-            self.settled_len = 0;
-            self.tail.clear();
-            self.tail.extend(&tail_bytes[kept_from..]);
+            b.settled.clear();
+            b.settled_len = 0;
+            b.tail.clear();
+            b.tail.extend(&tail_bytes[kept_from..]);
         } else {
-            let mut excess = self
+            let mut excess = b
                 .settled_len
-                .saturating_add(self.tail.len())
+                .saturating_add(b.tail.len())
                 .saturating_add(tail_bytes.len())
                 .saturating_sub(tail_budget);
-            self.omitted_bytes = self.omitted_bytes.saturating_add(excess);
+            b.omitted_bytes = b.omitted_bytes.saturating_add(excess);
             while excess > 0 {
-                let Some(piece) = self.settled.front_mut() else {
-                    drop(self.tail.drain(..excess));
+                let Some(piece) = b.settled.front_mut() else {
+                    drop(b.tail.drain(..excess));
                     break;
                 };
                 let evicted = piece.len().min(excess);
                 piece.drop_front(evicted);
                 if piece.len() == 0 {
-                    self.settled.pop_front();
+                    b.settled.pop_front();
                 }
-                self.settled_len -= evicted;
+                b.settled_len -= evicted;
                 excess -= evicted;
             }
-            self.tail.extend(tail_bytes);
+            b.tail.extend(tail_bytes);
         }
-        let after = self.settled_len.saturating_add(self.tail.len());
-        let head_settle = self
+        let after = b.settled_len.saturating_add(b.tail.len());
+        let head_settle = b
             .head_recent
             .len()
             .saturating_add(after)
             .saturating_sub(self.keep)
-            .min(self.head_recent.len());
-        settle(&mut self.head_rest, &mut self.head_recent, head_settle);
-        let tail_settle = self.tail.len().saturating_sub(self.keep);
-        settle(&mut self.settled, &mut self.tail, tail_settle);
-        self.settled_len += tail_settle;
+            .min(b.head_recent.len());
+        settle(&mut b.head_rest, &mut b.head_recent, head_settle);
+        let tail_settle = b.tail.len().saturating_sub(self.keep);
+        settle(&mut b.settled, &mut b.tail, tail_settle);
+        b.settled_len += tail_settle;
     }
 
     pub fn take(&mut self) -> CapturedChunk {
-        let head = std::mem::take(&mut self.head);
-        let head_recent = std::mem::take(&mut self.head_recent);
-        let head_rest = std::mem::take(&mut self.head_rest);
-        let head_len = std::mem::take(&mut self.head_len);
-        let settled = std::mem::take(&mut self.settled);
-        let settled_len = std::mem::take(&mut self.settled_len);
-        let tail = std::mem::take(&mut self.tail);
-        let omitted_bytes = std::mem::take(&mut self.omitted_bytes);
-        CapturedChunk {
-            total_bytes: head_len
-                .saturating_add(settled_len)
-                .saturating_add(tail.len())
-                .saturating_add(omitted_bytes),
-            head,
-            head_recent,
-            head_rest,
-            settled,
-            tail,
-            omitted_bytes,
-        }
+        let buf = std::mem::take(&mut self.buf);
+        let total_bytes = buf
+            .head_len
+            .saturating_add(buf.settled_len)
+            .saturating_add(buf.tail.len())
+            .saturating_add(buf.omitted_bytes);
+        CapturedChunk { buf, total_bytes }
     }
 }
 
 pub struct CapturedChunk {
-    head: Vec<u8>,
-    head_recent: VecDeque<u8>,
-    head_rest: VecDeque<Piece>,
-    settled: VecDeque<Piece>,
-    tail: VecDeque<u8>,
-    omitted_bytes: usize,
+    buf: CapturedBuf,
     total_bytes: usize,
 }
 
 impl CapturedChunk {
     pub fn limit(
         &mut self,
-        secrets: &nanocode_process_contracts::Redactor,
+        secrets: &Redactor,
         limit: usize,
         unit: OutputUnit,
         original_token_count: usize,
     ) -> String {
         self.trim_truncated_secrets(secrets);
         let marker = self.omission_marker();
-        let mut redaction = Redaction::new(secrets, limit);
-        redaction.push(&self.head);
-        self.head_rest
-            .iter()
-            .for_each(|piece| redaction.piece(piece));
-        let (front, back) = self.head_recent.as_slices();
-        redaction.push(front);
-        redaction.push(back);
+        let mut r = Redaction::new(secrets, limit);
+        r.push(&self.buf.head);
+        self.buf.head_rest.iter().for_each(|p| r.piece(p));
+        r.push_deque(&self.buf.head_recent);
         if let Some(marker) = &marker {
-            redaction.push(b"\n");
-            redaction.push(marker.as_bytes());
-            redaction.push(b"\n");
+            r.push(b"\n");
+            r.push(marker.as_bytes());
+            r.push(b"\n");
         }
-        self.settled.iter().for_each(|piece| redaction.piece(piece));
-        let (front, back) = self.tail.as_slices();
-        redaction.push(front);
-        redaction.push(back);
-        let cut = redaction.finish();
-        let (output, _) = match marker {
-            Some(marker) => cut.limit_omitted_in(unit, &marker, original_token_count),
-            None => cut.limit_in(unit),
-        };
-        output
+        self.buf.settled.iter().for_each(|p| r.piece(p));
+        r.push_deque(&self.buf.tail);
+        let cut = r.finish();
+        match marker {
+            Some(marker) => cut.limit_omitted_in(unit, &marker, original_token_count).0,
+            None => cut.limit_in(unit).0,
+        }
     }
 
-    pub fn render(&mut self, secrets: &nanocode_process_contracts::Redactor) -> String {
+    pub fn render(&mut self, secrets: &Redactor) -> String {
         self.trim_truncated_secrets(secrets);
         let mut raw = String::from_utf8_lossy(&self.with_omission_marker()).into_owned();
         secrets.text(&mut raw);
@@ -1259,66 +1181,69 @@ impl CapturedChunk {
         self.total_bytes
     }
 
-    pub fn trim_truncated_secrets(&mut self, secrets: &nanocode_process_contracts::Redactor) {
-        if self.omitted_bytes == 0 || secrets.forms().next().is_none() {
+    pub fn trim_truncated_secrets(&mut self, secrets: &Redactor) {
+        if self.buf.omitted_bytes == 0 || secrets.forms().next().is_none() {
             return;
         }
-        let mut head_keep = self.head.len();
+        let mut head_keep = self.buf.head.len();
         while let Some(cut) = secrets
             .forms()
-            .filter_map(|(secret, _)| {
-                let head = &self.head[..head_keep];
-                (1..=head.len().min(secret.len().saturating_sub(1)))
+            .filter_map(|(s, _)| {
+                let h = &self.buf.head[..head_keep];
+                (1..=h.len().min(s.len().saturating_sub(1)))
                     .rev()
-                    .find(|&length| head.ends_with(&secret.as_bytes()[..length]))
+                    .find(|&n| h.ends_with(&s.as_bytes()[..n]))
             })
             .max()
         {
             head_keep -= cut;
         }
-        let tail = self.tail.make_contiguous();
+        let tail = self.buf.tail.make_contiguous();
         let mut tail_cut = 0;
         while let Some(cut) = secrets
             .forms()
-            .filter_map(|(secret, _)| {
-                let tail = &tail[tail_cut..];
-                (1..=tail.len().min(secret.len().saturating_sub(1)))
+            .filter_map(|(s, _)| {
+                let t = &tail[tail_cut..];
+                (1..=t.len().min(s.len().saturating_sub(1)))
                     .rev()
-                    .find(|&length| tail.starts_with(&secret.as_bytes()[secret.len() - length..]))
+                    .find(|&n| t.starts_with(&s.as_bytes()[s.len() - n..]))
             })
             .max()
         {
             tail_cut += cut;
         }
-        let head_cut = self.head.len() - head_keep;
-        self.head.truncate(head_keep);
-        drop(self.tail.drain(..tail_cut));
-        self.omitted_bytes = self
+        let head_cut = self.buf.head.len() - head_keep;
+        self.buf.head.truncate(head_keep);
+        drop(self.buf.tail.drain(..tail_cut));
+        self.buf.omitted_bytes = self
+            .buf
             .omitted_bytes
             .saturating_add(head_cut)
             .saturating_add(tail_cut);
     }
 
     pub fn omission_marker(&self) -> Option<String> {
-        (self.omitted_bytes > 0).then(|| format!("... {} bytes omitted ...", self.omitted_bytes))
+        (self.buf.omitted_bytes > 0)
+            .then(|| format!("... {} bytes omitted ...", self.buf.omitted_bytes))
     }
 
     pub fn with_omission_marker(&self) -> Vec<u8> {
         let marker = self.omission_marker();
-        let marker_length = marker.as_ref().map_or(0, |marker| marker.len() + 2);
+        let marker_len = marker.as_ref().map_or(0, |m| m.len() + 2);
         let mut output = Vec::with_capacity(
-            self.head
+            self.buf
+                .head
                 .len()
-                .saturating_add(self.tail.len())
-                .saturating_add(marker_length),
+                .saturating_add(self.buf.tail.len())
+                .saturating_add(marker_len),
         );
-        output.extend_from_slice(&self.head);
+        output.extend_from_slice(&self.buf.head);
         if let Some(marker) = marker {
             output.push(b'\n');
             output.extend_from_slice(marker.as_bytes());
             output.push(b'\n');
         }
-        output.extend(self.tail.iter().copied());
+        output.extend(self.buf.tail.iter().copied());
         output
     }
 }
@@ -1326,7 +1251,7 @@ impl CapturedChunk {
 struct Redaction<'a> {
     buffer: Vec<u8>,
     carry: Vec<u8>,
-    cut: nanocode_process_contracts::OutputCut,
+    cut: OutputCut,
     stages: Vec<Replacement<'a>>,
 }
 
@@ -1337,11 +1262,11 @@ struct Replacement<'a> {
 }
 
 impl<'a> Redaction<'a> {
-    fn new(secrets: &'a nanocode_process_contracts::Redactor, limit: usize) -> Self {
+    fn new(secrets: &'a Redactor, limit: usize) -> Self {
         Self {
             buffer: Vec::new(),
             carry: Vec::new(),
-            cut: nanocode_process_contracts::OutputCut::new(limit),
+            cut: OutputCut::new(limit),
             stages: secrets
                 .forms()
                 .map(|(form, placeholder)| Replacement {
@@ -1353,8 +1278,14 @@ impl<'a> Redaction<'a> {
         }
     }
 
+    fn push_deque(&mut self, deque: &VecDeque<u8>) {
+        let (front, back) = deque.as_slices();
+        self.push(front);
+        self.push(back);
+    }
+
     fn push(&mut self, bytes: &[u8]) {
-        for piece in bytes.chunks(output::READ_BUFFER_LENGTH) {
+        for piece in bytes.chunks(process::READ_BUFFER_LENGTH) {
             self.buffer.clear();
             self.buffer.append(&mut self.carry);
             self.buffer.extend_from_slice(piece);
@@ -1366,7 +1297,7 @@ impl<'a> Redaction<'a> {
                     continue;
                 }
                 if chunks.peek().is_none()
-                    && std::str::from_utf8(invalid).is_err_and(|error| error.error_len().is_none())
+                    && std::str::from_utf8(invalid).is_err_and(|e| e.error_len().is_none())
                 {
                     self.carry.extend_from_slice(invalid);
                 } else {
@@ -1389,25 +1320,21 @@ impl<'a> Redaction<'a> {
         }
     }
 
-    fn finish(mut self) -> nanocode_process_contracts::OutputCut {
+    fn finish(mut self) -> OutputCut {
         if !self.carry.is_empty() {
             replace_forms(&mut self.stages, &mut self.cut, "\u{FFFD}");
         }
         let mut stages = &mut self.stages[..];
         while let Some((stage, rest)) = stages.split_first_mut() {
             let pending = std::mem::take(&mut stage.pending);
-            replace_forms(&mut *rest, &mut self.cut, &pending);
+            replace_forms(rest, &mut self.cut, &pending);
             stages = rest;
         }
         self.cut
     }
 }
 
-fn replace_forms(
-    stages: &mut [Replacement<'_>],
-    cut: &mut nanocode_process_contracts::OutputCut,
-    text: &str,
-) {
+fn replace_forms(stages: &mut [Replacement<'_>], cut: &mut OutputCut, text: &str) {
     let Some((stage, rest)) = stages.split_first_mut() else {
         cut.write(text);
         return;
@@ -1442,8 +1369,7 @@ fn create_process_failed(started_at: Instant, error: &std::io::Error) -> ExecCom
 }
 
 fn resolve_workdir(workspace: &Path, requested: Option<&str>) -> PathBuf {
-    let requested = requested.filter(|workdir| !workdir.is_empty());
-    match requested.map(PathBuf::from) {
+    match requested.filter(|w| !w.is_empty()).map(PathBuf::from) {
         Some(path) if path.is_absolute() => path,
         Some(path) => workspace.join(path),
         None => workspace.to_owned(),
@@ -1451,26 +1377,17 @@ fn resolve_workdir(workspace: &Path, requested: Option<&str>) -> PathBuf {
 }
 
 fn duration_ms(requested: Option<u64>, default: u64, minimum: u64, maximum: u64) -> Duration {
-    let requested = requested.unwrap_or(default);
-    Duration::from_millis(requested.clamp(minimum, maximum))
+    Duration::from_millis(requested.unwrap_or(default).clamp(minimum, maximum))
 }
 
 fn generate_chunk_id() -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    random().to_le_bytes()[..3]
-        .iter()
-        .flat_map(|byte| {
-            [
-                char::from(HEX[usize::from(byte >> 4)]),
-                char::from(HEX[usize::from(byte & 0x0f)]),
-            ]
-        })
-        .collect()
+    let [a, b, c, ..] = random().to_le_bytes();
+    format!("{a:02x}{b:02x}{c:02x}")
 }
 
 fn random() -> u64 {
     const GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
-    static STATE: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    static STATE: OnceLock<AtomicU64> = OnceLock::new();
     let state = STATE.get_or_init(|| {
         let mut seed = [0_u8; 8];
         let _ = nanocode_platform::fill_random(&mut seed);
@@ -1499,8 +1416,6 @@ impl Drop for CancelExecution {
     }
 }
 
-pub use nanocode_home::shell::default_shell_name;
-
 #[cfg(unix)]
 #[must_use]
 pub fn raise_open_file_limit() -> Option<u64> {
@@ -1509,11 +1424,12 @@ pub fn raise_open_file_limit() -> Option<u64> {
     let current = limit.current.unwrap_or(u64::MAX);
     let mut target = limit.maximum.unwrap_or(u64::MAX);
     while target > current {
-        let raised = Limit {
+        if set_open_file_limit(Limit {
             current: Some(target),
             maximum: limit.maximum,
-        };
-        if set_open_file_limit(raised).is_ok() {
+        })
+        .is_ok()
+        {
             return Some(target);
         }
         target = target.min(1 << 21) / 2;
@@ -1525,207 +1441,4 @@ pub fn raise_open_file_limit() -> Option<u64> {
 #[must_use]
 pub const fn raise_open_file_limit() -> Option<u64> {
     None
-}
-
-impl ShellExecutor for ShellSessions {
-    fn execute<'a>(
-        &'a self,
-        command: ExecCommand,
-        workspace: &'a Path,
-    ) -> nanocode_process_contracts::ProcessFuture<'a, ExecCommandResult> {
-        Self::execute(self, command, workspace)
-    }
-    fn write_stdin(
-        &self,
-        request: WriteStdin,
-    ) -> nanocode_process_contracts::ProcessFuture<'_, ExecCommandResult> {
-        Self::write_stdin(self, request)
-    }
-    fn terminate_all(&self) -> nanocode_process_contracts::ProcessFuture<'_, ()> {
-        Self::terminate_all(self)
-    }
-    fn terminate(
-        &self,
-        session_id: i64,
-        caller: Option<String>,
-    ) -> nanocode_process_contracts::ProcessFuture<'_, ()> {
-        Self::terminate(self, session_id, caller)
-    }
-    fn running(&self) -> Vec<RunningProcess> {
-        Self::running(self)
-    }
-}
-
-pub struct NativeForeground;
-impl ForegroundExecutor for NativeForeground {
-    fn execute<'a>(
-        &'a self,
-        request: ForegroundCommand<'a>,
-    ) -> nanocode_process_contracts::ProcessFuture<'a, Result<ForegroundOutput, String>> {
-        run_bash(
-            request.workspace,
-            request.command,
-            request.timeout,
-            request.max_stdout,
-            request.max_stderr,
-            request.session,
-            request.output,
-        )
-    }
-}
-
-#[cfg(test)]
-mod wait_floor_tests {
-    use super::*;
-
-    fn run_async<F: std::future::Future>(future: F) -> F::Output {
-        if let Some(shell) = selection::requested("/bin/bash", None)
-            .or_else(|| selection::requested("/bin/sh", None))
-        {
-            let _ = selection::choose(shell);
-        }
-        nanocode_executor::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("test runtime builds")
-            .block_on(future)
-    }
-
-    #[test]
-    fn waited_respects_default_floor_and_explicit_override() {
-        assert_eq!(
-            waited(
-                Duration::from_millis(250),
-                None,
-                DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS
-            ),
-            Duration::from_millis(DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS)
-        );
-        assert_eq!(
-            waited(
-                Duration::from_millis(250),
-                Some(0),
-                DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS
-            ),
-            Duration::from_millis(250)
-        );
-        assert_eq!(
-            waited(
-                Duration::from_millis(10_000),
-                None,
-                DEFAULT_NON_TTY_EXEC_MIN_WAIT_MS
-            ),
-            Duration::from_millis(10_000)
-        );
-        assert_eq!(
-            waited(Duration::from_millis(250), None, MIN_POLL_YIELD_MS),
-            Duration::from_millis(MIN_POLL_YIELD_MS)
-        );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn non_tty_exec_waits_past_micro_yield_for_short_command() {
-        run_async(async {
-            let sessions = ShellSessions::with_environment(Arc::new(std::env::vars_os().collect()));
-            let result = sessions
-                .execute(
-                    ExecCommand::new(
-                        "sleep 0.4 && printf done".to_owned(),
-                        None,
-                        None,
-                        Some(false),
-                        false,
-                        Some(100),
-                        None,
-                    ),
-                    Path::new("/tmp"),
-                )
-                .await;
-            sessions.terminate_all().await;
-            assert_eq!(result.exit_code, Some(0));
-            assert_eq!(result.session_id, None);
-            assert!(result.output.contains("done"), "output={:?}", result.output);
-        });
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn tty_and_explicit_min_wait_and_zero_yield_still_yield_promptly() {
-        run_async(async {
-            let sessions = ShellSessions::with_environment(Arc::new(std::env::vars_os().collect()));
-
-            let tty_start = Instant::now();
-            let tty_res = sessions
-                .execute(
-                    ExecCommand::new(
-                        "sleep 2".to_owned(),
-                        None,
-                        None,
-                        Some(false),
-                        true,
-                        Some(100),
-                        None,
-                    ),
-                    Path::new("/tmp"),
-                )
-                .await;
-            let tty_elapsed = tty_start.elapsed();
-            assert_eq!(tty_res.exit_code, None);
-            assert!(tty_res.session_id.is_some());
-            assert!(
-                tty_elapsed < Duration::from_millis(1_500),
-                "tty_elapsed={tty_elapsed:?}"
-            );
-
-            let override_start = Instant::now();
-            let override_res = sessions
-                .execute(
-                    ExecCommand::new(
-                        "sleep 2".to_owned(),
-                        None,
-                        None,
-                        Some(false),
-                        false,
-                        Some(100),
-                        None,
-                    )
-                    .with_min_wait_ms(Some(0)),
-                    Path::new("/tmp"),
-                )
-                .await;
-            let override_elapsed = override_start.elapsed();
-            assert_eq!(override_res.exit_code, None);
-            assert!(override_res.session_id.is_some());
-            assert!(
-                override_elapsed < Duration::from_millis(1_500),
-                "override_elapsed={override_elapsed:?}"
-            );
-
-            let bg_start = Instant::now();
-            let bg_res = sessions
-                .execute(
-                    ExecCommand::new(
-                        "sleep 2".to_owned(),
-                        None,
-                        None,
-                        Some(false),
-                        false,
-                        Some(0),
-                        None,
-                    ),
-                    Path::new("/tmp"),
-                )
-                .await;
-            let bg_elapsed = bg_start.elapsed();
-            assert_eq!(bg_res.exit_code, None);
-            assert!(bg_res.session_id.is_some());
-            assert!(
-                bg_elapsed < Duration::from_millis(1_500),
-                "bg_elapsed={bg_elapsed:?}"
-            );
-
-            sessions.terminate_all().await;
-        });
-    }
 }

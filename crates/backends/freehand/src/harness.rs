@@ -1,25 +1,21 @@
-use crate::driver::{DriverConfig, Inner};
+use crate::driver::{Driver, Spend, unsupported};
 use crate::durability::{FAMILY, FreehandCheckpoint, FreehandCheckpointFormat};
 use crate::extract::FreehandExtract;
 use crate::fold::FreehandFold;
-use crate::lifecycle::Driver;
-use crate::meter::Spend;
 use crate::tools::{HAND_TOOLS, local_tools};
 use crate::wire::{Endpoints, Wire};
 use nanocode_agent_config::HarnessRequest;
 use nanocode_agent_config::configuration::{
-    AgentResult, BuiltinFormats, HostServices, RuntimeBackend, RuntimeRequest, Settings,
+    AgentResult, BuiltinFormats, HostServices, RuntimeBackend, RuntimeRequest,
 };
 use nanocode_agent_core::{
     Agent, AgentHandle, BackendId, ForkRequest, HarnessFamily, Lineage, ModelSelection,
-    NanocodeError, Origin, Result, SessionCheckpoint, SpawnOptions, Thinking, UsdAmount,
-    backend::{AgentFactory, BackendFuture, BackendRuntime, ChildJournal},
+    NanocodeError, Origin, Result, SpawnOptions, Thinking, UsdAmount,
+    backend::{AgentFactory, BackendFuture, BackendRuntime},
     events::AgentEvents,
 };
-use nanocode_durability::facts::{FactLog, Folded, fold_facts};
-use nanocode_durability::{
-    CheckpointFormat, DurableOwner, DurableSession, SharedStore, agent_error,
-};
+use nanocode_durability::facts::fold_facts;
+use nanocode_durability::{CheckpointFormat, agent_error};
 use nanocode_http::layer::Sender;
 use nanocode_model_wire::anthropic::AnthropicEndpoint;
 use nanocode_model_wire::google::GoogleEndpoint;
@@ -34,10 +30,6 @@ use std::sync::Arc;
 
 pub const DEFAULT_MODEL: &str = "gpt-6-astra";
 const DIRECTORY: &str = "/tmp/freehand";
-#[cfg(not(target_family = "wasm"))]
-const CONNECT_TIMEOUT_SECS: u64 = 30;
-#[cfg(not(target_family = "wasm"))]
-const READ_TIMEOUT_SECS: u64 = 600;
 
 struct UnsupportedFactory;
 
@@ -48,11 +40,7 @@ impl AgentFactory for UnsupportedFactory {
         _options: SpawnOptions,
         _host_context: Option<Arc<str>>,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(async {
-            Err(NanocodeError::UnsupportedCapability {
-                capability: "spawn",
-            })
-        })
+        unsupported("spawn")
     }
 
     fn fork(
@@ -60,121 +48,122 @@ impl AgentFactory for UnsupportedFactory {
         _parent: AgentHandle,
         _request: ForkRequest,
     ) -> BackendFuture<Result<(Agent, AgentEvents)>> {
-        Box::pin(async { Err(NanocodeError::UnsupportedCapability { capability: "fork" }) })
+        unsupported("fork")
     }
 }
 
 #[cfg(not(target_family = "wasm"))]
-struct NativeSender(nanocode_http::Client);
+mod platform {
+    use super::*;
 
-#[cfg(not(target_family = "wasm"))]
-impl Sender for NativeSender {
-    fn send(
-        &self,
-        request: nanocode_http::layer::Request,
-    ) -> nanocode_http::layer::BoxFuture<
-        '_,
-        std::result::Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
-    > {
-        Box::pin(async move {
-            nanocode_http::ClientSender::new(&self.0)
-                .send(request)
-                .await
-        })
-    }
-}
+    struct NativeSender(nanocode_http::Client);
 
-#[cfg(not(target_family = "wasm"))]
-pub fn native_sender() -> Result<Arc<dyn Sender>> {
-    nanocode_tls::install_default_rustls_crypto_provider();
-    let http = nanocode_http::Client::builder()
-        .connect_timeout(std::time::Duration::from_secs(CONNECT_TIMEOUT_SECS))
-        .read_timeout(std::time::Duration::from_secs(READ_TIMEOUT_SECS))
-        .build()
-        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-    Ok(Arc::new(NativeSender(http)))
-}
-
-#[cfg(target_family = "wasm")]
-pub fn native_sender() -> Result<Arc<dyn Sender>> {
-    Err(NanocodeError::InvalidRequest(
-        "the freehand harness on wasm needs a host sender: FreehandHarness::sender".into(),
-    ))
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn variable(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-}
-
-#[cfg(not(target_family = "wasm"))]
-fn environment_endpoints() -> Endpoints {
-    let anthropic = variable("ANTHROPIC_API_KEY").map(|key| {
-        let endpoint = AnthropicEndpoint::default();
-        AnthropicEndpoint {
-            base_url: variable("ANTHROPIC_BASE_URL").unwrap_or(endpoint.base_url),
-            api_key: Some(key),
-            subscription: false,
+    impl Sender for NativeSender {
+        fn send(
+            &self,
+            req: nanocode_http::layer::Request,
+        ) -> nanocode_http::layer::BoxFuture<
+            '_,
+            std::result::Result<nanocode_http::layer::Response, nanocode_http::layer::Error>,
+        > {
+            Box::pin(async move { nanocode_http::ClientSender::new(&self.0).send(req).await })
         }
-    });
-    let openai = variable("OPENAI_API_KEY").map(|key| {
-        let endpoint = OpenAiEndpoint::default();
-        OpenAiEndpoint {
-            base_url: variable("OPENAI_BASE_URL").unwrap_or(endpoint.base_url),
-            api_key: Some(key),
-            subscription: false,
-            model_prefix: None,
+    }
+
+    pub fn native_sender() -> Result<Arc<dyn Sender>> {
+        nanocode_tls::install_default_rustls_crypto_provider();
+        let http = nanocode_http::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(30))
+            .read_timeout(std::time::Duration::from_secs(600))
+            .build()
+            .map_err(|e| NanocodeError::InvalidRequest(e.to_string()))?;
+        Ok(Arc::new(NativeSender(http)))
+    }
+
+    pub(super) fn env_endpoints() -> Endpoints {
+        let var = |k| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Endpoints {
+            anthropic: var("ANTHROPIC_API_KEY").map(|key| AnthropicEndpoint {
+                base_url: var("ANTHROPIC_BASE_URL")
+                    .unwrap_or_else(|| AnthropicEndpoint::default().base_url),
+                api_key: Some(key),
+                subscription: false,
+            }),
+            openai: var("OPENAI_API_KEY").map(|key| OpenAiEndpoint {
+                base_url: var("OPENAI_BASE_URL")
+                    .unwrap_or_else(|| OpenAiEndpoint::default().base_url),
+                api_key: Some(key),
+                subscription: false,
+                model_prefix: None,
+            }),
+            google: GoogleEndpoint::from_env(),
+            ..Endpoints::default()
         }
-    });
-    Endpoints {
-        anthropic,
-        openai,
-        google: GoogleEndpoint::from_env(),
-        ..Endpoints::default()
+    }
+
+    pub(super) fn default_shell(services: &dyn HostServices) -> Result<Arc<dyn ShellExecutor>> {
+        Ok(services.process_executors().shell(Vec::new()))
     }
 }
 
 #[cfg(target_family = "wasm")]
-fn environment_endpoints() -> Endpoints {
-    Endpoints::default()
+mod platform {
+    use super::*;
+
+    pub fn native_sender() -> Result<Arc<dyn Sender>> {
+        Err(NanocodeError::InvalidRequest(
+            "the freehand harness on wasm needs a host sender: FreehandHarness::sender".into(),
+        ))
+    }
+
+    pub(super) fn env_endpoints() -> Endpoints {
+        Endpoints::default()
+    }
+
+    pub(super) fn default_shell(_services: &dyn HostServices) -> Result<Arc<dyn ShellExecutor>> {
+        Err(NanocodeError::InvalidRequest(
+            "the freehand harness on wasm needs its tools from the host: freehand::host_tools"
+                .into(),
+        ))
+    }
 }
 
-#[cfg(not(target_family = "wasm"))]
-fn default_shell(services: &dyn HostServices) -> Result<Arc<dyn ShellExecutor>> {
-    Ok(services.process_executors().shell(Vec::new()))
-}
-
-#[cfg(target_family = "wasm")]
-fn default_shell(_services: &dyn HostServices) -> Result<Arc<dyn ShellExecutor>> {
-    Err(NanocodeError::InvalidRequest(
-        "the freehand harness on wasm needs its tools from the host: freehand::host_tools".into(),
-    ))
-}
+pub use platform::native_sender;
 
 type Route = Arc<dyn Fn(&HarnessRequest) -> Result<Option<FreehandHarness>> + Send + Sync>;
 
+#[must_use]
 #[derive(Clone, Default)]
 pub struct FreehandHarness {
-    endpoints: Endpoints,
+    pub(crate) endpoints: Endpoints,
     route: Option<Route>,
     workspace: Option<Arc<Path>>,
     directory: Option<Arc<Path>>,
     tools: Option<Tools>,
-    instructions: Option<String>,
-    max_output_tokens: Option<u32>,
-    context_window_tokens: Option<u64>,
-    auto_compact_window_tokens: Option<u64>,
-    headless: bool,
-    cache_retention: Option<CacheRetention>,
+    pub(crate) instructions: Option<String>,
+    pub(crate) max_output_tokens: Option<u32>,
+    pub(crate) context_window_tokens: Option<u64>,
+    pub(crate) auto_compact_window_tokens: Option<u64>,
+    pub(crate) headless: bool,
+    pub(crate) cache_retention: Option<CacheRetention>,
     deadline: Option<Deadline>,
-    spend: Option<Arc<dyn Spend>>,
-    spend_cap: Option<UsdAmount>,
+    pub(crate) spend: Option<Arc<dyn Spend>>,
+    pub(crate) spend_cap: Option<UsdAmount>,
+}
+
+macro_rules! setters {
+    ($($name:ident($ty:ty) => $($field:ident).+;)*) => {
+        $(pub fn $name(mut self, value: $ty) -> Self { self.$($field).+ = Some(value); self })*
+    };
+}
+
+macro_rules! const_setters {
+    ($($name:ident($ty:ty) => $field:ident;)*) => {
+        $(pub const fn $name(mut self, value: $ty) -> Self { self.$field = Some(value); self })*
+    };
 }
 
 impl FreehandHarness {
-    #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
@@ -184,43 +173,35 @@ impl FreehandHarness {
         ModelSelection::new(HarnessFamily::new(FAMILY), model)
     }
 
-    #[must_use]
-    pub fn anthropic(mut self, endpoint: AnthropicEndpoint) -> Self {
-        self.endpoints.anthropic = Some(endpoint);
+    setters! {
+        anthropic(AnthropicEndpoint) => endpoints.anthropic;
+        anthropic_sender(Arc<dyn Sender>) => endpoints.anthropic_sender;
+        openai(OpenAiEndpoint) => endpoints.openai;
+        google(GoogleEndpoint) => endpoints.google;
+        google_sender(Arc<dyn Sender>) => endpoints.google_sender;
+        sender(Arc<dyn Sender>) => endpoints.sender;
+        tools(Tools) => tools;
+        spend(Arc<dyn Spend>) => spend;
+    }
+
+    const_setters! {
+        max_output_tokens(u32) => max_output_tokens;
+        cache_retention(CacheRetention) => cache_retention;
+        context_window_tokens(u64) => context_window_tokens;
+        deadline(Deadline) => deadline;
+        spend_cap(UsdAmount) => spend_cap;
+    }
+
+    pub const fn auto_compact_window_tokens(mut self, tokens: Option<u64>) -> Self {
+        self.auto_compact_window_tokens = tokens;
         self
     }
 
-    #[must_use]
-    pub fn anthropic_sender(mut self, sender: Arc<dyn Sender>) -> Self {
-        self.endpoints.anthropic_sender = Some(sender);
+    pub const fn headless(mut self, headless: bool) -> Self {
+        self.headless = headless;
         self
     }
 
-    #[must_use]
-    pub fn openai(mut self, endpoint: OpenAiEndpoint) -> Self {
-        self.endpoints.openai = Some(endpoint);
-        self
-    }
-
-    #[must_use]
-    pub fn google(mut self, endpoint: GoogleEndpoint) -> Self {
-        self.endpoints.google = Some(endpoint);
-        self
-    }
-
-    #[must_use]
-    pub fn google_sender(mut self, sender: Arc<dyn Sender>) -> Self {
-        self.endpoints.google_sender = Some(sender);
-        self
-    }
-
-    #[must_use]
-    pub fn sender(mut self, sender: Arc<dyn Sender>) -> Self {
-        self.endpoints.sender = Some(sender);
-        self
-    }
-
-    #[must_use]
     pub fn route(
         mut self,
         route: impl Fn(&HarnessRequest) -> Result<Option<Self>> + Send + Sync + 'static,
@@ -229,25 +210,16 @@ impl FreehandHarness {
         self
     }
 
-    #[must_use]
     pub fn workspace(mut self, workspace: impl Into<PathBuf>) -> Self {
         self.workspace = Some(Arc::from(workspace.into()));
         self
     }
 
-    #[must_use]
     pub fn directory(mut self, directory: impl Into<PathBuf>) -> Self {
         self.directory = Some(Arc::from(directory.into()));
         self
     }
 
-    #[must_use]
-    pub fn tools(mut self, tools: Tools) -> Self {
-        self.tools = Some(tools);
-        self
-    }
-
-    #[must_use]
     pub fn instructions(mut self, instructions: impl Into<String>) -> Self {
         let text = instructions.into();
         if !text.trim().is_empty() {
@@ -256,96 +228,7 @@ impl FreehandHarness {
         self
     }
 
-    #[must_use]
-    pub const fn max_output_tokens(mut self, tokens: u32) -> Self {
-        self.max_output_tokens = Some(tokens);
-        self
-    }
-
-    #[must_use]
-    pub const fn cache_retention(mut self, retention: CacheRetention) -> Self {
-        self.cache_retention = Some(retention);
-        self
-    }
-
-    #[must_use]
-    pub const fn context_window_tokens(mut self, tokens: u64) -> Self {
-        self.context_window_tokens = Some(tokens);
-        self
-    }
-
-    #[must_use]
-    pub const fn auto_compact_window_tokens(mut self, tokens: Option<u64>) -> Self {
-        self.auto_compact_window_tokens = tokens;
-        self
-    }
-
-    #[must_use]
-    pub const fn headless(mut self, headless: bool) -> Self {
-        self.headless = headless;
-        self
-    }
-
-    #[must_use]
-    pub const fn deadline(mut self, deadline: Deadline) -> Self {
-        self.deadline = Some(deadline);
-        self
-    }
-
-    #[must_use]
-    pub fn spend(mut self, spend: Arc<dyn Spend>) -> Self {
-        self.spend = Some(spend);
-        self
-    }
-
-    #[must_use]
-    pub const fn spend_cap(mut self, cap: UsdAmount) -> Self {
-        self.spend_cap = Some(cap);
-        self
-    }
-
-    fn resolved_endpoints(&self) -> Endpoints {
-        let configured = &self.endpoints;
-        let explicit = configured.anthropic.is_some()
-            || configured.openai.is_some()
-            || configured.google.is_some();
-        let mut endpoints = if explicit {
-            configured.clone()
-        } else {
-            let found = environment_endpoints();
-            Endpoints {
-                anthropic: found.anthropic,
-                openai: found.openai,
-                google: found.google,
-                ..configured.clone()
-            }
-        };
-        if endpoints.sender.is_none() {
-            endpoints.sender = native_sender().ok();
-        }
-        endpoints
-    }
-
-    fn selected_tools(
-        &self,
-        settings: &Settings,
-        services: &dyn HostServices,
-        handle: &AgentHandle,
-        workspace: &Path,
-    ) -> Result<Tools> {
-        let invalid = |error: nanocode_tool_host::ToolsBuildError| {
-            NanocodeError::InvalidRequest(error.to_string())
-        };
-        if let Some(tools) = &self.tools {
-            return Ok(tools.clone());
-        }
-        if let Some(tools) = settings.tools.as_ref() {
-            return tools.materialize(handle.clone()).map_err(invalid);
-        }
-        local_tools(workspace.to_path_buf(), default_shell(services)?).map_err(invalid)
-    }
-
-    async fn driver(self, request: RuntimeRequest) -> AgentResult {
+    async fn driver(mut self, request: RuntimeRequest) -> AgentResult {
         let RuntimeRequest {
             request: mut spec,
             settings,
@@ -359,21 +242,73 @@ impl FreehandHarness {
         let session_id = spec
             .durable_state
             .as_ref()
-            .map(|state| state.state_id().to_owned())
+            .map(|s| s.state_id().to_owned())
             .or_else(|| spec.options.session_id.clone())
             .unwrap_or_else(|| format!("{FAMILY}-{}", nanocode_platform::uuid_v4()));
-        let workspace = self.workspace.clone().unwrap_or(workspace);
+        let workspace = self.workspace.take().unwrap_or(workspace);
         let workspace = spec
             .spawn_factory
             .working_directory(&session_id)?
             .map_or(workspace, Arc::from);
-        let endpoints = self.resolved_endpoints();
-        let wire = Wire::choose(model.as_str(), &endpoints)?;
-
-        let mut opened = Opened::open(spec.durable_state.take()).await?;
-        opened.restore(spec.checkpoint.as_ref())?;
-
-        let lineage = lineage(&spec, &session_id);
+        let eps = &mut self.endpoints;
+        if eps.anthropic.is_none() && eps.openai.is_none() && eps.google.is_none() {
+            let env = platform::env_endpoints();
+            (eps.anthropic, eps.openai, eps.google) = (env.anthropic, env.openai, env.google);
+        }
+        if eps.sender.is_none() {
+            eps.sender = native_sender().ok();
+        }
+        let wire = Wire::choose(model.as_str(), &self.endpoints)?;
+        let (mut owner, mut journal, mut store, mut fact_log, mut initial) = (
+            None,
+            None,
+            None,
+            None,
+            nanocode_durability::facts::Folded::<FreehandFold>::default(),
+        );
+        if let Some(state) = spec.durable_state.take() {
+            (journal, store, fact_log) = (
+                Some(state.child_journal()),
+                Some(state.shared_store()),
+                state.facts(),
+            );
+            if let Some(log) = &fact_log {
+                initial = fold_facts::<FreehandFold>(log.as_ref())
+                    .await
+                    .map_err(|e| agent_error(e.into()))?;
+            }
+            if !state.facts_only() || fact_log.is_none() {
+                let (acquired, cp) = state.acquire_agent().await.map_err(agent_error)?;
+                owner = Some(Arc::new(acquired));
+                if let Some(cp) = cp
+                    && initial.state().template.is_none()
+                {
+                    *initial.state_mut() = cp
+                        .decode::<FreehandCheckpoint>()
+                        .map_err(agent_error)?
+                        .state;
+                }
+            }
+        }
+        if let Some(cp) = spec.checkpoint.as_ref()
+            && initial.state().template.is_none()
+        {
+            *initial.state_mut() = cp
+                .payload()
+                .decode::<FreehandCheckpoint>()
+                .map_err(|e| NanocodeError::InvalidCheckpoint(e.to_string()))?
+                .state;
+        }
+        let lineage = match (&spec.checkpoint, &spec.parent) {
+            (Some(cp), _) => cp.lineage().clone(),
+            (None, Some(p)) => Lineage::new(
+                p.root_session_id(),
+                Some(p.session_id().to_owned()),
+                Origin::Subagent,
+                1,
+            ),
+            (None, None) => Lineage::root(session_id.clone()),
+        };
         let (backend_runtime, events) = BackendRuntime::new(session_id.clone());
         let handle = AgentHandle::new(
             session_id.clone(),
@@ -383,152 +318,72 @@ impl FreehandHarness {
         .with_root_session_id(lineage.root_session_id.clone())
         .with_origin(lineage.origin)
         .with_spawn_factory(spec.spawn_factory.clone())
-        .with_child_journal(opened.journal);
-        let selected = self.selected_tools(&settings, services.as_ref(), &handle, &workspace)?;
-        let selected = prepared(services.as_ref(), &handle, selected, opened.store)?;
+        .with_child_journal(journal);
+        let bad =
+            |e: nanocode_tool_host::ToolsBuildError| NanocodeError::InvalidRequest(e.to_string());
+        let selected = match self.tools.take() {
+            Some(t) => t,
+            None => match settings.tools.as_ref() {
+                Some(t) => t.materialize(handle.clone()).map_err(bad)?,
+                None => local_tools(
+                    workspace.to_path_buf(),
+                    platform::default_shell(services.as_ref())?,
+                )
+                .map_err(bad)?,
+            },
+        };
+        let selected = services
+            .prepare_tools(&handle, selected, store)
+            .and_then(|t| t.into_builder().exposure(ToolExposure::DirectOnly).build())
+            .map_err(bad)?
+            .for_session(&handle.session_environment())
+            .for_backend(handle.session_id(), FAMILY);
         let runtime = ToolRuntime::new_with_tools(workspace.to_path_buf(), Vec::new(), &selected);
-        let folded = opened.initial.state();
-        let wire = folded
+        let wire = initial
+            .state()
             .template
             .as_ref()
-            .map_or(wire, |template| template.wire.clone());
-        let thinking = folded.thinking.unwrap_or(spec.thinking);
-        let directory = session_directory(self.directory.as_deref(), &session_id);
-        let driver = Driver::new(Inner::new(DriverConfig {
-            directory,
+            .map_or(wire, |t| t.wire.clone());
+        let thinking = initial.state().thinking.unwrap_or(spec.thinking);
+        let safe: String = session_id
+            .chars()
+            .map(|c| {
+                if c.is_ascii_alphanumeric() || matches!(c, '-' | '_') {
+                    c
+                } else {
+                    '_'
+                }
+            })
+            .collect();
+        let directory = self
+            .directory
+            .take()
+            .as_deref()
+            .unwrap_or_else(|| Path::new(DIRECTORY))
+            .join(safe)
+            .to_string_lossy()
+            .into_owned();
+        if self.instructions.is_none() {
+            self.instructions = settings.instructions.as_deref().map(str::to_owned);
+        }
+        let deadline = self.deadline.take();
+        let driver = Driver::new(
+            self,
             session_id,
             lineage,
-            workspace: workspace.to_path_buf(),
+            workspace.to_path_buf(),
+            directory,
             model,
-            thinking,
-            endpoints,
             wire,
-            instructions: self
-                .instructions
-                .or_else(|| settings.instructions.as_deref().map(str::to_owned)),
-            max_output_tokens: self.max_output_tokens,
-            window: self
-                .auto_compact_window_tokens
-                .or(self.context_window_tokens),
-            cache_retention: self.cache_retention.unwrap_or_default(),
-            headless: self.headless,
-            deadline: self.deadline,
-            spend: self.spend,
-            spend_cap: self.spend_cap,
             runtime,
             handle,
-            durable: opened.owner,
-            fact_log: opened.log,
-            initial: opened.initial,
-        }));
+            owner,
+            thinking,
+            deadline,
+            fact_log,
+            initial,
+        );
         Ok((backend_runtime.bind(driver), events))
-    }
-}
-
-fn session_directory(base: Option<&Path>, session_id: &str) -> String {
-    let name: String = session_id
-        .chars()
-        .map(|character| match character {
-            'a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' => character,
-            _ => '_',
-        })
-        .collect();
-    base.unwrap_or_else(|| Path::new(DIRECTORY))
-        .join(name)
-        .to_string_lossy()
-        .into_owned()
-}
-
-fn prepared(
-    services: &dyn HostServices,
-    handle: &AgentHandle,
-    tools: Tools,
-    store: Option<SharedStore>,
-) -> Result<Tools> {
-    let tools = services
-        .prepare_tools(handle, tools, store)
-        .and_then(|tools| {
-            tools
-                .into_builder()
-                .exposure(ToolExposure::DirectOnly)
-                .build()
-        })
-        .map_err(|error| NanocodeError::InvalidRequest(error.to_string()))?;
-    Ok(tools
-        .for_session(&handle.session_environment())
-        .for_backend(handle.session_id(), FAMILY))
-}
-
-#[derive(Default)]
-struct Opened {
-    owner: Option<Arc<DurableOwner>>,
-    journal: Option<ChildJournal>,
-    store: Option<SharedStore>,
-    log: Option<Arc<dyn FactLog>>,
-    initial: Folded<FreehandFold>,
-}
-
-impl Opened {
-    async fn open(state: Option<DurableSession>) -> Result<Self> {
-        let Some(state) = state else {
-            return Ok(Self::default());
-        };
-        let mut opened = Self {
-            journal: Some(state.child_journal()),
-            store: Some(state.shared_store()),
-            log: state.facts(),
-            ..Self::default()
-        };
-        if let Some(log) = &opened.log {
-            opened.initial = fold_facts::<FreehandFold>(log.as_ref())
-                .await
-                .map_err(|error| agent_error(error.into()))?;
-            if state.facts_only() {
-                return Ok(opened);
-            }
-        }
-        let (owner, checkpoint) = state.acquire_agent().await.map_err(agent_error)?;
-        opened.owner = Some(Arc::new(owner));
-        if let Some(checkpoint) = checkpoint
-            && opened.is_fresh()
-        {
-            let checkpoint = checkpoint
-                .decode::<FreehandCheckpoint>()
-                .map_err(agent_error)?;
-            *opened.initial.state_mut() = checkpoint.state;
-        }
-        Ok(opened)
-    }
-
-    const fn is_fresh(&self) -> bool {
-        self.initial.state().template.is_none()
-    }
-
-    fn restore(&mut self, checkpoint: Option<&SessionCheckpoint>) -> Result<()> {
-        let Some(checkpoint) = checkpoint.filter(|_| self.is_fresh()) else {
-            return Ok(());
-        };
-        let checkpoint = checkpoint
-            .payload()
-            .decode::<FreehandCheckpoint>()
-            .map_err(|error| NanocodeError::InvalidCheckpoint(error.to_string()))?;
-        *self.initial.state_mut() = checkpoint.state;
-        Ok(())
-    }
-}
-
-fn lineage(spec: &HarnessRequest, session_id: &str) -> Lineage {
-    if let Some(checkpoint) = &spec.checkpoint {
-        return checkpoint.lineage().clone();
-    }
-    match &spec.parent {
-        Some(parent) => Lineage::new(
-            parent.root_session_id(),
-            Some(parent.session_id().to_owned()),
-            Origin::Subagent,
-            1,
-        ),
-        None => Lineage::root(session_id.to_owned()),
     }
 }
 
@@ -541,7 +396,7 @@ impl BuiltinFormats for FreehandHarness {
         vec![(
             BackendId::new(FAMILY),
             Arc::new(FreehandExtract::new(
-                HAND_TOOLS.iter().map(|name| (*name).to_owned()).collect(),
+                HAND_TOOLS.iter().map(|n| (*n).to_owned()).collect(),
             )),
         )]
     }
@@ -582,13 +437,15 @@ impl RuntimeBackend for FreehandHarness {
     }
 
     fn build(&self, request: RuntimeRequest) -> BackendFuture<AgentResult> {
-        let harness = self.clone();
+        let h = self.clone();
         Box::pin(async move {
-            let routed = match &harness.route {
-                Some(route) => route(&request.request)?,
-                None => None,
-            };
-            routed.unwrap_or(harness).driver(request).await
+            let routed = h
+                .route
+                .as_ref()
+                .map(|r| r(&request.request))
+                .transpose()?
+                .flatten();
+            routed.unwrap_or(h).driver(request).await
         })
     }
 }

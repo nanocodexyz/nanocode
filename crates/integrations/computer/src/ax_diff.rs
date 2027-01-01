@@ -1,5 +1,5 @@
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct AxNode {
@@ -40,11 +40,8 @@ impl AxNode {
     #[must_use]
     pub fn to_json(&self) -> Value {
         json!({
-            "index": self.index,
-            "role": self.role,
-            "title": self.title,
-            "value": self.value,
-            "actions": self.actions,
+            "index": self.index, "role": self.role, "title": self.title,
+            "value": self.value, "actions": self.actions,
             "frame": self.frame.map(|(x, y, w, h)| json!({"x": x, "y": y, "w": w, "h": h})),
         })
     }
@@ -66,6 +63,14 @@ pub struct AxDiffEngine {
     snapshots: HashMap<i64, Vec<AxNode>>,
 }
 
+fn next_slot(counts: &mut HashMap<String, usize>, node: &AxNode) -> (String, usize) {
+    let key = node.identity_key();
+    let occ = counts.entry(key.clone()).or_insert(0);
+    let slot = (key, *occ);
+    *occ += 1;
+    slot
+}
+
 impl AxDiffEngine {
     #[must_use]
     pub fn new() -> Self {
@@ -74,12 +79,18 @@ impl AxDiffEngine {
 
     pub fn update(&mut self, pid: i64, nodes: Vec<AxNode>, disable_diff: bool) -> AxDiffResult {
         let node_count = nodes.len();
-        let prev = self.snapshots.get(&pid);
-        let force_full = disable_diff || crate::stream::sim::mutated(crate::stream::sim::Mutation::SkipAxDiff);
-        let result = match prev {
+        let force_full =
+            disable_diff || crate::stream::sim::mutated(crate::stream::sim::Mutation::SkipAxDiff);
+        let result = match self.snapshots.get(&pid) {
             Some(previous) if !force_full => Self::compute_diff(previous, &nodes),
-            _ => {
-                let text = if nodes.is_empty() {
+            _ => AxDiffResult {
+                is_diff: false,
+                changed: true,
+                node_count,
+                added: node_count,
+                modified: 0,
+                removed: 0,
+                text: if nodes.is_empty() {
                     "(empty AX tree)".to_owned()
                 } else {
                     nodes
@@ -87,17 +98,8 @@ impl AxDiffEngine {
                         .map(AxNode::format_line)
                         .collect::<Vec<_>>()
                         .join("\n")
-                };
-                AxDiffResult {
-                    is_diff: false,
-                    changed: true,
-                    node_count,
-                    added: node_count,
-                    modified: 0,
-                    removed: 0,
-                    text,
-                }
-            }
+                },
+            },
         };
         self.snapshots.insert(pid, nodes);
         result
@@ -105,10 +107,7 @@ impl AxDiffEngine {
 
     #[must_use]
     pub fn lookup(&self, pid: i64, index: usize) -> Option<&AxNode> {
-        self.snapshots
-            .get(&pid)?
-            .iter()
-            .find(|node| node.index == index)
+        self.snapshots.get(&pid)?.iter().find(|n| n.index == index)
     }
 
     pub fn invalidate(&mut self, pid: i64) {
@@ -116,28 +115,22 @@ impl AxDiffEngine {
     }
 
     fn compute_diff(previous: &[AxNode], current: &[AxNode]) -> AxDiffResult {
-        let mut prev_by_key: HashMap<(String, usize), &AxNode> = HashMap::new();
-        let mut prev_counts: HashMap<String, usize> = HashMap::new();
-        for node in previous {
-            let key = node.identity_key();
-            let occ = prev_counts.entry(key.clone()).or_insert(0);
-            prev_by_key.insert((key, *occ), node);
-            *occ += 1;
-        }
+        let mut counts = HashMap::new();
+        let prev_slots: Vec<((String, usize), &AxNode)> = previous
+            .iter()
+            .map(|n| (next_slot(&mut counts, n), n))
+            .collect();
+        let prev_by_key: HashMap<&(String, usize), &AxNode> =
+            prev_slots.iter().map(|(s, n)| (s, *n)).collect();
 
-        let mut curr_counts: HashMap<String, usize> = HashMap::new();
-        let mut matched_prev: HashMap<(String, usize), bool> = HashMap::new();
-        let mut lines = Vec::new();
-        let mut added = 0usize;
-        let mut modified = 0usize;
+        let (mut curr_counts, mut matched, mut lines) =
+            (HashMap::new(), HashSet::new(), Vec::new());
+        let (mut added, mut modified, mut removed) = (0usize, 0usize, 0usize);
 
         for node in current {
-            let key = node.identity_key();
-            let occ = curr_counts.entry(key.clone()).or_insert(0);
-            let slot = (key, *occ);
-            *occ += 1;
+            let slot = next_slot(&mut curr_counts, node);
             if let Some(old) = prev_by_key.get(&slot) {
-                matched_prev.insert(slot, true);
+                matched.insert(slot);
                 if old.value != node.value || old.frame != node.frame || old.index != node.index {
                     modified += 1;
                     lines.push(format!("~ {}", node.format_line()));
@@ -147,20 +140,12 @@ impl AxDiffEngine {
                 lines.push(format!("+ {}", node.format_line()));
             }
         }
-
-        let mut removed = 0usize;
-        let mut prev_counts2: HashMap<String, usize> = HashMap::new();
-        for node in previous {
-            let key = node.identity_key();
-            let occ = prev_counts2.entry(key.clone()).or_insert(0);
-            let slot = (key, *occ);
-            *occ += 1;
-            if !matched_prev.contains_key(&slot) {
+        for (slot, node) in &prev_slots {
+            if !matched.contains(slot) {
                 removed += 1;
                 lines.push(format!("- {}", node.format_line()));
             }
         }
-
         let changed = added > 0 || modified > 0 || removed > 0;
         let text = if !changed {
             format!("(AX unchanged; {} elements)", current.len())
@@ -209,10 +194,7 @@ mod tests {
             ],
             false,
         );
-        assert!(!first.is_diff);
-        assert!(first.changed);
-        assert!(first.text.contains("[0] Button \"Ship It\""));
-
+        assert!(!first.is_diff && first.changed && first.text.contains("[0] Button \"Ship It\""));
         let same = engine.update(
             42,
             vec![
@@ -221,10 +203,7 @@ mod tests {
             ],
             false,
         );
-        assert!(same.is_diff);
-        assert!(!same.changed);
-        assert!(same.text.contains("AX unchanged"));
-
+        assert!(same.is_diff && !same.changed && same.text.contains("AX unchanged"));
         let edited = engine.update(
             42,
             vec![
@@ -234,13 +213,23 @@ mod tests {
             ],
             false,
         );
-        assert!(edited.is_diff);
-        assert!(edited.changed);
-        assert_eq!(edited.added, 1);
-        assert_eq!(edited.modified, 1);
-        assert_eq!(edited.removed, 0);
-        assert!(edited.text.contains("~ [1] TextField \"Title\" value=\"Shipped\""));
-        assert!(edited.text.contains("+ [2] StaticText \"Done\" value=\"OK\""));
+        assert!(
+            edited.is_diff
+                && edited.changed
+                && edited.added == 1
+                && edited.modified == 1
+                && edited.removed == 0
+        );
+        assert!(
+            edited
+                .text
+                .contains("~ [1] TextField \"Title\" value=\"Shipped\"")
+        );
+        assert!(
+            edited
+                .text
+                .contains("+ [2] StaticText \"Done\" value=\"OK\"")
+        );
         assert_eq!(engine.lookup(42, 1).unwrap().value, "Shipped");
     }
 }

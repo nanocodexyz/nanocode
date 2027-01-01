@@ -18,28 +18,25 @@ use nanocode_trace::{
     subscriber::Interest,
 };
 
-use crate::subscriber::{Context, Filter, Layer, SpanRef};
+use crate::{
+    model::{ExportError, Exported, KeyValue, Resource, Scope, Text, Value},
+    subscriber::{Context, Filter, Layer, SpanRef},
+};
 
-use crate::model::{ExportError, Exported, KeyValue, Resource, Scope, Text, Value};
-
-const METRIC_PREFIX_MONOTONIC_COUNTER: &str = "monotonic_counter.";
-const METRIC_PREFIX_COUNTER: &str = "counter.";
-const METRIC_PREFIX_HISTOGRAM: &str = "histogram.";
-const METRIC_PREFIX_GAUGE: &str = "gauge.";
 const I64_MAX: u64 = i64::MAX as u64;
-const OTEL_METRIC_EXPORT_INTERVAL: &str = "OTEL_METRIC_EXPORT_INTERVAL";
-const EXPORT_INTERVAL_DEFAULT: Duration = Duration::from_secs(60);
-const READER_SHUTDOWN_WAIT: Duration = Duration::from_secs(5);
 const CARDINALITY_LIMIT: usize = 2_000;
 const OVERFLOW_ATTRIBUTE: &str = "otel.metric.overflow";
-const INSTRUMENT_NAME_BYTES_MAX: usize = 255;
-const INSTRUMENT_NAME_PUNCTUATION: [char; 4] = ['_', '.', '-', '/'];
 pub(crate) const HISTOGRAM_BOUNDS: [f64; 15] = [
     0.0, 5.0, 10.0, 25.0, 50.0, 75.0, 100.0, 250.0, 500.0, 750.0, 1000.0, 2500.0, 5000.0, 7500.0,
     10000.0,
 ];
 const HISTOGRAM_BUCKETS: usize = HISTOGRAM_BOUNDS.len() + 1;
-const READER_THREAD: &str = "OpenTelemetry.Metrics.PeriodicReader";
+const PREFIXES: [(&str, Kind); 4] = [
+    ("gauge.", Kind::Gauge),
+    ("monotonic_counter.", Kind::Counter),
+    ("counter.", Kind::UpDownCounter),
+    ("histogram.", Kind::Histogram),
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum Temporality {
@@ -71,8 +68,8 @@ enum Kind {
 }
 
 impl Kind {
-    const fn delta(self, preference: Temporality) -> bool {
-        match preference {
+    const fn delta(self, pref: Temporality) -> bool {
+        match pref {
             Temporality::Cumulative => false,
             Temporality::Delta => !matches!(self, Self::UpDownCounter),
             Temporality::LowMemory => matches!(self, Self::Counter | Self::Histogram),
@@ -103,61 +100,53 @@ impl Measurement {
         }
     }
 
-    const fn zero(number: Number) -> Self {
-        match number {
+    const fn zero(n: Number) -> Self {
+        match n {
             Number::U64 => Self::U64(0),
             Number::I64 => Self::I64(0),
             Number::F64 => Self::F64(0.0),
         }
     }
 
-    const fn lowest(number: Number) -> Self {
-        match number {
-            Number::U64 => Self::U64(u64::MIN),
-            Number::I64 => Self::I64(i64::MIN),
-            Number::F64 => Self::F64(f64::MIN),
-        }
-    }
-
-    const fn highest(number: Number) -> Self {
-        match number {
-            Number::U64 => Self::U64(u64::MAX),
-            Number::I64 => Self::I64(i64::MAX),
-            Number::F64 => Self::F64(f64::MAX),
+    const fn bounds(n: Number) -> (Self, Self) {
+        match n {
+            Number::U64 => (Self::U64(u64::MAX), Self::U64(u64::MIN)),
+            Number::I64 => (Self::I64(i64::MAX), Self::I64(i64::MIN)),
+            Number::F64 => (Self::F64(f64::MAX), Self::F64(f64::MIN)),
         }
     }
 
     fn add(self, other: Self) -> Self {
         match (self, other) {
-            (Self::U64(left), Self::U64(right)) => Self::U64(left.wrapping_add(right)),
-            (Self::I64(left), Self::I64(right)) => Self::I64(left.wrapping_add(right)),
-            (Self::F64(left), Self::F64(right)) => Self::F64(left + right),
-            _ => unreachable!("a stream holds one number type"),
+            (Self::U64(a), Self::U64(b)) => Self::U64(a.wrapping_add(b)),
+            (Self::I64(a), Self::I64(b)) => Self::I64(a.wrapping_add(b)),
+            (Self::F64(a), Self::F64(b)) => Self::F64(a + b),
+            _ => unreachable!(),
         }
     }
 
     fn less(self, other: Self) -> bool {
         match (self, other) {
-            (Self::U64(left), Self::U64(right)) => left < right,
-            (Self::I64(left), Self::I64(right)) => left < right,
-            (Self::F64(left), Self::F64(right)) => left < right,
-            _ => unreachable!("a stream holds one number type"),
+            (Self::U64(a), Self::U64(b)) => a < b,
+            (Self::I64(a), Self::I64(b)) => a < b,
+            (Self::F64(a), Self::F64(b)) => a < b,
+            _ => unreachable!(),
         }
     }
 
     const fn float(self) -> f64 {
         match self {
-            Self::U64(value) => value as f64,
-            Self::I64(value) => value as f64,
-            Self::F64(value) => value,
+            Self::U64(v) => v as f64,
+            Self::I64(v) => v as f64,
+            Self::F64(v) => v,
         }
     }
 
-    pub(crate) fn point(self) -> Point {
+    fn point(self) -> Point {
         match self {
-            Self::U64(value) => Point::Int(i64::try_from(value).unwrap_or_default()),
-            Self::I64(value) => Point::Int(value),
-            Self::F64(value) => Point::Double(value),
+            Self::U64(v) => Point::Int(i64::try_from(v).unwrap_or_default()),
+            Self::I64(v) => Point::Int(v),
+            Self::F64(v) => Point::Double(v),
         }
     }
 }
@@ -185,17 +174,20 @@ enum Aggregate {
 }
 
 impl Aggregate {
-    const fn new(kind: Kind, number: Number) -> Self {
+    const fn new(kind: Kind, n: Number) -> Self {
         match kind {
-            Kind::Counter | Kind::UpDownCounter => Self::Sum(Measurement::zero(number)),
-            Kind::Gauge => Self::Gauge(Measurement::zero(number)),
-            Kind::Histogram => Self::Histogram(Buckets {
-                counts: [0; HISTOGRAM_BUCKETS],
-                count: 0,
-                total: Measurement::zero(number),
-                min: Measurement::highest(number),
-                max: Measurement::lowest(number),
-            }),
+            Kind::Counter | Kind::UpDownCounter => Self::Sum(Measurement::zero(n)),
+            Kind::Gauge => Self::Gauge(Measurement::zero(n)),
+            Kind::Histogram => {
+                let (min, max) = Measurement::bounds(n);
+                Self::Histogram(Buckets {
+                    counts: [0; HISTOGRAM_BUCKETS],
+                    count: 0,
+                    total: Measurement::zero(n),
+                    min,
+                    max,
+                })
+            }
         }
     }
 
@@ -203,17 +195,16 @@ impl Aggregate {
         match self {
             Self::Sum(total) => *total = total.add(value),
             Self::Gauge(last) => *last = value,
-            Self::Histogram(buckets) => {
-                let float = value.float();
-                let index = HISTOGRAM_BOUNDS.partition_point(|bound| *bound < float);
-                buckets.total = buckets.total.add(value);
-                buckets.count += 1;
-                buckets.counts[index] += 1;
-                if value.less(buckets.min) {
-                    buckets.min = value;
+            Self::Histogram(b) => {
+                let f = value.float();
+                b.total = b.total.add(value);
+                b.count += 1;
+                b.counts[HISTOGRAM_BOUNDS.partition_point(|bound| *bound < f)] += 1;
+                if value.less(b.min) {
+                    b.min = value;
                 }
-                if buckets.max.less(value) {
-                    buckets.max = value;
+                if b.max.less(value) {
+                    b.max = value;
                 }
             }
         }
@@ -230,7 +221,6 @@ struct Tracker {
 
 #[derive(Clone, Debug)]
 struct Values {
-    empty: Tracker,
     trackers: Map<Vec<KeyValue>, Tracker>,
     count: usize,
     sequence: u64,
@@ -238,10 +228,10 @@ struct Values {
 }
 
 fn sorted(attributes: &[KeyValue]) -> Vec<KeyValue> {
-    let mut sorted = attributes.to_vec();
-    sorted.sort_by(|left, right| left.key.cmp(&right.key));
-    sorted.dedup_by(|later, earlier| later.key == earlier.key);
-    sorted
+    let mut s = attributes.to_vec();
+    s.sort_by(|a, b| a.key.cmp(&b.key));
+    s.dedup_by(|a, b| a.key == b.key);
+    s
 }
 
 fn overflow() -> Vec<KeyValue> {
@@ -249,14 +239,8 @@ fn overflow() -> Vec<KeyValue> {
 }
 
 impl Values {
-    fn new(aggregate: Aggregate) -> Self {
+    fn new() -> Self {
         Self {
-            empty: Tracker {
-                attributes: Vec::new(),
-                aggregate,
-                updated: false,
-                sequence: 0,
-            },
             trackers: Map::new(),
             count: 0,
             sequence: 0,
@@ -265,33 +249,40 @@ impl Values {
     }
 
     fn measure(&mut self, fresh: &Aggregate, value: Measurement, attributes: &[KeyValue]) {
-        if attributes.is_empty() {
-            self.empty.aggregate.update(value);
-            self.empty.updated = true;
-            return;
-        }
-        let key = sorted(attributes);
-        let key = if self.trackers.contains_key(&key) || self.count < CARDINALITY_LIMIT {
-            key
+        let is_empty = attributes.is_empty();
+        let key = if is_empty {
+            Vec::new()
         } else {
-            overflow()
+            let k = sorted(attributes);
+            if self.trackers.contains_key(&k) || self.count < CARDINALITY_LIMIT {
+                k
+            } else {
+                overflow()
+            }
         };
-        if let Some(tracker) = self.trackers.get_mut(&key) {
-            tracker.aggregate.update(value);
-            tracker.updated = true;
+        if let Some(t) = self.trackers.get_mut(&key) {
+            t.aggregate.update(value);
+            t.updated = true;
             return;
         }
-        let counted = key != overflow() || self.count < CARDINALITY_LIMIT;
-        self.sequence += 1;
+        let counted = !is_empty && (key != overflow() || self.count < CARDINALITY_LIMIT);
+        let sequence = if is_empty {
+            0
+        } else {
+            self.sequence += 1;
+            self.sequence
+        };
         let mut tracker = Tracker {
-            attributes: if counted {
+            attributes: if is_empty {
+                Vec::new()
+            } else if counted {
                 attributes.to_vec()
             } else {
                 overflow()
             },
             aggregate: fresh.clone(),
             updated: true,
-            sequence: self.sequence,
+            sequence,
         };
         tracker.aggregate.update(value);
         self.trackers.insert(key, tracker);
@@ -310,21 +301,14 @@ impl Values {
         if delta {
             self.started = now;
         }
+        let mut trackers: Vec<_> = self.trackers.iter().collect();
+        trackers.sort_by_key(|(_, t)| t.sequence);
         let mut points = Vec::new();
-        if self.empty.updated {
-            points.push(self.empty.clone());
-            if delta {
-                self.empty.updated = false;
-                self.empty.aggregate = fresh.clone();
-            }
-        }
-        let mut trackers: Vec<(&Vec<KeyValue>, &Tracker)> = self.trackers.iter().collect();
-        trackers.sort_by_key(|(_, tracker)| tracker.sequence);
         let mut stale = Vec::new();
-        for (key, tracker) in trackers {
-            if !delta || tracker.updated {
-                points.push(tracker.clone());
-            } else if *key != overflow() {
+        for (key, t) in trackers {
+            if !delta || t.updated {
+                points.push(t.clone());
+            } else if !key.is_empty() && *key != overflow() {
                 stale.push(key.clone());
             }
         }
@@ -333,10 +317,10 @@ impl Values {
                 self.trackers.remove(key);
             }
             self.count -= stale.len();
-            for (_, tracker) in self.trackers.iter_mut() {
-                if tracker.updated {
-                    tracker.updated = false;
-                    tracker.aggregate = fresh.clone();
+            for (_, t) in self.trackers.iter_mut() {
+                if t.updated {
+                    t.updated = false;
+                    t.aggregate = fresh.clone();
                 }
             }
         }
@@ -355,51 +339,47 @@ struct Stream {
 impl Stream {
     fn measure(&self, value: Measurement, attributes: &[KeyValue]) {
         self.values
-            .update(|values| values.measure(&self.fresh, value, attributes));
+            .update(|v| v.measure(&self.fresh, value, attributes));
     }
 
     fn collect(&self) -> Option<Metric> {
-        let (start, time, trackers) = self
-            .values
-            .update(|values| values.collect(self.delta, &self.fresh));
+        let (start, time, trackers) = self.values.update(|v| v.collect(self.delta, &self.fresh));
         if trackers.is_empty() {
             return None;
         }
-        let number = |tracker: Tracker| match tracker.aggregate {
-            Aggregate::Sum(value) | Aggregate::Gauge(value) => NumberPoint {
-                attributes: tracker.attributes,
-                value: value.point(),
+        let num = |t: Tracker| match t.aggregate {
+            Aggregate::Sum(v) | Aggregate::Gauge(v) => NumberPoint {
+                attributes: t.attributes,
+                value: v.point(),
             },
-            Aggregate::Histogram(_) => unreachable!("a sum or gauge stream holds no buckets"),
+            Aggregate::Histogram(_) => unreachable!(),
         };
         let data = match self.kind {
             Kind::Counter | Kind::UpDownCounter => MetricData::Sum {
-                points: trackers.into_iter().map(number).collect(),
+                points: trackers.into_iter().map(num).collect(),
                 start,
                 time,
                 delta: self.delta,
                 monotonic: self.kind == Kind::Counter,
             },
             Kind::Gauge => MetricData::Gauge {
-                points: trackers.into_iter().map(number).collect(),
+                points: trackers.into_iter().map(num).collect(),
                 start,
                 time,
             },
             Kind::Histogram => MetricData::Histogram {
                 points: trackers
                     .into_iter()
-                    .map(|tracker| match tracker.aggregate {
-                        Aggregate::Histogram(buckets) => HistogramPoint {
-                            attributes: tracker.attributes,
-                            count: buckets.count,
-                            sum: buckets.total.float(),
-                            bucket_counts: buckets.counts,
-                            min: buckets.min.float(),
-                            max: buckets.max.float(),
+                    .map(|t| match t.aggregate {
+                        Aggregate::Histogram(b) => HistogramPoint {
+                            attributes: t.attributes,
+                            count: b.count,
+                            sum: b.total.float(),
+                            bucket_counts: b.counts,
+                            min: b.min.float(),
+                            max: b.max.float(),
                         },
-                        Aggregate::Sum(_) | Aggregate::Gauge(_) => {
-                            unreachable!("a histogram stream holds buckets")
-                        }
+                        _ => unreachable!(),
                     })
                     .collect(),
                 start,
@@ -462,22 +442,13 @@ pub(crate) struct ResourceMetrics<'a> {
 
 pub(crate) trait MetricExporter: Send + Sync + 'static {
     fn export(&self, metrics: &ResourceMetrics<'_>) -> Exported;
-
     fn shutdown(&self) -> Exported;
-
     fn temporality(&self) -> Temporality;
-}
-
-#[derive(Clone, PartialEq, Eq, Hash)]
-struct StreamId {
-    name: String,
-    kind: Kind,
-    number: Number,
 }
 
 #[derive(Clone, Default)]
 struct Streams {
-    by_id: Map<StreamId, Arc<Stream>>,
+    by_id: Map<(String, Kind, Number), Arc<Stream>>,
     order: Vec<Arc<Stream>>,
 }
 
@@ -490,36 +461,32 @@ struct Collector {
 
 impl Collector {
     fn stream(&self, name: &'static str, kind: Kind, number: Number) -> Arc<Stream> {
-        let id = StreamId {
-            name: name.to_lowercase(),
-            kind,
-            number,
-        };
+        let id = (name.to_lowercase(), kind, number);
         let delta = kind.delta(self.exporter.temporality());
-        self.streams.update(|streams| {
-            if let Some(stream) = streams.by_id.get(&id) {
+        self.streams.update(|s| {
+            if let Some(stream) = s.by_id.get(&id) {
                 return Arc::clone(stream);
             }
-            let fresh = Aggregate::new(kind, number);
             let stream = Arc::new(Stream {
                 name: Cow::Borrowed(name),
                 kind,
                 delta,
-                values: Atom::new(Values::new(fresh.clone())),
-                fresh,
+                values: Atom::new(Values::new()),
+                fresh: Aggregate::new(kind, number),
             });
-            streams.by_id.insert(id.clone(), Arc::clone(&stream));
-            streams.order.push(Arc::clone(&stream));
+            s.by_id.insert(id.clone(), Arc::clone(&stream));
+            s.order.push(Arc::clone(&stream));
             stream
         })
     }
 
     fn collect_and_export(&self) -> Exported {
-        let streams = self.streams.get();
-        let metrics: Vec<Metric> = streams
+        let metrics: Vec<_> = self
+            .streams
+            .get()
             .order
             .iter()
-            .filter_map(|stream| stream.collect())
+            .filter_map(|s| s.collect())
             .collect();
         if metrics.is_empty() {
             return Ok(());
@@ -531,22 +498,22 @@ impl Collector {
         })
     }
 
-    fn run(&self, received: &Receiver<Sender<bool>>, interval: Duration) {
+    fn run(&self, rx: &Receiver<Sender<bool>>, interval: Duration) {
         super::trace::suppress_on_this_thread();
         let mut remaining = interval;
         loop {
-            match received.recv_timeout(remaining) {
+            match rx.recv_timeout(remaining) {
                 Ok(reply) => {
-                    let exported = self.collect_and_export();
-                    let shut = self.exporter.shutdown();
-                    let _ = reply.send(exported.is_ok() && shut.is_ok());
+                    let ok = self.collect_and_export().is_ok() && self.exporter.shutdown().is_ok();
+                    let _ = reply.send(ok);
                     return;
                 }
                 Err(RecvTimeoutError::Timeout) => {
                     let started = Instant::now();
                     drop(self.collect_and_export());
-                    let took = started.elapsed();
-                    remaining = interval.checked_sub(took).unwrap_or(Duration::ZERO);
+                    remaining = interval
+                        .checked_sub(started.elapsed())
+                        .unwrap_or(Duration::ZERO);
                 }
                 Err(RecvTimeoutError::Disconnected) => return,
             }
@@ -554,37 +521,9 @@ impl Collector {
     }
 }
 
-struct Pipeline {
-    collector: Arc<Collector>,
-    shutdown: Sender<Sender<bool>>,
-}
-
-impl Pipeline {
-    fn shutdown(&self) -> Exported {
-        let (reply, response) = mpsc::channel();
-        self.shutdown
-            .send(reply)
-            .map_err(|error| ExportError::InternalFailure(error.to_string()))?;
-        match response.recv_timeout(READER_SHUTDOWN_WAIT) {
-            Ok(true) => Ok(()),
-            Ok(false) | Err(RecvTimeoutError::Disconnected) => Err(ExportError::InternalFailure(
-                "Failed to shutdown".to_owned(),
-            )),
-            Err(RecvTimeoutError::Timeout) => Err(ExportError::Timeout(READER_SHUTDOWN_WAIT)),
-        }
-    }
-}
-
 pub(crate) struct Meter {
-    pipelines: Vec<Pipeline>,
+    pipelines: Vec<(Arc<Collector>, Sender<Sender<bool>>)>,
     shut_down: AtomicBool,
-}
-
-fn export_interval() -> Duration {
-    env::var(OTEL_METRIC_EXPORT_INTERVAL)
-        .ok()
-        .and_then(|interval| interval.parse().map(Duration::from_millis).ok())
-        .unwrap_or(EXPORT_INTERVAL_DEFAULT)
 }
 
 impl Meter {
@@ -608,30 +547,43 @@ impl Meter {
             resource: resource.clone(),
             scope: scope.clone(),
         });
-        let (shutdown, received) = mpsc::channel();
-        let interval = export_interval();
+        let (tx, rx) = mpsc::channel();
+        let interval = env::var("OTEL_METRIC_EXPORT_INTERVAL")
+            .ok()
+            .and_then(|v| v.parse().map(Duration::from_millis).ok())
+            .unwrap_or(Duration::from_secs(60));
         let running = Arc::clone(&collector);
         threads.push(Box::new(move || {
             drop(
                 std::thread::Builder::new()
-                    .name(READER_THREAD.to_owned())
-                    .spawn(move || running.run(&received, interval)),
+                    .name("OpenTelemetry.Metrics.PeriodicReader".to_owned())
+                    .spawn(move || running.run(&rx, interval)),
             );
         }));
-        self.pipelines.push(Pipeline {
-            collector,
-            shutdown,
-        });
+        self.pipelines.push((collector, tx));
     }
 
     pub(crate) fn shutdown(&self) -> Exported {
         if self.shut_down.swap(true, Ordering::SeqCst) {
             return Err(ExportError::AlreadyShutdown);
         }
-        let errors: Vec<ExportError> = self
+        let wait = Duration::from_secs(5);
+        let errors: Vec<_> = self
             .pipelines
             .iter()
-            .filter_map(|pipeline| pipeline.shutdown().err())
+            .filter_map(|(_, tx)| {
+                let (reply, resp) = mpsc::channel();
+                tx.send(reply)
+                    .map_err(|e| ExportError::InternalFailure(e.to_string()))
+                    .and_then(|()| match resp.recv_timeout(wait) {
+                        Ok(true) => Ok(()),
+                        Ok(false) | Err(RecvTimeoutError::Disconnected) => Err(
+                            ExportError::InternalFailure("Failed to shutdown".to_owned()),
+                        ),
+                        Err(RecvTimeoutError::Timeout) => Err(ExportError::Timeout(wait)),
+                    })
+                    .err()
+            })
             .collect();
         if errors.is_empty() {
             Ok(())
@@ -640,28 +592,20 @@ impl Meter {
         }
     }
 
-    fn instrument(
-        &self,
-        name: &'static str,
-        kind: Kind,
-        number: Number,
-    ) -> Option<Vec<Arc<Stream>>> {
-        valid_name(name).then(|| {
+    fn instrument(&self, name: &'static str, kind: Kind, n: Number) -> Option<Vec<Arc<Stream>>> {
+        let valid = !name.is_empty()
+            && name.len() <= 255
+            && name.starts_with(|c: char| c.is_ascii_alphabetic())
+            && name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-' | '/'));
+        valid.then(|| {
             self.pipelines
                 .iter()
-                .map(|pipeline| pipeline.collector.stream(name, kind, number))
+                .map(|(c, _)| c.stream(name, kind, n))
                 .collect()
         })
     }
-}
-
-fn valid_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.len() <= INSTRUMENT_NAME_BYTES_MAX
-        && name.starts_with(|character: char| character.is_ascii_alphabetic())
-        && name.chars().all(|character| {
-            character.is_ascii_alphanumeric() || INSTRUMENT_NAME_PUNCTUATION.contains(&character)
-        })
 }
 
 type Instruments = Map<(&'static str, Kind, Number), Arc<[Arc<Stream>]>>;
@@ -684,28 +628,32 @@ impl MetricsLayer {
         }
     }
 
-    fn measure(&self, name: &'static str, kind: Kind, value: Measurement, attributes: &[KeyValue]) {
+    fn measure(&self, name: &'static str, kind: Kind, value: Measurement, attrs: &[KeyValue]) {
         let key = (name, kind, value.number());
-        let streams = match self
+        let streams = self
             .instruments
-            .read(|instruments| instruments.get(&key).cloned())
-        {
-            Some(streams) => streams,
-            None => self.instruments.update(|instruments| {
-                instruments
-                    .entry(key)
-                    .or_insert_with(|| {
-                        self.meter
-                            .instrument(name, kind, value.number())
-                            .map_or_else(|| Arc::from([]), Arc::from)
-                    })
-                    .clone()
-            }),
-        };
+            .read(|m| m.get(&key).cloned())
+            .unwrap_or_else(|| {
+                self.instruments.update(|m| {
+                    m.entry(key)
+                        .or_insert_with(|| {
+                            self.meter
+                                .instrument(name, kind, value.number())
+                                .map_or_else(|| Arc::from([]), Arc::from)
+                        })
+                        .clone()
+                })
+            });
         for stream in streams.iter() {
-            stream.measure(value, attributes);
+            stream.measure(value, attrs);
         }
     }
+}
+
+fn strip_metric(name: &'static str) -> Option<(&'static str, Kind)> {
+    PREFIXES
+        .into_iter()
+        .find_map(|(prefix, kind)| name.strip_prefix(prefix).map(|m| (m, kind)))
 }
 
 struct Visited {
@@ -714,79 +662,56 @@ struct Visited {
 }
 
 impl Visit for Visited {
-    fn record_debug(&mut self, field: &Field, value: &dyn fmt::Debug) {
+    fn record_debug(&mut self, f: &Field, v: &dyn fmt::Debug) {
         self.attributes
-            .push(KeyValue::new(field.name(), format!("{value:?}")));
+            .push(KeyValue::new(f.name(), format!("{v:?}")));
     }
 
-    fn record_u64(&mut self, field: &Field, value: u64) {
-        let name = field.name();
-        if let Some(metric) = name.strip_prefix(METRIC_PREFIX_GAUGE) {
-            self.metrics
-                .push((metric, Kind::Gauge, Measurement::U64(value)));
-        } else if let Some(metric) = name.strip_prefix(METRIC_PREFIX_MONOTONIC_COUNTER) {
-            self.metrics
-                .push((metric, Kind::Counter, Measurement::U64(value)));
-        } else if let Some(metric) = name.strip_prefix(METRIC_PREFIX_COUNTER) {
-            if value <= I64_MAX {
+    fn record_u64(&mut self, f: &Field, v: u64) {
+        match strip_metric(f.name()) {
+            Some((m, Kind::UpDownCounter)) if v <= I64_MAX => {
                 self.metrics
-                    .push((metric, Kind::UpDownCounter, Measurement::I64(value as i64)));
-            } else {
+                    .push((m, Kind::UpDownCounter, Measurement::I64(v as i64)));
+            }
+            Some((_, Kind::UpDownCounter)) => {
                 eprintln!(
-                    "[tracing-opentelemetry]: Received Counter metric, but provided u64: {value} is greater than i64::MAX. Ignoring this metric."
+                    "[tracing-opentelemetry]: Received Counter metric, but provided u64: {v} is greater than i64::MAX. Ignoring this metric."
                 );
             }
-        } else if let Some(metric) = name.strip_prefix(METRIC_PREFIX_HISTOGRAM) {
-            self.metrics
-                .push((metric, Kind::Histogram, Measurement::U64(value)));
-        } else if value <= I64_MAX {
-            self.attributes
-                .push(KeyValue::new(name, Value::I64(value as i64)));
+            Some((m, kind)) => self.metrics.push((m, kind, Measurement::U64(v))),
+            None if v <= I64_MAX => self
+                .attributes
+                .push(KeyValue::new(f.name(), Value::I64(v as i64))),
+            None => {}
         }
     }
 
-    fn record_f64(&mut self, field: &Field, value: f64) {
-        let name = field.name();
-        if let Some(metric) = name.strip_prefix(METRIC_PREFIX_GAUGE) {
-            self.metrics
-                .push((metric, Kind::Gauge, Measurement::F64(value)));
-        } else if let Some(metric) = name.strip_prefix(METRIC_PREFIX_MONOTONIC_COUNTER) {
-            self.metrics
-                .push((metric, Kind::Counter, Measurement::F64(value)));
-        } else if let Some(metric) = name.strip_prefix(METRIC_PREFIX_COUNTER) {
-            self.metrics
-                .push((metric, Kind::UpDownCounter, Measurement::F64(value)));
-        } else if let Some(metric) = name.strip_prefix(METRIC_PREFIX_HISTOGRAM) {
-            self.metrics
-                .push((metric, Kind::Histogram, Measurement::F64(value)));
-        } else {
-            self.attributes.push(KeyValue::new(name, value));
+    fn record_f64(&mut self, f: &Field, v: f64) {
+        match strip_metric(f.name()) {
+            Some((m, kind)) => self.metrics.push((m, kind, Measurement::F64(v))),
+            None => self.attributes.push(KeyValue::new(f.name(), v)),
         }
     }
 
-    fn record_i64(&mut self, field: &Field, value: i64) {
-        let name = field.name();
-        if let Some(metric) = name.strip_prefix(METRIC_PREFIX_GAUGE) {
-            self.metrics
-                .push((metric, Kind::Gauge, Measurement::I64(value)));
-        } else if let Some(metric) = name.strip_prefix(METRIC_PREFIX_MONOTONIC_COUNTER) {
-            self.metrics
-                .push((metric, Kind::Counter, Measurement::U64(value as u64)));
-        } else if let Some(metric) = name.strip_prefix(METRIC_PREFIX_COUNTER) {
-            self.metrics
-                .push((metric, Kind::UpDownCounter, Measurement::I64(value)));
-        } else {
-            self.attributes.push(KeyValue::new(name, value));
+    fn record_i64(&mut self, f: &Field, v: i64) {
+        match strip_metric(f.name()) {
+            Some((m, Kind::Counter)) => {
+                self.metrics
+                    .push((m, Kind::Counter, Measurement::U64(v as u64)))
+            }
+            Some((m, kind @ (Kind::Gauge | Kind::UpDownCounter))) => {
+                self.metrics.push((m, kind, Measurement::I64(v)));
+            }
+            _ => self.attributes.push(KeyValue::new(f.name(), v)),
         }
     }
 
-    fn record_str(&mut self, field: &Field, value: &str) {
-        self.attributes
-            .push(KeyValue::new(field.name(), value.to_owned()));
+    fn record_str(&mut self, f: &Field, v: &str) {
+        self.attributes.push(KeyValue::new(f.name(), v.to_owned()));
     }
 
-    fn record_bool(&mut self, field: &Field, value: bool) {
-        self.attributes.push(KeyValue::new(field.name(), value));
+    fn record_bool(&mut self, f: &Field, v: bool) {
+        self.attributes.push(KeyValue::new(f.name(), v));
     }
 }
 
@@ -812,28 +737,21 @@ impl Layer for MetricsLayer {
 
 pub(crate) struct MetricsFilter;
 
-fn metrics_event(metadata: &Metadata<'_>) -> bool {
-    metadata.is_event()
-        && metadata.fields().iter().any(|field| {
-            let name = field.name();
-            [
-                METRIC_PREFIX_COUNTER,
-                METRIC_PREFIX_MONOTONIC_COUNTER,
-                METRIC_PREFIX_HISTOGRAM,
-                METRIC_PREFIX_GAUGE,
-            ]
+fn metrics_event(meta: &Metadata<'_>) -> bool {
+    meta.is_event()
+        && meta
+            .fields()
             .iter()
-            .any(|prefix| name.starts_with(prefix))
-        })
+            .any(|f| strip_metric(f.name()).is_some())
 }
 
 impl Filter for MetricsFilter {
-    fn enabled(&self, metadata: &Metadata<'_>) -> bool {
-        metrics_event(metadata)
+    fn enabled(&self, meta: &Metadata<'_>) -> bool {
+        metrics_event(meta)
     }
 
-    fn callsite_enabled(&self, metadata: &'static Metadata<'static>) -> Interest {
-        if metrics_event(metadata) {
+    fn callsite_enabled(&self, meta: &'static Metadata<'static>) -> Interest {
+        if metrics_event(meta) {
             Interest::always()
         } else {
             Interest::never()

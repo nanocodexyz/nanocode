@@ -1,4 +1,11 @@
-use super::*;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+
+use nanocode_gatelog::formats::CELLS_VERSION;
+use nanocode_gatelog::{GateStore, Hash, JOURNAL_CELLS_SESSION_PREFIX, Session};
+use nanocode_tool_host::code_mode::CellJournalUpdate;
+use serde::{Deserialize, Serialize};
+
+use super::inner::{Cells, Refs, cells_many};
 
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 struct Head {
@@ -61,14 +68,11 @@ impl Pages {
         let mut busy = self.retired.clone();
         busy.extend(self.heads.values().map(|head| head.lane));
         for (&id, updates) in cells {
-            let head = self.heads.entry(id).or_insert_with(|| {
-                let lane = (0..)
+            let head = self.heads.entry(id).or_insert_with(|| Head {
+                lane: (0..)
                     .find(|lane| busy.insert(*lane))
-                    .expect("a free journal lane");
-                Head {
-                    lane,
-                    ..Head::default()
-                }
+                    .expect("a free journal lane"),
+                ..Head::default()
             });
             if crate::sim::mutated(crate::sim::Mutation::CellPrefixRewritten) {
                 *head = Head {
@@ -168,12 +172,8 @@ pub(super) fn decode(json: &[u8]) -> Result<Cells, String> {
             return Err(format!("invalid journal lane for cell {id}"));
         }
     }
-    Ok(Cells {
-        refs,
-        pages: Pages {
-            heads,
-            ..Pages::default()
-        },
-        ..Cells::default()
-    })
+    let mut cells = Cells::default();
+    cells.refs = refs;
+    cells.pages.heads = heads;
+    Ok(cells)
 }

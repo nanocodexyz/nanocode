@@ -1,11 +1,14 @@
 use crate::stream::{CaptureSource, ControlGate, InterruptReason, LatencySummary, sim};
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 pub const TURBO_CAPTURE_FPS: u32 = 60;
 pub const TURBO_WAIT_BUDGET_MS: u64 = 550;
 pub const TURBO_KEY_WAIT_MS: u64 = 90;
 pub const TURBO_POINTER_WAIT_MS: u64 = 220;
+pub const SIDEBAND_MAX_BYTES: usize = 1024 * 1024;
+pub const CONTEXT_APPEND_MAX_BYTES: usize = 500;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HudEvent {
@@ -59,9 +62,11 @@ impl HudEvent {
                 transport,
                 pid,
                 window_id,
-            } => format!(
-                "[cua] start model={model} transport={transport} pid={pid} window={window_id}"
-            ),
+            } => {
+                format!(
+                    "[cua] start model={model} transport={transport} pid={pid} window={window_id}"
+                )
+            }
             Self::FrameCaptured {
                 seq,
                 source,
@@ -77,9 +82,11 @@ impl HudEvent {
                 tool,
                 fused_observe,
                 elapsed_ms,
-            } => format!(
-                "[cua] act step={step} tool={tool} fused={fused_observe} elapsed={elapsed_ms}ms"
-            ),
+            } => {
+                format!(
+                    "[cua] act step={step} tool={tool} fused={fused_observe} elapsed={elapsed_ms}ms"
+                )
+            }
             Self::SteerApplied { kind, summary } => {
                 format!("[cua] steer kind={kind} text={summary}")
             }
@@ -89,9 +96,11 @@ impl HudEvent {
             Self::FocusLost {
                 expected_pid,
                 actual_pid,
-            } => format!(
-                "[cua] FOCUS-LOST expected_pid={expected_pid} actual_pid={actual_pid:?} (refused)"
-            ),
+            } => {
+                format!(
+                    "[cua] FOCUS-LOST expected_pid={expected_pid} actual_pid={actual_pid:?} (refused)"
+                )
+            }
             Self::Completed {
                 steps,
                 driver_latency,
@@ -113,26 +122,28 @@ impl HudEvent {
                 transport,
                 pid,
                 window_id,
-            } => {
-                json!({"event": "session_started", "model": model, "transport": transport, "pid": pid, "window_id": window_id})
-            }
+            } => json!({
+                "event": "session_started", "model": model, "transport": transport, "pid": pid, "window_id": window_id
+            }),
             Self::FrameCaptured {
                 seq,
                 source,
                 changed,
                 latency_ms,
                 dropped_superseded,
-            } => {
-                json!({"event": "frame_captured", "seq": seq, "source": source.name(), "changed": changed, "latency_ms": latency_ms, "dropped_superseded": dropped_superseded})
-            }
+            } => json!({
+                "event": "frame_captured", "seq": seq, "source": source.name(), "changed": changed,
+                "latency_ms": latency_ms, "dropped_superseded": dropped_superseded
+            }),
             Self::ActionDispatched {
                 step,
                 tool,
                 fused_observe,
                 elapsed_ms,
-            } => {
-                json!({"event": "action_dispatched", "step": step, "tool": tool, "fused_observe": fused_observe, "elapsed_ms": elapsed_ms})
-            }
+            } => json!({
+                "event": "action_dispatched", "step": step, "tool": tool,
+                "fused_observe": fused_observe, "elapsed_ms": elapsed_ms
+            }),
             Self::SteerApplied { kind, summary } => {
                 json!({"event": "steer_applied", "kind": kind, "summary": summary})
             }
@@ -151,21 +162,15 @@ impl HudEvent {
                 model_latency,
                 summary,
             } => json!({
-                "event": "completed",
-                "steps": steps,
-                "driver_p50_ms": driver_latency.p50_ms,
-                "driver_p95_ms": driver_latency.p95_ms,
-                "model_p50_ms": model_latency.p50_ms,
-                "model_p95_ms": model_latency.p95_ms,
+                "event": "completed", "steps": steps,
+                "driver_p50_ms": driver_latency.p50_ms, "driver_p95_ms": driver_latency.p95_ms,
+                "model_p50_ms": model_latency.p50_ms, "model_p95_ms": model_latency.p95_ms,
                 "summary": summary,
             }),
             Self::Error { message } => json!({"event": "error", "message": message}),
         }
     }
 }
-
-pub const SIDEBAND_MAX_BYTES: usize = 1024 * 1024;
-pub const CONTEXT_APPEND_MAX_BYTES: usize = 500;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandoffMode {
@@ -222,8 +227,8 @@ impl SidebandCommand {
         if line.len() > SIDEBAND_MAX_BYTES {
             return Err("sideband message exceeds 1 MiB limit".into());
         }
-        let value: Value = serde_json::from_str(line)
-            .map_err(|error| format!("invalid sideband JSON: {error}"))?;
+        let value: Value =
+            serde_json::from_str(line).map_err(|e| format!("invalid sideband JSON: {e}"))?;
         let kind = value["type"]
             .as_str()
             .ok_or("sideband message missing type")?;
@@ -232,40 +237,31 @@ impl SidebandCommand {
                 let handoff_id = value["handoff_id"]
                     .as_str()
                     .or_else(|| value["id"].as_str())
-                    .filter(|id| !id.trim().is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or("handoff requires non-empty handoff_id")?
                     .to_owned();
                 let prompt = value["prompt"]
                     .as_str()
                     .or_else(|| value["text"].as_str())
-                    .filter(|text| !text.trim().is_empty())
+                    .filter(|s| !s.trim().is_empty())
                     .ok_or("handoff requires non-empty prompt")?
                     .to_owned();
                 Ok(Self::Handoff { handoff_id, prompt })
             }
-            "steer_audio" => {
-                let wav_base64 = value["wav_base64"]
+            "steer_audio" => Ok(Self::SteerAudio {
+                wav_base64: value["wav_base64"]
                     .as_str()
                     .ok_or("steer_audio requires wav_base64")?
-                    .to_owned();
-                let transcript_fallback = value["transcript_fallback"].as_str().map(str::to_owned);
-                let consented = value["consented"].as_bool().unwrap_or(false);
-                Ok(Self::SteerAudio {
-                    wav_base64,
-                    transcript_fallback,
-                    consented,
-                })
-            }
-            "interrupt" => {
-                let reason = match value["reason"].as_str() {
-                    Some("user_pointer_move") => InterruptReason::UserPointerMove,
-                    Some("focus_lost") => InterruptReason::FocusLost,
-                    Some("window_closed") => InterruptReason::WindowClosed,
-                    Some("caller_cancelled") => InterruptReason::CallerCancelled,
-                    _ => InterruptReason::UserEscape,
-                };
-                Ok(Self::Interrupt { reason })
-            }
+                    .to_owned(),
+                transcript_fallback: value["transcript_fallback"].as_str().map(str::to_owned),
+                consented: value["consented"].as_bool().unwrap_or(false),
+            }),
+            "interrupt" => Ok(Self::Interrupt {
+                reason: InterruptReason::parse_or(
+                    value["reason"].as_str(),
+                    InterruptReason::UserEscape,
+                ),
+            }),
             "resume" => Ok(Self::Resume),
             "detach" => Ok(Self::Detach),
             other => Err(format!("unsupported sideband command type {other:?}")),
@@ -358,35 +354,33 @@ impl HandoffAdmission {
     }
 
     pub fn finish(&self, handoff_id: &str) {
-        self.state.update(|state| {
-            if state.active_handoff_id.as_deref() == Some(handoff_id) {
-                state.active_handoff_id = None;
+        self.state.update(|s| {
+            if s.active_handoff_id.as_deref() == Some(handoff_id) {
+                s.active_handoff_id = None;
             }
         });
     }
 
     pub fn retire(&self, reason: impl Into<String>) {
         let reason = reason.into();
-        self.state.update(|state| {
-            state.active_handoff_id = None;
-            if state.retired_reason.is_none() {
-                state.retired_reason = Some(reason.clone());
-            }
+        self.state.update(|s| {
+            s.active_handoff_id = None;
+            s.retired_reason.get_or_insert_with(|| reason.clone());
         });
     }
 
     #[must_use]
     pub fn active(&self) -> Option<String> {
-        self.state.read(|state| state.active_handoff_id.clone())
+        self.state.read(|s| s.active_handoff_id.clone())
     }
 
     #[must_use]
     pub fn stats(&self) -> AdmissionStats {
-        self.state.read(|state| AdmissionStats {
-            accepted: state.seq,
-            duplicates_blocked: state.duplicates_blocked,
-            retired_blocked: state.retired_blocked,
-            retired: state.retired_reason.is_some(),
+        self.state.read(|s| AdmissionStats {
+            accepted: s.seq,
+            duplicates_blocked: s.duplicates_blocked,
+            retired_blocked: s.retired_blocked,
+            retired: s.retired_reason.is_some(),
         })
     }
 }
@@ -444,45 +438,38 @@ impl ScreenAnnotation {
         let items: Vec<Value> = self
             .items
             .iter()
-            .map(|item| json!({"text": item.text, "done": item.done}))
+            .map(|i| json!({"text": i.text, "done": i.done}))
             .collect();
-        let mut obj = serde_json::Map::new();
-        obj.insert("id".into(), json!(self.id));
-        obj.insert("kind".into(), json!(self.kind));
-        obj.insert("x".into(), json!(self.x));
-        obj.insert("y".into(), json!(self.y));
-        obj.insert("width".into(), json!(self.width));
-        obj.insert("height".into(), json!(self.height));
-        obj.insert("text".into(), json!(self.text));
-        obj.insert("items".into(), Value::Array(items));
-        obj.insert("tone".into(), json!(self.tone));
-        obj.insert("size".into(), json!(self.size));
-        if let Some(x2) = self.x2 {
-            obj.insert("x2".into(), json!(x2));
+        let mut val = json!({
+            "id": self.id, "kind": self.kind, "x": self.x, "y": self.y,
+            "width": self.width, "height": self.height, "text": self.text,
+            "items": items, "tone": self.tone, "size": self.size,
+        });
+        let obj = val.as_object_mut().expect("json object");
+        for (k, v) in [
+            ("x2", self.x2),
+            ("y2", self.y2),
+            ("radius", self.radius),
+            ("stroke_width", self.stroke_width),
+        ] {
+            if let Some(v) = v {
+                obj.insert(k.into(), json!(v));
+            }
         }
-        if let Some(y2) = self.y2 {
-            obj.insert("y2".into(), json!(y2));
-        }
-        if let Some(radius) = self.radius {
-            obj.insert("radius".into(), json!(radius));
-        }
-        if let Some(stroke_width) = self.stroke_width {
-            obj.insert("stroke_width".into(), json!(stroke_width));
-        }
-        if let Some(fill) = self.fill.as_deref().filter(|s| !s.is_empty()) {
-            obj.insert("fill".into(), json!(fill));
-        }
-        if let Some(color) = self.color.as_deref().filter(|s| !s.is_empty()) {
-            obj.insert("color".into(), json!(color));
-        }
-        if let Some(symbol) = self.symbol.as_deref().filter(|s| !s.is_empty()) {
-            obj.insert("symbol".into(), json!(symbol));
+        for (k, v) in [
+            ("fill", &self.fill),
+            ("color", &self.color),
+            ("symbol", &self.symbol),
+        ] {
+            if let Some(s) = v.as_deref().filter(|s| !s.is_empty()) {
+                obj.insert(k.into(), json!(s));
+            }
         }
         if !self.points.is_empty() {
-            let pts: Vec<Value> = self.points.iter().map(|(px, py)| json!([px, py])).collect();
+            let pts: Vec<Value> = self.points.iter().map(|(x, y)| json!([x, y])).collect();
             obj.insert("points".into(), Value::Array(pts));
         }
-        Value::Object(obj)
+        val
     }
 }
 
@@ -493,67 +480,97 @@ pub enum InkAction {
     Clear,
 }
 
-fn parse_ink_coord(raw: &str) -> Option<f64> {
-    let v = raw.trim().parse::<f64>().ok()?;
-    if !v.is_finite() {
-        return None;
-    }
-    if sim::mutated(sim::Mutation::CorruptInkCoords) {
-        return Some(f64::NAN);
-    }
-    Some(v.clamp(0.0, 1.0))
-}
-
 fn parse_ink_finite(raw: &str, min: f64, max: f64) -> Option<f64> {
-    let v = raw.trim().parse::<f64>().ok()?;
-    if !v.is_finite() {
-        return None;
-    }
+    let v = raw.trim().parse::<f64>().ok().filter(|v| v.is_finite())?;
     if sim::mutated(sim::Mutation::CorruptInkCoords) {
         return Some(f64::NAN);
     }
     Some(v.clamp(min, max))
 }
 
-fn parse_pair(token: &str) -> Option<(f64, f64)> {
+fn parse_coords<const N: usize>(token: &str) -> Option<[f64; N]> {
     let mut parts = token.split(',');
-    let x = parse_ink_coord(parts.next()?)?;
-    let y = parse_ink_coord(parts.next()?)?;
-    if parts.next().is_some() {
-        return None;
+    let mut out = [0.0; N];
+    for slot in &mut out {
+        *slot = parse_ink_finite(parts.next()?, 0.0, 1.0)?;
     }
-    Some((x, y))
-}
-
-fn parse_quad(token: &str) -> Option<(f64, f64, f64, f64)> {
-    let mut parts = token.split(',');
-    let x1 = parse_ink_coord(parts.next()?)?;
-    let y1 = parse_ink_coord(parts.next()?)?;
-    let x2 = parse_ink_coord(parts.next()?)?;
-    let y2 = parse_ink_coord(parts.next()?)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((x1, y1, x2, y2))
-}
-
-fn parse_triple(token: &str) -> Option<(f64, f64, f64)> {
-    let mut parts = token.split(',');
-    let cx = parse_ink_coord(parts.next()?)?;
-    let cy = parse_ink_coord(parts.next()?)?;
-    let r = parse_ink_finite(parts.next()?, 0.0, 1.0)?;
-    if parts.next().is_some() {
-        return None;
-    }
-    Some((cx, cy, r))
+    parts.next().is_none().then_some(out)
 }
 
 fn extract_sf_symbol(text: &str) -> Option<String> {
-    let start = text.find("[[sf:")?;
-    let rest = &text[start + 5..];
-    let end = rest.find("]]")?;
-    let sym = rest[..end].trim();
+    let rest = &text[text.find("[[sf:")? + 5..];
+    let sym = rest[..rest.find("]]")?].trim();
     (!sym.is_empty()).then(|| sym.to_owned())
+}
+
+#[derive(Default)]
+struct InkOpts {
+    id: Option<String>,
+    fill: Option<String>,
+    color: Option<String>,
+    size: Option<String>,
+    radius: Option<f64>,
+    stroke_width: Option<f64>,
+}
+
+const OPT_FILL: u8 = 1 << 0;
+const OPT_TINT: u8 = 1 << 1;
+const OPT_RADIUS: u8 = 1 << 2;
+const OPT_WIDTH: u8 = 1 << 3;
+const OPT_SIZE: u8 = 1 << 4;
+const OPT_COLOR_KEY: u8 = 1 << 5;
+const OPT_BARE_COLOR: u8 = 1 << 6;
+
+impl InkOpts {
+    fn parse(tokens: &[&str], flags: u8) -> Option<Self> {
+        let mut opts = Self::default();
+        let mut i = 0;
+        while i < tokens.len() {
+            let key = tokens[i].to_ascii_lowercase();
+            let next = || tokens.get(i + 1).copied();
+            match key.as_str() {
+                "id" => {
+                    opts.id = Some(next()?.to_owned());
+                    i += 2;
+                }
+                "fill" if flags & OPT_FILL != 0 => {
+                    opts.fill = Some(next()?.to_owned());
+                    i += 2;
+                }
+                "tint" if flags & OPT_TINT != 0 => {
+                    opts.fill = Some(next()?.to_owned());
+                    i += 2;
+                }
+                "radius" if flags & OPT_RADIUS != 0 => {
+                    opts.radius = Some(parse_ink_finite(next()?, 0.0, 512.0)?);
+                    i += 2;
+                }
+                "width" if flags & OPT_WIDTH != 0 => {
+                    opts.stroke_width = Some(parse_ink_finite(next()?, 0.5, 64.0)?);
+                    i += 2;
+                }
+                "size" if flags & OPT_SIZE != 0 => {
+                    let v = next()?;
+                    if v.parse::<f64>().is_ok_and(|n| !n.is_finite()) {
+                        return None;
+                    }
+                    opts.size = Some(v.to_owned());
+                    i += 2;
+                }
+                "color" if flags & OPT_COLOR_KEY != 0 => {
+                    opts.color = Some(next()?.to_owned());
+                    i += 2;
+                }
+                _ => {
+                    if flags & OPT_BARE_COLOR != 0 && opts.color.is_none() {
+                        opts.color = Some(tokens[i].to_owned());
+                    }
+                    i += 1;
+                }
+            }
+        }
+        Some(opts)
+    }
 }
 
 #[must_use]
@@ -563,436 +580,164 @@ pub fn parse_ink_commands(script: &str) -> Vec<InkAction> {
     }
     let mut actions = Vec::new();
     let mut auto_seq: u64 = 0;
+    let mut next_id = |id: Option<String>| {
+        auto_seq += 1;
+        id.unwrap_or_else(|| format!("ink-{auto_seq}"))
+    };
     for raw_line in script.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let mut head_iter = line.split_whitespace();
-        let Some(cmd_raw) = head_iter.next() else {
+        let mut head = line.split_whitespace();
+        let Some(cmd_raw) = head.next() else {
             continue;
         };
         let cmd = cmd_raw.to_ascii_lowercase();
-        match cmd.as_str() {
+        let ann = match cmd.as_str() {
             "clear" => {
                 actions.push(InkAction::Clear);
+                continue;
             }
             "erase" => {
-                if let Some(id) = head_iter.next().filter(|s| !s.is_empty()) {
+                if let Some(id) = head.next().filter(|s| !s.is_empty()) {
                     actions.push(InkAction::Erase(id.to_owned()));
                 }
+                continue;
             }
-            "platter" => {
-                let Some(coords) = head_iter.next().and_then(parse_quad) else {
+            "platter" | "rect" => {
+                let Some([x1, y1, x2, y2]) = head.next().and_then(parse_coords) else {
                     continue;
                 };
-                let rest: Vec<&str> = head_iter.collect();
-                let mut fill = None;
-                let mut radius = None;
-                let mut id = None;
-                let mut idx = 0;
-                let mut bad = false;
-                while idx < rest.len() {
-                    match rest[idx].to_ascii_lowercase().as_str() {
-                        "tint" | "fill" => {
-                            if let Some(v) = rest.get(idx + 1) {
-                                fill = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        "radius" => {
-                            if let Some(v) = rest
-                                .get(idx + 1)
-                                .and_then(|s| parse_ink_finite(s, 0.0, 512.0))
-                            {
-                                radius = Some(v);
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        "id" => {
-                            if let Some(v) = rest.get(idx + 1) {
-                                id = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        _ => {
-                            idx += 1;
-                        }
-                    }
-                }
-                if bad {
+                let rest: Vec<&str> = head.collect();
+                let flags = if cmd == "platter" {
+                    OPT_FILL | OPT_TINT | OPT_RADIUS
+                } else {
+                    OPT_FILL | OPT_WIDTH | OPT_BARE_COLOR
+                };
+                let Some(opts) = InkOpts::parse(&rest, flags) else {
                     continue;
-                }
-                auto_seq += 1;
-                let (x1, y1, x2, y2) = coords;
-                actions.push(InkAction::Upsert(ScreenAnnotation {
-                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
-                    kind: "platter".into(),
+                };
+                ScreenAnnotation {
+                    id: next_id(opts.id),
+                    kind: cmd,
                     x: x1,
                     y: y1,
                     width: Some((x2 - x1).abs()),
                     height: Some((y2 - y1).abs()),
                     x2: Some(x2),
                     y2: Some(y2),
-                    radius,
-                    fill,
+                    radius: opts.radius,
+                    stroke_width: opts.stroke_width,
+                    fill: opts.fill,
+                    color: opts.color,
                     ..ScreenAnnotation::default()
-                }));
+                }
             }
             "label" => {
-                let after_cmd = line[cmd_raw.len()..].trim_start();
-                let Some((meta, text_part)) = after_cmd.split_once(':') else {
+                let Some((meta, text_part)) = line[cmd_raw.len()..].trim_start().split_once(':')
+                else {
                     continue;
                 };
                 let text = text_part.trim();
-                if text.is_empty() {
-                    continue;
-                }
-                let mut meta_tokens = meta.split_whitespace();
-                let Some((x, y)) = meta_tokens.next().and_then(parse_pair) else {
+                let mut tokens = meta.split_whitespace();
+                let Some([x, y]) = (!text.is_empty())
+                    .then(|| tokens.next().and_then(parse_coords))
+                    .flatten()
+                else {
                     continue;
                 };
-                let rest: Vec<&str> = meta_tokens.collect();
-                let mut color = None;
-                let mut size = None;
-                let mut id = None;
-                let mut idx = 0;
-                let mut bad = false;
-                while idx < rest.len() {
-                    match rest[idx].to_ascii_lowercase().as_str() {
-                        "size" => {
-                            if let Some(v) = rest.get(idx + 1) {
-                                if let Ok(n) = v.parse::<f64>()
-                                    && !n.is_finite()
-                                {
-                                    bad = true;
-                                    break;
-                                }
-                                size = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        "id" => {
-                            if let Some(v) = rest.get(idx + 1) {
-                                id = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        "color" => {
-                            if let Some(v) = rest.get(idx + 1) {
-                                color = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        _ => {
-                            if color.is_none() {
-                                color = Some(rest[idx].to_owned());
-                            }
-                            idx += 1;
-                        }
-                    }
-                }
-                if bad {
+                let rest: Vec<&str> = tokens.collect();
+                let Some(opts) = InkOpts::parse(&rest, OPT_SIZE | OPT_COLOR_KEY | OPT_BARE_COLOR)
+                else {
                     continue;
-                }
-                auto_seq += 1;
-                let symbol = extract_sf_symbol(text);
-                actions.push(InkAction::Upsert(ScreenAnnotation {
-                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
+                };
+                ScreenAnnotation {
+                    id: next_id(opts.id),
                     kind: "text".into(),
                     x,
                     y,
                     text: Some(text.to_owned()),
-                    size,
-                    color,
-                    symbol,
+                    size: opts.size,
+                    color: opts.color,
+                    symbol: extract_sf_symbol(text),
                     ..ScreenAnnotation::default()
-                }));
+                }
             }
             "line" | "arrow" => {
-                let Some((x1, y1, x2, y2)) = head_iter.next().and_then(parse_quad) else {
+                let Some([x1, y1, x2, y2]) = head.next().and_then(parse_coords) else {
                     continue;
                 };
-                let rest: Vec<&str> = head_iter.collect();
-                let mut color = None;
-                let mut stroke_width = None;
-                let mut id = None;
-                let mut idx = 0;
-                let mut bad = false;
-                while idx < rest.len() {
-                    match rest[idx].to_ascii_lowercase().as_str() {
-                        "width" => {
-                            if let Some(v) = rest
-                                .get(idx + 1)
-                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
-                            {
-                                stroke_width = Some(v);
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        "id" => {
-                            if let Some(v) = rest.get(idx + 1) {
-                                id = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        _ => {
-                            if color.is_none() {
-                                color = Some(rest[idx].to_owned());
-                            }
-                            idx += 1;
-                        }
-                    }
-                }
-                if bad {
+                let rest: Vec<&str> = head.collect();
+                let Some(opts) = InkOpts::parse(&rest, OPT_WIDTH | OPT_BARE_COLOR) else {
                     continue;
-                }
-                auto_seq += 1;
-                actions.push(InkAction::Upsert(ScreenAnnotation {
-                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
+                };
+                ScreenAnnotation {
+                    id: next_id(opts.id),
                     kind: cmd,
                     x: x1,
                     y: y1,
                     x2: Some(x2),
                     y2: Some(y2),
-                    stroke_width,
-                    color,
+                    stroke_width: opts.stroke_width,
+                    color: opts.color,
                     ..ScreenAnnotation::default()
-                }));
+                }
             }
             "polyline" | "pen" => {
-                let tokens: Vec<&str> = head_iter.collect();
-                let mut points = Vec::new();
-                let mut idx = 0;
-                let mut bad = false;
-                while idx < tokens.len() && tokens[idx].contains(',') {
-                    if let Some(pt) = parse_pair(tokens[idx]) {
-                        points.push(pt);
-                        idx += 1;
-                    } else {
-                        bad = true;
-                        break;
-                    }
-                }
-                if bad || points.len() < 2 {
+                let tokens: Vec<&str> = head.collect();
+                let split = tokens.iter().take_while(|t| t.contains(',')).count();
+                let Some(points) = tokens[..split]
+                    .iter()
+                    .map(|t| parse_coords::<2>(t).map(|[x, y]| (x, y)))
+                    .collect::<Option<Vec<_>>>()
+                    .filter(|pts| pts.len() >= 2)
+                else {
                     continue;
-                }
-                let mut color = None;
-                let mut stroke_width = None;
-                let mut id = None;
-                while idx < tokens.len() {
-                    match tokens[idx].to_ascii_lowercase().as_str() {
-                        "width" => {
-                            if let Some(v) = tokens
-                                .get(idx + 1)
-                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
-                            {
-                                stroke_width = Some(v);
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        "id" => {
-                            if let Some(v) = tokens.get(idx + 1) {
-                                id = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        _ => {
-                            if color.is_none() {
-                                color = Some(tokens[idx].to_owned());
-                            }
-                            idx += 1;
-                        }
-                    }
-                }
-                if bad {
+                };
+                let Some(opts) = InkOpts::parse(&tokens[split..], OPT_WIDTH | OPT_BARE_COLOR)
+                else {
                     continue;
-                }
-                auto_seq += 1;
+                };
                 let (x, y) = points[0];
                 let (x2, y2) = points[points.len() - 1];
-                actions.push(InkAction::Upsert(ScreenAnnotation {
-                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
+                ScreenAnnotation {
+                    id: next_id(opts.id),
                     kind: cmd,
                     x,
                     y,
                     x2: Some(x2),
                     y2: Some(y2),
-                    stroke_width,
-                    color,
+                    stroke_width: opts.stroke_width,
+                    color: opts.color,
                     points,
                     ..ScreenAnnotation::default()
-                }));
+                }
             }
             "circle" => {
-                let Some((cx, cy, r)) = head_iter.next().and_then(parse_triple) else {
+                let Some([cx, cy, r]) = head.next().and_then(parse_coords) else {
                     continue;
                 };
-                let rest: Vec<&str> = head_iter.collect();
-                let mut color = None;
-                let mut fill = None;
-                let mut stroke_width = None;
-                let mut id = None;
-                let mut idx = 0;
-                let mut bad = false;
-                while idx < rest.len() {
-                    match rest[idx].to_ascii_lowercase().as_str() {
-                        "fill" => {
-                            if let Some(v) = rest.get(idx + 1) {
-                                fill = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        "width" => {
-                            if let Some(v) = rest
-                                .get(idx + 1)
-                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
-                            {
-                                stroke_width = Some(v);
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        "id" => {
-                            if let Some(v) = rest.get(idx + 1) {
-                                id = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        _ => {
-                            if color.is_none() {
-                                color = Some(rest[idx].to_owned());
-                            }
-                            idx += 1;
-                        }
-                    }
-                }
-                if bad {
+                let rest: Vec<&str> = head.collect();
+                let Some(opts) = InkOpts::parse(&rest, OPT_FILL | OPT_WIDTH | OPT_BARE_COLOR)
+                else {
                     continue;
-                }
-                auto_seq += 1;
-                actions.push(InkAction::Upsert(ScreenAnnotation {
-                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
+                };
+                ScreenAnnotation {
+                    id: next_id(opts.id),
                     kind: "circle".into(),
                     x: cx,
                     y: cy,
                     radius: Some(r),
-                    stroke_width,
-                    fill,
-                    color,
+                    stroke_width: opts.stroke_width,
+                    fill: opts.fill,
+                    color: opts.color,
                     ..ScreenAnnotation::default()
-                }));
-            }
-            "rect" => {
-                let Some((x1, y1, x2, y2)) = head_iter.next().and_then(parse_quad) else {
-                    continue;
-                };
-                let rest: Vec<&str> = head_iter.collect();
-                let mut color = None;
-                let mut fill = None;
-                let mut stroke_width = None;
-                let mut id = None;
-                let mut idx = 0;
-                let mut bad = false;
-                while idx < rest.len() {
-                    match rest[idx].to_ascii_lowercase().as_str() {
-                        "fill" => {
-                            if let Some(v) = rest.get(idx + 1) {
-                                fill = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        "width" => {
-                            if let Some(v) = rest
-                                .get(idx + 1)
-                                .and_then(|s| parse_ink_finite(s, 0.5, 64.0))
-                            {
-                                stroke_width = Some(v);
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        "id" => {
-                            if let Some(v) = rest.get(idx + 1) {
-                                id = Some((*v).to_owned());
-                                idx += 2;
-                            } else {
-                                bad = true;
-                                break;
-                            }
-                        }
-                        _ => {
-                            if color.is_none() {
-                                color = Some(rest[idx].to_owned());
-                            }
-                            idx += 1;
-                        }
-                    }
                 }
-                if bad {
-                    continue;
-                }
-                auto_seq += 1;
-                actions.push(InkAction::Upsert(ScreenAnnotation {
-                    id: id.unwrap_or_else(|| format!("ink-{auto_seq}")),
-                    kind: "rect".into(),
-                    x: x1,
-                    y: y1,
-                    width: Some((x2 - x1).abs()),
-                    height: Some((y2 - y1).abs()),
-                    x2: Some(x2),
-                    y2: Some(y2),
-                    stroke_width,
-                    fill,
-                    color,
-                    ..ScreenAnnotation::default()
-                }));
             }
-            _ => {}
-        }
+            _ => continue,
+        };
+        actions.push(InkAction::Upsert(ann));
     }
     actions
 }
@@ -1012,7 +757,7 @@ pub struct LiveSnapshot {
     pub frame_seq: u64,
     pub frame_width: u32,
     pub frame_height: u32,
-    pub frame_jpeg: Option<std::sync::Arc<[u8]>>,
+    pub frame_jpeg: Option<Arc<[u8]>>,
     pub annotations: Vec<ScreenAnnotation>,
     pub interrupted: Option<InterruptReason>,
     pub updated_ms: u64,
@@ -1031,27 +776,18 @@ impl LiveSnapshot {
         } else {
             &self.pill_label
         };
+        let interrupted = self.interrupted.map(InterruptReason::name);
         json!({
-            "active": self.active,
-            "session_id": self.session_id,
-            "pid": self.pid,
-            "window_id": self.window_id,
-            "app": self.app_name,
-            "app_name": self.app_name,
-            "bundle_id": self.bundle_id,
-            "pill_label": pill,
-            "step_line": self.step_summary,
-            "step_summary": self.step_summary,
+            "active": self.active, "session_id": self.session_id,
+            "pid": self.pid, "window_id": self.window_id,
+            "app": self.app_name, "app_name": self.app_name, "bundle_id": self.bundle_id,
+            "pill_label": pill, "step_line": self.step_summary, "step_summary": self.step_summary,
             "cursor": self.cursor_x.zip(self.cursor_y).map(|(x, y)| json!({"x": x, "y": y})),
-            "cursor_x": self.cursor_x,
-            "cursor_y": self.cursor_y,
-            "frame_seq": self.frame_seq,
-            "frame_width": self.frame_width,
-            "frame_height": self.frame_height,
-            "frame_bytes": self.frame_jpeg.as_ref().map_or(0, |bytes| bytes.len()),
+            "cursor_x": self.cursor_x, "cursor_y": self.cursor_y,
+            "frame_seq": self.frame_seq, "frame_width": self.frame_width, "frame_height": self.frame_height,
+            "frame_bytes": self.frame_jpeg.as_ref().map_or(0, |b| b.len()),
             "annotations": annotations,
-            "interrupted": self.interrupted.map(InterruptReason::name),
-            "interrupted_reason": self.interrupted.map(InterruptReason::name),
+            "interrupted": interrupted, "interrupted_reason": interrupted,
             "updated_ms": self.updated_ms,
         })
     }
@@ -1083,16 +819,12 @@ impl LiveHud {
     pub fn record_step(&self, step: &LiveStep<'_>) {
         self.state.update(|snap| {
             snap.active = true;
-            snap.session_id.clear();
-            snap.session_id.push_str(step.session_id);
+            step.session_id.clone_into(&mut snap.session_id);
             snap.pid = step.pid;
             snap.window_id = step.window_id;
-            snap.app_name.clear();
-            snap.app_name.push_str(step.app_name);
-            snap.bundle_id.clear();
-            snap.bundle_id.push_str(step.bundle_id);
-            snap.step_summary.clear();
-            snap.step_summary.push_str(step.step_summary);
+            step.app_name.clone_into(&mut snap.app_name);
+            step.bundle_id.clone_into(&mut snap.bundle_id);
+            step.step_summary.clone_into(&mut snap.step_summary);
             snap.cursor_x = step.cursor.map(|(x, _)| x);
             snap.cursor_y = step.cursor.map(|(_, y)| y);
             snap.interrupted = None;
@@ -1105,7 +837,7 @@ impl LiveHud {
         seq: u64,
         width: u32,
         height: u32,
-        jpeg: std::sync::Arc<[u8]>,
+        jpeg: Arc<[u8]>,
         updated_ms: u64,
     ) {
         self.state.update(|snap| {
@@ -1113,7 +845,7 @@ impl LiveHud {
                 snap.frame_seq = seq;
                 snap.frame_width = width;
                 snap.frame_height = height;
-                snap.frame_jpeg = Some(std::sync::Arc::clone(&jpeg));
+                snap.frame_jpeg = Some(Arc::clone(&jpeg));
                 snap.updated_ms = updated_ms;
             }
         });
@@ -1139,8 +871,7 @@ impl LiveHud {
     pub fn set_pill_label(&self, label: &str, updated_ms: u64) {
         self.state.update(|snap| {
             snap.active = true;
-            snap.pill_label.clear();
-            snap.pill_label.push_str(label.trim());
+            label.trim().clone_into(&mut snap.pill_label);
             snap.updated_ms = updated_ms;
         });
     }
@@ -1222,10 +953,6 @@ impl ClipboardGuard {
             return None;
         }
         let prev = self.previous.as_deref()?;
-        if current == Some(self.pasted.as_str()) {
-            Some(prev)
-        } else {
-            None
-        }
+        (current == Some(self.pasted.as_str())).then_some(prev)
     }
 }

@@ -44,15 +44,10 @@ impl GateRoots {
 
     pub fn hold(&self, session: &Session) {
         self.held.update(|held| {
-            if !held.contains_key(&session.key()) {
-                held.insert(
-                    session.key(),
-                    Held {
-                        session: session.clone(),
-                        open: Vec::new(),
-                    },
-                );
-            }
+            held.entry(session.key()).or_insert_with(|| Held {
+                session: session.clone(),
+                open: Vec::new(),
+            });
         });
     }
 
@@ -94,8 +89,7 @@ impl LiveSink for Marks {
     fn gate(&mut self, _seq: u64, record: &[u8]) -> Result<(), StoreError> {
         let decoded = decode(self.key, record)
             .map_err(|error| StoreError::Backend(format!("a gate does not decode: {error}")))?;
-        self.found
-            .extend(decoded.entries.iter().filter_map(viewed));
+        self.found.extend(decoded.entries.iter().filter_map(viewed));
         Ok(())
     }
 }
@@ -112,8 +106,6 @@ impl Roots for GateRoots {
                 for open in held.open.iter().filter_map(Weak::upgrade) {
                     open.read(|viewed| found.extend(viewed.iter().copied()));
                 }
-            }
-            for held in held.values() {
                 let mut marks = Marks {
                     key: held.session.key(),
                     found: BTreeSet::new(),
@@ -121,7 +113,9 @@ impl Roots for GateRoots {
                 self.store
                     .live(&held.session, &mut marks)
                     .await
-                    .map_err(|error| Failure::Backend(format!("read a gate log's roots: {error}")))?;
+                    .map_err(|error| {
+                        Failure::Backend(format!("read a gate log's roots: {error}"))
+                    })?;
                 found.append(&mut marks.found);
             }
             Ok(found.into_iter().collect())

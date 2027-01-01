@@ -1,17 +1,15 @@
 use crate::egress::wire::Secret;
 use nanocode_bytes::Bytes;
-use nanocode_http::types::header::{self, HeaderMap, HeaderName, HeaderValue};
 use nanocode_http::{
     server::{BodyStream, Incoming},
-    wire::WireError,
+    types::header::{self, HeaderMap, HeaderName, HeaderValue},
 };
 use nanocode_platform::timeout;
 use nanocode_sync::stream::unfold;
 use nanocode_sys::base64::STANDARD;
-use std::{cmp::Reverse, error::Error, fmt, sync::Arc, time::Duration};
+use std::{cmp::Reverse, io, sync::Arc, time::Duration};
 
 const MIN_MASKED: usize = 4;
-const MIN_MASKED_TOKEN: usize = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Injecting {
@@ -23,17 +21,17 @@ pub enum Injecting {
 pub fn masks(value: &str) -> Vec<Vec<u8>> {
     let mut forms = vec![value.as_bytes().to_vec()];
     if let Some((_, token)) = value.trim().rsplit_once([' ', '\t'])
-        && token.len() >= MIN_MASKED_TOKEN
+        && token.len() >= 8
     {
         forms.push(token.as_bytes().to_vec());
     }
     let escaped: Vec<Vec<u8>> = forms
         .iter()
-        .flat_map(|form| [json_escape(form, true), json_escape(form, false)])
+        .flat_map(|f| [json_escape(f, true), json_escape(f, false)])
         .collect();
     forms.extend(escaped);
-    forms.retain(|form| form.len() >= MIN_MASKED);
-    forms.sort_by_key(|form| Reverse(form.len()));
+    forms.retain(|f| f.len() >= MIN_MASKED);
+    forms.sort_by_key(|f| Reverse(f.len()));
     forms.dedup();
     forms
 }
@@ -53,8 +51,7 @@ fn json_escape(bytes: &[u8], slash: bool) -> Vec<u8> {
 }
 
 pub fn mask(bytes: &mut [u8], forms: &[Vec<u8>]) {
-    let masked = Redactions::stars(forms).redact(bytes);
-    bytes.copy_from_slice(&masked);
+    bytes.copy_from_slice(&Redactions::stars(forms).redact(bytes));
 }
 
 #[derive(Clone, Default)]
@@ -66,15 +63,12 @@ impl Redactions {
     pub fn new(pairs: impl IntoIterator<Item = (Vec<u8>, Vec<u8>)>) -> Self {
         let mut pairs: Vec<(Vec<u8>, Vec<u8>)> = pairs
             .into_iter()
-            .filter(|(value, _)| value.len() >= MIN_MASKED)
+            .filter(|(v, _)| v.len() >= MIN_MASKED)
             .collect();
-        let escaped: Vec<(Vec<u8>, Vec<u8>)> = pairs
+        let escaped: Vec<_> = pairs
             .iter()
-            .flat_map(|(value, replacement)| {
-                [true, false]
-                    .map(|slash| (json_escape(value, slash), json_escape(replacement, slash)))
-            })
-            .filter(|(value, _)| !pairs.iter().any(|(raw, _)| raw == value))
+            .flat_map(|(v, r)| [true, false].map(|s| (json_escape(v, s), json_escape(r, s))))
+            .filter(|(v, _)| !pairs.iter().any(|(raw, _)| raw == v))
             .collect();
         pairs.extend(escaped);
         Self::longest_first(pairs)
@@ -86,15 +80,16 @@ impl Redactions {
     }
 
     fn stars(forms: &[Vec<u8>]) -> Self {
-        let pairs: Vec<(Vec<u8>, Vec<u8>)> = forms
-            .iter()
-            .map(|form| (form.clone(), vec![b'*'; form.len()]))
-            .collect();
-        Self::longest_first(pairs)
+        Self::longest_first(
+            forms
+                .iter()
+                .map(|f| (f.clone(), vec![b'*'; f.len()]))
+                .collect(),
+        )
     }
 
     fn longest_first(mut pairs: Vec<(Vec<u8>, Vec<u8>)>) -> Self {
-        pairs.sort_by_key(|(value, _)| Reverse(value.len()));
+        pairs.sort_by_key(|(v, _)| Reverse(v.len()));
         pairs.dedup_by(|a, b| a.0 == b.0);
         Self {
             pairs: pairs.into(),
@@ -127,10 +122,10 @@ impl Redactions {
     fn held(&self, bytes: &[u8]) -> usize {
         self.pairs
             .iter()
-            .filter_map(|(value, _)| {
-                (1..value.len().min(bytes.len() + 1))
+            .filter_map(|(v, _)| {
+                (1..v.len().min(bytes.len() + 1))
                     .rev()
-                    .find(|len| bytes.ends_with(&value[..*len]))
+                    .find(|&len| bytes.ends_with(&v[..len]))
             })
             .max()
             .unwrap_or(0)
@@ -169,59 +164,31 @@ impl Masker {
     }
 }
 
-#[derive(Debug)]
-pub enum Failed {
-    Quiet,
-    Host(WireError),
-}
-
-impl fmt::Display for Failed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Quiet => f.write_str("the host sent nothing in time"),
-            Self::Host(error) => error.fmt(f),
-        }
-    }
-}
-
-impl Error for Failed {
-    fn source(&self) -> Option<&(dyn Error + 'static)> {
-        match self {
-            Self::Quiet => None,
-            Self::Host(error) => Some(error),
-        }
-    }
-}
-
 #[must_use]
-pub fn substitute(headers: &mut HeaderMap, secrets: &[&Secret], injecting: Injecting) -> Redactions {
-    let written = inject(headers, secrets, injecting);
-    redactions(secrets, &written, injecting)
-}
-
-pub(crate) fn inject(
+pub fn substitute(
     headers: &mut HeaderMap,
     secrets: &[&Secret],
     injecting: Injecting,
-) -> Vec<(String, String)> {
+) -> Redactions {
     let prefix = match injecting {
         Injecting::Set => {
-            for secret in secrets {
-                if let (Ok(name), Ok(mut value)) = (
-                    HeaderName::try_from(secret.header.as_str()),
-                    HeaderValue::try_from(secret.value.as_str()),
+            for s in secrets {
+                if let (Ok(name), Ok(mut val)) = (
+                    HeaderName::try_from(s.header.as_str()),
+                    HeaderValue::try_from(s.value.as_str()),
                 ) {
-                    value.set_sensitive(true);
-                    headers.insert(name, value);
+                    val.set_sensitive(true);
+                    headers.insert(name, val);
                 }
             }
-            return Vec::new();
+            let forms: Vec<Vec<u8>> = secrets.iter().flat_map(|s| masks(&s.value)).collect();
+            return Redactions::stars(&forms);
         }
         Injecting::Swap { prefix } => prefix,
     };
     let mut names: Vec<HeaderName> = secrets
         .iter()
-        .filter_map(|secret| HeaderName::try_from(secret.header.as_str()).ok())
+        .filter_map(|s| HeaderName::try_from(s.header.as_str()).ok())
         .collect();
     names.dedup();
     let mut written = Vec::new();
@@ -229,7 +196,7 @@ pub(crate) fn inject(
         let own: Vec<&Secret> = secrets
             .iter()
             .copied()
-            .filter(|secret| secret.header.eq_ignore_ascii_case(name.as_str()))
+            .filter(|s| s.header.eq_ignore_ascii_case(name.as_str()))
             .collect();
         let Some(current) = headers
             .get(&name)
@@ -256,31 +223,12 @@ pub(crate) fn inject(
             written.push((replaced, current));
         }
     }
-    written
-}
-
-pub(crate) fn redactions(
-    secrets: &[&Secret],
-    written: &[(String, String)],
-    injecting: Injecting,
-) -> Redactions {
-    if injecting == Injecting::Set {
-        let forms: Vec<Vec<u8>> = secrets
-            .iter()
-            .flat_map(|secret| masks(&secret.value))
-            .collect();
-        return Redactions::stars(&forms);
-    }
     Redactions::new(
         secrets
             .iter()
-            .map(|secret| (secret.value.as_str(), secret.placeholder.as_str()))
-            .chain(
-                written
-                    .iter()
-                    .map(|(sent, original)| (sent.as_str(), original.as_str())),
-            )
-            .map(|(value, original)| (value.as_bytes().to_vec(), original.as_bytes().to_vec())),
+            .map(|s| (s.value.as_str(), s.placeholder.as_str()))
+            .chain(written.iter().map(|(s, o)| (s.as_str(), o.as_str())))
+            .map(|(v, o)| (v.as_bytes().to_vec(), o.as_bytes().to_vec())),
     )
 }
 
@@ -305,63 +253,47 @@ pub(crate) fn reason(reason: &mut Option<String>, pairs: &Redactions) {
     }
     let printable = redacted
         .iter()
-        .all(|byte| matches!(byte, b'\t' | b' ' | b'!'..=b'~' | 0x80..));
+        .all(|b| matches!(b, b'\t' | b' ' | b'!'..=b'~' | 0x80..));
     *reason = String::from_utf8(redacted).ok().filter(|_| printable);
 }
 
-#[derive(Default)]
-struct Tail {
-    stream: Option<Incoming>,
-    masker: Masker,
-}
-
 pub(crate) fn body(inner: Incoming, pairs: Redactions, idle: Duration) -> BodyStream {
-    let start = Tail {
-        stream: Some(inner),
-        masker: Masker::replacing(pairs.clone()),
-    };
-    let chunks = unfold(start, move |mut tail: Tail| {
+    let start = (Some(inner), Masker::replacing(pairs.clone()));
+    Box::pin(unfold(start, move |(mut stream, mut masker)| {
         let pairs = pairs.clone();
         async move {
             loop {
-                let Some(inner) = tail.stream.as_mut() else {
-                    let carry = tail.masker.finish();
-                    if !carry.is_empty() {
-                        let rest = Bytes::from(pairs.redact(&carry));
-                        return Some((Ok(rest), tail));
-                    }
-                    return None;
+                let Some(inner) = stream.as_mut() else {
+                    let carry = masker.finish();
+                    return (!carry.is_empty())
+                        .then(|| (Ok(Bytes::from(pairs.redact(&carry))), (None, masker)));
                 };
                 let Ok(next) = timeout(idle, inner.chunk()).await else {
-                    return Some((Err(Failed::Quiet.into()), Tail::default()));
+                    let err = io::Error::other("the host sent nothing in time");
+                    return Some((Err(err.into()), (None, Masker::default())));
                 };
                 let data = match next {
                     Ok(None) => {
-                        tail.stream = None;
+                        stream = None;
                         continue;
                     }
-                    Err(error) => {
-                        return Some((Err(Failed::Host(error).into()), Tail::default()));
-                    }
+                    Err(error) => return Some((Err(error.into()), (None, Masker::default()))),
                     Ok(Some(data)) => data,
                 };
                 if pairs.is_empty() {
-                    return Some((Ok(data), tail));
+                    return Some((Ok(data), (stream, masker)));
                 }
-                let out = tail.masker.push(&data);
+                let out = masker.push(&data);
                 if !out.is_empty() {
-                    return Some((Ok(Bytes::from(out)), tail));
+                    return Some((Ok(Bytes::from(out)), (stream, masker)));
                 }
             }
         }
-    });
-    Box::pin(chunks)
+    }))
 }
 
 fn swap(text: &str, secrets: &[&Secret], prefix: &str) -> Option<String> {
-    let mut out = String::with_capacity(text.len());
-    let mut rest = text;
-    let mut changed = false;
+    let (mut out, mut rest, mut changed) = (String::with_capacity(text.len()), text, false);
     while let Some(at) = rest.find(prefix) {
         out.push_str(&rest[..at]);
         let after = &rest[at + prefix.len()..];
@@ -370,9 +302,9 @@ fn swap(text: &str, secrets: &[&Secret], prefix: &str) -> Option<String> {
             .take_while(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || *b == b'_')
             .count();
         let token = &rest[at..at + prefix.len() + len];
-        match secrets.iter().find(|secret| secret.placeholder == token) {
-            Some(secret) => {
-                out.push_str(&secret.value);
+        match secrets.iter().find(|s| s.placeholder == token) {
+            Some(s) => {
+                out.push_str(&s.value);
                 changed = true;
             }
             None => out.push_str(token),

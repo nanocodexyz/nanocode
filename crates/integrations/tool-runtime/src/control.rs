@@ -30,6 +30,13 @@ impl Default for Limits {
     }
 }
 
+struct Ended(mpsc::UnboundedSender<()>);
+impl Drop for Ended {
+    fn drop(&mut self) {
+        let _ = self.0.send(());
+    }
+}
+
 pub async fn serve<A, F>(
     path: &Path,
     limits: Limits,
@@ -56,20 +63,17 @@ where
             continue;
         }
         let accepted = nanocode_sync::select! {
-            Some(()) = ends.recv() => {
-                active -= 1;
-                continue;
-            }
+            Some(()) = ends.recv() => { active -= 1; continue; }
             accepted = listener.accept() => accepted,
         };
         match accepted {
             Ok((stream, _)) => {
                 failures = 0;
                 active += 1;
-                let (answer, ended) = (answer.clone(), Ended(ended.clone()));
+                let (answer, _ended) = (answer.clone(), Ended(ended.clone()));
                 nanocode_platform::spawn_task(async move {
                     converse(stream, limits, answer).await;
-                    drop(ended);
+                    drop(_ended);
                 });
             }
             Err(error) => {
@@ -82,24 +86,19 @@ where
     Ok(())
 }
 
-struct Ended(mpsc::UnboundedSender<()>);
-
-impl Drop for Ended {
-    fn drop(&mut self) {
-        let _ = self.0.send(());
-    }
-}
-
-async fn converse<A, F>(stream: UnixStream, limits: Limits, answer: A)
-where
-    A: Fn(String) -> F,
-    F: Future<Output = String>,
-{
+async fn converse<A: Fn(String) -> F, F: Future<Output = String>>(
+    stream: UnixStream,
+    limits: Limits,
+    answer: A,
+) {
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
     while let Ok(Some(line)) = timeout(limits.idle, read_line(&mut reader, limits.line)).await {
-        let reply = format!("{}\n", answer(line).await);
-        if writer.write_all(reply.as_bytes()).await.is_err() {
+        if writer
+            .write_all(format!("{}\n", answer(line).await).as_bytes())
+            .await
+            .is_err()
+        {
             return;
         }
     }

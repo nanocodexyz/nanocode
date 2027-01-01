@@ -2,9 +2,7 @@ mod clearing;
 mod control;
 mod driver;
 mod durability;
-mod event_media;
 mod extract;
-mod factory;
 mod facts;
 mod fold;
 mod harness;
@@ -14,12 +12,8 @@ mod pages;
 mod profile;
 mod prompts;
 mod record;
-mod request;
-mod resume;
-mod search;
 #[doc(hidden)]
 pub mod sim;
-mod steers;
 mod tools;
 mod turn;
 

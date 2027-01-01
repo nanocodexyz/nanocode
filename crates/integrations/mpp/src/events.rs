@@ -48,26 +48,22 @@ fn emit<T>(handlers: &Handlers<T>, event: &T) {
     }
 }
 
+fn push<T>(handlers: &Handlers<T>, handler: impl Fn(&T) + Send + Sync + 'static) {
+    let handler: Arc<dyn Fn(&T) + Send + Sync> = Arc::new(handler);
+    handlers.update(|list| list.push(handler.clone()));
+}
+
 impl Events {
     pub fn on_payment_response(&self, handler: impl Fn(&PaymentResponse) + Send + Sync + 'static) {
-        let handler: Arc<dyn Fn(&PaymentResponse) + Send + Sync> = Arc::new(handler);
-        self.0
-            .responses
-            .update(|handlers| handlers.push(handler.clone()));
+        push(&self.0.responses, handler);
     }
 
     pub fn on_deposit(&self, handler: impl Fn(&Deposit) + Send + Sync + 'static) {
-        let handler: Arc<dyn Fn(&Deposit) + Send + Sync> = Arc::new(handler);
-        self.0
-            .deposits
-            .update(|handlers| handlers.push(handler.clone()));
+        push(&self.0.deposits, handler);
     }
 
     pub fn on_payment_update(&self, handler: impl Fn(&PaymentUpdate) + Send + Sync + 'static) {
-        let handler: Arc<dyn Fn(&PaymentUpdate) + Send + Sync> = Arc::new(handler);
-        self.0
-            .updates
-            .update(|handlers| handlers.push(handler.clone()));
+        push(&self.0.updates, handler);
     }
 
     pub(crate) fn payment_response(&self, event: &PaymentResponse) {

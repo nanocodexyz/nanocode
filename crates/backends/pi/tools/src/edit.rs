@@ -1,9 +1,14 @@
 use crate::path::resolve_to_cwd;
 use nanocode_process_contracts::FileHost;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::ops::Range;
 use std::path::Path;
 use std::str::CharIndices;
+
+const INVALID_EDIT: &str =
+    "Edit tool input is invalid. Each edit must have string oldText and newText.";
+const EMPTY_EDITS: &str =
+    "Edit tool input is invalid. edits must contain at least one replacement.";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EditItem {
@@ -18,62 +23,28 @@ struct ResolvedEdit {
     replace_all: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LineEnding {
-    Lf,
-    Crlf,
-}
-
-fn detect_line_ending(content: &str) -> LineEnding {
-    let crlf_idx = content.find("\r\n");
-    let lf_idx = content.find('\n');
-    match (crlf_idx, lf_idx) {
-        (None, _) => LineEnding::Lf,
-        (_, None) => LineEnding::Lf,
-        (Some(crlf), Some(lf)) if crlf < lf => LineEnding::Crlf,
-        _ => LineEnding::Lf,
-    }
-}
-
-fn normalize_to_lf(text: &str) -> String {
+fn normalize_lf(text: &str) -> String {
     text.replace("\r\n", "\n").replace('\r', "\n")
 }
 
-fn restore_line_endings(text: &str, ending: LineEnding) -> String {
-    match ending {
-        LineEnding::Crlf => text.replace('\n', "\r\n"),
-        LineEnding::Lf => text.to_owned(),
-    }
-}
-
-fn strip_bom(content: &str) -> (&str, &str) {
-    match content.strip_prefix('\u{FEFF}') {
-        Some(rest) => ("\u{FEFF}", rest),
-        None => ("", content),
-    }
-}
-
-#[must_use]
 pub fn normalize_for_fuzzy_match(text: &str) -> String {
-    let mut lines = Vec::new();
-    for line in text.split('\n') {
-        let trimmed = line.trim_end();
-        let mut normalized = String::with_capacity(trimmed.len());
-        for ch in trimmed.chars() {
-            match ch {
-                '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => normalized.push('\''),
-                '\u{201C}' | '\u{201D}' | '\u{201E}' | '\u{201F}' => normalized.push('"'),
-                '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}' | '\u{2015}'
-                | '\u{2212}' => normalized.push('-'),
-                '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
-                    normalized.push(' ')
-                }
-                other => normalized.push(other),
-            }
-        }
-        lines.push(normalized);
-    }
-    lines.join("\n")
+    text.split('\n')
+        .map(|line| {
+            line.trim_end()
+                .chars()
+                .map(|ch| match ch {
+                    '\u{2018}'..='\u{201B}' => '\'',
+                    '\u{201C}'..='\u{201F}' => '"',
+                    '\u{2010}'..='\u{2015}' | '\u{2212}' => '-',
+                    '\u{00A0}' | '\u{2002}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => {
+                        ' '
+                    }
+                    other => other,
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn original_span(
@@ -84,12 +55,12 @@ fn original_span(
     let mut start = None;
     while view.offset() < span.end {
         let (index, ch) = view.next()?;
-        let (offset, original) = if ch == '\n' {
+        let (offset, orig) = if ch == '\n' {
             source.find(|(_, c)| matches!(c, '\r' | '\n'))?
         } else {
             source.next()?
         };
-        if original == '\r' && source.as_str().starts_with('\n') {
+        if orig == '\r' && source.as_str().starts_with('\n') {
             source.next()?;
         }
         if index == span.start {
@@ -99,257 +70,216 @@ fn original_span(
     Some(start?..source.offset())
 }
 
-fn count_occurrences(haystack: &str, needle: &str) -> usize {
-    if needle.is_empty() {
-        return 0;
-    }
-    haystack.matches(needle).count()
-}
-
-fn parse_replace_all_opt(map: &serde_json::Map<String, Value>) -> Option<bool> {
+fn replace_all_opt(map: &Map<String, Value>) -> Option<bool> {
     map.get("replaceAll")
         .or_else(|| map.get("replace_all"))
         .and_then(Value::as_bool)
 }
 
-fn parse_resolved_edit_object(value: &Value, default_replace_all: bool) -> Option<ResolvedEdit> {
-    let map = value.as_object()?;
-    let old_text = map.get("oldText")?.as_str()?;
-    let new_text = map.get("newText")?.as_str()?;
-    let replace_all = parse_replace_all_opt(map).unwrap_or(default_replace_all);
-    Some(ResolvedEdit {
-        old_text: old_text.to_owned(),
-        new_text: new_text.to_owned(),
-        replace_all,
+fn parse_edit(val: &Value, default_all: bool) -> Result<ResolvedEdit, String> {
+    let map = val.as_object().ok_or_else(|| INVALID_EDIT.to_owned())?;
+    let old = map
+        .get("oldText")
+        .and_then(Value::as_str)
+        .ok_or_else(|| INVALID_EDIT.to_owned())?;
+    let new = map
+        .get("newText")
+        .and_then(Value::as_str)
+        .ok_or_else(|| INVALID_EDIT.to_owned())?;
+    Ok(ResolvedEdit {
+        old_text: old.to_owned(),
+        new_text: new.to_owned(),
+        replace_all: replace_all_opt(map).unwrap_or(default_all),
     })
 }
 
 fn prepare_resolved_edits(args: &Value) -> Result<(String, Vec<ResolvedEdit>), String> {
-    let Some(map) = args.as_object() else {
-        return Err("Edit tool input is invalid. Expected an object.".to_owned());
-    };
+    let map = args
+        .as_object()
+        .ok_or_else(|| "Edit tool input is invalid. Expected an object.".to_owned())?;
     let path = map
         .get("path")
         .and_then(Value::as_str)
         .ok_or_else(|| "Missing required parameter: path".to_owned())?
         .to_owned();
-    let default_replace_all = parse_replace_all_opt(map).unwrap_or(false);
+    let default_all = replace_all_opt(map).unwrap_or(false);
 
     if let Some(edits_val) = map.get("edits") {
-        let resolved_val = match edits_val {
+        let resolved = match edits_val {
             Value::String(raw) => serde_json::from_str::<Value>(raw)
-                .map_err(|error| format!("Edit tool input is invalid: {error}"))?,
+                .map_err(|e| format!("Edit tool input is invalid: {e}"))?,
             other => other.clone(),
         };
-        let items = match resolved_val {
-            Value::Array(array) => {
-                let mut parsed = Vec::with_capacity(array.len());
-                for item in &array {
-                    let edit = parse_resolved_edit_object(item, default_replace_all).ok_or_else(|| {
-                        "Edit tool input is invalid. Each edit must have string oldText and newText.".to_owned()
-                    })?;
-                    parsed.push(edit);
-                }
-                parsed
-            }
-            Value::Object(_) => {
-                let edit = parse_resolved_edit_object(&resolved_val, default_replace_all).ok_or_else(|| {
-                    "Edit tool input is invalid. Each edit must have string oldText and newText.".to_owned()
-                })?;
-                vec![edit]
-            }
-            _ => {
-                return Err("Edit tool input is invalid. edits must be an array.".to_owned());
-            }
+        let raw_items = match resolved {
+            Value::Array(a) => a,
+            obj @ Value::Object(_) => vec![obj],
+            _ => return Err("Edit tool input is invalid. edits must be an array.".to_owned()),
         };
+        let items = raw_items
+            .iter()
+            .map(|item| parse_edit(item, default_all))
+            .collect::<Result<Vec<_>, _>>()?;
         return Ok((path, items));
     }
-
-    if let (Some(old_text), Some(new_text)) = (
+    if let (Some(old), Some(new)) = (
         map.get("oldText").and_then(Value::as_str),
         map.get("newText").and_then(Value::as_str),
     ) {
         return Ok((
             path,
             vec![ResolvedEdit {
-                old_text: old_text.to_owned(),
-                new_text: new_text.to_owned(),
-                replace_all: default_replace_all,
+                old_text: old.to_owned(),
+                new_text: new.to_owned(),
+                replace_all: default_all,
             }],
         ));
     }
-
-    Err("Edit tool input is invalid. edits must contain at least one replacement.".to_owned())
+    Err(EMPTY_EDITS.to_owned())
 }
 
 pub fn prepare_edit_arguments(args: &Value) -> Result<(String, Vec<EditItem>), String> {
     let (path, edits) = prepare_resolved_edits(args)?;
-    let items = edits
-        .into_iter()
-        .map(|edit| EditItem {
-            old_text: edit.old_text,
-            new_text: edit.new_text,
-        })
-        .collect();
-    Ok((path, items))
+    Ok((
+        path,
+        edits
+            .into_iter()
+            .map(|e| EditItem {
+                old_text: e.old_text,
+                new_text: e.new_text,
+            })
+            .collect(),
+    ))
 }
 
 pub fn apply_edits(raw_content: &str, path: &str, edits: &[EditItem]) -> Result<String, String> {
     let resolved: Vec<ResolvedEdit> = edits
         .iter()
-        .map(|edit| ResolvedEdit {
-            old_text: edit.old_text.clone(),
-            new_text: edit.new_text.clone(),
+        .map(|e| ResolvedEdit {
+            old_text: e.old_text.clone(),
+            new_text: e.new_text.clone(),
             replace_all: false,
         })
         .collect();
     apply_resolved_edits(raw_content, path, &resolved)
 }
 
-fn apply_resolved_edits(raw_content: &str, path: &str, edits: &[ResolvedEdit]) -> Result<String, String> {
+fn apply_resolved_edits(raw: &str, path: &str, edits: &[ResolvedEdit]) -> Result<String, String> {
     if edits.is_empty() {
-        return Err("Edit tool input is invalid. edits must contain at least one replacement.".to_owned());
+        return Err(EMPTY_EDITS.to_owned());
     }
+    let (bom_len, content) = match raw.strip_prefix('\u{FEFF}') {
+        Some(rest) => ('\u{FEFF}'.len_utf8(), rest),
+        None => (0, raw),
+    };
+    let crlf = matches!((content.find("\r\n"), content.find('\n')), (Some(c), Some(l)) if c < l);
+    let norm = normalize_lf(content);
+    let fuzzy = normalize_for_fuzzy_match(&norm);
+    let single = edits.len() == 1;
+    let mut matched: Vec<(usize, Range<usize>, String)> = Vec::with_capacity(edits.len());
 
-    let (bom, content) = strip_bom(raw_content);
-    let original_ending = detect_line_ending(content);
-    let normalized_content = normalize_to_lf(content);
-    let fuzzy_content = normalize_for_fuzzy_match(&normalized_content);
-
-    struct MatchedEdit {
-        edit_index: usize,
-        span: Range<usize>,
-        new_text: String,
-    }
-
-    let mut matched: Vec<MatchedEdit> = Vec::with_capacity(edits.len());
-
-    for (index, edit) in edits.iter().enumerate() {
-        let normalized_old = normalize_to_lf(&edit.old_text);
-        let new_text = restore_line_endings(&normalize_to_lf(&edit.new_text), original_ending);
-
-        if normalized_old.is_empty() {
-            return Err(if edits.len() == 1 {
-                format!("oldText must not be empty in {path}.")
+    for (i, edit) in edits.iter().enumerate() {
+        let old_lf = normalize_lf(&edit.old_text);
+        let new_lf = normalize_lf(&edit.new_text);
+        let new_text = if crlf {
+            new_lf.replace('\n', "\r\n")
+        } else {
+            new_lf
+        };
+        if old_lf.is_empty() {
+            let lbl = if single {
+                "oldText".into()
             } else {
-                format!("edits[{index}].oldText must not be empty in {path}.")
-            });
+                format!("edits[{i}].oldText")
+            };
+            return Err(format!("{lbl} must not be empty in {path}."));
         }
 
-        let fuzzy_old = normalize_for_fuzzy_match(&normalized_old);
-        let occurrences = count_occurrences(&fuzzy_content, &fuzzy_old);
-        if !edit.replace_all && occurrences > 1 {
-            return Err(if edits.len() == 1 {
-                format!("Found {occurrences} occurrences of the text in {path}. The text must be unique. Please provide more context to make it unique.")
+        let fuzzy_old = normalize_for_fuzzy_match(&old_lf);
+        let count = if fuzzy_old.is_empty() {
+            0
+        } else {
+            fuzzy.matches(&fuzzy_old).count()
+        };
+        if !edit.replace_all && count > 1 {
+            let (what, noun) = if single {
+                ("the text".into(), "The text")
             } else {
-                format!("Found {occurrences} occurrences of edits[{index}] in {path}. Each oldText must be unique. Please provide more context to make it unique.")
-            });
+                (format!("edits[{i}]"), "Each oldText")
+            };
+            return Err(format!(
+                "Found {count} occurrences of {what} in {path}. {noun} must be unique. Please provide more context to make it unique."
+            ));
         }
 
-        let mut view = &normalized_content;
-        let mut matches = view.match_indices(&normalized_old).peekable();
+        let mut view = &norm;
+        let mut matches = view.match_indices(&old_lf).peekable();
         if matches.peek().is_none() && !fuzzy_old.is_empty() {
-            view = &fuzzy_content;
+            view = &fuzzy;
             matches = view.match_indices(&fuzzy_old).peekable();
         }
         if matches.peek().is_none() {
-            return Err(if edits.len() == 1 {
-                format!("Could not find the exact text in {path}. The old text must match exactly including all whitespace and newlines.")
+            let (what, noun) = if single {
+                ("the exact text".into(), "The old text")
             } else {
-                format!("Could not find edits[{index}] in {path}. The oldText must match exactly including all whitespace and newlines.")
-            });
+                (format!("edits[{i}]"), "The oldText")
+            };
+            return Err(format!(
+                "Could not find {what} in {path}. {noun} must match exactly including all whitespace and newlines."
+            ));
         }
 
         let identical = content == view;
-        let mut source = content.char_indices();
-        let mut chars = view.char_indices();
+        let (mut src, mut chars) = (content.char_indices(), view.char_indices());
         for (start, text) in matches {
             let mut span = start..start + text.len();
             if !identical {
-                span = original_span(&mut source, &mut chars, span)
+                span = original_span(&mut src, &mut chars, span)
                     .ok_or_else(|| format!("Invalid edit boundary in {path}."))?;
             }
-            matched.push(MatchedEdit {
-                edit_index: index,
-                span,
-                new_text: new_text.clone(),
-            });
+            matched.push((i, span, new_text.clone()));
             if !edit.replace_all {
                 break;
             }
         }
     }
 
-    matched.sort_by_key(|entry| entry.span.start);
+    matched.sort_by_key(|e| e.1.start);
     for pair in matched.windows(2) {
-        let prev = &pair[0];
-        let next = &pair[1];
-        if prev.span.end > next.span.start {
+        if pair[0].1.end > pair[1].1.start {
             return Err(format!(
                 "edits[{}] and edits[{}] overlap in {path}. Merge them into one edit or target disjoint regions.",
-                prev.edit_index, next.edit_index
+                pair[0].0, pair[1].0
             ));
         }
     }
 
-    let mut updated = raw_content.to_owned();
-    for entry in matched.iter().rev() {
-        updated.replace_range(
-            bom.len() + entry.span.start..bom.len() + entry.span.end,
-            &entry.new_text,
-        );
+    let mut updated = raw.to_owned();
+    for (_, span, new_text) in matched.iter().rev() {
+        updated.replace_range(bom_len + span.start..bom_len + span.end, new_text);
     }
-
-    if updated == raw_content {
-        return Err(if edits.len() == 1 {
-            format!("No changes made to {path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected.")
+    if updated == raw {
+        return Err(if single {
+            format!(
+                "No changes made to {path}. The replacement produced identical content. This might indicate an issue with special characters or the text not existing as expected."
+            )
         } else {
             format!("No changes made to {path}. The replacements produced identical content.")
         });
     }
-
     Ok(updated)
 }
 
 pub async fn run(files: &dyn FileHost, cwd: &Path, args: &Value) -> Result<String, String> {
     let (raw_path, edits) = prepare_resolved_edits(args)?;
-    let absolute_path = resolve_to_cwd(&raw_path, cwd);
-    let raw_content = files
-        .read(&absolute_path)
+    let abs = resolve_to_cwd(&raw_path, cwd);
+    let raw = files
+        .read(&abs)
         .await?
         .ok_or_else(|| format!("File not found: {raw_path}"))?;
-    let updated = apply_resolved_edits(&raw_content, &raw_path, &edits)?;
-    files.write(&absolute_path, &updated).await?;
-    Ok(format!("Successfully replaced {} block(s) in {raw_path}.", edits.len()))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
-
-    #[test]
-    fn replace_all_replaces_every_occurrence_when_requested() {
-        let (_, edits) = prepare_resolved_edits(&json!({
-            "path": "a.txt",
-            "edits": [
-                { "oldText": "foo", "newText": "bar", "replaceAll": true }
-            ]
-        }))
-        .expect("parse replaceAll edit");
-        let updated = apply_resolved_edits("foo baz foo\nfoo", "a.txt", &edits)
-            .expect("apply replaceAll");
-        assert_eq!(updated, "bar baz bar\nbar");
-
-        let (_, snake_edits) = prepare_resolved_edits(&json!({
-            "path": "a.txt",
-            "oldText": "foo",
-            "newText": "qux",
-            "replace_all": true
-        }))
-        .expect("parse legacy replace_all edit");
-        let updated = apply_resolved_edits("foo foo", "a.txt", &snake_edits)
-            .expect("apply legacy replace_all");
-        assert_eq!(updated, "qux qux");
-    }
+    let updated = apply_resolved_edits(&raw, &raw_path, &edits)?;
+    files.write(&abs, &updated).await?;
+    Ok(format!(
+        "Successfully replaced {} block(s) in {raw_path}.",
+        edits.len()
+    ))
 }

@@ -727,7 +727,7 @@ canary_request_close_owned_cancel_closes 0 330.51
 canary_request_close_owned_request_held 0 1421.99
 canary_request_close_resume_replays_active 0 441.74
 canary_request_close_unlogged_cancel_ignored 0 451.61
-canary_runtime_close_by_prompt 142 47.03
+canary_runtime_close_by_prompt 816
 canary_runtime_dropped_unfinished 0 162.02
 canary_runtime_effects_ungated 0 205.04
 canary_runtime_extract_unbound 0 597.74

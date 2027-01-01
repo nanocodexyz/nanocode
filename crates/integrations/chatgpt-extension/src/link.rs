@@ -1,8 +1,7 @@
 use crate::{read_body, write_body};
 use nanocode_executor::{UnixListener, UnixStream};
 use nanocode_io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use nanocode_sync::{Atom, Signal, Slot};
-use nanocode_sync::{Semaphore, TryAcquireError, mpsc, oneshot};
+use nanocode_sync::{Atom, Semaphore, Signal, Slot, TryAcquireError, mpsc, oneshot};
 use nanocode_tool_contracts::{
     Tool, ToolContext, ToolDefinition, ToolError, ToolInput, ToolOutput, ToolResult,
 };
@@ -109,10 +108,6 @@ impl ExtensionLink {
         {
             return ToolOutput::error(reason);
         }
-        self.absent()
-    }
-
-    fn absent(&self) -> ToolOutput {
         ToolOutput::error(match self.unavailable.get().as_deref() {
             Some(reason) => format!("{} {reason}", self.absent),
             None => self.absent.clone(),
@@ -132,10 +127,7 @@ impl ExtensionLink {
             let (stream, _) = listener.accept().await?;
             let permit = match Arc::clone(&slots).try_acquire_owned() {
                 Ok(permit) => permit,
-                Err(TryAcquireError::NoPermits) => {
-                    drop(stream);
-                    continue;
-                }
+                Err(TryAcquireError::NoPermits) => continue,
                 Err(TryAcquireError::Closed) => {
                     return Err(io::Error::other(TryAcquireError::Closed));
                 }
@@ -158,11 +150,10 @@ impl ExtensionLink {
             out: out.clone(),
             pending: Atom::default(),
         });
-        let claimed = self.live.try_update(|current| match current {
+        let Some(previous) = self.live.try_update(|current| match current {
             Some(held) if held.rank >= rank => None,
             _ => Some(current.replace(Arc::clone(&live))),
-        });
-        let Some(previous) = claimed else {
+        }) else {
             let _ = write
                 .write_all(b"{\"type\":\"status\",\"connection\":\"other_browser\"}\n")
                 .await;
@@ -194,18 +185,14 @@ impl ExtensionLink {
             let Ok(reply) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
-            let Some(call) = reply["id"].as_str().filter(|_| reply["type"] == "result") else {
-                continue;
-            };
-            if let Some(waiting) = live.answer(call) {
+            if let Some(call) = reply["id"].as_str().filter(|_| reply["type"] == "result")
+                && let Some(waiting) = live.answer(call)
+            {
                 let _ = waiting.send(reply);
             }
         }
         self.live.update(|current| {
-            if current
-                .as_ref()
-                .is_some_and(|current| current.id == live.id)
-            {
+            if current.as_ref().is_some_and(|cur| cur.id == live.id) {
                 *current = None;
             }
         });
@@ -215,12 +202,10 @@ impl ExtensionLink {
     }
 
     async fn turn_ended(&self, session: &str, turn: &str) {
-        let out = self
-            .live
-            .read(|live| live.as_ref().map(|live| live.out.clone()));
-        if let Some(out) = out {
-            let frame = json!({"type": "turn_ended", "session": session, "turn": turn});
-            let _ = out.send(frame.to_string()).await;
+        if let Some(out) = self.live.read(|live| live.as_ref().map(|l| l.out.clone())) {
+            let _ = out
+                .send(json!({"type": "turn_ended", "session": session, "turn": turn}).to_string())
+                .await;
         }
     }
 
@@ -241,7 +226,6 @@ impl ExtensionLink {
         if let Some(authorization) = authorization {
             frame["authorization"] = authorization;
         }
-        let frame = frame.to_string();
         let Some(live) = self.browser().await else {
             return self.missing().await;
         };
@@ -251,30 +235,30 @@ impl ExtensionLink {
             pending.insert(call.clone(), Arc::clone(&waiting));
         });
         drop(waiting);
-        let out = live.out.clone();
-        let live = Arc::downgrade(&live);
-        let sent_and_answered = nanocode_platform::timeout(STEP_TIMEOUT, async {
-            if out.send(frame).await.is_err() {
+        let (out, weak) = (live.out.clone(), Arc::downgrade(&live));
+        drop(live);
+        let outcome = nanocode_platform::timeout(STEP_TIMEOUT, async {
+            if out.send(frame.to_string()).await.is_err() {
                 return None;
             }
             Some(receiver.await)
         })
         .await;
-        let reply = match sent_and_answered {
+        let reply = match outcome {
+            Ok(Some(Ok(reply))) => reply,
             Ok(None) => {
-                if let Some(live) = live.upgrade() {
+                if let Some(live) = weak.upgrade() {
                     drop(live.answer(&call));
                 }
                 return self.missing().await;
             }
-            Ok(Some(Ok(reply))) => reply,
             Ok(Some(Err(_))) => {
                 return ToolOutput::error(
                     "The browser disconnected during this step; whether it took effect is unknown. Take a snapshot before trying again.",
                 );
             }
             Err(_) => {
-                if let Some(live) = live.upgrade() {
+                if let Some(live) = weak.upgrade() {
                     drop(live.answer(&call));
                 }
                 return ToolOutput::error(
@@ -282,18 +266,14 @@ impl ExtensionLink {
                 );
             }
         };
-        let summary = reply["summary"]
-            .as_str()
-            .unwrap_or("Browser step")
-            .to_owned();
         if reply["ok"] == true {
+            let summary = reply["summary"].as_str().unwrap_or("Browser step");
             ToolOutput::text(summary).with_structured_result(reply["result"].clone())
         } else {
             ToolOutput::error(
                 reply["error"]
                     .as_str()
-                    .unwrap_or("The browser step failed.")
-                    .to_owned(),
+                    .unwrap_or("The browser step failed."),
             )
         }
     }
@@ -337,22 +317,19 @@ impl Tool for ExtensionTool {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let output: ToolResult = {
-                let mut input: Value = input.decode_json()?;
-                let authorization = self.authorization.map(|key| {
-                    input
-                        .as_object_mut()
-                        .and_then(|object| object.remove(key))
-                        .unwrap_or(Value::Null)
-                });
-                if !input.is_object() || input.to_string().len() > MAX_INPUT {
-                    return Ok(ToolOutput::error(
-                        "expected browser arguments of at most 32 KiB",
-                    ));
-                }
-                Ok(self.link.step(context, input, authorization).await)
-            };
-            output
+            let mut input: Value = input.decode_json()?;
+            let authorization = self.authorization.map(|key| {
+                input
+                    .as_object_mut()
+                    .and_then(|object| object.remove(key))
+                    .unwrap_or(Value::Null)
+            });
+            if !input.is_object() || input.to_string().len() > MAX_INPUT {
+                return Ok(ToolOutput::error(
+                    "expected browser arguments of at most 32 KiB",
+                ));
+            }
+            Ok(self.link.step(context, input, authorization).await)
         })
     }
 
@@ -370,11 +347,8 @@ impl Tool for ExtensionTool {
         Self: 'async_trait,
     {
         Box::pin(async move {
-            let output: Result<(), ToolError> = {
-                self.link.turn_ended(session_id, turn_id).await;
-                Ok(())
-            };
-            output
+            self.link.turn_ended(session_id, turn_id).await;
+            Ok(())
         })
     }
 }
@@ -383,8 +357,8 @@ fn emit(message: &[u8]) -> bool {
     write_body(&mut io::stdout().lock(), message).is_ok()
 }
 
-fn forward(stream: net::UnixStream, browser: &Receiver<Vec<u8>>) -> io::Result<bool> {
-    let reader = stream.try_clone()?;
+fn forward(mut writer: net::UnixStream, browser: &Receiver<Vec<u8>>) -> io::Result<bool> {
+    let reader = writer.try_clone()?;
     let (closed, done) = sync_channel::<()>(1);
     let reading = thread::spawn(move || {
         for line in io::BufReader::new(reader).lines() {
@@ -395,20 +369,18 @@ fn forward(stream: net::UnixStream, browser: &Receiver<Vec<u8>>) -> io::Result<b
         }
         let _ = closed.send(());
     });
-    let mut writer = stream;
     let mut gone = false;
     loop {
         match browser.recv_timeout(Duration::from_millis(250)) {
-            Ok(message) => {
+            Ok(message)
                 if writer
                     .write_all(&message)
                     .and_then(|()| writer.write_all(b"\n"))
-                    .is_err()
-                {
-                    break;
-                }
+                    .is_err() =>
+            {
+                break;
             }
-            Err(RecvTimeoutError::Timeout) => {}
+            Ok(_) | Err(RecvTimeoutError::Timeout) => {}
             Err(RecvTimeoutError::Disconnected) => {
                 gone = true;
                 break;
@@ -427,36 +399,34 @@ pub fn relay_host(claimed: impl Fn() -> bool, socket: &Path) -> io::Result<()> {
     let (from_browser, browser) = sync_channel::<Vec<u8>>(16);
     thread::spawn(move || {
         let mut stdin = io::stdin().lock();
-        loop {
-            let Ok(message) = read_body(&mut stdin) else {
-                std::process::exit(0);
-            };
+        while let Ok(message) = read_body(&mut stdin) {
             if from_browser.send(message).is_err() {
-                std::process::exit(0);
+                break;
             }
         }
+        std::process::exit(0);
     });
     let mut reported = "";
     loop {
         let status = if !claimed() {
             "unclaimed"
-        } else {
-            match net::UnixStream::connect(socket) {
-                Ok(stream) => {
-                    reported = "";
-                    if forward(stream, &browser)? {
-                        return Ok(());
-                    }
-                    thread::sleep(REDIAL);
-                    continue;
-                }
-                Err(_) => "hand_offline",
+        } else if let Ok(stream) = net::UnixStream::connect(socket) {
+            reported = "";
+            if forward(stream, &browser)? {
+                return Ok(());
             }
+            thread::sleep(REDIAL);
+            continue;
+        } else {
+            "hand_offline"
         };
         if status != reported {
             reported = status;
-            let message = json!({"type": "status", "connection": status}).to_string();
-            if !emit(message.as_bytes()) {
+            if !emit(
+                json!({"type": "status", "connection": status})
+                    .to_string()
+                    .as_bytes(),
+            ) {
                 return Ok(());
             }
         }

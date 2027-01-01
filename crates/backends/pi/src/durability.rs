@@ -32,8 +32,14 @@ pub struct PiCheckpointPayload {
     pub last_est_tokens: u64,
 }
 
+pub(crate) fn resolve_cache_retention(
+    one_hour: bool,
+    retention: Option<CacheRetention>,
+) -> Option<CacheRetention> {
+    retention.or_else(|| one_hour.then_some(CacheRetention::Long))
+}
+
 impl PiCheckpointPayload {
-    #[must_use]
     pub fn new(model: String, thinking: Thinking, messages: Vec<PiMessage>) -> Self {
         Self {
             format: FORMAT.to_owned(),
@@ -49,10 +55,8 @@ impl PiCheckpointPayload {
         }
     }
 
-    #[must_use]
     pub fn resolved_cache_retention(&self) -> Option<CacheRetention> {
-        self.cache_retention
-            .or_else(|| self.cache_one_hour.then_some(CacheRetention::Long))
+        resolve_cache_retention(self.cache_one_hour, self.cache_retention)
     }
 
     pub fn to_value(&self) -> Value {
@@ -60,7 +64,6 @@ impl PiCheckpointPayload {
     }
 }
 
-#[must_use]
 pub const fn thinking_str(thinking: Thinking) -> &'static str {
     match thinking {
         Thinking::None => "none",
@@ -73,7 +76,6 @@ pub const fn thinking_str(thinking: Thinking) -> &'static str {
     }
 }
 
-#[must_use]
 pub fn parse_thinking(raw: &str) -> Option<Thinking> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "none" | "off" => Some(Thinking::None),
@@ -88,46 +90,52 @@ pub fn parse_thinking(raw: &str) -> Option<Thinking> {
     }
 }
 
-#[must_use]
 pub fn decode_messages(checkpoint: &Value) -> Vec<PiMessage> {
     checkpoint
         .get("messages")
-        .and_then(|val| serde_json::from_value::<Vec<PiMessage>>(val.clone()).ok())
+        .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default()
 }
 
-#[must_use]
-pub fn prompt_messages(messages: &[PiMessage]) -> Vec<PromptMessage> {
-    let mut out = Vec::new();
-    for msg in messages {
-        match msg {
-            PiMessage::User { content } => {
-                let text = join_text(content);
-                if !text.is_empty() {
-                    out.push(PromptMessage::user(text));
-                }
-            }
-            PiMessage::Assistant { content, .. } => {
-                let text = join_text(content);
-                if !text.is_empty() {
-                    out.push(PromptMessage::assistant(text));
-                }
-            }
-            PiMessage::ToolResult { .. } => {}
-        }
-    }
-    out
-}
-
-fn join_text(content: &[PiContent]) -> String {
+pub(crate) fn join_text(content: &[PiContent], sep: &str) -> String {
     content
         .iter()
-        .filter_map(|block| match block {
+        .filter_map(|b| match b {
             PiContent::Text { text } => Some(text.as_str()),
             _ => None,
         })
         .collect::<Vec<_>>()
-        .join("\n")
+        .join(sep)
+}
+
+fn map_text_messages<T>(
+    messages: &[PiMessage],
+    user: fn(String) -> T,
+    asst: fn(String) -> T,
+) -> Vec<T> {
+    messages
+        .iter()
+        .filter_map(|m| {
+            let (is_user, c) = match m {
+                PiMessage::User { content } => (true, content),
+                PiMessage::Assistant { content, .. } => (false, content),
+                PiMessage::ToolResult { .. } => return None,
+            };
+            let text = join_text(c, "\n");
+            (!text.is_empty()).then(|| if is_user { user(text) } else { asst(text) })
+        })
+        .collect()
+}
+
+pub fn prompt_messages(messages: &[PiMessage]) -> Vec<PromptMessage> {
+    map_text_messages(messages, PromptMessage::user, PromptMessage::assistant)
+}
+
+fn resolve_thinking(cp: &Value, model: &str) -> Thinking {
+    cp.get("thinking")
+        .and_then(Value::as_str)
+        .and_then(parse_thinking)
+        .unwrap_or_else(|| crate::types::default_thinking_for_model(model))
 }
 
 pub struct PiCheckpointFormat;
@@ -137,72 +145,50 @@ impl CheckpointFormat for PiCheckpointFormat {
         HarnessFamily::new(FAMILY)
     }
 
-    fn owns(&self, checkpoint: &Value) -> bool {
-        checkpoint.get("format").and_then(Value::as_str) == Some(FORMAT)
+    fn owns(&self, cp: &Value) -> bool {
+        cp.get("format").and_then(Value::as_str) == Some(FORMAT)
     }
 
-    fn encode(&self, checkpoint: Value) -> DurableResult<EncodedPayload> {
-        EncodedPayload::encode(&checkpoint)
+    fn encode(&self, cp: Value) -> DurableResult<EncodedPayload> {
+        EncodedPayload::encode(&cp)
     }
 
     fn session_checkpoint(
         &self,
-        record: &SessionRecord,
-        checkpoint: Value,
+        rec: &SessionRecord,
+        cp: Value,
     ) -> DurableResult<SessionCheckpoint> {
-        let model = checkpoint
+        let model = cp
             .get("model")
             .and_then(Value::as_str)
-            .map(|name| ModelSelection::new(HarnessFamily::new(FAMILY), name))
-            .unwrap_or_else(|| record.model.clone());
-        let thinking = checkpoint
-            .get("thinking")
-            .and_then(Value::as_str)
-            .and_then(parse_thinking)
-            .unwrap_or_else(|| crate::types::default_thinking_for_model(&model.model));
+            .map(|n| ModelSelection::new(HarnessFamily::new(FAMILY), n))
+            .unwrap_or_else(|| rec.model.clone());
+        let thinking = resolve_thinking(&cp, &model.model);
         Ok(SessionCheckpoint::native(
-            record.session_id.clone(),
+            rec.session_id.clone(),
             model,
             thinking,
-            record.lineage.clone(),
-            record.session_id.clone(),
+            rec.lineage.clone(),
+            rec.session_id.clone(),
             None,
             true,
-            checkpoint,
+            cp,
         ))
     }
 
-    fn thinking(&self, record: &SessionRecord, checkpoint: &Value) -> DurableResult<Thinking> {
-        let model_name = checkpoint
+    fn thinking(&self, rec: &SessionRecord, cp: &Value) -> DurableResult<Thinking> {
+        let model = cp
             .get("model")
             .and_then(Value::as_str)
-            .unwrap_or(record.model.model.as_str());
-        Ok(checkpoint
-            .get("thinking")
-            .and_then(Value::as_str)
-            .and_then(parse_thinking)
-            .unwrap_or_else(|| crate::types::default_thinking_for_model(model_name)))
+            .unwrap_or(rec.model.model.as_str());
+        Ok(resolve_thinking(cp, model))
     }
 
-    fn transcript(&self, checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
-        let mut items = Vec::new();
-        for msg in decode_messages(checkpoint) {
-            match msg {
-                PiMessage::User { content } => {
-                    let text = join_text(&content);
-                    if !text.is_empty() {
-                        items.push(TranscriptItem::User(text));
-                    }
-                }
-                PiMessage::Assistant { content, .. } => {
-                    let text = join_text(&content);
-                    if !text.is_empty() {
-                        items.push(TranscriptItem::Assistant(text));
-                    }
-                }
-                PiMessage::ToolResult { .. } => {}
-            }
-        }
-        items
+    fn transcript(&self, cp: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
+        map_text_messages(
+            &decode_messages(cp),
+            TranscriptItem::User,
+            TranscriptItem::Assistant,
+        )
     }
 }

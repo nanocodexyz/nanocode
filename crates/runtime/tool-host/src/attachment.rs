@@ -1,34 +1,32 @@
-use std::{any::Any, path::PathBuf, sync::Arc};
+use std::{any::Any, fmt, path::PathBuf, sync::Arc};
 
 use nanocode_code_mode::remote::CodeModeExecutors;
 use nanocode_tool_contracts::ToolError;
 use serde_json::Value;
 
-use crate::host::RoutingCatalog;
+use crate::{embedded::HostFuture, host::RoutingCatalog};
 
 pub const ATTACHMENT_REVOKED_REASON: &str =
     "attachment endpoint permanently revoked this attachment";
 
 pub trait ProcessRouteStore: Send + Sync {
-    fn load<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        session_id: &'life1 str,
-    ) -> std::pin::Pin<
-        Box<dyn Future<Output = Result<Option<Value>, ToolError>> + Send + 'async_trait>,
-    >
+    fn load<'a, 'b, 'r>(
+        &'a self,
+        session_id: &'b str,
+    ) -> HostFuture<'r, Result<Option<Value>, ToolError>>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait;
-    fn save<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        session_id: &'life1 str,
+        'a: 'r,
+        'b: 'r,
+        Self: 'r;
+    fn save<'a, 'b, 'r>(
+        &'a self,
+        session_id: &'b str,
         routes: Value,
-    ) -> std::pin::Pin<Box<dyn Future<Output = Result<(), ToolError>> + Send + 'async_trait>>
+    ) -> HostFuture<'r, Result<(), ToolError>>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait;
+        'a: 'r,
+        'b: 'r,
+        Self: 'r;
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -41,11 +39,8 @@ pub enum RemoteMode {
 #[non_exhaustive]
 pub enum AttachmentCallOutcome {
     Completed,
-
     Unavailable,
-
     Ambiguous,
-
     Cancelled,
 }
 
@@ -64,24 +59,19 @@ impl AttachmentCallOutcome {
 #[non_exhaustive]
 pub enum AttachmentError {
     Authentication(Box<str>),
-
     Catalog(Box<str>),
-
     Fenced(Box<str>),
-
     Transport(Box<str>),
-
     Timeout {
         runner: Box<str>,
         call_id: Box<str>,
         outcome: AttachmentCallOutcome,
     },
-
     Closed,
 }
 
-impl std::fmt::Display for AttachmentError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for AttachmentError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Authentication(value) => {
                 write!(formatter, "attachment authentication failed: {value}")

@@ -1,12 +1,13 @@
 mod state;
 
-use crate::app::{App, AppEvent};
-use crate::host::Route;
-use crate::tempo::Tempo;
-use nanocode::agent::input::PromptMessageRole;
-use nanocode::antigravity::FAMILY;
+use crate::{
+    app::{App, AppEvent},
+    host::Route,
+    tempo::Tempo,
+};
 use nanocode::{
     Agent, ClaudeModel, Model, ModelSelection, ModelTransport, NanocodeError, SessionTitle,
+    agent::input::PromptMessageRole, antigravity::FAMILY,
 };
 use nanocode_sync::{mpsc::UnboundedSender, watch};
 use nanocode_tui::transcript::NoticeLevel;
@@ -31,9 +32,7 @@ fn title_model(model: &ModelSelection, route: Route) -> ModelSelection {
 const fn title_timing(route: Route) -> TitleTiming {
     match route {
         Route::Offline => TitleTiming::BetweenTurns,
-        Route::Native | Route::Tempo | Route::Boundless | Route::OpenCodeGo | Route::OpenRouter => {
-            TitleTiming::WithTheTurn
-        }
+        _ => TitleTiming::WithTheTurn,
     }
 }
 
@@ -92,15 +91,17 @@ impl App {
 
     pub(crate) fn read_title(&mut self, agent: &Agent, first_prompt: Option<&String>) {
         let session = agent.session_id().to_owned();
-        let timing = title_timing(self.route);
-        let first_prompt = first_prompt.map(String::as_str);
-        let chosen = match Naming::open(&mut self.naming, &session, first_prompt, timing) {
+        let chosen = match Naming::open(
+            &mut self.naming,
+            &session,
+            first_prompt.map(String::as_str),
+            title_timing(self.route),
+        ) {
             Opened::Kept => return,
             Opened::Read => None,
             Opened::Choose(title) => Some(title),
         };
-        let agent = agent.clone();
-        let tx = self.tx.clone();
+        let (agent, tx) = (agent.clone(), self.tx.clone());
         nanocode_platform::spawn_task(async move {
             let result = match chosen {
                 Some(title) => agent.set_title(SessionTitle::Chosen(title)).await,
@@ -115,8 +116,10 @@ impl App {
 
     pub(crate) fn name_session(&mut self, agent: &Agent, prompt: &str) {
         let timing = title_timing(self.route);
-        if let Some(naming) = self.naming.as_mut()
-            && let Some(prompt) = naming.prompted(agent.session_id(), prompt, timing)
+        if let Some(prompt) = self
+            .naming
+            .as_mut()
+            .and_then(|n| n.prompted(agent.session_id(), prompt, timing))
         {
             self.generate_title(agent.clone(), prompt);
         }
@@ -134,10 +137,12 @@ impl App {
     }
 
     fn generate_title(&self, agent: Agent, prompt: String) {
-        let session = agent.session_id().to_owned();
-        let route = self.route;
-        let model = title_model(&self.model, route);
-        let tx = self.tx.clone();
+        let (session, route, model, tx) = (
+            agent.session_id().to_owned(),
+            self.route,
+            title_model(&self.model, self.route),
+            self.tx.clone(),
+        );
         nanocode_platform::spawn_task(async move {
             let result = match title_of(&agent, prompt, model, route).await {
                 Ok(Some(title)) => agent.set_title(SessionTitle::Generated(title)).await,
@@ -163,10 +168,12 @@ impl App {
         if title.is_empty() {
             self.flash("naming the session…");
         }
-        let session = agent.session_id().to_owned();
-        let route = self.route;
-        let model = title_model(&self.model, route);
-        let tx = self.tx.clone();
+        let (session, route, model, tx) = (
+            agent.session_id().to_owned(),
+            self.route,
+            title_model(&self.model, self.route),
+            self.tx.clone(),
+        );
         nanocode_platform::spawn_task(async move {
             let result = async {
                 let title = if title.is_empty() {
@@ -174,11 +181,9 @@ impl App {
                         .transcript()
                         .await?
                         .iter()
-                        .map(|message| match message.role() {
-                            PromptMessageRole::User => format!("User: {}", message.content()),
-                            PromptMessageRole::Assistant => {
-                                format!("Assistant: {}", message.content())
-                            }
+                        .map(|m| match m.role() {
+                            PromptMessageRole::User => format!("User: {}", m.content()),
+                            PromptMessageRole::Assistant => format!("Assistant: {}", m.content()),
                         })
                         .collect::<Vec<_>>()
                         .join("\n\n");
@@ -204,7 +209,7 @@ impl App {
         if self
             .naming
             .as_ref()
-            .is_none_or(|naming| naming.session() != Some(session))
+            .is_none_or(|n| n.session() != Some(session))
         {
             return;
         }

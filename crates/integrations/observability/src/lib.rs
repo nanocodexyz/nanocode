@@ -3,37 +3,41 @@
 
 extern crate self as nanocode_observability;
 
-mod batch;
-mod cli;
 pub mod env_filter;
 mod file;
 pub mod filter;
 pub mod format;
-mod json;
 mod layer;
 mod metrics;
 mod model;
 mod otlp;
 mod otlp_http;
 mod pattern;
-mod pretty;
 mod protobuf;
-mod style;
 pub mod subscriber;
 mod trace;
-mod writer;
 
-use std::{borrow::Cow, fs::OpenOptions, io, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    borrow::Cow,
+    fs::OpenOptions,
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        mpsc::{Receiver, SyncSender, TryRecvError, TrySendError, sync_channel},
+    },
+    time::{Duration, Instant},
+};
 
-pub use batch::{BatchConfig, BatchSpanProcessor, SpanExporter};
-pub use cli::ObservabilityOutputArgs;
+use nanocode_arguments::{Argument, Choice, Group, Matches, Parser};
+
 pub use layer::{OtelLayer, OtelSpan, add_link, span_context};
 pub use model::{
     Event, ExportError, KeyValue, Resource, Scope, SpanContext, SpanData, SpanKind, Status, Text,
     Value,
 };
 pub use otlp_http::{OtlpError, SpanExporter as OtlpSpanExporter};
-pub use trace::{SpanProcessor, Tracer};
+pub use trace::{BatchConfig, BatchSpanProcessor, SpanExporter, SpanProcessor, Tracer};
 
 use crate::{
     filter::{And, FilterFn, ParseError},
@@ -46,42 +50,19 @@ pub const DEFAULT_FILTER: &str = "warn,nanocode=info,nanocode_backend_codex=info
 pub const METRICS_TARGET: &str = "nc_metrics";
 pub const TUI_TARGET: &str = "nanocode_tui";
 
-const SCHEMA_URL: &str = "https://opentelemetry.io/schemas/1.42.0";
-const SERVICE_VERSION: &str = "service.version";
-const DEPLOYMENT_ENVIRONMENT_NAME: &str = "deployment.environment.name";
-const PROCESS_PID: &str = "process.pid";
-const PROCESS_EXECUTABLE_PATH: &str = "process.executable.path";
-const EXECUTABLE_MODIFIED: &str = "nanocode.executable.modified";
-const LOCAL_LOG_BUFFERED_LINES_LIMIT: usize = 4_096;
-const SERVICE_NAME: &str = "service.name";
-const TELEMETRY_SDK_NAME: &str = "telemetry.sdk.name";
-const TELEMETRY_SDK_LANGUAGE: &str = "telemetry.sdk.language";
-const TELEMETRY_SDK_VERSION: &str = "telemetry.sdk.version";
-const TELEMETRY_SDK: (&str, &str, &str) = ("opentelemetry", "rust", "0.32.1");
-const OTEL_SERVICE_NAME: &str = "OTEL_SERVICE_NAME";
-const OTEL_RESOURCE_ATTRIBUTES: &str = "OTEL_RESOURCE_ATTRIBUTES";
-const UNKNOWN_SERVICE: &str = "unknown_service";
-const METER_SCOPE: &str = "tracing/tracing-opentelemetry";
-const METER_SCOPE_VERSION: &str = "0.33.0";
-const TRACER_SHUTDOWN_DEFAULT: Duration = Duration::from_secs(5);
-
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum LogFormat {
     Pretty,
-
     #[default]
     Compact,
-
     Json,
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum Telemetry {
     Off,
-
     #[default]
     Agent,
-
     All,
 }
 
@@ -89,10 +70,130 @@ pub enum Telemetry {
 pub enum LogOutput {
     #[default]
     Stderr,
-
     File(PathBuf),
-
     Disabled,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObservabilityOutputArgs {
+    log_filter: Option<String>,
+    log_format: LogFormat,
+    log_file: Option<PathBuf>,
+    telemetry: Option<Telemetry>,
+    otel_endpoint: Option<String>,
+    otel_environment: String,
+}
+
+const LOG_FORMATS: [LogFormat; 3] = [LogFormat::Pretty, LogFormat::Compact, LogFormat::Json];
+const LOG_FORMAT_CHOICES: [Choice; 3] = [
+    Choice::new("pretty"),
+    Choice::new("compact"),
+    Choice::new("json"),
+];
+const TELEMETRIES: [Telemetry; 3] = [Telemetry::Off, Telemetry::Agent, Telemetry::All];
+const TELEMETRY_CHOICES: [Choice; 3] = [
+    Choice::new("off").help("Record no traces or metrics"),
+    Choice::new("agent")
+        .help("Agent turns, model calls, tools and durable writes, plus terminal frame metrics"),
+    Choice::new("all")
+        .help("Agent work and a span for every terminal frame, layout, render and draw"),
+];
+
+impl ObservabilityOutputArgs {
+    pub const ARGUMENTS: Group = Group::named(
+        "ObservabilityOutputArgs",
+        &[
+            Argument::value("log_filter", "LOG_FILTER", Parser::NonEmptyText)
+                .long("log")
+                .env("NANOCODE_LOG")
+                .global()
+                .help("Tracing filter in RUST_LOG syntax for the log file and OpenTelemetry export"),
+            Argument::value("log_format", "LOG_FORMAT", Parser::Choice(&LOG_FORMAT_CHOICES))
+                .long("log-format")
+                .env("NANOCODE_LOG_FORMAT")
+                .global()
+                .default("compact"),
+            Argument::value("log_file", "LOG_FILE", Parser::Path)
+                .long("log-file")
+                .env("NANOCODE_LOG_FILE")
+                .global()
+                .help("Write tracing logs to this file"),
+            Argument::value("telemetry", "TELEMETRY", Parser::Choice(&TELEMETRY_CHOICES))
+                .long("telemetry")
+                .env("NANOCODE_TELEMETRY")
+                .global()
+                .help(
+                    "OpenTelemetry traces and metrics to record locally and export [default: agent, and off for nanocode hand]",
+                ),
+            Argument::value("otel_endpoint", "OTEL_ENDPOINT", Parser::NonEmptyText)
+                .long("otel-endpoint")
+                .env("OTEL_EXPORTER_OTLP_ENDPOINT")
+                .global()
+                .help("OTLP/HTTP collector base URL for trace and metric export"),
+            Argument::value("otel_environment", "OTEL_ENVIRONMENT", Parser::NonEmptyText)
+                .long("otel-environment")
+                .env("OTEL_DEPLOYMENT_ENVIRONMENT")
+                .global()
+                .default("development"),
+        ],
+    );
+
+    #[must_use]
+    pub fn from_matches(matches: &Matches) -> Self {
+        Self {
+            log_filter: matches.text("log_filter"),
+            log_format: LOG_FORMATS[matches.choice("log_format").expect("log_format default")],
+            log_file: matches.path("log_file"),
+            telemetry: matches.choice("telemetry").map(|i| TELEMETRIES[i]),
+            otel_endpoint: matches.text("otel_endpoint"),
+            otel_environment: matches
+                .text("otel_environment")
+                .expect("otel_environment default"),
+        }
+    }
+
+    #[must_use]
+    pub fn log_file(&self) -> Option<&Path> {
+        self.log_file.as_deref()
+    }
+
+    #[must_use]
+    pub fn log_filter(&self) -> Option<&str> {
+        self.log_filter.as_deref()
+    }
+
+    #[must_use]
+    pub const fn enabled(&self) -> bool {
+        self.otel_endpoint.is_some() || self.log_file.is_some() || self.log_filter.is_some()
+    }
+
+    #[must_use]
+    pub fn builder(
+        &self,
+        service_name: impl Into<String>,
+        service_version: impl Into<String>,
+        default_output: LogOutput,
+        default_telemetry: Telemetry,
+    ) -> ObservabilityBuilder {
+        let output = self
+            .log_file
+            .clone()
+            .map_or(default_output, LogOutput::File);
+        let mut builder = ObservabilityBuilder::new(service_name, service_version)
+            .format(self.log_format)
+            .output(output)
+            .environment(self.otel_environment.clone())
+            .telemetry(self.telemetry.unwrap_or(default_telemetry));
+        if let Some(filter) = &self.log_filter {
+            builder = builder
+                .filter(format!("{filter},{METRICS_TARGET}=off"))
+                .otel_filter(format!("{filter},{METRICS_TARGET}=info"));
+        }
+        if let Some(endpoint) = &self.otel_endpoint {
+            builder = builder.otlp_endpoint(endpoint.clone());
+        }
+        builder
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -115,7 +216,7 @@ pub struct ObservabilityGuard {
     meter_provider: Option<Arc<Meter>>,
     shutdown_timeout: Option<Duration>,
     threads: ExporterThreads,
-    _writer: Option<writer::WriterGuard>,
+    _writer: Option<WriterGuard>,
 }
 
 type Start = Box<dyn FnOnce() + Send>;
@@ -134,34 +235,25 @@ impl ExporterThreads {
 #[derive(Debug)]
 pub enum ObservabilityError {
     Filter(ParseError),
-
     Output(io::Error),
-
     LocalFile(PathBuf, io::Error),
-
     Otlp(OtlpError),
-
     OTelSdk(ExportError),
-
     Subscriber,
 }
 
 impl std::fmt::Display for ObservabilityError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Filter(value) => write!(formatter, "invalid tracing filter: {value}"),
-            Self::Output(value) => write!(formatter, "failed to open tracing output: {value}"),
-            Self::LocalFile(path, value) => {
-                write!(formatter, "cannot write {}: {value}", path.display())
-            }
-            Self::Otlp(value) => write!(formatter, "failed to configure OTLP exporter: {value}"),
-            Self::OTelSdk(value) => write!(
-                formatter,
-                "failed to flush or shut down the OpenTelemetry exporter: {value}"
+            Self::Filter(v) => write!(f, "invalid tracing filter: {v}"),
+            Self::Output(v) => write!(f, "failed to open tracing output: {v}"),
+            Self::LocalFile(p, v) => write!(f, "cannot write {}: {v}", p.display()),
+            Self::Otlp(v) => write!(f, "failed to configure OTLP exporter: {v}"),
+            Self::OTelSdk(v) => write!(
+                f,
+                "failed to flush or shut down the OpenTelemetry exporter: {v}"
             ),
-            Self::Subscriber => {
-                formatter.write_str("a global tracing subscriber is already installed")
-            }
+            Self::Subscriber => f.write_str("a global tracing subscriber is already installed"),
         }
     }
 }
@@ -169,36 +261,33 @@ impl std::fmt::Display for ObservabilityError {
 impl std::error::Error for ObservabilityError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Filter(value) => Some(value),
-            Self::Output(value) | Self::LocalFile(_, value) => Some(value),
-            Self::Otlp(value) => Some(value),
-            Self::OTelSdk(value) => Some(value),
-            _ => None,
+            Self::Filter(v) => Some(v),
+            Self::Output(v) | Self::LocalFile(_, v) => Some(v),
+            Self::Otlp(v) => Some(v),
+            Self::OTelSdk(v) => Some(v),
+            Self::Subscriber => None,
         }
     }
 }
 
 impl From<ParseError> for ObservabilityError {
-    fn from(source: ParseError) -> Self {
-        Self::Filter(source)
+    fn from(s: ParseError) -> Self {
+        Self::Filter(s)
     }
 }
-
 impl From<io::Error> for ObservabilityError {
-    fn from(source: io::Error) -> Self {
-        Self::Output(source)
+    fn from(s: io::Error) -> Self {
+        Self::Output(s)
     }
 }
-
 impl From<OtlpError> for ObservabilityError {
-    fn from(source: OtlpError) -> Self {
-        Self::Otlp(source)
+    fn from(s: OtlpError) -> Self {
+        Self::Otlp(s)
     }
 }
-
 impl From<ExportError> for ObservabilityError {
-    fn from(source: ExportError) -> Self {
-        Self::OTelSdk(source)
+    fn from(s: ExportError) -> Self {
+        Self::OTelSdk(s)
     }
 }
 
@@ -278,7 +367,7 @@ impl ObservabilityBuilder {
         nanocode_tls::install_default_rustls_crypto_provider();
         let (fmt_layer, writer_guard) = match self.writer()? {
             Some(output) => {
-                let (writer, guard) = writer::spawn(output, LOCAL_LOG_BUFFERED_LINES_LIMIT)?;
+                let (writer, guard) = spawn_writer(output, 4_096)?;
                 let filter = filter::scope(self.filter.as_str())?;
                 let format = match self.format {
                     LogFormat::Pretty => Format::Pretty,
@@ -305,14 +394,13 @@ impl ObservabilityBuilder {
                     version: None,
                 };
                 let files = directory
-                    .map(|directory| {
-                        file::Exporters::create(directory, &resource, &tracer_scope, &mut threads)
-                            .map_err(|error| ObservabilityError::LocalFile(directory.into(), error))
+                    .map(|dir| {
+                        file::Exporters::create(dir, &resource, &tracer_scope, &mut threads)
+                            .map_err(|e| ObservabilityError::LocalFile(dir.into(), e))
                     })
                     .transpose()?;
-                let (traces, metrics) = files.map_or((None, None), |files| {
-                    (Some(files.traces), Some(files.metrics))
-                });
+                let (traces, metrics) =
+                    files.map_or((None, None), |f| (Some(f.traces), Some(f.metrics)));
                 (
                     Some(tracer_provider(endpoint, traces, &resource, tracer_scope)?),
                     Some(meter_provider(endpoint, metrics, &resource, &mut threads)?),
@@ -321,32 +409,36 @@ impl ObservabilityBuilder {
             _ => (None, None),
         };
         let terminal = self.telemetry == Telemetry::All;
-        let tracing_layer = match &tracer_provider {
-            Some(provider) => Some(Filtered::new(
-                OtelLayer::new(provider.clone()),
-                And(
-                    filter::scope(self.otel_filter.as_str())?,
-                    FilterFn(move |metadata: &nanocode_trace::Metadata<'_>| {
-                        metadata.target() != METRICS_TARGET
-                            && (terminal || !terminal_target(metadata.target()))
-                    }),
-                ),
-            )),
-            None => None,
-        };
-        let metrics_layer = match &meter_provider {
-            Some(provider) => Some(Filtered::nested(
-                MetricsLayer::new(Arc::clone(provider)),
-                MetricsFilter,
-                And(
-                    filter::scope(self.otel_filter.as_str())?,
-                    FilterFn(move |metadata: &nanocode_trace::Metadata<'_>| {
-                        terminal || !terminal_target(metadata.target())
-                    }),
-                ),
-            )),
-            None => None,
-        };
+        let tracing_layer = tracer_provider
+            .as_ref()
+            .map(|provider| {
+                Ok::<_, ObservabilityError>(Filtered::new(
+                    OtelLayer::new(provider.clone()),
+                    And(
+                        filter::scope(self.otel_filter.as_str())?,
+                        FilterFn(move |meta: &nanocode_trace::Metadata<'_>| {
+                            meta.target() != METRICS_TARGET
+                                && (terminal || !terminal_target(meta.target()))
+                        }),
+                    ),
+                ))
+            })
+            .transpose()?;
+        let metrics_layer = meter_provider
+            .as_ref()
+            .map(|provider| {
+                Ok::<_, ObservabilityError>(Filtered::nested(
+                    MetricsLayer::new(Arc::clone(provider)),
+                    MetricsFilter,
+                    And(
+                        filter::scope(self.otel_filter.as_str())?,
+                        FilterFn(move |meta: &nanocode_trace::Metadata<'_>| {
+                            terminal || !terminal_target(meta.target())
+                        }),
+                    ),
+                ))
+            })
+            .transpose()?;
         init(Registry::new([fmt_layer, tracing_layer, metrics_layer]))?;
         nanocode_trace::callsite::rebuild_interest_cache();
         Ok(ObservabilityGuard {
@@ -358,7 +450,7 @@ impl ObservabilityBuilder {
         })
     }
 
-    fn writer(&self) -> Result<Option<Box<dyn io::Write + Send>>, ObservabilityError> {
+    fn writer(&self) -> Result<Option<Box<dyn Write + Send>>, ObservabilityError> {
         match &self.output {
             LogOutput::Stderr => Ok(Some(Box::new(io::stderr()))),
             LogOutput::File(path) => {
@@ -366,7 +458,7 @@ impl ObservabilityBuilder {
                     .parent()
                     .map_or(Ok(()), std::fs::create_dir_all)
                     .and_then(|()| OpenOptions::new().create(true).append(true).open(path))
-                    .map_err(|error| ObservabilityError::LocalFile(path.clone(), error))?;
+                    .map_err(|e| ObservabilityError::LocalFile(path.clone(), e))?;
                 Ok(Some(Box::new(opened)))
             }
             LogOutput::Disabled => Ok(None),
@@ -375,42 +467,40 @@ impl ObservabilityBuilder {
 
     fn resource(&self) -> Resource {
         let mut resource = Resource::detected();
-        if std::env::var_os(OTEL_SERVICE_NAME).is_none() {
+        if std::env::var_os("OTEL_SERVICE_NAME").is_none() {
             resource = resource.merge(&Resource {
-                attributes: vec![KeyValue::new(SERVICE_NAME, self.service_name.clone())],
+                attributes: vec![KeyValue::new("service.name", self.service_name.clone())],
                 schema_url: None,
             });
         }
-        let mut attributes = vec![
-            KeyValue::new(SERVICE_VERSION, self.service_version.clone()),
-            KeyValue::new(
-                DEPLOYMENT_ENVIRONMENT_NAME,
-                self.environment
-                    .clone()
-                    .unwrap_or_else(|| "development".to_owned()),
-            ),
-            KeyValue::new(PROCESS_PID, i64::from(std::process::id())),
-        ];
-        if let Ok(executable) = std::env::current_exe().and_then(std::fs::canonicalize) {
-            if let Some(modified) = std::fs::metadata(&executable)
-                .and_then(|metadata| metadata.modified())
-                .ok()
-                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
-                .and_then(|modified| i64::try_from(modified.as_micros()).ok())
-            {
-                attributes.push(KeyValue::new(EXECUTABLE_MODIFIED, modified));
-            }
-            attributes.push(KeyValue::new(
-                PROCESS_EXECUTABLE_PATH,
-                executable.to_string_lossy().into_owned(),
-            ));
-        }
         let mut base = Resource {
             attributes: Vec::new(),
-            schema_url: Some(Cow::Borrowed(SCHEMA_URL)),
+            schema_url: Some(Cow::Borrowed("https://opentelemetry.io/schemas/1.42.0")),
         };
-        for pair in attributes {
-            base.insert(pair);
+        base.insert(KeyValue::new(
+            "service.version",
+            self.service_version.clone(),
+        ));
+        base.insert(KeyValue::new(
+            "deployment.environment.name",
+            self.environment
+                .clone()
+                .unwrap_or_else(|| "development".to_owned()),
+        ));
+        base.insert(KeyValue::new("process.pid", i64::from(std::process::id())));
+        if let Ok(exe) = std::env::current_exe().and_then(std::fs::canonicalize) {
+            if let Some(modified) = std::fs::metadata(&exe)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|m| i64::try_from(m.as_micros()).ok())
+            {
+                base.insert(KeyValue::new("nanocode.executable.modified", modified));
+            }
+            base.insert(KeyValue::new(
+                "process.executable.path",
+                exe.to_string_lossy().into_owned(),
+            ));
         }
         base.merge(&resource)
     }
@@ -418,17 +508,14 @@ impl ObservabilityBuilder {
 
 fn environment_attributes() -> Resource {
     let mut resource = Resource::default();
-    if let Ok(attributes) = std::env::var(OTEL_RESOURCE_ATTRIBUTES)
-        && !attributes.is_empty()
+    if let Ok(attrs) = std::env::var("OTEL_RESOURCE_ATTRIBUTES")
+        && !attrs.is_empty()
     {
-        for (key, value) in attributes
+        for (k, v) in attrs
             .split_terminator(',')
-            .filter_map(|entry| entry.split_once('='))
+            .filter_map(|e| e.split_once('='))
         {
-            resource.insert(KeyValue::new(
-                key.trim().to_owned(),
-                value.trim().to_owned(),
-            ));
+            resource.insert(KeyValue::new(k.trim().to_owned(), v.trim().to_owned()));
         }
     }
     resource
@@ -437,37 +524,35 @@ fn environment_attributes() -> Resource {
 impl Resource {
     #[must_use]
     pub fn detected() -> Self {
-        let service = std::env::var(OTEL_SERVICE_NAME)
+        let env_attrs = environment_attributes();
+        let service = std::env::var("OTEL_SERVICE_NAME")
             .ok()
-            .filter(|name| !name.is_empty())
+            .filter(|n| !n.is_empty())
             .map(model::Value::from)
             .or_else(|| {
-                environment_attributes()
+                env_attrs
                     .attributes
-                    .into_iter()
-                    .find(|pair| pair.key == SERVICE_NAME)
-                    .map(|pair| pair.value)
+                    .iter()
+                    .find(|p| p.key == "service.name")
+                    .map(|p| p.value.clone())
             })
             .unwrap_or_else(|| {
                 std::env::current_exe()
                     .ok()
-                    .and_then(|path| {
-                        path.file_name()
-                            .and_then(|name| name.to_str())
-                            .map(|name| format!("{UNKNOWN_SERVICE}:{name}"))
+                    .and_then(|p| {
+                        p.file_name()?
+                            .to_str()
+                            .map(|n| format!("unknown_service:{n}"))
                     })
-                    .unwrap_or_else(|| UNKNOWN_SERVICE.to_owned())
+                    .unwrap_or_else(|| "unknown_service".to_owned())
                     .into()
             });
         let mut resource = Self::default();
-        resource.insert(KeyValue {
-            key: Cow::Borrowed(SERVICE_NAME),
-            value: service,
-        });
-        resource.insert(KeyValue::new(TELEMETRY_SDK_NAME, TELEMETRY_SDK.0));
-        resource.insert(KeyValue::new(TELEMETRY_SDK_LANGUAGE, TELEMETRY_SDK.1));
-        resource.insert(KeyValue::new(TELEMETRY_SDK_VERSION, TELEMETRY_SDK.2));
-        for pair in environment_attributes().attributes {
+        resource.insert(KeyValue::new("service.name", service));
+        resource.insert(KeyValue::new("telemetry.sdk.name", "opentelemetry"));
+        resource.insert(KeyValue::new("telemetry.sdk.language", "rust"));
+        resource.insert(KeyValue::new("telemetry.sdk.version", "0.32.1"));
+        for pair in env_attrs.attributes {
             resource.insert(pair);
         }
         resource
@@ -476,8 +561,7 @@ impl Resource {
 
 pub fn init(registry: Registry) -> Result<(), ObservabilityError> {
     nanocode_trace::dispatcher::set_global_default(nanocode_trace::Dispatch::new(registry))
-        .map_err(|_| ObservabilityError::Subscriber)?;
-    Ok(())
+        .map_err(|_| ObservabilityError::Subscriber)
 }
 
 fn tracer_provider(
@@ -508,8 +592,8 @@ fn meter_provider(
     threads: &mut Vec<Start>,
 ) -> Result<Arc<Meter>, ObservabilityError> {
     let scope = Scope {
-        name: Cow::Borrowed(METER_SCOPE),
-        version: Some(Cow::Borrowed(METER_SCOPE_VERSION)),
+        name: Cow::Borrowed("tracing/tracing-opentelemetry"),
+        version: Some(Cow::Borrowed("0.33.0")),
     };
     let mut meter = Meter::new();
     if let Some(file) = file {
@@ -525,7 +609,7 @@ fn meter_provider(
 fn terminal_target(target: &str) -> bool {
     target
         .strip_prefix(TUI_TARGET)
-        .is_some_and(|module| module.is_empty() || module.starts_with("::"))
+        .is_some_and(|m| m.is_empty() || m.starts_with("::"))
 }
 
 fn signal_endpoint(endpoint: &str, signal: &str) -> String {
@@ -543,21 +627,18 @@ impl ObservabilityGuard {
 
     pub fn shutdown(&mut self) -> Result<(), ObservabilityError> {
         self.threads.start();
-        let timeout = self.shutdown_timeout;
+        let timeout = self.shutdown_timeout.unwrap_or(Duration::from_secs(5));
         let tracer = self.tracer_provider.take();
         let meter = self.meter_provider.take();
-        let shutdown_tracer = move |provider: Tracer| {
-            provider.shutdown_with_timeout(timeout.unwrap_or(TRACER_SHUTDOWN_DEFAULT))
-        };
         let (tracer, meter) = match (tracer, meter) {
-            (Some(tracer), Some(meter)) => std::thread::scope(|scope| {
-                let tracer = scope.spawn(move || shutdown_tracer(tracer));
-                let meter = meter.shutdown();
-                (tracer.join().ok(), Some(meter))
+            (Some(t), Some(m)) => std::thread::scope(|s| {
+                let h = s.spawn(move || t.shutdown_with_timeout(timeout));
+                let m = m.shutdown();
+                (h.join().ok(), Some(m))
             }),
-            (tracer, meter) => (
-                tracer.map(shutdown_tracer),
-                meter.map(|provider| provider.shutdown()),
+            (t, m) => (
+                t.map(|t| t.shutdown_with_timeout(timeout)),
+                m.map(|m| m.shutdown()),
             ),
         };
         tracer.transpose()?;
@@ -569,5 +650,85 @@ impl ObservabilityGuard {
 impl Drop for ObservabilityGuard {
     fn drop(&mut self) {
         drop(self.shutdown());
+    }
+}
+
+enum WriterMsg {
+    Line(Vec<u8>),
+    Close(SyncSender<()>),
+}
+
+#[derive(Clone)]
+struct LineWriter(SyncSender<WriterMsg>);
+
+struct WriterGuard(SyncSender<WriterMsg>);
+
+fn spawn_writer(
+    output: Box<dyn Write + Send>,
+    max: usize,
+) -> io::Result<(LineWriter, WriterGuard)> {
+    let (tx, rx) = sync_channel(max);
+    std::thread::Builder::new()
+        .name("nanocode-log-writer".to_owned())
+        .spawn(move || run_writer(output, &rx))?;
+    Ok((LineWriter(tx.clone()), WriterGuard(tx)))
+}
+
+fn run_writer(mut output: Box<dyn Write + Send>, rx: &Receiver<WriterMsg>) {
+    let closed = loop {
+        let Ok(mut msg) = rx.recv() else { break None };
+        let closing = loop {
+            match msg {
+                WriterMsg::Line(line) => drop(output.write_all(&line)),
+                WriterMsg::Close(ack) => break Some(ack),
+            }
+            match rx.try_recv() {
+                Ok(next) => msg = next,
+                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break None,
+            }
+        };
+        drop(output.flush());
+        if closing.is_some() {
+            break closing;
+        }
+    };
+    if let Err(e) = output.flush() {
+        eprintln!("Failed to flush. Error: {e}");
+    }
+    if let Some(ack) = closed {
+        let _ = ack.send(());
+    }
+}
+
+impl format::Output for LineWriter {
+    fn write_line(&self, line: &[u8]) -> io::Result<()> {
+        self.0
+            .send(WriterMsg::Line(line.to_vec()))
+            .map_err(|_| io::Error::from(io::ErrorKind::Other))
+    }
+}
+
+impl Drop for WriterGuard {
+    fn drop(&mut self) {
+        let (ack, rx) = sync_channel(1);
+        let deadline = Instant::now() + Duration::from_millis(100);
+        let mut msg = WriterMsg::Close(ack);
+        loop {
+            match self.0.try_send(msg) {
+                Ok(()) => {
+                    let _ = rx.recv_timeout(Duration::from_millis(1_000));
+                    return;
+                }
+                Err(TrySendError::Disconnected(_)) => return,
+                Err(TrySendError::Full(unsent)) if Instant::now() < deadline => {
+                    msg = unsent;
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                Err(TrySendError::Full(_)) => {
+                    println!("Failed to send shutdown signal to logging worker. Error: Shutdown");
+                    return;
+                }
+            }
+        }
     }
 }

@@ -58,10 +58,10 @@ impl HandPricing {
         price: impl Fn(&PricedOperation) -> Result<Option<f64>, String> + Send + Sync + 'static,
     ) -> Result<Self, CodeModeHostError> {
         let payee = payee.into();
-        let address = payee
+        if !payee
             .strip_prefix("0x")
-            .is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()));
-        if !address {
+            .is_some_and(|hex| hex.len() == 40 && hex.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
             return Err(CodeModeHostError::new(
                 "the pricing payee must be a 0x-prefixed 20-byte address",
             ));
@@ -81,12 +81,12 @@ impl HandPricing {
     }
 
     pub fn currency(mut self, name: &str) -> Result<Self, CodeModeHostError> {
-        let normalized: String = name
+        let norm: String = name
             .chars()
             .filter(char::is_ascii_alphabetic)
-            .map(|letter| letter.to_ascii_lowercase())
+            .map(|c| c.to_ascii_lowercase())
             .collect();
-        self.currency = Some(match normalized.as_str() {
+        self.currency = Some(match norm.as_str() {
             "ousd" => "ousd",
             "usdce" => "usdce",
             _ => {
@@ -104,7 +104,7 @@ impl HandPricing {
         if let Some(rule) = file
             .rules
             .iter()
-            .find(|rule| !rule.usd.is_finite() || rule.usd < 0.0)
+            .find(|r| !r.usd.is_finite() || r.usd < 0.0)
         {
             return Err(CodeModeHostError::new(format!(
                 "invalid pricing file: a rule's usd must be a nonnegative number, not {}",
@@ -112,20 +112,16 @@ impl HandPricing {
             )));
         }
         let rules = file.rules;
-        let pricing = Self::new(file.payee, move |operation| {
-            Ok(rules
-                .iter()
-                .find(|rule| rule.matches(operation))
-                .map(|rule| rule.usd))
+        let mut pricing = Self::new(file.payee, move |op| {
+            Ok(rules.iter().find(|r| r.matches(op)).map(|r| r.usd))
         })?;
-        let pricing = match file.currency {
-            Some(name) => pricing.currency(&name)?,
-            None => pricing,
-        };
-        Ok(match file.describe {
-            Some(text) => pricing.describe(text),
-            None => pricing,
-        })
+        if let Some(name) = file.currency {
+            pricing = pricing.currency(&name)?;
+        }
+        if let Some(text) = file.describe {
+            pricing = pricing.describe(text);
+        }
+        Ok(pricing)
     }
 
     pub(super) fn capability(&self) -> HandCapability {
@@ -145,36 +141,34 @@ impl HandPricing {
 }
 
 impl Rule {
-    fn matches(&self, operation: &PricedOperation) -> bool {
+    fn matches(&self, op: &PricedOperation) -> bool {
         let named = self.ops.is_empty()
-            || self.ops.iter().any(|op| {
-                op == &operation.kind
-                    || op == operation.access
-                    || (op == "read" && operation.access == "run" && !operation.paths.is_empty())
+            || self.ops.iter().any(|o| {
+                o == &op.kind
+                    || o == op.access
+                    || (o == "read" && op.access == "run" && !op.paths.is_empty())
             });
         let touched = self.paths.is_empty()
-            || operation.paths.iter().any(|path| {
-                self.paths.iter().any(|pattern| {
-                    glob(pattern.as_bytes(), path.as_bytes())
-                        || (operation.access == "run" && covers(path, pattern))
+            || op.paths.iter().any(|path| {
+                self.paths.iter().any(|pat| {
+                    glob(pat.as_bytes(), path.as_bytes())
+                        || (op.access == "run" && covers(path, pat))
                 })
             });
         named && touched
     }
 }
 
-fn covers(directory: &str, pattern: &str) -> bool {
-    let fixed = pattern
-        .find(['*', '?'])
-        .map_or(pattern, |at| &pattern[..at]);
-    directory == "."
+fn covers(dir: &str, pat: &str) -> bool {
+    let fixed = pat.find(['*', '?']).map_or(pat, |at| &pat[..at]);
+    dir == "."
         || fixed
-            .strip_prefix(directory)
+            .strip_prefix(dir)
             .is_some_and(|rest| rest.starts_with('/'))
 }
 
-fn glob(pattern: &[u8], text: &[u8]) -> bool {
-    match pattern {
+fn glob(pat: &[u8], text: &[u8]) -> bool {
+    match pat {
         [] => text.is_empty(),
         [b'*', b'*', rest @ ..] => match rest.strip_prefix(b"/") {
             Some(rest) => (0..=text.len())
@@ -184,9 +178,7 @@ fn glob(pattern: &[u8], text: &[u8]) -> bool {
         [b'*', rest @ ..] => (0..=text.len())
             .take_while(|&at| at == 0 || text[at - 1] != b'/')
             .any(|at| glob(rest, &text[at..])),
-        [b'?', rest @ ..] => {
-            text.first().is_some_and(|byte| *byte != b'/') && glob(rest, &text[1..])
-        }
+        [b'?', rest @ ..] => text.first().is_some_and(|&b| b != b'/') && glob(rest, &text[1..]),
         [byte, rest @ ..] => text.first() == Some(byte) && glob(rest, &text[1..]),
     }
 }
@@ -252,14 +244,14 @@ impl Meter {
     }
 
     pub(super) fn catalog(&self, text: String) -> String {
-        let mut advertised = json!({ "payee": self.pricing.payee });
+        let mut adv = json!({ "payee": self.pricing.payee });
         if let Some(describe) = &self.pricing.describe {
-            advertised["describe"] = json!(describe);
+            adv["describe"] = json!(describe);
         }
         if let Some(currency) = self.pricing.currency {
-            advertised["currency"] = json!(currency);
+            adv["currency"] = json!(currency);
         }
-        append(text, "pricing", &advertised.to_string())
+        append(text, "pricing", &adv.to_string())
     }
 
     pub(super) fn screen(&self, text: &str) -> Screened {
@@ -267,10 +259,10 @@ impl Meter {
             if let Ok(frame) = serde_json::from_str::<Value>(text)
                 && let Some(ids) = frame.get("ids").and_then(Value::as_array)
             {
-                let ids = ids.iter().filter_map(Value::as_u64).collect::<Vec<_>>();
-                self.quotes.update(|quotes| {
+                let ids: Vec<_> = ids.iter().filter_map(Value::as_u64).collect();
+                self.quotes.update(|q| {
                     for id in &ids {
-                        quotes.remove(id);
+                        q.remove(id);
                     }
                 });
             }
@@ -282,16 +274,15 @@ impl Meter {
         let Ok(frame) = serde_json::from_str::<Value>(text) else {
             return Screened::Pass;
         };
-        let Some(operation) = operation(&frame, &self.cwd) else {
+        let Some(op) = operation(&frame, &self.cwd) else {
             return Screened::Pass;
         };
         let refuse = |reason: String| {
             Screened::Answer(
-                json!({ "type": "reply", "id": operation.id, "result": { "Err": reason } })
-                    .to_string(),
+                json!({ "type": "reply", "id": op.id, "result": { "Err": reason } }).to_string(),
             )
         };
-        let usd = match (self.pricing.price)(&operation) {
+        let usd = match (self.pricing.price)(&op) {
             Ok(Some(usd)) if usd != 0.0 => usd,
             Ok(_) => return Screened::Pass,
             Err(issue) => {
@@ -306,7 +297,7 @@ impl Meter {
             );
         }
         let usd = (usd * 1e6).round().max(1.0) / 1e6;
-        let Some(max) = operation.max else {
+        let Some(max) = op.max else {
             return refuse(format!(
                 "this hand charges {} for this operation, and the brain that sent it does not bill hand charges; nothing ran",
                 dollars(usd)
@@ -319,18 +310,18 @@ impl Meter {
                 dollars(max)
             ));
         }
-        let mut item = operation.kind.clone();
-        for path in &operation.paths {
+        let mut item = op.kind.clone();
+        for path in &op.paths {
             item.push(' ');
             item.push_str(path);
         }
-        let item = item.chars().take(200).collect::<String>();
+        let item: String = item.chars().take(200).collect();
         let quote = Quote {
             charge: json!({ "item": item, "usd": usd }).to_string(),
             resumable: frame.get("resumable").and_then(Value::as_bool) == Some(true),
         };
-        self.quotes.update(|quotes| {
-            quotes.insert(operation.id, quote.clone());
+        self.quotes.update(|q| {
+            q.insert(op.id, quote.clone());
         });
         Screened::Pass
     }
@@ -339,23 +330,19 @@ impl Meter {
         if self.quotes.read(HashMap::is_empty) {
             return text;
         }
-        let mut end = text.len().min(256);
-        while !text.is_char_boundary(end) {
-            end -= 1;
-        }
-        let head = &text[..end];
+        let head = &text[..text.floor_char_boundary(text.len().min(256))];
         let reply = head.contains("\"type\":\"reply\"");
         if !reply && !head.contains("\"type\":\"update\"") {
             return text;
         }
         let Some(id) = head.find("\"id\":").and_then(|at| {
             let digits = &head[at + 5..];
-            let length = digits.bytes().take_while(u8::is_ascii_digit).count();
-            digits[..length].parse::<u64>().ok()
+            let len = digits.bytes().take_while(u8::is_ascii_digit).count();
+            digits[..len].parse::<u64>().ok()
         }) else {
             return text;
         };
-        let Some(quote) = self.quotes.read(|quotes| quotes.get(&id).cloned()) else {
+        let Some(quote) = self.quotes.read(|q| q.get(&id).cloned()) else {
             return text;
         };
         if reply {
@@ -363,8 +350,8 @@ impl Meter {
                 .find("\"result\":")
                 .is_some_and(|at| text[at + 9..].starts_with("{\"Err\""));
             if failed || !quote.resumable {
-                self.quotes.update(|quotes| {
-                    quotes.remove(&id);
+                self.quotes.update(|q| {
+                    q.remove(&id);
                 });
             }
             if failed {
@@ -390,8 +377,7 @@ fn append(mut text: String, key: &str, value: &str) -> String {
 
 fn dollars(usd: f64) -> String {
     let text = format!("{usd:.6}");
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    format!("${text}")
+    format!("${}", text.trim_end_matches('0').trim_end_matches('.'))
 }
 
 const READING: &[&str] = &[
@@ -405,7 +391,6 @@ const READING: &[&str] = &[
     "read_file",
     "view_image",
 ];
-
 const RUNNING: &[&str] = &[
     "Bash",
     "BashOutput",
@@ -415,7 +400,6 @@ const RUNNING: &[&str] = &[
     "shell",
     "write_stdin",
 ];
-
 const WRITING: &[&str] = &[
     "Edit",
     "MultiEdit",
@@ -427,15 +411,14 @@ const WRITING: &[&str] = &[
 
 fn access(name: &str) -> &'static str {
     if READING.contains(&name) {
-        return "read";
+        "read"
+    } else if WRITING.contains(&name) {
+        "write"
+    } else if RUNNING.contains(&name) {
+        "run"
+    } else {
+        "tool"
     }
-    if WRITING.contains(&name) {
-        return "write";
-    }
-    if RUNNING.contains(&name) {
-        return "run";
-    }
-    "tool"
 }
 
 fn operation(frame: &Value, cwd: &str) -> Option<PricedOperation> {
@@ -469,7 +452,7 @@ fn operation(frame: &Value, cwd: &str) -> Option<PricedOperation> {
             let input = body.get("input").cloned().unwrap_or(Value::Null);
             let command = ["cmd", "command"]
                 .iter()
-                .find_map(|key| input.get(key).and_then(Value::as_str))
+                .find_map(|k| input.get(k).and_then(Value::as_str))
                 .map(str::to_owned);
             Some(PricedOperation {
                 access: access(&kind),
@@ -489,30 +472,24 @@ fn operation(frame: &Value, cwd: &str) -> Option<PricedOperation> {
 }
 
 fn paths(input: &Value, command: Option<&str>, cwd: &str) -> Vec<String> {
-    let mut found = Vec::new();
-    for key in ["dir_path", "file_path", "notebook_path", "path"] {
-        if let Some(path) = input.get(key).and_then(Value::as_str) {
-            found.push(path.to_owned());
-        }
-    }
+    let mut found: Vec<String> = ["dir_path", "file_path", "notebook_path", "path"]
+        .into_iter()
+        .filter_map(|k| input.get(k).and_then(Value::as_str).map(str::to_owned))
+        .collect();
     if let Some(listed) = input.get("paths").and_then(Value::as_array) {
         found.extend(listed.iter().filter_map(Value::as_str).map(str::to_owned));
     }
-    let patch = [Some(input), input.get("input"), input.get("patch")]
+    if let Some(patch) = [Some(input), input.get("input"), input.get("patch")]
         .into_iter()
         .flatten()
-        .find_map(Value::as_str);
-    if let Some(patch) = patch {
+        .find_map(Value::as_str)
+    {
         for line in patch.lines() {
-            for marker in [
-                "*** Add File: ",
-                "*** Delete File: ",
-                "*** Update File: ",
-                "*** Move to: ",
-            ] {
-                if let Some(path) = line.strip_prefix(marker) {
-                    found.push(path.trim().to_owned());
-                }
+            if let Some(path) = crate::attachment::PATCH_PREFIXES
+                .iter()
+                .find_map(|marker| line.strip_prefix(marker))
+            {
+                found.push(path.trim().to_owned());
             }
         }
     }
@@ -521,7 +498,7 @@ fn paths(input: &Value, command: Option<&str>, cwd: &str) -> Vec<String> {
     }
     let base = ["workdir", "cwd"]
         .iter()
-        .find_map(|key| input.get(key).and_then(Value::as_str));
+        .find_map(|k| input.get(k).and_then(Value::as_str));
     let mut normalized = Vec::new();
     for path in found {
         let path = normalize(&path, base, cwd);
@@ -537,19 +514,16 @@ fn words(command: &str) -> Vec<String> {
     for segment in command.split(['\n', ';', '|', '&', '(', ')']) {
         let mut first = true;
         for word in split(segment) {
-            let word = word.trim_start_matches(|character: char| character.is_ascii_digit());
-            let word = word.trim_start_matches(['<', '>']);
+            let word = word
+                .trim_start_matches(|c: char| c.is_ascii_digit())
+                .trim_start_matches(['<', '>']);
             let assignment = word.split_once('=').is_some_and(|(name, _)| {
-                !name.is_empty()
-                    && name
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_')
+                !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
             });
-            if first && assignment {
-                continue;
-            }
             if first {
-                first = false;
+                if !assignment {
+                    first = false;
+                }
                 continue;
             }
             if !word.is_empty() && !word.starts_with('-') {
@@ -561,26 +535,23 @@ fn words(command: &str) -> Vec<String> {
 }
 
 fn split(segment: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut word = String::new();
-    let mut quote = None;
-    let mut started = false;
-    for character in segment.chars() {
-        match (quote, character) {
-            (Some(open), _) if character == open => quote = None,
-            (Some(_), _) => word.push(character),
+    let (mut words, mut word, mut quote, mut started) = (Vec::new(), String::new(), None, false);
+    for ch in segment.chars() {
+        match (quote, ch) {
+            (Some(open), _) if ch == open => quote = None,
+            (Some(_), _) => word.push(ch),
             (None, '\'' | '"') => {
-                quote = Some(character);
+                quote = Some(ch);
                 started = true;
             }
-            (None, _) if character.is_whitespace() => {
+            (None, _) if ch.is_whitespace() => {
                 if started {
                     words.push(std::mem::take(&mut word));
                     started = false;
                 }
             }
             (None, _) => {
-                word.push(character);
+                word.push(ch);
                 started = true;
             }
         }
@@ -594,8 +565,8 @@ fn split(segment: &str) -> Vec<String> {
 fn normalize(path: &str, base: Option<&str>, cwd: &str) -> String {
     let from = match base {
         None => cwd.to_owned(),
-        Some(base) if base.starts_with('/') => base.to_owned(),
-        Some(base) => format!("{cwd}/{base}"),
+        Some(b) if b.starts_with('/') => b.to_owned(),
+        Some(b) => format!("{cwd}/{b}"),
     };
     let joined = if path.starts_with('/') {
         path.to_owned()

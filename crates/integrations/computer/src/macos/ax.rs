@@ -68,6 +68,15 @@ unsafe extern "C" {
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
     static kCFBooleanTrue: Reference;
+    fn CFBundleGetValueForInfoDictionaryKey(bundle: Reference, key: Reference) -> Reference;
+    fn CFBundleGetIdentifier(bundle: Reference) -> Reference;
+    fn CFBundleCreate(allocator: Reference, url: Reference) -> Reference;
+    fn CFURLCreateFromFileSystemRepresentation(
+        allocator: Reference,
+        path: *const u8,
+        length: isize,
+        directory: bool,
+    ) -> Reference;
 }
 
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -134,19 +143,6 @@ unsafe extern "C" {
     ) -> Reference;
 }
 
-#[link(name = "CoreFoundation", kind = "framework")]
-unsafe extern "C" {
-    fn CFBundleGetValueForInfoDictionaryKey(bundle: Reference, key: Reference) -> Reference;
-    fn CFBundleGetIdentifier(bundle: Reference) -> Reference;
-    fn CFBundleCreate(allocator: Reference, url: Reference) -> Reference;
-    fn CFURLCreateFromFileSystemRepresentation(
-        allocator: Reference,
-        path: *const u8,
-        length: isize,
-        directory: bool,
-    ) -> Reference;
-}
-
 pub fn trusted() -> bool {
     unsafe { AXIsProcessTrusted() }
 }
@@ -177,7 +173,7 @@ pub fn locked() -> bool {
     };
     session
         .dictionary_find(&Object::static_string("CGSSessionScreenIsLocked"))
-        .and_then(|locked| locked.boolean())
+        .and_then(|l| l.boolean())
         .unwrap_or(false)
 }
 
@@ -187,8 +183,7 @@ unsafe impl Send for Element {}
 
 impl Element {
     pub fn application(pid: i32) -> Option<Self> {
-        let object = unsafe { Object::from_create_rule(AXUIElementCreateApplication(pid)) };
-        object.map(Self::bounded)
+        unsafe { Object::from_create_rule(AXUIElementCreateApplication(pid)) }.map(Self::bounded)
     }
 
     fn bounded(object: Object) -> Self {
@@ -199,23 +194,21 @@ impl Element {
     fn copy(&self, attribute: &str) -> Result<Object, AXError> {
         let name = Object::string(attribute);
         let mut value: Reference = ptr::null();
-        let error =
+        let err =
             unsafe { AXUIElementCopyAttributeValue(self.0.as_ptr(), name.as_ptr(), &mut value) };
-        if error != AX_SUCCESS {
-            return Err(error);
+        if err != AX_SUCCESS {
+            return Err(err);
         }
         unsafe { Object::from_create_rule(value) }.ok_or(AX_NO_VALUE)
     }
 
     pub fn text(&self, attribute: &str) -> Option<String> {
-        let value = self.copy(attribute).ok()?;
-        value.text()
+        self.copy(attribute).ok()?.text()
     }
 
     pub fn element(&self, attribute: &str) -> Option<Self> {
         let value = self.copy(attribute).ok()?;
-        let kind = unsafe { AXUIElementGetTypeID() };
-        (value.type_id() == kind).then(|| Self::bounded(value))
+        (value.type_id() == unsafe { AXUIElementGetTypeID() }).then(|| Self::bounded(value))
     }
 
     pub fn elements(&self, attribute: &str, max: usize) -> Vec<Self> {
@@ -226,7 +219,7 @@ impl Element {
         value
             .array_values(max)
             .into_iter()
-            .filter(|item| item.type_id() == kind)
+            .filter(|i| i.type_id() == kind)
             .map(Self::bounded)
             .collect()
     }
@@ -236,17 +229,15 @@ impl Element {
     }
 
     pub fn set_string_attribute(&self, attribute: &str, value: &str) -> Result<(), AXError> {
-        let attr = Object::string(attribute);
-        let val = Object::string(value);
+        let (attr, val) = (Object::string(attribute), Object::string(value));
         let err =
             unsafe { AXUIElementSetAttributeValue(self.0.as_ptr(), attr.as_ptr(), val.as_ptr()) };
-        if err == AX_SUCCESS { Ok(()) } else { Err(err) }
+        (err == AX_SUCCESS).then_some(()).ok_or(err)
     }
 
     pub fn actions(&self) -> Vec<String> {
         let mut names: Reference = ptr::null();
-        let err = unsafe { AXUIElementCopyActionNames(self.0.as_ptr(), &mut names) };
-        if err != AX_SUCCESS {
+        if unsafe { AXUIElementCopyActionNames(self.0.as_ptr(), &mut names) } != AX_SUCCESS {
             return Vec::new();
         }
         let Some(array) = (unsafe { Object::from_create_rule(names) }) else {
@@ -255,25 +246,23 @@ impl Element {
         array
             .array_values(32)
             .into_iter()
-            .filter_map(|item| item.text())
+            .filter_map(|i| i.text())
             .collect()
     }
 
     pub fn perform_action(&self, action: &str) -> Result<(), AXError> {
         let name = Object::string(action);
         let err = unsafe { AXUIElementPerformAction(self.0.as_ptr(), name.as_ptr()) };
-        if err == AX_SUCCESS { Ok(()) } else { Err(err) }
+        (err == AX_SUCCESS).then_some(()).ok_or(err)
     }
 
     pub fn frame(&self) -> Option<(f64, f64, f64, f64)> {
-        let position = self.copy("AXPosition").ok()?;
-        let size = self.copy("AXSize").ok()?;
+        let (position, size) = (self.copy("AXPosition").ok()?, self.copy("AXSize").ok()?);
         let kind = unsafe { AXValueGetTypeID() };
         if position.type_id() != kind || size.type_id() != kind {
             return None;
         }
-        let mut at = CGPoint::default();
-        let mut dim = CGSize::default();
+        let (mut at, mut dim) = (CGPoint::default(), CGSize::default());
         let ok = unsafe {
             AXValueGetValue(position.as_ptr(), AX_POINT, (&raw mut at).cast())
                 && AXValueGetValue(size.as_ptr(), AX_SIZE, (&raw mut dim).cast())
@@ -283,9 +272,9 @@ impl Element {
 }
 
 pub fn post_key(pid: i32, code: u16, flags: u64, down: bool, text: Option<&[u16]>) {
-    let event =
-        unsafe { Object::from_create_rule(CGEventCreateKeyboardEvent(ptr::null(), code, down)) };
-    let Some(event) = event else {
+    let Some(event) =
+        (unsafe { Object::from_create_rule(CGEventCreateKeyboardEvent(ptr::null(), code, down)) })
+    else {
         return;
     };
     unsafe {
@@ -299,16 +288,8 @@ pub fn post_key(pid: i32, code: u16, flags: u64, down: bool, text: Option<&[u16]
 
 const HID_SYSTEM_STATE: i32 = 1;
 const MOUSE_MOVED: u32 = 5;
-const LEFT_MOUSE_DOWN: u32 = 1;
-const LEFT_MOUSE_UP: u32 = 2;
-const RIGHT_MOUSE_DOWN: u32 = 3;
-const RIGHT_MOUSE_UP: u32 = 4;
 const LEFT_MOUSE_DRAGGED: u32 = 6;
-const OTHER_MOUSE_DOWN: u32 = 25;
-const OTHER_MOUSE_UP: u32 = 26;
 const MOUSE_BUTTON_LEFT: u32 = 0;
-const MOUSE_BUTTON_RIGHT: u32 = 1;
-const MOUSE_BUTTON_CENTER: u32 = 2;
 const FIELD_CLICK_STATE: u32 = 1;
 const FIELD_BUTTON_NUMBER: u32 = 3;
 const FIELD_MOUSE_DELTA_X: u32 = 4;
@@ -320,8 +301,6 @@ const FIELD_CLICK_GROUP: u32 = 58;
 const FIELD_WINDOW_UNDER_POINTER: u32 = 91;
 const FIELD_WINDOW_THAT_CAN_HANDLE: u32 = 92;
 const SUBTYPE_TOUCH: i64 = 3;
-const SCROLL_PIXELS: u32 = 0;
-const SCROLL_AXES: u32 = 2;
 const PRIMER_SETTLE: Duration = Duration::from_millis(4);
 const PRESS_HOLD: Duration = Duration::from_millis(8);
 const CLICK_GAP: Duration = Duration::from_millis(80);
@@ -332,10 +311,15 @@ static GESTURES: AtomicI64 = AtomicI64::new(0);
 
 const fn mouse_kinds(button: Button) -> (u32, u32, u32) {
     match button {
-        Button::Left => (LEFT_MOUSE_DOWN, LEFT_MOUSE_UP, MOUSE_BUTTON_LEFT),
-        Button::Right => (RIGHT_MOUSE_DOWN, RIGHT_MOUSE_UP, MOUSE_BUTTON_RIGHT),
-        Button::Middle => (OTHER_MOUSE_DOWN, OTHER_MOUSE_UP, MOUSE_BUTTON_CENTER),
+        Button::Left => (1, 2, 0),
+        Button::Right => (3, 4, 1),
+        Button::Middle => (25, 26, 2),
     }
+}
+
+fn with_event_source<T>(f: impl FnOnce(Reference) -> T) -> T {
+    let source = unsafe { Object::from_create_rule(CGEventSourceCreate(HID_SYSTEM_STATE)) };
+    f(source.as_ref().map_or(ptr::null(), Object::as_ptr))
 }
 
 struct Gesture {
@@ -353,35 +337,23 @@ impl Gesture {
         }
     }
 
-    fn stamp(&self, event: &Object) {
-        unsafe {
-            CGEventSetIntegerValueField(event.as_ptr(), FIELD_TARGET_PID, self.pid.into());
-            if let Some(window) = self.window {
-                CGEventSetIntegerValueField(event.as_ptr(), FIELD_WINDOW_NUMBER, window.into());
-                CGEventSetIntegerValueField(event.as_ptr(), FIELD_CLICK_GROUP, self.group);
-                CGEventSetIntegerValueField(
-                    event.as_ptr(),
-                    FIELD_WINDOW_UNDER_POINTER,
-                    window.into(),
-                );
-                CGEventSetIntegerValueField(
-                    event.as_ptr(),
-                    FIELD_WINDOW_THAT_CAN_HANDLE,
-                    window.into(),
-                );
-            }
-        }
-    }
-
     fn post(&self, event: Option<Object>) {
         let Some(event) = event else {
             return;
         };
-        self.stamp(&event);
-        unsafe { CGEventPostToPid(self.pid, event.as_ptr()) };
+        unsafe {
+            CGEventSetIntegerValueField(event.as_ptr(), FIELD_TARGET_PID, self.pid.into());
+            if let Some(w) = self.window {
+                CGEventSetIntegerValueField(event.as_ptr(), FIELD_WINDOW_NUMBER, w.into());
+                CGEventSetIntegerValueField(event.as_ptr(), FIELD_CLICK_GROUP, self.group);
+                CGEventSetIntegerValueField(event.as_ptr(), FIELD_WINDOW_UNDER_POINTER, w.into());
+                CGEventSetIntegerValueField(event.as_ptr(), FIELD_WINDOW_THAT_CAN_HANDLE, w.into());
+            }
+            CGEventPostToPid(self.pid, event.as_ptr());
+        }
     }
 
-    fn mouse_with_delta(
+    fn mouse(
         &self,
         kind: u32,
         at: (f64, f64),
@@ -390,40 +362,33 @@ impl Gesture {
         flags: u64,
         delta: Option<(i64, i64)>,
     ) {
-        let source = unsafe { Object::from_create_rule(CGEventSourceCreate(HID_SYSTEM_STATE)) };
-        let source_pointer = source.as_ref().map_or(ptr::null(), Object::as_ptr);
-        let event = unsafe {
+        let event = with_event_source(|src| unsafe {
             Object::from_create_rule(CGEventCreateMouseEvent(
-                source_pointer,
+                src,
                 kind,
                 CGPoint { x: at.0, y: at.1 },
                 button,
             ))
-        };
-        drop(source);
-        if let Some(event) = &event {
+        });
+        if let Some(e) = &event {
             unsafe {
                 if flags != 0 {
-                    CGEventSetFlags(event.as_ptr(), flags);
+                    CGEventSetFlags(e.as_ptr(), flags);
                 }
-                CGEventSetIntegerValueField(event.as_ptr(), FIELD_CLICK_STATE, clicks.into());
-                CGEventSetIntegerValueField(event.as_ptr(), FIELD_BUTTON_NUMBER, button.into());
+                CGEventSetIntegerValueField(e.as_ptr(), FIELD_CLICK_STATE, clicks.into());
+                CGEventSetIntegerValueField(e.as_ptr(), FIELD_BUTTON_NUMBER, button.into());
                 if let Some((dx, dy)) = delta {
-                    CGEventSetIntegerValueField(event.as_ptr(), FIELD_MOUSE_DELTA_X, dx);
-                    CGEventSetIntegerValueField(event.as_ptr(), FIELD_MOUSE_DELTA_Y, dy);
+                    CGEventSetIntegerValueField(e.as_ptr(), FIELD_MOUSE_DELTA_X, dx);
+                    CGEventSetIntegerValueField(e.as_ptr(), FIELD_MOUSE_DELTA_Y, dy);
                 }
-                CGEventSetIntegerValueField(event.as_ptr(), FIELD_SUBTYPE, SUBTYPE_TOUCH);
+                CGEventSetIntegerValueField(e.as_ptr(), FIELD_SUBTYPE, SUBTYPE_TOUCH);
             }
         }
         self.post(event);
     }
 
-    fn mouse(&self, kind: u32, at: (f64, f64), button: u32, clicks: u32, flags: u64) {
-        self.mouse_with_delta(kind, at, button, clicks, flags, None);
-    }
-
     fn prime(&self, at: (f64, f64), button: u32) {
-        self.mouse(MOUSE_MOVED, at, button, 0, 0);
+        self.mouse(MOUSE_MOVED, at, button, 0, 0, None);
         thread::sleep(PRIMER_SETTLE);
     }
 }
@@ -442,9 +407,9 @@ pub fn click_with(
     let gesture = Gesture::new(pid, window);
     gesture.prime(at, number);
     for clicks in 1..=count.max(1) {
-        gesture.mouse(down, at, number, clicks, flags);
+        gesture.mouse(down, at, number, clicks, flags, None);
         thread::sleep(hold);
-        gesture.mouse(up, at, number, clicks, flags);
+        gesture.mouse(up, at, number, clicks, flags, None);
         if clicks < count {
             thread::sleep(CLICK_GAP);
         }
@@ -463,46 +428,38 @@ pub fn drag(pid: i32, window: Option<u32>, from: (f64, f64), to: (f64, f64)) {
     let (down, up, number) = mouse_kinds(Button::Left);
     let gesture = Gesture::new(pid, window);
     gesture.prime(from, number);
-    gesture.mouse(down, from, number, 1, 0);
+    gesture.mouse(down, from, number, 1, 0, None);
     thread::sleep(PRESS_HOLD);
     let mut prev = from;
     for step in 1..=DRAG_STEPS {
         let t = step as f64 / DRAG_STEPS as f64;
         let next = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-        let dx = (next.0 - prev.0).round() as i64;
-        let dy = (next.1 - prev.1).round() as i64;
-        gesture.mouse_with_delta(LEFT_MOUSE_DRAGGED, next, number, 1, 0, Some((dx, dy)));
+        let delta = (
+            (next.0 - prev.0).round() as i64,
+            (next.1 - prev.1).round() as i64,
+        );
+        gesture.mouse(LEFT_MOUSE_DRAGGED, next, number, 1, 0, Some(delta));
         prev = next;
         thread::sleep(DRAG_STEP_DELAY);
     }
-    gesture.mouse(up, to, number, 1, 0);
+    gesture.mouse(up, to, number, 1, 0, None);
 }
 
 pub fn scroll(pid: i32, window: Option<u32>, at: (f64, f64), horizontal: i32, vertical: i32) {
     let gesture = Gesture::new(pid, window);
     gesture.prime(at, MOUSE_BUTTON_LEFT);
-    let source = unsafe { Object::from_create_rule(CGEventSourceCreate(HID_SYSTEM_STATE)) };
-    let source_pointer = source.as_ref().map_or(ptr::null(), Object::as_ptr);
-    let event = unsafe {
+    let event = with_event_source(|src| unsafe {
         Object::from_create_rule(CGEventCreateScrollWheelEvent(
-            source_pointer,
-            SCROLL_PIXELS,
-            SCROLL_AXES,
-            vertical,
-            horizontal,
+            src, 0, 2, vertical, horizontal,
         ))
-    };
-    drop(source);
-    if let Some(event) = &event {
-        unsafe { CGEventSetLocation(event.as_ptr(), CGPoint { x: at.0, y: at.1 }) };
+    });
+    if let Some(e) = &event {
+        unsafe { CGEventSetLocation(e.as_ptr(), CGPoint { x: at.0, y: at.1 }) };
     }
     gesture.post(event);
 }
 
 pub fn screenshot_window_id(id: u32, max_b64: usize) -> Result<Option<Vec<u8>>, String> {
-    const INCLUDING_WINDOW: u32 = 1 << 3;
-    const BOUNDS_IGNORE_FRAMING: u32 = 1 << 0;
-    const NOMINAL_RESOLUTION: u32 = 1 << 4;
     if !unsafe { CGPreflightScreenCaptureAccess() } {
         return Err(
             "screenshots need Screen Recording permission; the state above stands without one"
@@ -518,17 +475,13 @@ pub fn screenshot_window_id(id: u32, max_b64: usize) -> Result<Option<Vec<u8>>, 
     let image = unsafe {
         Object::from_create_rule(CGWindowListCreateImage(
             null,
-            INCLUDING_WINDOW,
+            1 << 3,
             id,
-            BOUNDS_IGNORE_FRAMING | NOMINAL_RESOLUTION,
+            (1 << 0) | (1 << 4),
         ))
-    };
-    let image = image.ok_or("the window could not be captured")?;
-    let max_raw = (max_b64 / 4) * 3;
-    Ok([0.8, 0.5, 0.3]
-        .into_iter()
-        .filter_map(|quality| jpeg(&image, quality))
-        .find(|bytes| bytes.len() <= max_raw))
+    }
+    .ok_or("the window could not be captured")?;
+    Ok(encode_jpeg_budget(&image, &[0.8, 0.5, 0.3], max_b64))
 }
 
 pub fn encode_bgra_jpeg(
@@ -539,7 +492,6 @@ pub fn encode_bgra_jpeg(
     qualities: &[f64],
     max_b64: usize,
 ) -> Option<Vec<u8>> {
-    const BITMAP_INFO_BGRA: u32 = (2 << 12) | 2;
     let space = unsafe { Object::from_create_rule(CGColorSpaceCreateDeviceRGB()) }?;
     let provider = unsafe {
         Object::from_create_rule(CGDataProviderCreateWithData(
@@ -557,24 +509,28 @@ pub fn encode_bgra_jpeg(
             32,
             bytes_per_row,
             space.as_ptr(),
-            BITMAP_INFO_BGRA,
+            (2 << 12) | 2,
             provider.as_ptr(),
             ptr::null(),
             false,
             0,
         ))
     }?;
+    encode_jpeg_budget(&image, qualities, max_b64)
+}
+
+fn encode_jpeg_budget(image: &Object, qualities: &[f64], max_b64: usize) -> Option<Vec<u8>> {
     let max_raw = (max_b64 / 4) * 3;
     qualities
         .iter()
-        .filter_map(|&quality| jpeg(&image, quality))
+        .filter_map(|&q| jpeg(image, q))
         .find(|bytes| bytes.len() <= max_raw)
 }
 
 fn jpeg(image: &Object, quality: f64) -> Option<Vec<u8>> {
     let data = Object::mutable_data()?;
     let kind = Object::string("public.jpeg");
-    let destination = unsafe {
+    let dest = unsafe {
         Object::from_create_rule(CGImageDestinationCreateWithData(
             data.as_ptr(),
             kind.as_ptr(),
@@ -585,11 +541,8 @@ fn jpeg(image: &Object, quality: f64) -> Option<Vec<u8>> {
     let key = unsafe { Object::from_get_rule(kCGImageDestinationLossyCompressionQuality) }
         .expect("kCGImageDestinationLossyCompressionQuality is a constant string");
     let options = Object::dictionary(&[(&key, &Object::number(quality))]);
-    unsafe { CGImageDestinationAddImage(destination.as_ptr(), image.as_ptr(), options.as_ptr()) };
-    if !unsafe { CGImageDestinationFinalize(destination.as_ptr()) } {
-        return None;
-    }
-    Some(data.data_bytes())
+    unsafe { CGImageDestinationAddImage(dest.as_ptr(), image.as_ptr(), options.as_ptr()) };
+    unsafe { CGImageDestinationFinalize(dest.as_ptr()) }.then(|| data.data_bytes())
 }
 
 pub fn processes() -> Vec<(i32, String)> {
@@ -600,13 +553,12 @@ pub fn processes() -> Vec<(i32, String)> {
     pids.into_iter()
         .filter(|&pid| pid > 0)
         .filter_map(|pid| {
-            let mut buffer = vec![0u8; 4096];
-            let length =
-                unsafe { libc::proc_pidpath(pid, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
-            (length > 0).then(|| {
+            let mut buf = vec![0u8; 4096];
+            let len = unsafe { libc::proc_pidpath(pid, buf.as_mut_ptr().cast(), buf.len() as u32) };
+            (len > 0).then(|| {
                 (
                     pid,
-                    String::from_utf8_lossy(&buffer[..length as usize]).into_owned(),
+                    String::from_utf8_lossy(&buf[..len as usize]).into_owned(),
                 )
             })
         })
@@ -620,15 +572,14 @@ pub fn bundle_info(path: &str) -> (String, String, bool) {
         .unwrap_or(path)
         .trim_end_matches(".app")
         .to_owned();
-    let url = unsafe {
+    let Some(url) = (unsafe {
         Object::from_create_rule(CFURLCreateFromFileSystemRepresentation(
             ptr::null(),
             path.as_ptr(),
             path.len() as isize,
             true,
         ))
-    };
-    let Some(url) = url else {
+    }) else {
         return (String::new(), stem, false);
     };
     let Some(bundle) =
@@ -636,18 +587,17 @@ pub fn bundle_info(path: &str) -> (String, String, bool) {
     else {
         return (String::new(), stem, false);
     };
-    let value = |object: Reference| unsafe { Object::from_get_rule(object) };
-    let string = |object: Reference| value(object).and_then(|value| value.text());
+    let value = |o: Reference| unsafe { Object::from_get_rule(o) };
+    let string = |o: Reference| value(o).and_then(|v| v.text());
     let key = |name: &str| {
         let name = Object::string(name);
         unsafe { CFBundleGetValueForInfoDictionaryKey(bundle.as_ptr(), name.as_ptr()) }
     };
-    let truthy = |object: Reference| {
-        value(object).is_some_and(|value| {
-            value
-                .boolean()
-                .or_else(|| value.is_string().then(|| value.text_equals("1")))
-                .or_else(|| value.integer().map(|n| n != 0))
+    let truthy = |o: Reference| {
+        value(o).is_some_and(|v| {
+            v.boolean()
+                .or_else(|| v.is_string().then(|| v.text_equals("1")))
+                .or_else(|| v.integer().map(|n| n != 0))
                 .unwrap_or(false)
         })
     };
@@ -655,47 +605,43 @@ pub fn bundle_info(path: &str) -> (String, String, bool) {
     let name = string(key("CFBundleDisplayName"))
         .or_else(|| string(key("CFBundleName")))
         .unwrap_or(stem);
-    let background = truthy(key("LSUIElement")) || truthy(key("LSBackgroundOnly"));
-    (id, name, background)
+    (
+        id,
+        name,
+        truthy(key("LSUIElement")) || truthy(key("LSBackgroundOnly")),
+    )
+}
+
+fn copy_window_list() -> Option<Object> {
+    unsafe { Object::from_create_rule(CGWindowListCopyWindowInfo((1 << 0) | (1 << 4), 0)) }
 }
 
 pub fn on_screen() -> Vec<i32> {
-    const ON_SCREEN_ONLY: u32 = 1 << 0;
-    const EXCLUDE_DESKTOP: u32 = 1 << 4;
-    let windows = unsafe {
-        Object::from_create_rule(CGWindowListCopyWindowInfo(
-            ON_SCREEN_ONLY | EXCLUDE_DESKTOP,
-            0,
-        ))
-    };
-    let Some(windows) = windows else {
+    let Some(windows) = copy_window_list() else {
         return Vec::new();
     };
-    let k_layer = Object::static_string("kCGWindowLayer");
-    let k_pid = Object::static_string("kCGWindowOwnerPID");
+    let (k_layer, k_pid) = (
+        Object::static_string("kCGWindowLayer"),
+        Object::static_string("kCGWindowOwnerPID"),
+    );
     windows
         .array_values(4096)
         .into_iter()
-        .filter(|window| window.dictionary_value(&k_layer).and_then(|v| v.integer()) == Some(0))
-        .filter_map(|window| {
-            window
-                .dictionary_value(&k_pid)
+        .filter(|w| w.dictionary_value(&k_layer).and_then(|v| v.integer()) == Some(0))
+        .filter_map(|w| {
+            w.dictionary_value(&k_pid)
                 .and_then(|v| v.integer())
-                .map(|pid| pid as i32)
+                .map(|p| p as i32)
         })
         .collect()
 }
 
 pub fn pid_alive(pid: i64) -> bool {
-    if pid <= 0 {
+    if pid <= 0 || unsafe { libc::kill(pid as i32, 0) != 0 } {
         return false;
     }
-    let alive = unsafe { libc::kill(pid as i32, 0) == 0 };
-    if !alive {
-        return false;
-    }
-    let mut buffer = [0u8; 4096];
-    unsafe { libc::proc_pidpath(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32) > 0 }
+    let mut buf = [0u8; 4096];
+    unsafe { libc::proc_pidpath(pid as i32, buf.as_mut_ptr().cast(), buf.len() as u32) > 0 }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -705,90 +651,94 @@ pub struct WindowSnapshot {
 }
 
 pub fn focus_app(pid: i64) {
-    let Some(app) = Element::application(pid as i32) else {
-        return;
-    };
-    let attr = Object::static_string("AXFrontmost");
-    unsafe {
-        let _ = AXUIElementSetAttributeValue(app.0.as_ptr(), attr.as_ptr(), kCFBooleanTrue);
+    if let Some(app) = Element::application(pid as i32) {
+        let attr = Object::static_string("AXFrontmost");
+        unsafe {
+            let _ = AXUIElementSetAttributeValue(app.0.as_ptr(), attr.as_ptr(), kCFBooleanTrue);
+        }
+    }
+}
+
+struct WindowKeys {
+    layer: Object,
+    pid: Object,
+    num: Object,
+    bounds: Object,
+    x: Object,
+    y: Object,
+    w: Object,
+    h: Object,
+}
+
+impl WindowKeys {
+    fn new() -> Self {
+        Self {
+            layer: Object::static_string("kCGWindowLayer"),
+            pid: Object::static_string("kCGWindowOwnerPID"),
+            num: Object::static_string("kCGWindowNumber"),
+            bounds: Object::static_string("kCGWindowBounds"),
+            x: Object::static_string("X"),
+            y: Object::static_string("Y"),
+            w: Object::static_string("Width"),
+            h: Object::static_string("Height"),
+        }
+    }
+
+    fn parse(&self, entry: &Object) -> Option<(i64, u32, (f64, f64, f64, f64))> {
+        if entry
+            .dictionary_value(&self.layer)
+            .and_then(|v| v.integer())
+            != Some(0)
+        {
+            return None;
+        }
+        let pid = entry
+            .dictionary_value(&self.pid)
+            .and_then(|v| v.integer())?;
+        let win_num = entry
+            .dictionary_value(&self.num)
+            .and_then(|v| v.integer())
+            .and_then(|n| u32::try_from(n).ok())
+            .filter(|&n| n != 0)?;
+        let b = entry.dictionary_value(&self.bounds)?;
+        let (x, y, w, h) = (
+            b.dictionary_value(&self.x).and_then(|v| v.float())?,
+            b.dictionary_value(&self.y).and_then(|v| v.float())?,
+            b.dictionary_value(&self.w).and_then(|v| v.float())?,
+            b.dictionary_value(&self.h).and_then(|v| v.float())?,
+        );
+        (w >= 1.0 && h >= 1.0).then_some((pid, win_num, (x, y, w, h)))
     }
 }
 
 pub fn window_snapshot(target_pid: i64) -> WindowSnapshot {
-    const ON_SCREEN_ONLY: u32 = 1 << 0;
-    const EXCLUDE_DESKTOP: u32 = 1 << 4;
-    let windows = unsafe {
-        Object::from_create_rule(CGWindowListCopyWindowInfo(
-            ON_SCREEN_ONLY | EXCLUDE_DESKTOP,
-            0,
-        ))
-    };
-    let Some(windows) = windows else {
+    let Some(windows) = copy_window_list() else {
         return WindowSnapshot::default();
     };
-    let k_layer = Object::static_string("kCGWindowLayer");
-    let k_pid = Object::static_string("kCGWindowOwnerPID");
-    let k_num = Object::static_string("kCGWindowNumber");
-    let k_bounds = Object::static_string("kCGWindowBounds");
-    let k_x = Object::static_string("X");
-    let k_y = Object::static_string("Y");
-    let k_w = Object::static_string("Width");
-    let k_h = Object::static_string("Height");
-    let mut frontmost = None;
-    let mut fallback_frontmost = None;
-    let mut target = None;
-    let mut fallback_target = None;
+    let keys = WindowKeys::new();
+    let (mut frontmost, mut fb_frontmost, mut target, mut fb_target) = (None, None, None, None);
     for entry in windows.array_values(512) {
-        if entry.dictionary_value(&k_layer).and_then(|v| v.integer()) != Some(0) {
-            continue;
-        }
-        let Some(owner_pid) = entry.dictionary_value(&k_pid).and_then(|v| v.integer()) else {
+        let Some((pid, win_num, frame)) = keys.parse(&entry) else {
             continue;
         };
-        let Some(win_num) = entry
-            .dictionary_value(&k_num)
-            .and_then(|v| v.integer())
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| n != 0)
-        else {
-            continue;
-        };
-        let Some(bounds) = entry.dictionary_value(&k_bounds) else {
-            continue;
-        };
-        let (Some(x), Some(y), Some(w), Some(h)) = (
-            bounds.dictionary_value(&k_x).and_then(|v| v.float()),
-            bounds.dictionary_value(&k_y).and_then(|v| v.float()),
-            bounds.dictionary_value(&k_w).and_then(|v| v.float()),
-            bounds.dictionary_value(&k_h).and_then(|v| v.float()),
-        ) else {
-            continue;
-        };
-        if w < 1.0 || h < 1.0 {
-            continue;
-        }
-        if w <= 160.0 && h <= 36.0 {
-            if fallback_frontmost.is_none() {
-                fallback_frontmost = Some((owner_pid, win_num));
-            }
-            if fallback_target.is_none() && owner_pid == target_pid {
-                fallback_target = Some((win_num, (x, y, w, h)));
+        if frame.2 <= 160.0 && frame.3 <= 36.0 {
+            fb_frontmost.get_or_insert((pid, win_num));
+            if pid == target_pid {
+                fb_target.get_or_insert((win_num, frame));
             }
             continue;
         }
-        if frontmost.is_none() {
-            frontmost = Some((owner_pid, win_num));
-        }
-        if target.is_none() && owner_pid == target_pid {
-            target = Some((win_num, (x, y, w, h)));
+        frontmost.get_or_insert((pid, win_num));
+        if pid == target_pid {
+            target.get_or_insert((win_num, frame));
         }
         if frontmost.is_some() && target.is_some() {
             break;
         }
     }
     WindowSnapshot {
-        frontmost: frontmost.or(fallback_frontmost),
-        target: target.or(fallback_target),
+        frontmost: frontmost.or(fb_frontmost),
+        target: target.or(fb_target),
     }
 }
 
@@ -802,77 +752,35 @@ pub struct WindowInfo {
 }
 
 pub fn list_windows_cg(wanted_pid: Option<i64>) -> Vec<WindowInfo> {
-    const ON_SCREEN_ONLY: u32 = 1 << 0;
-    const EXCLUDE_DESKTOP: u32 = 1 << 4;
-    let windows = unsafe {
-        Object::from_create_rule(CGWindowListCopyWindowInfo(
-            ON_SCREEN_ONLY | EXCLUDE_DESKTOP,
-            0,
-        ))
-    };
-    let Some(windows) = windows else {
+    let Some(windows) = copy_window_list() else {
         return Vec::new();
     };
-    let k_layer = Object::static_string("kCGWindowLayer");
-    let k_pid = Object::static_string("kCGWindowOwnerPID");
-    let k_num = Object::static_string("kCGWindowNumber");
-    let k_owner = Object::static_string("kCGWindowOwnerName");
-    let k_name = Object::static_string("kCGWindowName");
-    let k_bounds = Object::static_string("kCGWindowBounds");
-    let k_x = Object::static_string("X");
-    let k_y = Object::static_string("Y");
-    let k_w = Object::static_string("Width");
-    let k_h = Object::static_string("Height");
-    let mut out = Vec::new();
-    for entry in windows.array_values(512) {
-        if entry.dictionary_value(&k_layer).and_then(|v| v.integer()) != Some(0) {
-            continue;
-        }
-        let Some(pid) = entry.dictionary_value(&k_pid).and_then(|v| v.integer()) else {
-            continue;
-        };
-        if let Some(wanted) = wanted_pid
-            && pid != wanted
-        {
-            continue;
-        }
-        let Some(window_id) = entry
-            .dictionary_value(&k_num)
-            .and_then(|v| v.integer())
-            .and_then(|n| u32::try_from(n).ok())
-            .filter(|&n| n != 0)
-        else {
-            continue;
-        };
-        let Some(bounds) = entry.dictionary_value(&k_bounds) else {
-            continue;
-        };
-        let (Some(x), Some(y), Some(w), Some(h)) = (
-            bounds.dictionary_value(&k_x).and_then(|v| v.float()),
-            bounds.dictionary_value(&k_y).and_then(|v| v.float()),
-            bounds.dictionary_value(&k_w).and_then(|v| v.float()),
-            bounds.dictionary_value(&k_h).and_then(|v| v.float()),
-        ) else {
-            continue;
-        };
-        if w < 1.0 || h < 1.0 || (w <= 160.0 && h <= 36.0) {
-            continue;
-        }
-        let owner_name = entry
-            .dictionary_value(&k_owner)
-            .and_then(|v| v.text())
-            .unwrap_or_default();
-        let title = entry
-            .dictionary_value(&k_name)
-            .and_then(|v| v.text())
-            .unwrap_or_default();
-        out.push(WindowInfo {
-            window_id,
-            pid,
-            owner_name,
-            title,
-            frame: (x, y, w, h),
-        });
-    }
-    out
+    let keys = WindowKeys::new();
+    let (k_owner, k_name) = (
+        Object::static_string("kCGWindowOwnerName"),
+        Object::static_string("kCGWindowName"),
+    );
+    windows
+        .array_values(512)
+        .into_iter()
+        .filter_map(|entry| {
+            let (pid, window_id, frame) = keys.parse(&entry)?;
+            if wanted_pid.is_some_and(|w| w != pid) || (frame.2 <= 160.0 && frame.3 <= 36.0) {
+                return None;
+            }
+            Some(WindowInfo {
+                window_id,
+                pid,
+                owner_name: entry
+                    .dictionary_value(&k_owner)
+                    .and_then(|v| v.text())
+                    .unwrap_or_default(),
+                title: entry
+                    .dictionary_value(&k_name)
+                    .and_then(|v| v.text())
+                    .unwrap_or_default(),
+                frame,
+            })
+        })
+        .collect()
 }

@@ -1,4 +1,8 @@
-use nanocode_backend_antigravity_tools::{Engine, LocalFiles, NAMES, RunOutput, WebSearch};
+use crate::sim::{Mutation, mutated};
+use nanocode_backend_antigravity_client::{Client, Json};
+use nanocode_backend_antigravity_tools::{
+    Engine, LocalFiles, NAMES, RunOutput, WebSearch, WebSearchFuture,
+};
 use nanocode_http::layer::origin::{self, Origin};
 use nanocode_process_contracts::{FileHost, ShellExecutor};
 use nanocode_tool_contracts::Tool;
@@ -21,6 +25,12 @@ pub const HOST_TOOLS: [&str; 5] = [
     "run_command",
     "manage_task",
 ];
+
+const MAX_IMAGE_DATA_URL_BYTES: usize = if cfg!(target_family = "wasm") {
+    2 * 1024 * 1024
+} else {
+    5 * 1024 * 1024
+};
 
 pub fn host_tools(
     workspace: PathBuf,
@@ -111,14 +121,13 @@ impl Tool for AgyTool {
                     .or_else(origin::current),
                 session: Some(Arc::from(session)),
             };
-            let output = scope
+            Ok(scope
                 .scope(async {
                     let ran = self.engine.run_output(&environment, self.name, &args).await;
                     let path = args.get("Path").and_then(Value::as_str).unwrap_or_default();
                     run_output(Path::new(path), ran)
                 })
-                .await;
-            Ok(output)
+                .await)
         })
     }
 }
@@ -126,84 +135,67 @@ impl Tool for AgyTool {
 fn run_output(path: &Path, ran: Result<RunOutput, String>) -> ToolOutput {
     match ran {
         Ok(RunOutput::Text(text)) => ToolOutput::text(text),
-        Ok(RunOutput::Image { text, .. })
-            if crate::sim::mutated(crate::sim::Mutation::ReadImageDropped) =>
-        {
+        Ok(RunOutput::Image { text, .. }) if mutated(Mutation::ReadImageDropped) => {
             ToolOutput::text(text)
         }
         Ok(RunOutput::Image { text, mime, bytes }) => image_output(path, text, mime, bytes),
-        Ok(RunOutput::Pdf { text, .. })
-            if crate::sim::mutated(crate::sim::Mutation::ReadPdfDropped) =>
-        {
+        Ok(RunOutput::Pdf { text, .. }) if mutated(Mutation::ReadPdfDropped) => {
             ToolOutput::text(text)
         }
-        Ok(RunOutput::Pdf { text, bytes }) => pdf_output(path, text, &bytes),
+        Ok(RunOutput::Pdf { text, bytes }) => {
+            let file = ToolOutputContent::InputFile {
+                file_data: format!(
+                    "data:application/pdf;base64,{}",
+                    nanocode_sys::base64::STANDARD.encode(&bytes)
+                ),
+                filename: path
+                    .file_name()
+                    .map(|name| name.to_string_lossy().into_owned()),
+            };
+            let structured = json!({ "content": [&file] });
+            ToolOutput::content(vec![ToolOutputContent::InputText { text }, file])
+                .with_structured_result(structured)
+        }
         Err(error) => ToolOutput::error(error),
     }
 }
 
-fn pdf_output(path: &Path, text: String, bytes: &[u8]) -> ToolOutput {
-    assert!(!bytes.is_empty());
-    let file = ToolOutputContent::InputFile {
-        file_data: format!(
-            "data:application/pdf;base64,{}",
-            nanocode_sys::base64::STANDARD.encode(bytes)
-        ),
-        filename: path
-            .file_name()
-            .map(|name| name.to_string_lossy().into_owned()),
-    };
-    let structured = json!({ "content": [&file] });
-    ToolOutput::content(vec![ToolOutputContent::InputText { text }, file])
-        .with_structured_result(structured)
-}
-
-const MAX_IMAGE_DATA_URL_BYTES: usize = if cfg!(target_family = "wasm") {
-    2 * 1024 * 1024
-} else {
-    5 * 1024 * 1024
-};
-
-fn data_url_mime(url: &str) -> Option<&str> {
-    url.strip_prefix("data:")
-        .and_then(|rest| rest.split_once(';'))
-        .map(|(mime, _)| mime)
-}
-
 fn image_output(path: &Path, text: String, source_mime: &str, bytes: Vec<u8>) -> ToolOutput {
-    assert!(!source_mime.is_empty());
-    assert!(!bytes.is_empty());
     let prepared =
         match nanocode_tool_host::image::load_for_prompt_data_url(path, bytes, ImageDetail::Auto) {
-            Ok(url) => url,
+            Ok(url) if url.len() <= MAX_IMAGE_DATA_URL_BYTES => url,
+            Ok(url) => {
+                match nanocode_tool_host::image::fit_data_url(&url, MAX_IMAGE_DATA_URL_BYTES) {
+                    Ok(fitted) => fitted,
+                    Err(error) => {
+                        return ToolOutput::error(format!(
+                            "Encountered error in tool execution: {error}"
+                        ));
+                    }
+                }
+            }
             Err(error) => {
                 return ToolOutput::error(format!("Encountered error in tool execution: {error}"));
             }
         };
-    let image_url = if prepared.len() <= MAX_IMAGE_DATA_URL_BYTES {
-        prepared
-    } else {
-        match nanocode_tool_host::image::fit_data_url(&prepared, MAX_IMAGE_DATA_URL_BYTES) {
-            Ok(url) => url,
-            Err(error) => {
-                return ToolOutput::error(format!("Encountered error in tool execution: {error}"));
-            }
-        }
-    };
-    let text = match data_url_mime(&image_url) {
-        Some(final_mime) if final_mime != source_mime => text.replace(
+    let final_mime = prepared
+        .strip_prefix("data:")
+        .and_then(|rest| rest.split_once(';'))
+        .map(|(mime, _)| mime);
+    let text = match final_mime {
+        Some(mime) if mime != source_mime => text.replace(
             &format!("Showing binary file of type {source_mime}"),
-            &format!("Showing binary file of type {final_mime}"),
+            &format!("Showing binary file of type {mime}"),
         ),
         _ => text,
     };
     let image = ToolOutputContent::InputImage {
-        image_url,
+        image_url: prepared,
         detail: ImageDetail::Auto,
     };
     let structured = json!({ "content": [&image] });
     let output = ToolOutput::content(vec![ToolOutputContent::InputText { text }, image]);
-    match crate::sim::mutated(crate::sim::Mutation::ReadImageStructuredDropped) {
+    match mutated(Mutation::ReadImageStructuredDropped) {
         true => output,
         false => output.with_structured_result(structured),
     }
@@ -221,10 +213,9 @@ impl CodeModeToolPolicy for Notices {
     }
 
     fn file_access(&self, name: &str, input: &Value) -> Vec<FileAccess> {
-        let Some(path) = input.get("Path").and_then(Value::as_str) else {
+        let Some(path) = input.get("Path").and_then(Value::as_str).map(str::to_owned) else {
             return Vec::new();
         };
-        let path = path.to_owned();
         match name {
             "read_file" => vec![FileAccess::Read(path)],
             "write_file" | "edit_file" => vec![FileAccess::Write(path)],
@@ -237,14 +228,14 @@ impl CodeModeToolPolicy for Notices {
         calls: &[CodeModeToolObservation<'_>],
         content: &mut Vec<ToolOutputContent>,
     ) {
-        if !crate::sim::mutated(crate::sim::Mutation::NestedPdfHidden) {
+        if !mutated(Mutation::NestedPdfHidden) {
             nanocode_tool_host::append_nested_files(calls, "read_file", content);
         }
     }
 
     fn session_notices(&self, session_id: &str) -> Vec<String> {
         let notices = self.0.take_notices(session_id);
-        match crate::sim::mutated(crate::sim::Mutation::NoticesDropped) {
+        match mutated(Mutation::NoticesDropped) {
             true => Vec::new(),
             false => notices,
         }
@@ -263,29 +254,126 @@ impl CodeModeToolPolicy for Notices {
     }
 }
 
-pub(crate) fn normalize_schema(value: Value) -> Value {
-    let Value::Object(mut map) = value else {
-        return value;
-    };
-    if let Some(Value::String(kind)) = map.get_mut("type") {
-        *kind = kind.to_ascii_lowercase();
-    }
-    for keyword in ["minLength", "maxLength", "minItems", "maxItems"] {
-        if let Some(Value::String(text)) = map.get(keyword)
-            && let Ok(number) = text.parse::<u64>()
-        {
-            map.insert(keyword.to_owned(), json!(number));
+pub(crate) fn normalize_schema(mut root: Value) -> Value {
+    let mut stack = vec![&mut root];
+    while let Some(Value::Object(map)) = stack.pop() {
+        if let Some(Value::String(kind)) = map.get_mut("type") {
+            *kind = kind.to_ascii_lowercase();
+        }
+        for keyword in ["minLength", "maxLength", "minItems", "maxItems"] {
+            if let Some(Value::String(text)) = map.get(keyword)
+                && let Ok(number) = text.parse::<u64>()
+            {
+                map.insert(keyword.to_owned(), json!(number));
+            }
+        }
+        for (k, v) in map.iter_mut() {
+            if k == "properties" {
+                if let Value::Object(properties) = v {
+                    stack.extend(properties.values_mut());
+                }
+            } else if k == "items" {
+                stack.push(v);
+            }
         }
     }
-    if let Some(Value::Object(properties)) = map.get_mut("properties") {
-        for property in properties.values_mut() {
-            let taken = std::mem::replace(property, Value::Null);
-            *property = normalize_schema(taken);
-        }
+    root
+}
+
+pub(crate) struct GoogleSearch {
+    pub(crate) client: Client,
+    pub(crate) model: String,
+}
+
+impl WebSearch for GoogleSearch {
+    fn search<'a>(&'a self, query: &'a str, domain: Option<&'a str>) -> WebSearchFuture<'a> {
+        Box::pin(async move {
+            let text = match domain {
+                Some(domain) => format!("{query} site:{domain}"),
+                None => query.to_owned(),
+            };
+            let user_text = |value: String| {
+                Json::object([
+                    ("role", Json::str("user")),
+                    (
+                        "parts",
+                        Json::Array(vec![Json::object([("text", Json::str(value))])]),
+                    ),
+                ])
+            };
+            let body = Json::object(
+                [
+                    ("contents", Json::Array(vec![user_text(text)])),
+                    (
+                        "systemInstruction",
+                        user_text(crate::prompts::SEARCH.to_owned()),
+                    ),
+                    (
+                        "tools",
+                        Json::Array(vec![Json::object([(
+                            "googleSearch",
+                            Json::Object(Vec::new()),
+                        )])]),
+                    ),
+                    (
+                        "labels",
+                        Json::object([
+                            ("client", Json::str("antigravity-cli")),
+                            (
+                                "goog-originating-logical-product-id",
+                                Json::str("48c6cd67-05ce-4112-a170-ad8e0c7c136c"),
+                            ),
+                            ("goog-originating-service-id", Json::str("a153-a454-6272")),
+                        ]),
+                    ),
+                    (
+                        "generationConfig",
+                        Json::object([("candidateCount", Json::int(1))]),
+                    ),
+                ]
+                .into_iter()
+                .filter(|(key, _)| *key != "labels" || !self.client.endpoint().route.is_vertex()),
+            )
+            .encode();
+            let reply = self
+                .client
+                .generate_web_search(&self.model, &body)
+                .await
+                .map_err(|error| error.to_string())?;
+            let summary: String = reply
+                .parts
+                .iter()
+                .filter(|part| !part.is_thought())
+                .filter_map(|part| part.text.as_deref())
+                .collect();
+            if summary.trim().is_empty() {
+                return Err("no summary returned from GenerateContent".to_owned());
+            }
+            let sources = reply
+                .grounding
+                .as_ref()
+                .and_then(|g| g.get("groundingChunks"))
+                .and_then(Value::as_array)
+                .map(|chunks| {
+                    chunks
+                        .iter()
+                        .filter_map(|chunk| chunk.get("web"))
+                        .enumerate()
+                        .map(|(index, web)| {
+                            let field = |k: &str| web.get(k).and_then(Value::as_str).unwrap_or("");
+                            format!("[{}] [{}]({})", index + 1, field("title"), field("uri"))
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .unwrap_or_default();
+            let mut out =
+                format!("The search for {query:?} returned the following summary:\n{summary}");
+            if !sources.is_empty() {
+                out.push_str("\n\nSources:\n");
+                out.push_str(&sources.join("\n"));
+            }
+            out.push_str("\n\nNote: Source URLs are HTTP redirects; check where they resolve if you need the direct link.");
+            Ok(out)
+        })
     }
-    if let Some(items) = map.get_mut("items") {
-        let taken = std::mem::replace(items, Value::Null);
-        *items = normalize_schema(taken);
-    }
-    Value::Object(map)
 }

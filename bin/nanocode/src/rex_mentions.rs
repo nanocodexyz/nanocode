@@ -1,7 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
-    io::{self, Write},
+    io::Write,
     num::NonZeroU16,
     path::PathBuf,
 };
@@ -11,27 +10,11 @@ use nanocode_platform::{TemporaryFile, Uuid};
 use nanocode_tui::transcript::NoticeLevel;
 use serde::Deserialize;
 
-use crate::rex::{Error, blocks, current_block, json, run};
+use crate::rex::{Error, blocks, current_block, json, run, windows};
 
 const PANE: &str = "pane:";
 const ATTACHMENTS: &str = "\n\n<rex_pane_attachments>\n";
 const ATTACHMENTS_END: &str = "</rex_pane_attachments>";
-
-#[derive(Deserialize)]
-struct Windows {
-    windows: Vec<Window>,
-}
-
-#[derive(Deserialize)]
-struct Window {
-    window_id: String,
-    label: String,
-}
-
-#[derive(Deserialize)]
-struct Title {
-    title: Option<String>,
-}
 
 #[derive(Default)]
 pub(crate) enum FinderPanes {
@@ -58,41 +41,54 @@ impl Pane {
 }
 
 pub(crate) async fn list(current: &str) -> Result<Vec<Pane>, Error> {
+    #[derive(Deserialize)]
+    struct Title {
+        title: Option<String>,
+    }
     let blocks = blocks(current).await?;
-    let windows: Windows = json(&["window", "ls", "--session", current, "--json"]).await?;
-    let windows = windows
-        .windows
+    let windows: BTreeMap<_, _> = windows(current)
+        .await?
         .into_iter()
-        .map(|window| (window.window_id, window.label))
-        .collect::<BTreeMap<_, _>>();
+        .map(|w| (w.window_id, w.label))
+        .collect();
     let titles = blocks
         .into_iter()
-        .filter(|block| block.id() != current && block.is_terminal() && block.window_id().is_some())
+        .filter(|b| b.block_id != current && b.is_terminal() && b.window_id.is_some())
         .map(|block| async {
-            let title: Title =
-                json(&["block", "call", "-s", current, "-b", block.id(), "title"]).await?;
+            let title: Title = json(&[
+                "block",
+                "call",
+                "-s",
+                current,
+                "-b",
+                &block.block_id,
+                "title",
+            ])
+            .await?;
             Ok((block, title.title))
         });
     let mut names = BTreeSet::new();
     let mut panes = Vec::new();
     for (block, title) in nanocode_sync::try_join_in_order(titles).await? {
-        let window = block.window_id().and_then(|id| windows.get(id));
+        let window = block.window_id.as_deref().and_then(|id| windows.get(id));
         let name = [
             title.as_deref(),
             window.map(String::as_str),
-            Some(block.label()),
+            Some(block.label.as_str()),
         ]
         .into_iter()
         .flatten()
         .map(slug)
         .find(|name| !name.is_empty())
         .unwrap_or_else(|| "terminal".to_owned());
-        let id = block.id().to_owned();
         let mut choice = format!("{PANE}{name}");
         if !names.insert(choice.clone()) {
-            choice = format!("{choice}~{id}");
+            choice = format!("{choice}~{}", block.block_id);
         }
-        panes.push(Pane { id, choice });
+        panes.push(Pane {
+            id: block.block_id,
+            choice,
+        });
     }
     Ok(panes)
 }
@@ -105,30 +101,6 @@ fn slug(name: &str) -> String {
         .to_lowercase()
 }
 
-#[derive(Debug)]
-enum CaptureError {
-    Rex(Error),
-    File(io::Error),
-    Worker(nanocode_executor::JoinError),
-    OwnPane,
-}
-
-impl fmt::Display for CaptureError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Rex(error) => error.fmt(f),
-            Self::File(error) => write!(f, "could not save capture: {error}"),
-            Self::Worker(error) => write!(f, "capture worker failed: {error}"),
-            Self::OwnPane => f.write_str("cannot capture nanocode's own pane"),
-        }
-    }
-}
-
-#[derive(Deserialize)]
-struct Size {
-    rows: NonZeroU16,
-}
-
 #[derive(serde::Serialize)]
 struct Capture {
     name: String,
@@ -137,16 +109,34 @@ struct Capture {
     full_capture_path: Option<PathBuf>,
 }
 
+enum CaptureError {
+    MissingCli,
+    Message(String),
+}
+
 async fn capture(current: &str, id: &str, name: &str) -> Result<Capture, CaptureError> {
     if id == current {
-        return Err(CaptureError::OwnPane);
+        return Err(CaptureError::Message(
+            "cannot capture nanocode's own pane".to_owned(),
+        ));
     }
+    #[derive(Deserialize)]
+    struct Size {
+        rows: NonZeroU16,
+    }
+    let map_rex = |error: Error| {
+        if error.is_missing_cli() {
+            CaptureError::MissingCli
+        } else {
+            CaptureError::Message(error.to_string())
+        }
+    };
     let size: Size = json(&["block", "call", "-s", current, "-b", id, "size"])
         .await
-        .map_err(CaptureError::Rex)?;
+        .map_err(map_rex)?;
     let text = run(&["capture", "-s", current, "-b", id])
         .await
-        .map_err(CaptureError::Rex)?;
+        .map_err(map_rex)?;
     let name = name.to_owned();
     nanocode_platform::spawn_blocking(move || {
         let rows = usize::from(size.rows.get());
@@ -160,11 +150,15 @@ async fn capture(current: &str, id: &str, name: &str) -> Result<Capture, Capture
             .trim_end_matches('\n')
             .to_owned();
         let full_capture_path = if captured_lines > rows {
-            Some(save_capture(&text)?)
+            let mut file = TemporaryFile::create_in(&std::env::temp_dir(), "nanocode-rex-", None)?;
+            file.write_all(text.as_bytes())?;
+            let path = file.path().with_extension("txt");
+            file.persist_noclobber(&path).map_err(|error| error.error)?;
+            Some(path)
         } else {
             None
         };
-        Ok(Capture {
+        Ok::<_, std::io::Error>(Capture {
             name,
             screen,
             captured_lines,
@@ -172,17 +166,8 @@ async fn capture(current: &str, id: &str, name: &str) -> Result<Capture, Capture
         })
     })
     .await
-    .map_err(CaptureError::Worker)?
-    .map_err(CaptureError::File)
-}
-
-fn save_capture(text: &str) -> io::Result<PathBuf> {
-    let directory = std::env::temp_dir();
-    let mut file = TemporaryFile::create_in(&directory, "nanocode-rex-", None)?;
-    file.write_all(text.as_bytes())?;
-    let path = file.path().with_extension("txt");
-    file.persist_noclobber(&path).map_err(|error| error.error)?;
-    Ok(path)
+    .map_err(|error| CaptureError::Message(format!("capture worker failed: {error}")))?
+    .map_err(|error| CaptureError::Message(format!("could not save capture: {error}")))
 }
 
 fn mention(token: &str) -> Option<(&str, &str)> {
@@ -221,10 +206,8 @@ pub(crate) async fn attach_text(text: &mut String, notice: &impl Fn(NoticeLevel,
         }
         let captured = match capture(&current, id, name).await {
             Ok(data) => data,
-            Err(error) if matches!(&error, CaptureError::Rex(error) if error.is_missing_cli()) => {
-                return;
-            }
-            Err(error) => {
+            Err(CaptureError::MissingCli) => return,
+            Err(CaptureError::Message(error)) => {
                 notice(NoticeLevel::Error, format!("Rex pane {name}: {error}"));
                 continue;
             }

@@ -1,13 +1,11 @@
-pub use nanocode_image::*;
-
+pub use nanocode_durability_core::SharedBlobStore;
 use nanocode_durability_core::{BlobUrl, StoreError};
+pub use nanocode_image::*;
 use nanocode_types_core::{
     PromptInput, UserInput,
     responses::ContentItem,
     tools::{ToolOutputBody, ToolOutputContent},
 };
-
-pub use nanocode_durability_core::SharedBlobStore;
 
 #[derive(Clone, Default)]
 pub struct ImageHistory {
@@ -70,14 +68,13 @@ impl ImageHistory {
     }
 
     pub async fn store_prompt(&self, input: &mut PromptInput) -> Result<(), StoreError> {
-        let PromptInput::Content(items) = input else {
-            return Ok(());
-        };
-        for item in items {
-            if let UserInput::Image { image_url, .. } = item
-                && let Some(blob) = self.store(image_url).await?
-            {
-                *image_url = blob;
+        if let PromptInput::Content(items) = input {
+            for item in items {
+                if let UserInput::Image { image_url, .. } = item
+                    && let Some(blob) = self.store(image_url).await?
+                {
+                    *image_url = blob;
+                }
             }
         }
         Ok(())
@@ -100,9 +97,7 @@ impl ImageHistory {
                         "image content omitted because no blob store is configured to read {image_url}"
                     ),
                 };
-                continue;
-            }
-            if let Some(data) = self.inline(image_url).await? {
+            } else if let Some(data) = self.inline(image_url).await? {
                 *image_url = data;
             }
         }
@@ -113,7 +108,8 @@ impl ImageHistory {
         &self,
         input: &PromptInput,
     ) -> Result<Vec<ContentItem>, StoreError> {
-        let mut content = if has_blob_image(input) {
+        let mut content = if matches!(input, PromptInput::Content(items) if items.iter().any(|item| matches!(item, UserInput::Image { image_url, .. } if BlobUrl::is_blob_url(image_url))))
+        {
             let mut loaded = input.clone();
             self.load_prompt(&mut loaded).await?;
             nanocode_image::prepare_user_input(&loaded).await
@@ -140,25 +136,15 @@ impl ImageHistory {
         output: &mut ToolOutputBody,
     ) -> Result<(), StoreError> {
         nanocode_image::prepare_output_images(output).await;
-        let ToolOutputBody::Content(content) = output else {
-            return Ok(());
-        };
-        for item in content {
-            if let ToolOutputContent::InputImage { image_url, .. } = item
-                && let Some(blob) = self.store(image_url).await?
-            {
-                *image_url = blob;
+        if let ToolOutputBody::Content(content) = output {
+            for item in content {
+                if let ToolOutputContent::InputImage { image_url, .. } = item
+                    && let Some(blob) = self.store(image_url).await?
+                {
+                    *image_url = blob;
+                }
             }
         }
         Ok(())
     }
-}
-
-fn has_blob_image(input: &PromptInput) -> bool {
-    let PromptInput::Content(items) = input else {
-        return false;
-    };
-    items.iter().any(
-        |item| matches!(item, UserInput::Image { image_url, .. } if BlobUrl::is_blob_url(image_url)),
-    )
 }

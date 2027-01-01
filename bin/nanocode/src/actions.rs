@@ -17,6 +17,16 @@ use crate::{
 };
 
 impl App {
+    fn model_fixed(&mut self, model: &ModelSelection, route: Route) -> bool {
+        if self.session_started && (*model != self.model || route != self.route) {
+            self.flash(
+                "the model is fixed for this thread; use /new before choosing another model",
+            );
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn request_switch(
         &mut self,
         model: ModelSelection,
@@ -24,11 +34,8 @@ impl App {
         tier: ServiceTier,
         route: Route,
     ) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "request_switch", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        if self.session_started && (model != self.model || route != self.route) {
-            self.flash(
-                "the model is fixed for this thread; use /new before choosing another model",
-            );
+        let _span = self.action_span("request_switch");
+        if self.model_fixed(&model, route) {
             return;
         }
         if !matches!(self.turn, TurnState::Idle) || self.starting {
@@ -46,11 +53,8 @@ impl App {
         tier: ServiceTier,
         route: Route,
     ) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "switch", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        if self.session_started && (model != self.model || route != self.route) {
-            self.flash(
-                "the model is fixed for this thread; use /new before choosing another model",
-            );
+        let _span = self.action_span("switch");
+        if self.model_fixed(&model, route) {
             return;
         }
         let capabilities = model.capabilities(nanocode::ModelTransport::Native);
@@ -71,9 +75,9 @@ impl App {
         let tx = self.tx.clone();
         let mutability = agent.capabilities();
         let started = self.session_started;
-        let mutable = |setting: Mutability| {
-            matches!(setting, Mutability::Anytime | Mutability::BetweenTurns)
-                || setting == Mutability::BeforeFirstPrompt && !started
+        let mutable = |s: Mutability| {
+            matches!(s, Mutability::Anytime | Mutability::BetweenTurns)
+                || s == Mutability::BeforeFirstPrompt && !started
         };
         let model_changed = model != self.model;
         let thinking_changed = thinking != self.thinking;
@@ -83,8 +87,8 @@ impl App {
             && (!model_changed || mutable(mutability.model))
             && (!thinking_changed || mutable(mutability.thinking))
             && (!tier_changed || mutable(mutability.service_tier));
+        self.starting = true;
         if in_place {
-            self.starting = true;
             nanocode_platform::spawn_task(async move {
                 let applied = async {
                     if model_changed {
@@ -98,14 +102,14 @@ impl App {
                     }
                     Ok::<_, crate::host::Error>(())
                 };
-                let result = match applied.await {
-                    Ok(()) => {
+                let result = applied.await.map_or_else(
+                    |error| Err(error.to_string()),
+                    |()| {
                         let notice =
                             format!("using {model} · thinking {thinking} · {}", tier.as_str());
                         Ok((model, thinking, tier, notice))
-                    }
-                    Err(error) => Err(error.to_string()),
-                };
+                    },
+                );
                 drop(tx.send(AppEvent::Applied(result)));
             });
             return;
@@ -113,7 +117,6 @@ impl App {
         let host = self.host.clone();
         let previous = self.route.label(&self.model);
         let previous_family = self.model.family();
-        self.starting = true;
         nanocode_platform::spawn_task(async move {
             let ready = async {
                 let session_id = agent.session_id().to_owned();
@@ -135,26 +138,17 @@ impl App {
                 } else {
                     String::new()
                 };
-                Ok::<_, crate::host::Error>(Ready {
-                    notice: format!(
-                        "switched {} {previous} → {} {} · thinking {thinking} · {} · new session {}{carried}",
-                        family_label(&previous_family),
-                        family_label(&model.family()),
-                        route.label(&model),
-                        tier.as_str(),
-                        next.session_id()
-                    ),
-                    agent: next,
-                    events,
-                    model,
-                    route,
-                    thinking,
-                    tier,
-                    history: None,
-                    reset_transcript: false,
-                    pending: Vec::new(),
-                    prompts: Vec::new(),
-                })
+                let notice = format!(
+                    "switched {} {previous} → {} {} · thinking {thinking} · {} · new session {}{carried}",
+                    family_label(&previous_family),
+                    family_label(&model.family()),
+                    route.label(&model),
+                    tier.as_str(),
+                    next.session_id()
+                );
+                Ok::<_, crate::host::Error>(Ready::fresh(
+                    next, events, model, route, thinking, tier, notice, false,
+                ))
             };
             let event = match ready.await {
                 Ok(ready) => AppEvent::AgentReady(Box::new(ready)),
@@ -177,34 +171,27 @@ impl App {
         let Some(transcript) = self.side_transcript_mut() else {
             return;
         };
-        let extended = match (&update, transcript.get(cell)) {
-            (BtwUpdate::Message(text), Some(CellKind::Btw { answer, .. }))
-                if text.starts_with(answer.as_str()) =>
-            {
-                Some(answer.len())
+        if let (BtwUpdate::Message(text), Some(CellKind::Btw { answer, .. })) =
+            (&update, transcript.get(cell))
+            && text.starts_with(answer.as_str())
+        {
+            let start = answer.len();
+            if start < text.len() {
+                transcript.append(cell, &text[start..]);
             }
-            _ => None,
-        };
-        match (extended, &update) {
-            (Some(start), BtwUpdate::Message(text)) => {
-                if start < text.len() {
-                    transcript.append(cell, &text[start..]);
-                }
-            }
-            _ => {
-                transcript.update(cell, |kind| {
-                    if let CellKind::Btw { answer, done, .. } = kind {
-                        match update {
-                            BtwUpdate::Message(text) => *answer = text,
-                            BtwUpdate::Done => *done = true,
-                            BtwUpdate::Failed(error) => {
-                                *done = true;
-                                answer.push_str(&format!("\n\n*side question failed: {error}*"));
-                            }
+        } else {
+            transcript.update(cell, |kind| {
+                if let CellKind::Btw { answer, done, .. } = kind {
+                    match update {
+                        BtwUpdate::Message(text) => *answer = text,
+                        BtwUpdate::Done => *done = true,
+                        BtwUpdate::Failed(error) => {
+                            *done = true;
+                            answer.push_str(&format!("\n\n*side question failed: {error}*"));
                         }
                     }
-                });
-            }
+                }
+            });
         }
         if finished {
             self.btw.remove(&id);
@@ -246,28 +233,12 @@ impl App {
                 });
                 Redraw::Streaming
             }
-            AgentUpdate::Status { id, status } => {
-                if matches!(status, AgentStatus::Interrupted) && scope == Scope::Main {
-                    self.refresh_agents();
-                }
-                let (status, detail) = subagent_status(&status);
-                self.tree.update(&scope.tree_id(id), |node| {
-                    if node.status != NodeStatus::Closed {
-                        node.status = status;
-                    }
-                    if !detail.is_empty() {
-                        node.detail = detail;
-                    }
-                });
-                Redraw::Streaming
-            }
-            AgentUpdate::Completion { id, status, .. } => {
+            AgentUpdate::Status { id, status } | AgentUpdate::Completion { id, status, .. } => {
                 if matches!(status, AgentStatus::Interrupted) && scope == Scope::Main {
                     self.refresh_agents();
                 }
                 let (node_status, detail) = subagent_status(&status);
-                let key = scope.tree_id(id);
-                self.tree.update(&key, |node| {
+                self.tree.update(&scope.tree_id(id), |node| {
                     if node.status != NodeStatus::Closed {
                         node.status = node_status;
                     }
@@ -294,9 +265,7 @@ impl App {
                 };
                 let key = scope.tree_id(id);
                 if event.kind == AgentEventKind::RunStarted
-                    && let Some(model) = payload
-                        .as_ref()
-                        .and_then(|payload| payload["model"].as_str())
+                    && let Some(model) = payload.as_ref().and_then(|p| p["model"].as_str())
                 {
                     let model = model.to_owned();
                     self.tree.update(&key, |node| {
@@ -310,14 +279,11 @@ impl App {
                     });
                     redraw = Redraw::Streaming;
                 }
-                let detail = payload.and_then(|payload| match event.kind {
-                    AgentEventKind::ToolCall => payload["tool"].as_str().map(|tool| {
-                        format!(
-                            "▸ {}",
-                            crate::events::tool_label(tool, &payload["arguments"])
-                        )
+                let detail = payload.and_then(|p| match event.kind {
+                    AgentEventKind::ToolCall => p["tool"].as_str().map(|tool| {
+                        format!("▸ {}", crate::events::tool_label(tool, &p["arguments"]))
                     }),
-                    AgentEventKind::AssistantMessage => payload["text"]
+                    AgentEventKind::AssistantMessage => p["text"]
                         .as_str()
                         .and_then(|text| text.lines().find(|line| !line.trim().is_empty()))
                         .map(str::to_owned),
@@ -339,7 +305,7 @@ impl App {
     }
 
     pub(crate) fn open_session_picker(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "open_session_picker", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("open_session_picker");
         let Some(store) = self.host.config.store.clone() else {
             self.flash("sessions are not saved with --ephemeral");
             return;
@@ -358,7 +324,7 @@ impl App {
     }
 
     pub(crate) fn resume(&mut self, session_id: String) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "resume", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("resume");
         if !matches!(self.turn, TurnState::Idle) {
             self.flash("interrupt the running turn (esc) before resuming another session");
             return;
@@ -388,7 +354,12 @@ impl App {
         }
     }
 
-    pub(crate) fn resume_here(&mut self, session_id: String) {
+    fn replace_session<Fut>(
+        &mut self,
+        build: impl FnOnce(crate::host::Host) -> Fut + Send + 'static,
+    ) where
+        Fut: Future<Output = std::result::Result<Ready, String>> + Send,
+    {
         let previous = self.agent.take();
         let host = self.host.clone();
         let tx = self.tx.clone();
@@ -399,61 +370,45 @@ impl App {
                 drop(previous.flush().await);
                 drop(previous.shutdown().await);
             }
-            let event = match open_session(&host, &session_id, None, None).await {
+            let event = match build(host).await {
                 Ok(ready) => AppEvent::AgentReady(Box::new(ready)),
-                Err(error) => AppEvent::AgentFailed(format!("resume failed: {error}")),
+                Err(error) => AppEvent::AgentFailed(error),
             };
             drop(tx.send(event));
+        });
+    }
+
+    pub(crate) fn resume_here(&mut self, session_id: String) {
+        self.replace_session(move |host| async move {
+            open_session(&host, &session_id, None, None)
+                .await
+                .map_err(|error| format!("resume failed: {error}"))
         });
     }
 
     pub(crate) fn new_session(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "new_session", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("new_session");
         if !matches!(self.turn, TurnState::Idle) {
             self.flash("interrupt the running turn (esc) before starting a new session");
             return;
         }
-        let previous = self.agent.take();
-        let host = self.host.clone();
-        let model = self.model.clone();
-        let route = self.route;
-        let thinking = self.thinking;
-        let tier = self.tier;
-        let tx = self.tx.clone();
-        self.starting = true;
-        self.generation += 1;
-        nanocode_platform::spawn_task(async move {
-            if let Some(previous) = previous {
-                drop(previous.flush().await);
-                drop(previous.shutdown().await);
-            }
+        let (model, route, thinking, tier) =
+            (self.model.clone(), self.route, self.thinking, self.tier);
+        self.replace_session(move |host| async move {
             let ready = async {
                 let (agent, events) = host.start(&model, thinking, route).await?;
                 apply_tier(&agent, &model, tier).await?;
-                Ok::<_, crate::host::Error>(Ready {
-                    notice: format!("new session {}", agent.session_id()),
-                    agent,
-                    events,
-                    model,
-                    route,
-                    thinking,
-                    tier,
-                    history: None,
-                    reset_transcript: true,
-                    pending: Vec::new(),
-                    prompts: Vec::new(),
-                })
+                let notice = format!("new session {}", agent.session_id());
+                Ok::<_, crate::host::Error>(Ready::fresh(
+                    agent, events, model, route, thinking, tier, notice, true,
+                ))
             };
-            let event = match ready.await {
-                Ok(ready) => AppEvent::AgentReady(Box::new(ready)),
-                Err(error) => AppEvent::AgentFailed(error.to_string()),
-            };
-            drop(tx.send(event));
+            ready.await.map_err(|error| error.to_string())
         });
     }
 
     pub(crate) fn compact(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "compact", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("compact");
         let Some(agent) = self.agent.clone() else {
             return;
         };

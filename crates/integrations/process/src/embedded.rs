@@ -1,3 +1,6 @@
+use super::process;
+use nanocode_io::{AsyncRead, ReadBuf};
+use nanocode_sync::{mpsc, oneshot};
 use std::{
     ffi::OsString,
     io,
@@ -9,11 +12,6 @@ use std::{
     },
     task::{Context, Poll},
 };
-
-use nanocode_io::{AsyncRead, ReadBuf};
-use nanocode_sync::{mpsc, oneshot};
-
-use super::process;
 
 pub type Sink = Box<dyn FnMut(&[u8]) -> io::Result<()> + Send>;
 
@@ -49,6 +47,15 @@ pub(crate) struct Reader {
     read: usize,
 }
 
+impl Reader {
+    fn take_slice(&mut self, max: usize) -> &[u8] {
+        let start = self.read;
+        let end = self.chunk.len().min(start + max);
+        self.read = end;
+        &self.chunk[start..end]
+    }
+}
+
 impl AsyncRead for Reader {
     fn poll_read(
         mut self: Pin<&mut Self>,
@@ -62,9 +69,8 @@ impl AsyncRead for Reader {
                 Poll::Pending => return Poll::Pending,
             }
         }
-        let end = self.chunk.len().min(self.read + buffer.remaining());
-        buffer.put_slice(&self.chunk[self.read..end]);
-        self.read = end;
+        let slice = self.take_slice(buffer.remaining());
+        buffer.put_slice(slice);
         Poll::Ready(Ok(()))
     }
 }
@@ -78,15 +84,14 @@ impl process::Ready for Reader {
                 Err(mpsc::error::TryRecvError::Disconnected) => return Ok(Some(0)),
             }
         }
-        let end = self.chunk.len().min(self.read + buffer.len());
-        let read = end - self.read;
-        buffer[..read].copy_from_slice(&self.chunk[self.read..end]);
-        self.read = end;
-        Ok(Some(read))
+        let slice = self.take_slice(buffer.len());
+        let n = slice.len();
+        buffer[..n].copy_from_slice(slice);
+        Ok(Some(n))
     }
 
-    fn open(&self) -> super::output::Open {
-        super::output::Open::none()
+    fn open(&self) -> process::Open {
+        process::Open::none()
     }
 }
 
@@ -99,13 +104,42 @@ fn sink(written: mpsc::Sender<Vec<u8>>) -> Sink {
 }
 
 fn stream() -> (mpsc::Sender<Vec<u8>>, Reader) {
-    let (written, chunks) = mpsc::channel::<Vec<u8>>(1);
-    let reader = Reader {
-        chunks,
-        chunk: Vec::new(),
-        read: 0,
-    };
-    (written, reader)
+    let (written, chunks) = mpsc::channel(1);
+    (
+        written,
+        Reader {
+            chunks,
+            chunk: Vec::new(),
+            read: 0,
+        },
+    )
+}
+
+fn start_embedded(
+    embedded: &Arc<dyn Embedded>,
+    script: &str,
+    workdir: &Path,
+    environment: &[(OsString, OsString)],
+    login: bool,
+    stdout: Sink,
+    stderr: Sink,
+) -> Option<(Arc<dyn Running>, oneshot::Receiver<io::Result<i32>>)> {
+    let (exit, exited) = oneshot::channel();
+    let running = embedded
+        .start(Contained {
+            script: script.to_owned(),
+            workdir: workdir.to_owned(),
+            environment: environment.to_vec(),
+            stdout,
+            stderr,
+            login,
+            ended: Box::new(move |status| drop(exit.send(status))),
+        })
+        .inspect_err(
+            |error| nanocode_trace::warn!(%error, "the shell did not start in this process"),
+        )
+        .ok()?;
+    Some((running, exited))
 }
 
 pub(crate) enum Streams {
@@ -126,32 +160,24 @@ pub(crate) fn spawn(
     }
     let (out, err, output) = match streams {
         Streams::Apart => {
-            let (out, stdout) = stream();
-            let (err, stderr) = stream();
-            let output = process::ProcessOutput::Streams { stdout, stderr };
-            (sink(out), sink(err), output)
+            let ((out, stdout), (err, stderr)) = (stream(), stream());
+            (
+                sink(out),
+                sink(err),
+                process::ProcessOutput::Streams { stdout, stderr },
+            )
         }
         Streams::InOrder => {
             let (written, both) = stream();
-            let output = process::ProcessOutput::Stream(both);
-            (sink(written.clone()), sink(written), output)
+            (
+                sink(written.clone()),
+                sink(written),
+                process::ProcessOutput::Stream(both),
+            )
         }
     };
-    let (exit, exited) = oneshot::channel();
-    let started = embedded.start(Contained {
-        script: script.to_owned(),
-        workdir: workdir.to_owned(),
-        environment: environment.to_vec(),
-        stdout: out,
-        stderr: err,
-        login,
-        ended: Box::new(move |status| drop(exit.send(status))),
-    });
-    let running = started
-        .inspect_err(
-            |error| nanocode_trace::warn!(%error, "the shell did not start in this process"),
-        )
-        .ok()?;
+    let (running, exited) =
+        start_embedded(embedded, script, workdir, environment, login, out, err)?;
     let child =
         process::ProcessChild::served(process::ProcessGroupGuard::embedded(running), exited);
     Some(process::SpawnedProcess {
@@ -177,30 +203,24 @@ pub(crate) async fn output(
     let (written, mut chunks) = mpsc::unbounded_channel::<Vec<u8>>();
     let complained = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&complained);
-    let (exit, exited) = oneshot::channel();
-    let _running = embedded
-        .start(Contained {
-            script: script.to_owned(),
-            workdir: workdir.to_owned(),
-            environment: environment.to_vec(),
-            stdout: Box::new(move |bytes: &[u8]| {
-                written
-                    .send(bytes.to_vec())
-                    .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
-            }),
-            stderr: Box::new(move |bytes: &[u8]| {
-                if !bytes.is_empty() {
-                    noted.store(true, Ordering::Relaxed);
-                }
-                Ok(())
-            }),
-            login: false,
-            ended: Box::new(move |status| drop(exit.send(status))),
-        })
-        .inspect_err(
-            |error| nanocode_trace::warn!(%error, "the shell did not start in this process"),
-        )
-        .ok()?;
+    let (_running, exited) = start_embedded(
+        embedded,
+        script,
+        workdir,
+        environment,
+        false,
+        Box::new(move |bytes: &[u8]| {
+            written
+                .send(bytes.to_vec())
+                .map_err(|_| io::Error::from(io::ErrorKind::BrokenPipe))
+        }),
+        Box::new(move |bytes: &[u8]| {
+            if !bytes.is_empty() {
+                noted.store(true, Ordering::Relaxed);
+            }
+            Ok(())
+        }),
+    )?;
     let status = exited.await.ok()?;
     let mut stdout = Vec::new();
     while let Ok(chunk) = chunks.try_recv() {

@@ -2,31 +2,12 @@ use std::sync::{Arc, Weak};
 
 use nanocode_agent_core::backend::{AgentFactory, ChildJournal};
 use nanocode_subagents::{Registry, SubagentActivity, SubagentControl};
-use nanocode_tool_host::embedded::HostFuture;
 
 use crate::{
     Agent, ChildHost, RemoteChildren, SubagentUpdates,
     configuration::DelegationTools,
     runtime::{Delegation, Ownership},
 };
-
-pub(crate) trait Delegates: Send + Sync + 'static {
-    fn activity<'a>(&'a self, root: &'a str) -> HostFuture<'a, SubagentActivity>;
-    fn activity_after<'a>(
-        &'a self,
-        root: &'a str,
-        revision: u64,
-    ) -> HostFuture<'a, SubagentActivity>;
-    fn await_restored<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, ()>;
-    fn control(&self) -> &SubagentControl;
-    fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, bool>;
-    fn persist<'a>(&'a self, root: &'a str) -> HostFuture<'a, std::io::Result<()>>;
-    fn release_journal(&self, root: &str, journal: &ChildJournal);
-    fn remote(&self, host: Arc<dyn ChildHost>) -> (Arc<RemoteChildren>, Arc<dyn AgentFactory>);
-    fn reserve_journal(&self, root: &str, journal: ChildJournal) -> bool;
-    fn shutdown(&self) -> HostFuture<'_, ()>;
-    fn tools(&self) -> Arc<dyn DelegationTools>;
-}
 
 pub(crate) struct Wiring {
     pub(crate) continuation: bool,
@@ -37,86 +18,83 @@ pub(crate) struct Wiring {
     pub(crate) gates: Option<Arc<nanocode_gates::GateFacts>>,
 }
 
-pub(crate) fn open(wiring: Wiring) -> (Arc<dyn Delegates>, SubagentUpdates) {
-    let (registry, control, updates) = nanocode_subagents::channel(wiring.limit);
-    registry.set_coordination(wiring.coordination);
-    if let Some(facts) = &wiring.gates {
-        registry.keep_gate_facts(crate::gate_children(facts));
-    }
-    if wiring.continuation {
-        let owners = wiring.owners;
-        registry.set_parent_resolver(Arc::new(move |session_id: &str| {
-            owners.upgrade()?.agent(session_id)
-        }));
-    }
-    let released = wiring.services;
-    registry.set_session_released(Arc::new(move |session_id: &str| {
-        if let Some(services) = released.upgrade() {
-            services.unregister(session_id);
-        }
-    }));
-    (Arc::new(Live { control, registry }), updates)
-}
-
-struct Live {
+pub(crate) struct Delegates {
     control: SubagentControl,
     registry: Arc<Registry>,
 }
 
-impl Delegates for Live {
-    fn activity<'a>(&'a self, root: &'a str) -> HostFuture<'a, SubagentActivity> {
-        Box::pin(self.control.activity(root))
+impl Delegates {
+    pub(crate) fn open(wiring: Wiring) -> (Arc<Self>, SubagentUpdates) {
+        let (registry, control, updates) = nanocode_subagents::channel(wiring.limit);
+        registry.set_coordination(wiring.coordination);
+        if let Some(facts) = &wiring.gates {
+            registry.keep_gate_facts(crate::gate_children(facts));
+        }
+        if wiring.continuation {
+            let owners = wiring.owners;
+            registry.set_parent_resolver(Arc::new(move |session_id: &str| {
+                owners.upgrade()?.agent(session_id)
+            }));
+        }
+        let released = wiring.services;
+        registry.set_session_released(Arc::new(move |session_id: &str| {
+            if let Some(services) = released.upgrade() {
+                services.unregister(session_id);
+            }
+        }));
+        (Arc::new(Self { control, registry }), updates)
     }
 
-    fn activity_after<'a>(
-        &'a self,
-        root: &'a str,
-        revision: u64,
-    ) -> HostFuture<'a, SubagentActivity> {
-        Box::pin(self.control.activity_after(root, revision))
+    pub(crate) async fn activity(&self, root: &str) -> SubagentActivity {
+        self.control.activity(root).await
     }
 
-    fn await_restored<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, ()> {
-        Box::pin(self.control.await_restored(parent, root))
+    pub(crate) async fn activity_after(&self, root: &str, revision: u64) -> SubagentActivity {
+        self.control.activity_after(root, revision).await
     }
 
-    fn control(&self) -> &SubagentControl {
+    pub(crate) async fn await_restored(&self, parent: &Agent, root: &str) {
+        self.control.await_restored(parent, root).await;
+    }
+
+    pub(crate) const fn control(&self) -> &SubagentControl {
         &self.control
     }
 
-    fn deliver_completions<'a>(&'a self, parent: &'a Agent, root: &'a str) -> HostFuture<'a, bool> {
-        Box::pin(async move {
-            self.control
-                .deliver_completions(parent, root)
-                .await
-                .into_iter()
-                .any(|(_, routed)| matches!(routed, Ok(true)))
-        })
+    pub(crate) async fn deliver_completions(&self, parent: &Agent, root: &str) -> bool {
+        self.control
+            .deliver_completions(parent, root)
+            .await
+            .into_iter()
+            .any(|(_, routed)| matches!(routed, Ok(true)))
     }
 
-    fn persist<'a>(&'a self, root: &'a str) -> HostFuture<'a, std::io::Result<()>> {
-        Box::pin(self.control.persist(root))
+    pub(crate) async fn persist(&self, root: &str) -> std::io::Result<()> {
+        self.control.persist(root).await
     }
 
-    fn release_journal(&self, root: &str, journal: &ChildJournal) {
+    pub(crate) fn release_journal(&self, root: &str, journal: &ChildJournal) {
         self.registry.release_journal(root, journal);
     }
 
-    fn remote(&self, host: Arc<dyn ChildHost>) -> (Arc<RemoteChildren>, Arc<dyn AgentFactory>) {
+    pub(crate) fn remote(
+        &self,
+        host: Arc<dyn ChildHost>,
+    ) -> (Arc<RemoteChildren>, Arc<dyn AgentFactory>) {
         let remote = RemoteChildren::new(host, &self.registry);
         let factory = remote.factory();
         (remote, factory)
     }
 
-    fn reserve_journal(&self, root: &str, journal: ChildJournal) -> bool {
+    pub(crate) fn reserve_journal(&self, root: &str, journal: ChildJournal) -> bool {
         self.registry.reserve_journal(root, journal)
     }
 
-    fn shutdown(&self) -> HostFuture<'_, ()> {
-        Box::pin(self.control.shutdown())
+    pub(crate) async fn shutdown(&self) {
+        self.control.shutdown().await;
     }
 
-    fn tools(&self) -> Arc<dyn DelegationTools> {
+    pub(crate) fn tools(&self) -> Arc<dyn DelegationTools> {
         Arc::new(Delegation(Arc::clone(&self.registry)))
     }
 }

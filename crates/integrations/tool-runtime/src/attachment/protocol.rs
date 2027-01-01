@@ -3,10 +3,9 @@ use std::borrow::Cow;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use super::AttachmentMachine;
+use super::{AttachmentMachine, valid_safe_identifier};
 
 pub(crate) const JSON_SAFE_INTEGER_MAX: u64 = 9_007_199_254_740_991;
-
 pub(crate) const HEARTBEAT_INTERVAL: std::time::Duration = std::time::Duration::from_secs(20);
 
 #[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
@@ -145,94 +144,52 @@ impl EndpointFrame {
     }
 
     fn validate(&self) -> Result<(), &'static str> {
-        match self {
-            Self::Ready {} | Self::Draining {} => Ok(()),
-            Self::Call(AttachmentCall {
-                session_id,
-                turn_id,
-                call_id,
-                model: _,
-                name,
-                input,
-                output_token_budget,
-                output_byte_budget,
-                deadline_at,
-            }) => {
-                if !valid_identifier(session_id)
-                    || turn_id
+        let id_ok = |v: &str| valid_safe_identifier(v, 128);
+        let pos = |v: u64| v > 0 && v <= JSON_SAFE_INTEGER_MAX;
+        let ok = match self {
+            Self::Ready {} | Self::Draining {} => return Ok(()),
+            Self::Call(c) => (
+                id_ok(&c.session_id)
+                    && c.turn_id
                         .as_ref()
-                        .is_some_and(|turn| turn.is_empty() || turn.len() > 256)
-                    || !valid_identifier(call_id)
-                    || !valid_tool_name(name)
-                    || !(input.is_object() || input.is_string())
-                    || *output_token_budget > JSON_SAFE_INTEGER_MAX
-                    || !positive(*output_byte_budget)
-                    || !positive(*deadline_at)
-                {
-                    return Err("invalid call");
-                }
-                Ok(())
-            }
+                        .is_none_or(|t| !t.is_empty() && t.len() <= 256)
+                    && id_ok(&c.call_id)
+                    && id_ok(&c.name)
+                    && !matches!(c.name.as_str(), "exec" | "tool_search" | "wait")
+                    && (c.input.is_object() || c.input.is_string())
+                    && c.output_token_budget <= JSON_SAFE_INTEGER_MAX
+                    && pos(c.output_byte_budget)
+                    && pos(c.deadline_at),
+                "invalid call",
+            ),
             Self::TurnEnded {
                 session_id,
                 turn_id,
                 hook_event_name,
-            } => {
-                if valid_identifier(session_id)
+            } => (
+                id_ok(session_id)
                     && !turn_id.is_empty()
                     && turn_id.len() <= 256
                     && matches!(
                         hook_event_name.as_str(),
                         "Stop" | "Interrupt" | "SubagentStop"
-                    )
-                {
-                    Ok(())
-                } else {
-                    Err("invalid turn identity")
-                }
-            }
+                    ),
+                "invalid turn identity",
+            ),
             Self::Cancel { call_id } | Self::Ack { call_id } => {
-                if valid_identifier(call_id) {
-                    Ok(())
-                } else {
-                    Err("invalid call identity")
-                }
+                (id_ok(call_id), "invalid call identity")
             }
-            Self::Recover { call_ids } => {
-                if call_ids.is_empty()
-                    || call_ids.len() > 100
-                    || !call_ids.iter().all(|id| valid_identifier(id))
-                {
-                    Err("invalid recovery batch")
-                } else {
-                    Ok(())
-                }
-            }
-        }
+            Self::Recover { call_ids } => (
+                !call_ids.is_empty()
+                    && call_ids.len() <= 100
+                    && call_ids.iter().all(|id| id_ok(id)),
+                "invalid recovery batch",
+            ),
+        };
+        ok.0.then_some(()).ok_or(ok.1)
     }
 }
 
-fn deserialize_turn_id<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> Result<Option<String>, D::Error> {
-    String::deserialize(deserializer).map(Some)
-}
-
-const fn positive(value: u64) -> bool {
-    value > 0 && value <= JSON_SAFE_INTEGER_MAX
-}
-
-fn valid_identifier(value: &str) -> bool {
-    value.len() <= 128
-        && value
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'))
-}
-
-fn valid_tool_name(value: &str) -> bool {
-    valid_identifier(value) && !matches!(value, "exec" | "tool_search" | "wait")
+fn deserialize_turn_id<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<String>, D::Error> {
+    String::deserialize(d).map(Some)
 }

@@ -1,4 +1,5 @@
 use std::collections::{BTreeMap, HashMap};
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -17,16 +18,8 @@ use super::sim::{Mutation, mutated};
 mod sqlite;
 
 const DATABASE_FILE: &str = "channels.db";
-const DOCUMENT_EXTENSION: &str = "json";
 const DOCUMENT_VERSION: u32 = 1;
-const SCHEMA_VERSION: i64 = 2;
-const LEGACY_VERSION: i64 = 1;
 const ACTIVE: &str = "active";
-const TIP1034_PROTOCOL: &str = "v2";
-const LEGACY_PROTOCOL: &str = "v1";
-const EMPTY_ECHO: &str = "{}";
-const ZERO_AMOUNT: &str = "0";
-const CHANNELS_TABLE: &str = "channels";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StoredChannelEntry {
@@ -44,32 +37,31 @@ pub(crate) struct StoredChannelEntry {
 
 impl StoredChannelEntry {
     pub(crate) fn key(&self) -> String {
-        if let Some(route) = &self.settlement_route {
-            return format!(
+        match &self.settlement_route {
+            Some(r) => format!(
                 "{}:{}:{}:{:#x}:{}",
-                route.adapter.to_ascii_lowercase(),
-                route.recipient.to_ascii_lowercase(),
-                route.target_token.to_ascii_lowercase(),
+                r.adapter.to_ascii_lowercase(),
+                r.recipient.to_ascii_lowercase(),
+                r.target_token.to_ascii_lowercase(),
                 self.escrow,
                 self.chain_id,
-            );
+            ),
+            None => channel_key(
+                &self.descriptor.payee,
+                &self.descriptor.token,
+                self.escrow,
+                self.chain_id,
+            ),
         }
-        channel_key(
-            &self.descriptor.payee,
-            &self.descriptor.token,
-            self.escrow,
-            self.chain_id,
-        )
     }
 }
 
 pub(crate) fn channel_key(payee: &str, token: &str, escrow: Address, chain_id: u64) -> String {
     format!(
-        "{}:{}:{:#x}:{}",
+        "{}:{}:{:#x}:{chain_id}",
         payee.to_ascii_lowercase(),
         token.to_ascii_lowercase(),
-        escrow,
-        chain_id
+        escrow
     )
 }
 
@@ -79,11 +71,11 @@ pub enum StoreFault {
     InvalidEntry(String),
 }
 
-impl std::fmt::Display for StoreFault {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl fmt::Display for StoreFault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Io(message) => write!(f, "channel store I/O failed: {message}"),
-            Self::InvalidEntry(message) => write!(f, "invalid persisted channel: {message}"),
+            Self::Io(m) => write!(f, "channel store I/O failed: {m}"),
+            Self::InvalidEntry(m) => write!(f, "invalid persisted channel: {m}"),
         }
     }
 }
@@ -91,69 +83,68 @@ impl std::fmt::Display for StoreFault {
 impl std::error::Error for StoreFault {}
 
 impl From<StoreFault> for Fault {
-    fn from(error: StoreFault) -> Self {
-        Self::Config(format!("channel store failed: {error}"))
+    fn from(e: StoreFault) -> Self {
+        Self::Config(format!("channel store failed: {e}"))
     }
-}
-
-fn io_error(error: impl std::fmt::Display) -> StoreFault {
-    StoreFault::Io(error.to_string())
 }
 
 impl From<std::io::Error> for StoreFault {
-    fn from(error: std::io::Error) -> Self {
-        io_error(error)
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e.to_string())
     }
+}
+
+fn io_err(e: impl fmt::Display) -> StoreFault {
+    StoreFault::Io(e.to_string())
+}
+
+fn inv_err(e: impl fmt::Display) -> StoreFault {
+    StoreFault::InvalidEntry(e.to_string())
 }
 
 fn origin_mismatch() -> StoreFault {
     StoreFault::InvalidEntry("stored channel origin mismatch".into())
 }
 
-fn merge_origin(
-    current: Option<&StoredChannelEntry>,
-    entry: &StoredChannelEntry,
-) -> Result<Option<String>, StoreFault> {
-    match (
-        current.and_then(|current| current.origin.as_ref()),
-        &entry.origin,
-    ) {
-        (Some(current), Some(origin)) if current != origin => Err(origin_mismatch()),
-        (Some(current), _) => Ok(Some(current.clone())),
-        (None, origin) => Ok(origin.clone()),
-    }
-}
-
 fn merged(
-    current: Option<StoredChannelEntry>,
+    cur: Option<StoredChannelEntry>,
     entry: &StoredChannelEntry,
 ) -> Result<StoredChannelEntry, StoreFault> {
-    let origin = merge_origin(current.as_ref(), entry)?;
-    let mut merged = match current {
-        Some(current) if current.channel_id == entry.channel_id => StoredChannelEntry {
-            cumulative_amount: current.cumulative_amount.max(entry.cumulative_amount),
-            deposit: current.deposit.max(entry.deposit),
+    let origin = match (cur.as_ref().and_then(|c| c.origin.as_ref()), &entry.origin) {
+        (Some(a), Some(b)) if a != b => return Err(origin_mismatch()),
+        (Some(a), _) => Some(a.clone()),
+        (None, b) => b.clone(),
+    };
+    let mut out = match cur {
+        Some(c) if c.channel_id == entry.channel_id => StoredChannelEntry {
+            cumulative_amount: c.cumulative_amount.max(entry.cumulative_amount),
+            deposit: c.deposit.max(entry.deposit),
             ..entry.clone()
         },
         _ => entry.clone(),
     };
-    merged.origin = origin;
-    Ok(merged)
+    out.origin = origin;
+    Ok(out)
 }
 
-fn spent_advances(recorded: Option<u128>, spent: u128) -> bool {
-    mutated(Mutation::SpentSaveRegresses) || recorded.is_none_or(|recorded| recorded <= spent)
+fn spent_advances(rec: Option<u128>, spent: u128) -> bool {
+    mutated(Mutation::SpentSaveRegresses) || rec.is_none_or(|r| r <= spent)
+}
+
+fn reserved_past(cur: Option<&StoredChannelEntry>, entry: &StoredChannelEntry, base: u128) -> bool {
+    !mutated(Mutation::ReserveSkipsCompare)
+        && cur.is_some_and(|c| c.channel_id == entry.channel_id && c.cumulative_amount > base)
 }
 
 pub fn default_channel_database_path() -> Result<PathBuf, Fault> {
     accounts::default_credentials_path()
-        .map(|path| path.with_file_name(DATABASE_FILE))
-        .map_err(|error| Fault::Io(error.to_string()))
+        .map(|p| p.with_file_name(DATABASE_FILE))
+        .map_err(|e| Fault::Io(e.to_string()))
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct JsonChannelEntry {
+struct JsonEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     origin: Option<String>,
     channel_id: String,
@@ -169,51 +160,44 @@ struct JsonChannelEntry {
     pending_open: Option<String>,
 }
 
-impl From<&StoredChannelEntry> for JsonChannelEntry {
-    fn from(entry: &StoredChannelEntry) -> Self {
+impl From<&StoredChannelEntry> for JsonEntry {
+    fn from(e: &StoredChannelEntry) -> Self {
         Self {
-            origin: entry.origin.clone(),
-            channel_id: hex::encode_prefixed(entry.channel_id),
-            cumulative_amount: entry.cumulative_amount.to_string(),
-            deposit: entry.deposit.to_string(),
-            descriptor: entry.descriptor.clone(),
-            settlement_route: entry.settlement_route.clone(),
-            escrow: format!("{:#x}", entry.escrow),
-            chain_id: entry.chain_id,
-            opened: entry.opened,
-            pending_open: entry.pending_open.clone(),
+            origin: e.origin.clone(),
+            channel_id: hex::encode_prefixed(e.channel_id),
+            cumulative_amount: e.cumulative_amount.to_string(),
+            deposit: e.deposit.to_string(),
+            descriptor: e.descriptor.clone(),
+            settlement_route: e.settlement_route.clone(),
+            escrow: format!("{:#x}", e.escrow),
+            chain_id: e.chain_id,
+            opened: e.opened,
+            pending_open: e.pending_open.clone(),
         }
     }
 }
 
-impl TryFrom<JsonChannelEntry> for StoredChannelEntry {
+impl TryFrom<JsonEntry> for StoredChannelEntry {
     type Error = StoreFault;
 
-    fn try_from(entry: JsonChannelEntry) -> Result<Self, StoreFault> {
-        fn invalid(field: &str, error: impl std::fmt::Display) -> StoreFault {
-            StoreFault::InvalidEntry(format!("invalid {field}: {error}"))
+    fn try_from(e: JsonEntry) -> Result<Self, StoreFault> {
+        fn bad<E: std::fmt::Display>(f: &str) -> impl FnOnce(E) -> StoreFault + '_ {
+            move |err| StoreFault::InvalidEntry(format!("invalid {f}: {err}"))
         }
         Ok(Self {
-            channel_id: parse_hash(&entry.channel_id)
-                .map_err(|error| invalid("channelId", error))?,
-            cumulative_amount: entry
+            channel_id: parse_hash(&e.channel_id).map_err(bad("channelId"))?,
+            cumulative_amount: e
                 .cumulative_amount
                 .parse()
-                .map_err(|error| invalid("cumulativeAmount", error))?,
-            deposit: entry
-                .deposit
-                .parse()
-                .map_err(|error| invalid("deposit", error))?,
-            descriptor: entry.descriptor,
-            settlement_route: entry.settlement_route,
-            escrow: entry
-                .escrow
-                .parse()
-                .map_err(|error| invalid("escrow", error))?,
-            chain_id: entry.chain_id,
-            opened: entry.opened,
-            pending_open: entry.pending_open,
-            origin: entry.origin,
+                .map_err(bad("cumulativeAmount"))?,
+            deposit: e.deposit.parse().map_err(bad("deposit"))?,
+            descriptor: e.descriptor,
+            settlement_route: e.settlement_route,
+            escrow: e.escrow.parse().map_err(bad("escrow"))?,
+            chain_id: e.chain_id,
+            opened: e.opened,
+            pending_open: e.pending_open,
+            origin: e.origin,
         })
     }
 }
@@ -225,82 +209,48 @@ pub struct MemoryChannelStore {
 }
 
 impl MemoryChannelStore {
-    fn get(&self, key: &str) -> Option<StoredChannelEntry> {
-        self.entries.read(|entries| entries.get(key).cloned())
-    }
-
-    fn set(&self, entry: &StoredChannelEntry) -> Result<(), StoreFault> {
-        self.entries.modify(|entries| {
-            let merged = merged(entries.get(&entry.key()).cloned(), entry)?;
-            entries.insert(merged.key(), merged);
-            Ok(())
-        })
-    }
-
-    fn reserve(&self, entry: &StoredChannelEntry, base: u128) -> Result<bool, StoreFault> {
-        self.entries.modify(|entries| {
-            let current = entries.get(&entry.key()).cloned();
-            if reserved_past(current.as_ref(), entry, base) {
+    fn write(&self, entry: &StoredChannelEntry, base: Option<u128>) -> Result<bool, StoreFault> {
+        self.entries.modify(|m| {
+            let cur = m.get(&entry.key()).cloned();
+            if base.is_some_and(|b| reserved_past(cur.as_ref(), entry, b)) {
                 return Ok(false);
             }
-            let merged = merged(current, entry)?;
-            entries.insert(merged.key(), merged);
+            let next = merged(cur, entry)?;
+            m.insert(next.key(), next);
             Ok(true)
         })
     }
 
-    fn delete(&self, key: &str) {
-        self.entries.update(|entries| entries.remove(key).map(drop));
-        self.server_spent
-            .update(|spent| spent.remove(key).map(drop));
-    }
-
-    fn cumulative(&self, key: &str, channel_id: &Hash) -> Option<u128> {
-        self.entries.read(|entries| {
-            entries
-                .get(key)
-                .filter(|entry| entry.channel_id == *channel_id)
-                .map(|entry| entry.cumulative_amount)
+    fn cum(&self, key: &str, id: &Hash) -> Option<u128> {
+        self.entries.read(|m| {
+            m.get(key)
+                .filter(|e| e.channel_id == *id)
+                .map(|e| e.cumulative_amount)
         })
     }
 
-    fn server_spent(&self, key: &str, channel_id: &Hash) -> Option<u128> {
-        let cumulative = self.cumulative(key, channel_id);
-        self.server_spent.read(|spent| {
-            spent
-                .get(key)
-                .filter(|(id, _, recorded)| id == channel_id && Some(*recorded) == cumulative)
-                .map(|(_, spent, _)| *spent)
+    fn server_spent(&self, key: &str, id: &Hash) -> Option<u128> {
+        let cum = self.cum(key, id);
+        self.server_spent.read(|m| {
+            m.get(key)
+                .filter(|(i, _, r)| i == id && Some(*r) == cum)
+                .map(|(_, s, _)| *s)
         })
     }
 
-    fn set_server_spent(&self, key: &str, channel_id: &Hash, spent: u128) -> bool {
-        let Some(cumulative) = self.cumulative(key, channel_id) else {
+    fn set_server_spent(&self, key: &str, id: &Hash, spent: u128) -> bool {
+        let Some(cum) = self.cum(key, id) else {
             return false;
         };
-        self.server_spent.update(|recorded| {
-            let current = recorded
-                .get(key)
-                .filter(|(id, _, _)| id == channel_id)
-                .map(|(_, spent, _)| *spent);
-            if !spent_advances(current, spent) {
+        self.server_spent.update(|m| {
+            let cur = m.get(key).filter(|(i, _, _)| i == id).map(|(_, s, _)| *s);
+            if !spent_advances(cur, spent) {
                 return false;
             }
-            recorded.insert(key.to_owned(), (*channel_id, spent, cumulative));
+            m.insert(key.to_owned(), (*id, spent, cum));
             true
         })
     }
-}
-
-fn reserved_past(
-    current: Option<&StoredChannelEntry>,
-    entry: &StoredChannelEntry,
-    base: u128,
-) -> bool {
-    !mutated(Mutation::ReserveSkipsCompare)
-        && current.is_some_and(|current| {
-            current.channel_id == entry.channel_id && current.cumulative_amount > base
-        })
 }
 
 #[derive(Debug, Clone, Default)]
@@ -360,14 +310,6 @@ pub struct FileChannelStore {
     inner: Arc<FileStore>,
 }
 
-fn unix_now() -> Result<i64, StoreFault> {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(io_error)?
-        .as_secs();
-    i64::try_from(now).map_err(|_| StoreFault::Io("system time exceeds the store's range".into()))
-}
-
 impl FileStore {
     fn http_origin(&self) -> Option<String> {
         (self.origin.starts_with("http://") || self.origin.starts_with("https://"))
@@ -375,400 +317,366 @@ impl FileStore {
     }
 
     fn scoped_key(&self, key: &str) -> String {
-        format!("{}\n{}", self.namespace, key)
+        format!("{}\n{key}", self.namespace)
     }
 
     fn read(&self) -> Result<Document, StoreFault> {
-        let revision = self.document.read()?;
-        parse_document(self.document.path(), revision.bytes.as_deref())
+        parse_doc(self.document.path(), self.document.read()?.bytes.as_deref())
     }
 
     fn change<T>(
         &self,
-        mut change: impl FnMut(&mut Document) -> Result<T, StoreFault>,
+        mut f: impl FnMut(&mut Document) -> Result<T, StoreFault>,
     ) -> Result<T, StoreFault> {
         self.document.update(|bytes| {
-            let mut document = parse_document(self.document.path(), bytes)?;
-            let output = change(&mut document)?;
-            let bytes = serde_json::to_vec(&document)
-                .map_err(|error| StoreFault::InvalidEntry(error.to_string()))?;
-            Ok((Some(bytes), output))
+            let mut doc = parse_doc(self.document.path(), bytes)?;
+            let out = f(&mut doc)?;
+            Ok((Some(serde_json::to_vec(&doc).map_err(inv_err)?), out))
+        })
+    }
+
+    fn import(&self) -> Result<(), StoreFault> {
+        if self.read()?.imported {
+            return Ok(());
+        }
+        self.change(|doc| {
+            if doc.imported {
+                return Ok(());
+            }
+            if self.database.exists() {
+                for row in import_db(&self.database)? {
+                    if !doc
+                        .channels
+                        .iter()
+                        .any(|c| c.channel_id == row.channel_id || c.scope_key == row.scope_key)
+                    {
+                        doc.channels.push(row);
+                    }
+                }
+            }
+            doc.imported = true;
+            Ok(())
         })
     }
 
     fn get(&self, key: &str) -> Result<Option<StoredChannelEntry>, StoreFault> {
-        let scope_key = self.scoped_key(key);
-        let document = self.read()?;
-        let Some(row) = document
+        let scope = self.scoped_key(key);
+        let doc = self.read()?;
+        let Some(r) = doc
             .channels
             .iter()
-            .find(|row| row.scope_key.as_deref() == Some(scope_key.as_str()))
+            .find(|r| r.scope_key.as_deref() == Some(&scope))
         else {
             return Ok(None);
         };
-        let chain_id = u64::try_from(row.chain_id)
-            .map_err(|_| StoreFault::InvalidEntry("chainId must be non-negative".into()))?;
-        if let Some(json) = &row.entry_json {
-            let mut entry: JsonChannelEntry = serde_json::from_str(json)
-                .map_err(|error| StoreFault::InvalidEntry(error.to_string()))?;
-            entry.opened = row.state == ACTIVE;
-            entry.origin = entry.origin.or_else(|| self.http_origin());
-            return entry.try_into().map(Some);
-        }
-        let descriptor = row
-            .descriptor_json
-            .as_deref()
-            .ok_or_else(|| StoreFault::InvalidEntry("v2 row is missing descriptor_json".into()))?;
-        JsonChannelEntry {
-            origin: self.http_origin(),
-            channel_id: row.channel_id.clone(),
-            cumulative_amount: row.cumulative_amount.clone(),
-            deposit: row.deposit.clone(),
-            descriptor: serde_json::from_str(descriptor)
-                .map_err(|error| StoreFault::InvalidEntry(error.to_string()))?,
-            settlement_route: None,
-            escrow: row.escrow_contract.clone(),
-            chain_id,
-            opened: row.state == ACTIVE,
-            pending_open: None,
-        }
-        .try_into()
-        .map(Some)
-    }
-
-    fn set(&self, entry: &StoredChannelEntry) -> Result<(), StoreFault> {
-        self.write(entry, None).map(drop)
-    }
-
-    fn reserve(&self, entry: &StoredChannelEntry, base: u128) -> Result<bool, StoreFault> {
-        self.write(entry, Some(base))
+        let chain_id =
+            u64::try_from(r.chain_id).map_err(|_| inv_err("chainId must be non-negative"))?;
+        let mut entry = match &r.entry_json {
+            Some(j) => serde_json::from_str::<JsonEntry>(j).map_err(inv_err)?,
+            None => JsonEntry {
+                origin: None,
+                channel_id: r.channel_id.clone(),
+                cumulative_amount: r.cumulative_amount.clone(),
+                deposit: r.deposit.clone(),
+                descriptor: serde_json::from_str(
+                    r.descriptor_json
+                        .as_deref()
+                        .ok_or_else(|| inv_err("v2 row is missing descriptor_json"))?,
+                )
+                .map_err(inv_err)?,
+                settlement_route: None,
+                escrow: r.escrow_contract.clone(),
+                chain_id,
+                opened: false,
+                pending_open: None,
+            },
+        };
+        entry.opened = r.state == ACTIVE;
+        entry.origin = entry.origin.or_else(|| self.http_origin());
+        entry.try_into().map(Some)
     }
 
     fn write(&self, entry: &StoredChannelEntry, base: Option<u128>) -> Result<bool, StoreFault> {
-        let scope_key = self.scoped_key(&entry.key());
-        self.change(|document| {
-            let current: Option<StoredChannelEntry> = document
+        let scope = self.scoped_key(&entry.key());
+        self.change(|doc| {
+            let cur: Option<StoredChannelEntry> = doc
                 .channels
                 .iter()
-                .find(|row| row.scope_key.as_deref() == Some(scope_key.as_str()))
-                .and_then(|row| row.entry_json.as_deref())
-                .map(|json| {
-                    serde_json::from_str::<JsonChannelEntry>(json)
-                        .map_err(|error| StoreFault::InvalidEntry(error.to_string()))?
+                .find(|r| r.scope_key.as_deref() == Some(&scope))
+                .and_then(|r| r.entry_json.as_deref())
+                .map(|j| {
+                    serde_json::from_str::<JsonEntry>(j)
+                        .map_err(inv_err)?
                         .try_into()
                 })
                 .transpose()?;
-            if base.is_some_and(|base| reserved_past(current.as_ref(), entry, base)) {
+            if base.is_some_and(|b| reserved_past(cur.as_ref(), entry, b)) {
                 return Ok(false);
             }
             let mut entry = entry.clone();
-            if let Some(origin) = self.http_origin() {
-                if entry.origin.as_ref().is_some_and(|entry| *entry != origin) {
+            if let Some(orig) = self.http_origin() {
+                if entry.origin.as_ref().is_some_and(|e| *e != orig) {
                     return Err(origin_mismatch());
                 }
-                entry.origin = Some(origin);
+                entry.origin = Some(orig);
             }
-            let channel_id = hex::encode_prefixed(entry.channel_id);
-            let conflict = document
-                .channels
-                .iter()
-                .find(|row| row.channel_id == channel_id);
-            if conflict.is_some_and(|row| {
-                row.scope_key
-                    .as_ref()
-                    .is_some_and(|scope| *scope != scope_key)
-                    || row.origin != self.origin
+            let id = hex::encode_prefixed(entry.channel_id);
+            if doc.channels.iter().any(|r| {
+                r.channel_id == id
+                    && (r.scope_key.as_deref().is_some_and(|s| s != scope)
+                        || r.origin != self.origin)
             }) {
                 return Err(origin_mismatch());
             }
-            let merged = merged(current, &entry)?;
-            let json = serde_json::to_string(&JsonChannelEntry::from(&merged))
-                .map_err(|error| StoreFault::InvalidEntry(error.to_string()))?;
-            let descriptor = serde_json::to_string(&merged.descriptor)
-                .map_err(|error| StoreFault::InvalidEntry(error.to_string()))?;
-            let now = unix_now()?;
-            let chain_id = i64::try_from(merged.chain_id).map_err(|_| {
-                StoreFault::InvalidEntry("chainId exceeds the store's range".into())
-            })?;
-            document.channels.retain(|row| {
-                row.scope_key.as_deref() != Some(scope_key.as_str()) || row.channel_id == channel_id
-            });
-            let fresh = Row {
-                channel_id: channel_id.clone(),
-                version: SCHEMA_VERSION,
-                scope_key: Some(scope_key.clone()),
+            let next = merged(cur, &entry)?;
+            let json = serde_json::to_string(&JsonEntry::from(&next)).map_err(inv_err)?;
+            let desc = serde_json::to_string(&next.descriptor).map_err(inv_err)?;
+            let secs = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_err(io_err)?
+                .as_secs();
+            let now =
+                i64::try_from(secs).map_err(|_| io_err("system time exceeds the store's range"))?;
+            let chain_id = i64::try_from(next.chain_id)
+                .map_err(|_| inv_err("chainId exceeds the store's range"))?;
+            doc.channels
+                .retain(|r| r.scope_key.as_deref() != Some(&scope) || r.channel_id == id);
+            let idx = doc.channels.iter().position(|r| r.channel_id == id);
+            let (echo, grace, created, acc, spent, spent_cum) = idx
+                .map(|i| {
+                    let r = &mut doc.channels[i];
+                    (
+                        std::mem::take(&mut r.challenge_echo),
+                        r.grace_ready_at,
+                        r.created_at,
+                        std::mem::take(&mut r.accepted_cumulative),
+                        std::mem::take(&mut r.server_spent),
+                        r.server_spent_cumulative.take(),
+                    )
+                })
+                .unwrap_or_else(|| ("{}".into(), 0, now, "0".into(), "0".into(), None));
+            let row = Row {
+                channel_id: id,
+                version: 2,
+                scope_key: Some(scope.clone()),
                 origin: self.origin.clone(),
                 request_url: self.request_url.clone(),
                 chain_id,
-                escrow_contract: format!("{:#x}", merged.escrow),
-                token: merged.descriptor.token.clone(),
-                payee: merged.descriptor.payee.clone(),
-                payer: merged.descriptor.payer.clone(),
-                authorized_signer: merged.descriptor.authorized_signer.clone(),
-                salt: merged.descriptor.salt.clone(),
-                deposit: merged.deposit.to_string(),
-                cumulative_amount: merged.cumulative_amount.to_string(),
-                challenge_echo: EMPTY_ECHO.to_owned(),
-                state: ACTIVE.to_owned(),
+                escrow_contract: format!("{:#x}", next.escrow),
+                token: next.descriptor.token.clone(),
+                payee: next.descriptor.payee.clone(),
+                payer: next.descriptor.payer.clone(),
+                authorized_signer: next.descriptor.authorized_signer.clone(),
+                salt: next.descriptor.salt.clone(),
+                deposit: next.deposit.to_string(),
+                cumulative_amount: next.cumulative_amount.to_string(),
+                challenge_echo: echo,
+                state: ACTIVE.into(),
                 close_requested_at: 0,
-                grace_ready_at: 0,
-                created_at: now,
+                grace_ready_at: grace,
+                created_at: created,
                 last_used_at: now,
-                accepted_cumulative: ZERO_AMOUNT.to_owned(),
-                server_spent: ZERO_AMOUNT.to_owned(),
-                session_protocol: TIP1034_PROTOCOL.to_owned(),
-                descriptor_json: Some(descriptor),
+                accepted_cumulative: acc,
+                server_spent: spent,
+                session_protocol: "v2".into(),
+                descriptor_json: Some(desc),
                 entry_json: Some(json),
-                server_spent_cumulative: None,
+                server_spent_cumulative: spent_cum,
             };
-            match document
-                .channels
-                .iter_mut()
-                .find(|row| row.channel_id == channel_id)
-            {
-                Some(row) => {
-                    if row
-                        .scope_key
-                        .as_ref()
-                        .is_some_and(|scope| *scope != scope_key)
-                        || row.origin != self.origin
-                    {
-                        return Err(origin_mismatch());
-                    }
-                    *row = Row {
-                        challenge_echo: row.challenge_echo.clone(),
-                        grace_ready_at: row.grace_ready_at,
-                        created_at: row.created_at,
-                        accepted_cumulative: row.accepted_cumulative.clone(),
-                        server_spent: row.server_spent.clone(),
-                        server_spent_cumulative: row.server_spent_cumulative.clone(),
-                        ..fresh
-                    };
-                }
-                None => document.channels.push(fresh),
+            match idx {
+                Some(i) => doc.channels[i] = row,
+                None => doc.channels.push(row),
             }
             Ok(true)
         })
     }
 
     fn delete(&self, key: &str) -> Result<(), StoreFault> {
-        let scope_key = self.scoped_key(key);
-        self.change(|document| {
-            document
-                .channels
-                .retain(|row| row.scope_key.as_deref() != Some(scope_key.as_str()));
+        let scope = self.scoped_key(key);
+        self.change(|doc| {
+            doc.channels
+                .retain(|r| r.scope_key.as_deref() != Some(&scope));
             Ok(())
         })
     }
 
-    fn server_spent(&self, key: &str, channel_id: &Hash) -> Result<Option<u128>, StoreFault> {
-        let scope_key = self.scoped_key(key);
-        let channel_id = hex::encode_prefixed(channel_id);
-        let document = self.read()?;
-        Ok(document
+    fn server_spent(&self, key: &str, id: &Hash) -> Result<Option<u128>, StoreFault> {
+        let (scope, id) = (self.scoped_key(key), hex::encode_prefixed(id));
+        Ok(self
+            .read()?
             .channels
             .iter()
-            .find(|row| {
-                row.scope_key.as_deref() == Some(scope_key.as_str()) && row.channel_id == channel_id
-            })
-            .filter(|row| {
-                row.server_spent_cumulative
+            .find(|r| r.scope_key.as_deref() == Some(&scope) && r.channel_id == id)
+            .filter(|r| {
+                r.server_spent_cumulative
                     .as_ref()
-                    .is_none_or(|recorded| *recorded == row.cumulative_amount)
+                    .is_none_or(|c| *c == r.cumulative_amount)
             })
-            .and_then(|row| row.server_spent.parse::<u128>().ok())
-            .filter(|spent| *spent > 0))
+            .and_then(|r| r.server_spent.parse::<u128>().ok())
+            .filter(|&s| s > 0))
     }
 
-    fn set_server_spent(
-        &self,
-        key: &str,
-        channel_id: &Hash,
-        spent: u128,
-    ) -> Result<bool, StoreFault> {
-        let scope_key = self.scoped_key(key);
-        let channel_id = hex::encode_prefixed(channel_id);
-        self.change(|document| {
-            let Some(row) = document.channels.iter_mut().find(|row| {
-                row.scope_key.as_deref() == Some(scope_key.as_str()) && row.channel_id == channel_id
-            }) else {
+    fn set_server_spent(&self, key: &str, id: &Hash, spent: u128) -> Result<bool, StoreFault> {
+        let (scope, id) = (self.scoped_key(key), hex::encode_prefixed(id));
+        self.change(|doc| {
+            let Some(r) = doc
+                .channels
+                .iter_mut()
+                .find(|r| r.scope_key.as_deref() == Some(&scope) && r.channel_id == id)
+            else {
                 return Ok(false);
             };
-            let recorded = row.server_spent.parse::<u128>().map_err(|error| {
-                StoreFault::InvalidEntry(format!("invalid server_spent: {error}"))
-            })?;
-            if !spent_advances(Some(recorded), spent) {
+            let rec = r
+                .server_spent
+                .parse::<u128>()
+                .map_err(|e| inv_err(format!("invalid server_spent: {e}")))?;
+            if !spent_advances(Some(rec), spent) {
                 return Ok(false);
             }
-            row.server_spent = spent.to_string();
-            row.server_spent_cumulative = Some(row.cumulative_amount.clone());
+            r.server_spent = spent.to_string();
+            r.server_spent_cumulative = Some(r.cumulative_amount.clone());
             Ok(true)
         })
     }
 }
 
-fn parse_document(path: &Path, bytes: Option<&[u8]>) -> Result<Document, StoreFault> {
+fn parse_doc(path: &Path, bytes: Option<&[u8]>) -> Result<Document, StoreFault> {
     let Some(bytes) = bytes else {
         return Ok(Document {
             version: DOCUMENT_VERSION,
             ..Document::default()
         });
     };
-    let document: Document = serde_json::from_slice(bytes)
-        .map_err(|error| StoreFault::InvalidEntry(format!("{}: {error}", path.display())))?;
-    if document.version != DOCUMENT_VERSION {
-        return Err(StoreFault::InvalidEntry(format!(
+    let doc: Document =
+        serde_json::from_slice(bytes).map_err(|e| inv_err(format!("{}: {e}", path.display())))?;
+    if doc.version != DOCUMENT_VERSION {
+        return Err(inv_err(format!(
             "{} has version {}, this nanocode reads version {DOCUMENT_VERSION}",
             path.display(),
-            document.version
+            doc.version
         )));
     }
-    Ok(document)
+    Ok(doc)
 }
 
-fn text(row: &BTreeMap<String, sqlite::Value>, column: &str) -> Option<String> {
-    match row.get(column)? {
-        sqlite::Value::Text(text) => Some(text.clone()),
-        sqlite::Value::Integer(value) => Some(value.to_string()),
-        sqlite::Value::Real(value) => Some(value.to_string()),
+fn import_row(row: &BTreeMap<String, sqlite::Value>) -> Result<Row, StoreFault> {
+    let txt = |c| match row.get(c)? {
+        sqlite::Value::Text(s) => Some(s.clone()),
+        sqlite::Value::Integer(v) => Some(v.to_string()),
+        sqlite::Value::Real(v) => Some(v.to_string()),
         sqlite::Value::Null | sqlite::Value::Blob(_) => None,
-    }
-}
-
-fn integer(row: &BTreeMap<String, sqlite::Value>, column: &str) -> Option<i64> {
-    match row.get(column)? {
-        sqlite::Value::Integer(value) => Some(*value),
-        sqlite::Value::Text(text) => text.trim().parse().ok(),
+    };
+    let int = |c| match row.get(c)? {
+        sqlite::Value::Integer(v) => Some(*v),
+        sqlite::Value::Text(s) => s.trim().parse().ok(),
         sqlite::Value::Null | sqlite::Value::Real(_) | sqlite::Value::Blob(_) => None,
-    }
-}
-
-fn required<T>(value: Option<T>, column: &str) -> Result<T, StoreFault> {
-    value
-        .ok_or_else(|| StoreFault::InvalidEntry(format!("{DATABASE_FILE} row is missing {column}")))
-}
-
-fn imported_row(row: &BTreeMap<String, sqlite::Value>) -> Result<Row, StoreFault> {
-    let fallback =
-        |column: &str, default: &str| text(row, column).unwrap_or_else(|| default.to_owned());
+    };
+    let miss = |c| inv_err(format!("{DATABASE_FILE} row is missing {c}"));
+    let rtxt = |c| txt(c).ok_or_else(|| miss(c));
+    let rint = |c| int(c).ok_or_else(|| miss(c));
+    let fb = |c, d: &str| txt(c).unwrap_or_else(|| d.to_owned());
     Ok(Row {
-        channel_id: required(text(row, "channel_id"), "channel_id")?,
-        version: integer(row, "version").unwrap_or(LEGACY_VERSION),
-        scope_key: text(row, "scope_key"),
-        origin: required(text(row, "origin"), "origin")?,
-        request_url: fallback("request_url", ""),
-        chain_id: required(integer(row, "chain_id"), "chain_id")?,
-        escrow_contract: required(text(row, "escrow_contract"), "escrow_contract")?,
-        token: required(text(row, "token"), "token")?,
-        payee: required(text(row, "payee"), "payee")?,
-        payer: required(text(row, "payer"), "payer")?,
-        authorized_signer: required(text(row, "authorized_signer"), "authorized_signer")?,
-        salt: required(text(row, "salt"), "salt")?,
-        deposit: required(text(row, "deposit"), "deposit")?,
-        cumulative_amount: required(text(row, "cumulative_amount"), "cumulative_amount")?,
-        challenge_echo: fallback("challenge_echo", EMPTY_ECHO),
-        state: fallback("state", ACTIVE),
-        close_requested_at: integer(row, "close_requested_at").unwrap_or(0),
-        grace_ready_at: integer(row, "grace_ready_at").unwrap_or(0),
-        created_at: required(integer(row, "created_at"), "created_at")?,
-        last_used_at: required(integer(row, "last_used_at"), "last_used_at")?,
-        accepted_cumulative: fallback("accepted_cumulative", ZERO_AMOUNT),
-        server_spent: fallback("server_spent", ZERO_AMOUNT),
-        session_protocol: fallback("session_protocol", LEGACY_PROTOCOL),
-        descriptor_json: text(row, "descriptor_json"),
-        entry_json: text(row, "entry_json"),
-        server_spent_cumulative: text(row, "server_spent_cumulative"),
+        channel_id: rtxt("channel_id")?,
+        version: int("version").unwrap_or(1),
+        scope_key: txt("scope_key"),
+        origin: rtxt("origin")?,
+        request_url: fb("request_url", ""),
+        chain_id: rint("chain_id")?,
+        escrow_contract: rtxt("escrow_contract")?,
+        token: rtxt("token")?,
+        payee: rtxt("payee")?,
+        payer: rtxt("payer")?,
+        authorized_signer: rtxt("authorized_signer")?,
+        salt: rtxt("salt")?,
+        deposit: rtxt("deposit")?,
+        cumulative_amount: rtxt("cumulative_amount")?,
+        challenge_echo: fb("challenge_echo", "{}"),
+        state: fb("state", ACTIVE),
+        close_requested_at: int("close_requested_at").unwrap_or(0),
+        grace_ready_at: int("grace_ready_at").unwrap_or(0),
+        created_at: rint("created_at")?,
+        last_used_at: rint("last_used_at")?,
+        accepted_cumulative: fb("accepted_cumulative", "0"),
+        server_spent: fb("server_spent", "0"),
+        session_protocol: fb("session_protocol", "v1"),
+        descriptor_json: txt("descriptor_json"),
+        entry_json: txt("entry_json"),
+        server_spent_cumulative: txt("server_spent_cumulative"),
     })
 }
 
-fn migrate_scope_keys(rows: &mut [Row]) {
-    let migratable = |row: &Row| {
-        !row.origin.is_empty()
-            && row.session_protocol == TIP1034_PROTOCOL
-            && row.descriptor_json.is_some()
-    };
-    let mut best: BTreeMap<(String, String, String, String, i64), usize> = BTreeMap::new();
-    for (index, row) in rows.iter().enumerate().filter(|(_, row)| migratable(row)) {
-        let partition = (
-            row.origin.clone(),
-            row.payee.to_lowercase(),
-            row.token.to_lowercase(),
-            row.escrow_contract.to_lowercase(),
-            row.chain_id,
-        );
-        let rank = |row: &Row| {
-            (
-                row.scope_key.is_some(),
-                row.state == ACTIVE,
-                row.last_used_at,
-                row.created_at,
-                row.channel_id.clone(),
-            )
-        };
-        match best.get(&partition) {
-            Some(current) if rank(&rows[*current]) >= rank(row) => {}
-            _ => {
-                best.insert(partition, index);
-            }
-        }
-    }
-    for ((origin, payee, token, escrow, chain_id), index) in best {
-        if rows[index].scope_key.is_some() {
-            continue;
-        }
-        let scope_key = format!("{origin}\n{payee}:{token}:{escrow}:{chain_id}");
-        if rows
-            .iter()
-            .all(|row| row.scope_key.as_deref() != Some(scope_key.as_str()))
-        {
-            rows[index].scope_key = Some(scope_key);
-        }
-    }
-}
-
-fn import_database(database: &Path) -> Result<Vec<Row>, StoreFault> {
-    let unreadable = |error: String| {
-        StoreFault::Io(format!(
-            "reading the sessions in {}: {error}; move it aside to start without them",
-            database.display()
+fn import_db(db: &Path) -> Result<Vec<Row>, StoreFault> {
+    let Some(records) = sqlite::read_table(db, "channels").map_err(|e| {
+        io_err(format!(
+            "reading the sessions in {}: {e}; move it aside to start without them",
+            db.display()
         ))
-    };
-    let Some(records) = sqlite::read_table(database, CHANNELS_TABLE).map_err(unreadable)? else {
+    })?
+    else {
         return Ok(Vec::new());
     };
     let mut rows = records
         .iter()
-        .map(imported_row)
+        .map(import_row)
         .collect::<Result<Vec<_>, _>>()?;
-    migrate_scope_keys(&mut rows);
-    rows.retain(|row| row.scope_key.is_some());
+    let mut best: BTreeMap<(String, String, String, String, i64), usize> = BTreeMap::new();
+    let rank = |r: &Row| {
+        (
+            r.scope_key.is_some(),
+            r.state == ACTIVE,
+            r.last_used_at,
+            r.created_at,
+            r.channel_id.clone(),
+        )
+    };
+    for (i, r) in rows.iter().enumerate().filter(|(_, r)| {
+        !r.origin.is_empty() && r.session_protocol == "v2" && r.descriptor_json.is_some()
+    }) {
+        let part = (
+            r.origin.clone(),
+            r.payee.to_lowercase(),
+            r.token.to_lowercase(),
+            r.escrow_contract.to_lowercase(),
+            r.chain_id,
+        );
+        if best.get(&part).is_none_or(|&c| rank(&rows[c]) < rank(r)) {
+            best.insert(part, i);
+        }
+    }
+    for ((o, p, t, e, c), i) in best {
+        if rows[i].scope_key.is_none() {
+            let scope = format!("{o}\n{p}:{t}:{e}:{c}");
+            if rows.iter().all(|r| r.scope_key.as_deref() != Some(&scope)) {
+                rows[i].scope_key = Some(scope);
+            }
+        }
+    }
+    rows.retain(|r| r.scope_key.is_some());
     Ok(rows)
 }
 
 impl FileChannelStore {
-    pub fn open(options: FileChannelStoreOptions) -> Result<Self, StoreFault> {
-        let database = match options.path {
-            Some(path) => path,
-            None => default_channel_database_path().map_err(|error| match error {
-                Fault::Io(message) => StoreFault::Io(message),
-                other => StoreFault::Io(other.to_string()),
+    pub fn open(opts: FileChannelStoreOptions) -> Result<Self, StoreFault> {
+        let db = match opts.path {
+            Some(p) => p,
+            None => default_channel_database_path().map_err(|e| match e {
+                Fault::Io(m) => StoreFault::Io(m),
+                other => io_err(other),
             })?,
         };
-        if let Some(parent) = database.parent() {
-            fs::create_dir_all(parent).map_err(io_error)?;
+        if let Some(p) = db.parent() {
+            fs::create_dir_all(p).map_err(io_err)?;
         }
-        let document = database.with_extension(DOCUMENT_EXTENSION);
-        let request_url = options
-            .request_url
-            .unwrap_or_else(|| options.namespace.clone());
+        let doc = db.with_extension("json");
+        let request_url = opts.request_url.unwrap_or_else(|| opts.namespace.clone());
         let origin = nanocode_http::Url::parse(&request_url)
-            .map(|url| url.origin().ascii_serialization())
-            .unwrap_or_else(|_| options.namespace.clone());
+            .map(|u| u.origin().ascii_serialization())
+            .unwrap_or_else(|_| opts.namespace.clone());
         let store = FileStore {
-            namespace: options.namespace,
+            namespace: opts.namespace,
             origin,
-            database,
-            document: Revisioned::new(document),
+            database: db,
+            document: Revisioned::new(doc),
             request_url,
         };
         store.import()?;
@@ -781,38 +689,10 @@ impl FileChannelStore {
         &self,
         work: impl FnOnce(&FileStore) -> Result<T, StoreFault> + Send + 'static,
     ) -> Result<T, StoreFault> {
-        let store = self.inner.clone();
-        nanocode_platform::spawn_blocking(move || work(&store))
+        let s = self.inner.clone();
+        nanocode_platform::spawn_blocking(move || work(&s))
             .await
-            .map_err(io_error)?
-    }
-}
-
-impl FileStore {
-    fn import(&self) -> Result<(), StoreFault> {
-        if self.read()?.imported {
-            return Ok(());
-        }
-        self.change(|document| {
-            if document.imported {
-                return Ok(());
-            }
-            let rows = match self.database.exists() {
-                true => import_database(&self.database)?,
-                false => Vec::new(),
-            };
-            for row in rows {
-                let scope = row.scope_key.clone();
-                let known = document.channels.iter().any(|current| {
-                    current.channel_id == row.channel_id || current.scope_key == scope
-                });
-                if !known {
-                    document.channels.push(row);
-                }
-            }
-            document.imported = true;
-            Ok(())
-        })
+            .map_err(io_err)?
     }
 }
 
@@ -829,28 +709,28 @@ impl Default for ChannelStore {
 }
 
 impl From<FileChannelStore> for ChannelStore {
-    fn from(store: FileChannelStore) -> Self {
-        Self::File(store)
+    fn from(s: FileChannelStore) -> Self {
+        Self::File(s)
     }
 }
 
 impl ChannelStore {
     pub(crate) async fn get(&self, key: &str) -> Result<Option<StoredChannelEntry>, StoreFault> {
         match self {
-            Self::Memory(store) => Ok(store.get(key)),
-            Self::File(store) => {
-                let key = key.to_owned();
-                store.blocking(move |store| store.get(&key)).await
+            Self::Memory(s) => Ok(s.entries.read(|e| e.get(key).cloned())),
+            Self::File(s) => {
+                let k = key.to_owned();
+                s.blocking(move |s| s.get(&k)).await
             }
         }
     }
 
     pub(crate) async fn set(&self, entry: &StoredChannelEntry) -> Result<(), StoreFault> {
         match self {
-            Self::Memory(store) => store.set(entry),
-            Self::File(store) => {
-                let entry = entry.clone();
-                store.blocking(move |store| store.set(&entry)).await
+            Self::Memory(s) => s.write(entry, None).map(drop),
+            Self::File(s) => {
+                let e = entry.clone();
+                s.blocking(move |s| s.write(&e, None).map(drop)).await
             }
         }
     }
@@ -861,25 +741,24 @@ impl ChannelStore {
         base: u128,
     ) -> Result<bool, StoreFault> {
         match self {
-            Self::Memory(store) => store.reserve(entry, base),
-            Self::File(store) => {
-                let entry = entry.clone();
-                store
-                    .blocking(move |store| store.reserve(&entry, base))
-                    .await
+            Self::Memory(s) => s.write(entry, Some(base)),
+            Self::File(s) => {
+                let e = entry.clone();
+                s.blocking(move |s| s.write(&e, Some(base))).await
             }
         }
     }
 
     pub(crate) async fn delete(&self, key: &str) -> Result<(), StoreFault> {
         match self {
-            Self::Memory(store) => {
-                store.delete(key);
+            Self::Memory(s) => {
+                s.entries.update(|e| e.remove(key).map(drop));
+                s.server_spent.update(|e| e.remove(key).map(drop));
                 Ok(())
             }
-            Self::File(store) => {
-                let key = key.to_owned();
-                store.blocking(move |store| store.delete(&key)).await
+            Self::File(s) => {
+                let k = key.to_owned();
+                s.blocking(move |s| s.delete(&k)).await
             }
         }
     }
@@ -887,15 +766,13 @@ impl ChannelStore {
     pub(crate) async fn server_spent(
         &self,
         key: &str,
-        channel_id: &Hash,
+        id: &Hash,
     ) -> Result<Option<u128>, StoreFault> {
         match self {
-            Self::Memory(store) => Ok(store.server_spent(key, channel_id)),
-            Self::File(store) => {
-                let (key, channel_id) = (key.to_owned(), *channel_id);
-                store
-                    .blocking(move |store| store.server_spent(&key, &channel_id))
-                    .await
+            Self::Memory(s) => Ok(s.server_spent(key, id)),
+            Self::File(s) => {
+                let (k, id) = (key.to_owned(), *id);
+                s.blocking(move |s| s.server_spent(&k, &id)).await
             }
         }
     }
@@ -903,15 +780,14 @@ impl ChannelStore {
     pub(crate) async fn set_server_spent(
         &self,
         key: &str,
-        channel_id: &Hash,
+        id: &Hash,
         spent: u128,
     ) -> Result<bool, StoreFault> {
         match self {
-            Self::Memory(store) => Ok(store.set_server_spent(key, channel_id, spent)),
-            Self::File(store) => {
-                let (key, channel_id) = (key.to_owned(), *channel_id);
-                store
-                    .blocking(move |store| store.set_server_spent(&key, &channel_id, spent))
+            Self::Memory(s) => Ok(s.set_server_spent(key, id, spent)),
+            Self::File(s) => {
+                let (k, id) = (key.to_owned(), *id);
+                s.blocking(move |s| s.set_server_spent(&k, &id, spent))
                     .await
             }
         }

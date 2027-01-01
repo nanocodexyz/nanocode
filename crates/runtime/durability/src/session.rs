@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
-    ops::Range,
+    ops::{Range, RangeInclusive},
     sync::{
         Arc,
         atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
@@ -8,8 +8,7 @@ use std::{
 };
 
 use nanocode_agent_core::backend::SteerReceiptStatus;
-use nanocode_sync::SwapOption;
-use nanocode_sync::{mpsc, oneshot};
+use nanocode_sync::{SwapOption, mpsc, oneshot};
 use nanocode_trace::Instrument;
 use serde::{Serialize, de::DeserializeOwned};
 
@@ -24,29 +23,40 @@ use crate::{
 
 const COMMAND_CAPACITY: usize = 64;
 const RELEASE_BURST_LIMIT: usize = 32;
+const OWNER_ACTIVE: u8 = 0;
+const OWNER_RELEASING: u8 = 1;
+const OWNER_RELEASED: u8 = 2;
+const ROTATE_PERSISTS: u32 = 256;
 
 #[derive(Clone, Debug)]
 pub enum Admission<C = EncodedPayload, O = EncodedPayload> {
     Accepted,
-
     Pending,
-
-    /// `checkpoint` is `None` when the operation's checkpoint is the
-    /// session's head (its latest checkpoint) and no operation is in flight:
-    /// the state the opener restored, and kept current since, is that
-    /// checkpoint, so it is neither loaded nor decoded again. Build the
-    /// replayed boundary from the live state instead.
-    Completed {
-        checkpoint: Option<C>,
-        output: O,
-    },
-
-    Failed {
-        checkpoint: C,
-        error: String,
-    },
-
+    Completed { checkpoint: Option<C>, output: O },
+    Failed { checkpoint: C, error: String },
     Cancelled,
+}
+
+impl Admission {
+    fn decode<C: DeserializeOwned, O: DeserializeOwned>(self) -> Result<Admission<C, O>> {
+        match self {
+            Self::Accepted => Ok(Admission::Accepted),
+            Self::Pending => Ok(Admission::Pending),
+            Self::Completed { checkpoint, output } => Ok(Admission::Completed {
+                checkpoint: checkpoint.map(|c| c.decode()).transpose()?,
+                output: output.decode()?,
+            }),
+            Self::Failed { checkpoint, error } => Ok(Admission::Failed {
+                checkpoint: checkpoint.decode()?,
+                error,
+            }),
+            Self::Cancelled => Ok(Admission::Cancelled),
+        }
+    }
+
+    const fn is_claimed(&self) -> bool {
+        matches!(self, Self::Accepted | Self::Pending)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -70,72 +80,16 @@ impl<C, O> AutomaticAdmission<C, O> {
 #[derive(Clone, Debug)]
 pub enum BeginStep<O = EncodedPayload> {
     Execute,
-
     Interrupted,
-
     Replay(O),
 }
 
-enum StoredAdmission {
-    Accepted,
-    Pending,
-    Completed {
-        checkpoint: Option<EncodedPayload>,
-        output: EncodedPayload,
-    },
-    Failed {
-        checkpoint: EncodedPayload,
-        error: String,
-    },
-    Cancelled,
-}
-
-impl StoredAdmission {
-    fn into_encoded(self) -> Admission {
+impl BeginStep {
+    fn decode<O: DeserializeOwned>(self) -> Result<BeginStep<O>> {
         match self {
-            Self::Accepted => Admission::Accepted,
-            Self::Pending => Admission::Pending,
-            Self::Completed { checkpoint, output } => Admission::Completed { checkpoint, output },
-            Self::Failed { checkpoint, error } => Admission::Failed { checkpoint, error },
-            Self::Cancelled => Admission::Cancelled,
-        }
-    }
-
-    fn decode<C, O>(self) -> Result<Admission<C, O>>
-    where
-        C: DeserializeOwned,
-        O: DeserializeOwned,
-    {
-        match self {
-            Self::Accepted => Ok(Admission::Accepted),
-            Self::Pending => Ok(Admission::Pending),
-            Self::Completed { checkpoint, output } => Ok(Admission::Completed {
-                checkpoint: checkpoint
-                    .map(|checkpoint| checkpoint.decode())
-                    .transpose()?,
-                output: output.decode()?,
-            }),
-            Self::Failed { checkpoint, error } => Ok(Admission::Failed {
-                checkpoint: checkpoint.decode()?,
-                error,
-            }),
-            Self::Cancelled => Ok(Admission::Cancelled),
-        }
-    }
-}
-
-enum StoredBeginStep {
-    Execute,
-    Interrupted,
-    Replay(EncodedPayload),
-}
-
-impl From<StoredBeginStep> for BeginStep {
-    fn from(step: StoredBeginStep) -> Self {
-        match step {
-            StoredBeginStep::Execute => Self::Execute,
-            StoredBeginStep::Interrupted => Self::Interrupted,
-            StoredBeginStep::Replay(output) => Self::Replay(output),
+            Self::Execute => Ok(BeginStep::Execute),
+            Self::Interrupted => Ok(BeginStep::Interrupted),
+            Self::Replay(output) => Ok(BeginStep::Replay(output.decode()?)),
         }
     }
 }
@@ -144,13 +98,11 @@ pub enum OwnerWrite {
     Advance {
         continuation: EncodedPayload,
     },
-
     BeginStep {
         step_id: String,
         kind: String,
         input: EncodedPayload,
     },
-
     CompleteStep {
         step_id: String,
         output: EncodedPayload,
@@ -159,23 +111,19 @@ pub enum OwnerWrite {
 
 pub enum WriteOutcome {
     Advanced,
-
     Began(BeginStep),
-
     Completed,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StepRecovery {
     Rerun,
-
     AtMostOnce,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ResultTiming {
     Now,
-
     NextCommit,
 }
 
@@ -193,7 +141,6 @@ impl ResultTiming {
 #[derive(Clone)]
 pub struct StoredSteer {
     pub index: u32,
-
     pub state: SteerState,
 }
 
@@ -288,7 +235,63 @@ pub struct SessionReceipt {
     pub record: Option<SessionRecord>,
 }
 
+enum UnitOp {
+    Advance {
+        operation_id: String,
+        continuation: EncodedPayload,
+        deferred: bool,
+    },
+    Release {
+        operation_id: String,
+    },
+    BeginAttempt {
+        operation_id: String,
+    },
+    WithdrawSteer {
+        operation_id: String,
+        steer_index: u32,
+    },
+    BindSteer {
+        operation_id: String,
+        steers: RangeInclusive<u32>,
+        model_call_index: u32,
+    },
+    CompleteStep {
+        operation_id: String,
+        step_id: String,
+        output: EncodedPayload,
+        deferred: bool,
+    },
+    Complete {
+        operation_id: String,
+        checkpoint: EncodedPayload,
+        output: EncodedPayload,
+    },
+    Fail {
+        operation_id: String,
+        checkpoint: EncodedPayload,
+        error: String,
+    },
+    FailAttempt {
+        operation_id: String,
+    },
+    Cancel {
+        operation_id: String,
+        checkpoint: Option<EncodedPayload>,
+    },
+    PruneReceipts,
+    DiscardUnused,
+    Abandonable {
+        kinds: Vec<String>,
+    },
+}
+
 enum Command {
+    Unit {
+        caller: Caller,
+        op: UnitOp,
+        result: oneshot::Sender<Result<()>>,
+    },
     LoadPayloads {
         caller: Option<Caller>,
         payloads: Vec<EncodedPayload>,
@@ -305,19 +308,11 @@ enum Command {
         peek: bool,
         result: oneshot::Sender<Result<Option<EncodedPayload>>>,
     },
-    Advance {
-        caller: Caller,
-        operation_id: String,
-        continuation: EncodedPayload,
-        deferred: bool,
-        result: oneshot::Sender<Result<()>>,
-    },
     RecoverFailure {
         caller: Caller,
         operation_id: String,
         result: oneshot::Sender<Result<Option<OperationStatus>>>,
     },
-
     CurrentOwner {
         result: oneshot::Sender<Result<bool>>,
     },
@@ -332,7 +327,7 @@ enum Command {
         result: oneshot::Sender<Result<Option<OperationState>>>,
     },
     Record {
-        result: oneshot::Sender<Result<Option<crate::catalog::SessionRecord>>>,
+        result: oneshot::Sender<Result<Option<SessionRecord>>>,
     },
     LatestCheckpoint {
         result: oneshot::Sender<Result<Option<EncodedPayload>>>,
@@ -350,7 +345,7 @@ enum Command {
         input: EncodedPayload,
         acknowledged: oneshot::Receiver<()>,
         release_commands: mpsc::Sender<CommandRequest>,
-        result: oneshot::Sender<Result<StoredAdmission>>,
+        result: oneshot::Sender<Result<Admission>>,
     },
     AdmitAutomatic {
         caller: Caller,
@@ -358,32 +353,14 @@ enum Command {
         input: EncodedPayload,
         acknowledged: oneshot::Receiver<()>,
         release_commands: mpsc::Sender<CommandRequest>,
-        result: oneshot::Sender<Result<(String, StoredAdmission)>>,
-    },
-    Release {
-        caller: Caller,
-        operation_id: String,
-        result: oneshot::Sender<Result<()>>,
-    },
-    BeginAttempt {
-        caller: Caller,
-        operation_id: String,
-        result: oneshot::Sender<Result<()>>,
+        result: oneshot::Sender<Result<(String, Admission)>>,
     },
     AcceptSteer {
         message_id: Option<String>,
         caller: Caller,
         operation_id: String,
-        accepted_after_model_call_index: u32,
-        input: EncodedPayload,
-        identity: Option<EncodedPayload>,
-        result: oneshot::Sender<Result<Option<u32>>>,
-    },
-    AcceptSteerAt {
-        message_id: Option<String>,
-        caller: Caller,
-        operation_id: String,
-        minimum_after_model_call_index: u32,
+        model_call_index: u32,
+        at_least: bool,
         input: EncodedPayload,
         identity: Option<EncodedPayload>,
         result: oneshot::Sender<Result<Option<(u32, u32)>>>,
@@ -421,34 +398,13 @@ enum Command {
         operation_id: String,
         result: oneshot::Sender<Result<u32>>,
     },
-    WithdrawSteer {
-        caller: Caller,
-        operation_id: String,
-        steer_index: u32,
-        result: oneshot::Sender<Result<()>>,
-    },
-    BindSteer {
-        caller: Caller,
-        operation_id: String,
-        steers: std::ops::RangeInclusive<u32>,
-        model_call_index: u32,
-        result: oneshot::Sender<Result<()>>,
-    },
     BeginStep {
         caller: Caller,
         operation_id: String,
         step_id: String,
         kind: String,
         input: EncodedPayload,
-        result: oneshot::Sender<Result<StoredBeginStep>>,
-    },
-    CompleteStep {
-        caller: Caller,
-        operation_id: String,
-        step_id: String,
-        output: EncodedPayload,
-        deferred: bool,
-        result: oneshot::Sender<Result<()>>,
+        result: oneshot::Sender<Result<BeginStep>>,
     },
     CommitWrites {
         caller: Caller,
@@ -456,35 +412,6 @@ enum Command {
         writes: Vec<OwnerWrite>,
         deferred: bool,
         result: oneshot::Sender<Result<Vec<WriteOutcome>>>,
-    },
-    Complete {
-        caller: Caller,
-        operation_id: String,
-        checkpoint: EncodedPayload,
-        output: EncodedPayload,
-        result: oneshot::Sender<Result<()>>,
-    },
-    Fail {
-        caller: Caller,
-        operation_id: String,
-        checkpoint: EncodedPayload,
-        error: String,
-        result: oneshot::Sender<Result<()>>,
-    },
-    FailAttempt {
-        caller: Caller,
-        operation_id: String,
-        result: oneshot::Sender<Result<()>>,
-    },
-    Cancel {
-        caller: Caller,
-        operation_id: String,
-        checkpoint: Option<EncodedPayload>,
-        result: oneshot::Sender<Result<()>>,
-    },
-    PruneReceipts {
-        caller: Caller,
-        result: oneshot::Sender<Result<()>>,
     },
     CommitCheckpoint {
         caller: Caller,
@@ -500,59 +427,117 @@ enum Command {
         write: SessionWrite,
         result: oneshot::Sender<Result<SessionReceipt>>,
     },
-    DiscardUnused {
-        caller: Caller,
-        result: oneshot::Sender<Result<()>>,
-    },
-    Abandonable {
-        caller: Caller,
-        kinds: Vec<String>,
-        result: oneshot::Sender<Result<()>>,
-    },
     Describe {
         caller: Caller,
-        record: crate::catalog::SessionRecord,
-        result: oneshot::Sender<Result<crate::catalog::SessionRecord>>,
+        record: SessionRecord,
+        result: oneshot::Sender<Result<SessionRecord>>,
     },
 }
 
 impl Command {
+    fn caller(&self) -> Option<&Caller> {
+        match self {
+            Self::LoadPayloads { caller, .. } | Self::LoadPayload { caller, .. } => caller.as_ref(),
+            Self::Unit { caller, .. }
+            | Self::Continuation { caller, .. }
+            | Self::RecoverFailure { caller, .. }
+            | Self::Admit { caller, .. }
+            | Self::AdmitAutomatic { caller, .. }
+            | Self::AcceptSteer { caller, .. }
+            | Self::CarrySteers { caller, .. }
+            | Self::IdentifiedSteerAccepted { caller, .. }
+            | Self::OperationTerminal { caller, .. }
+            | Self::SteerReceipt { caller, .. }
+            | Self::RetainedSteers { caller, .. }
+            | Self::ModelCallsStarted { caller, .. }
+            | Self::BeginStep { caller, .. }
+            | Self::CommitWrites { caller, .. }
+            | Self::CommitCheckpoint { caller, .. }
+            | Self::Describe { caller, .. } => Some(caller),
+            Self::CurrentOwner { .. }
+            | Self::PendingTurn { .. }
+            | Self::State { .. }
+            | Self::Operation { .. }
+            | Self::Record { .. }
+            | Self::LatestCheckpoint { .. }
+            | Self::AcquireAgent { .. }
+            | Self::Stage { .. }
+            | Self::Append { .. } => None,
+        }
+    }
+
+    const fn admission(&self) -> Option<&'static str> {
+        match self {
+            Self::Admit { .. } | Self::AdmitAutomatic { .. } => Some("admit"),
+            Self::Unit {
+                op: UnitOp::BeginAttempt { .. },
+                ..
+            } => Some("begin_attempt"),
+            Self::Continuation { peek: false, .. } => Some("continuation"),
+            Self::Continuation { peek: true, .. } => Some("peek_continuation"),
+            _ => None,
+        }
+    }
+
+    fn receipt_id(&self) -> Option<&str> {
+        match self {
+            Self::Unit { op, .. } => match op {
+                UnitOp::Advance { operation_id, .. }
+                | UnitOp::Release { operation_id }
+                | UnitOp::BeginAttempt { operation_id }
+                | UnitOp::WithdrawSteer { operation_id, .. }
+                | UnitOp::BindSteer { operation_id, .. }
+                | UnitOp::CompleteStep { operation_id, .. }
+                | UnitOp::Complete { operation_id, .. }
+                | UnitOp::Fail { operation_id, .. }
+                | UnitOp::FailAttempt { operation_id }
+                | UnitOp::Cancel { operation_id, .. } => Some(operation_id),
+                UnitOp::PruneReceipts | UnitOp::DiscardUnused | UnitOp::Abandonable { .. } => None,
+            },
+            Self::Admit { operation_id, .. }
+            | Self::AdmitAutomatic {
+                candidate_operation_id: operation_id,
+                ..
+            }
+            | Self::AcceptSteer { operation_id, .. }
+            | Self::BeginStep { operation_id, .. }
+            | Self::CommitWrites { operation_id, .. }
+            | Self::Continuation { operation_id, .. }
+            | Self::Operation { operation_id, .. }
+            | Self::RecoverFailure { operation_id, .. }
+            | Self::RetainedSteers { operation_id, .. }
+            | Self::ModelCallsStarted { operation_id, .. }
+            | Self::OperationTerminal { operation_id, .. } => Some(operation_id),
+            _ => None,
+        }
+    }
+
     fn reject(self, error: Error) {
         match self {
-            Self::LoadPayloads { result, .. } => drop(result.send(Err(error))),
-            Self::LoadPayload { result, .. } => drop(result.send(Err(error))),
-            Self::Continuation { result, .. } => drop(result.send(Err(error))),
-            Self::Advance { result, .. }
-            | Self::Release { result, .. }
-            | Self::BeginAttempt { result, .. }
-            | Self::WithdrawSteer { result, .. }
-            | Self::BindSteer { result, .. }
-            | Self::CompleteStep { result, .. }
-            | Self::Complete { result, .. }
-            | Self::Fail { result, .. }
-            | Self::FailAttempt { result, .. }
-            | Self::Cancel { result, .. }
-            | Self::PruneReceipts { result, .. }
-            | Self::DiscardUnused { result, .. }
-            | Self::Abandonable { result, .. }
-            | Self::Stage { result, .. } => drop(result.send(Err(error))),
+            Self::Unit { result, .. } | Self::Stage { result, .. } => {
+                drop(result.send(Err(error)));
+            }
             Self::CommitCheckpoint { result, .. } | Self::Append { result, .. } => {
                 drop(result.send(Err(error)));
             }
+            Self::CurrentOwner { result } | Self::IdentifiedSteerAccepted { result, .. } => {
+                drop(result.send(Err(error)));
+            }
+            Self::Continuation { result, .. } | Self::LatestCheckpoint { result } => {
+                drop(result.send(Err(error)));
+            }
+            Self::LoadPayloads { result, .. } => drop(result.send(Err(error))),
+            Self::LoadPayload { result, .. } => drop(result.send(Err(error))),
             Self::RecoverFailure { result, .. } => drop(result.send(Err(error))),
             Self::State { result } => drop(result.send(Err(error))),
             Self::Operation { result, .. } => drop(result.send(Err(error))),
             Self::Record { result } => drop(result.send(Err(error))),
-            Self::CurrentOwner { result } => drop(result.send(Err(error))),
             Self::PendingTurn { result } => drop(result.send(Err(error))),
-            Self::LatestCheckpoint { result } => drop(result.send(Err(error))),
             Self::AcquireAgent { result, .. } => drop(result.send(Err(error))),
             Self::Admit { result, .. } => drop(result.send(Err(error))),
             Self::AdmitAutomatic { result, .. } => drop(result.send(Err(error))),
             Self::AcceptSteer { result, .. } => drop(result.send(Err(error))),
-            Self::AcceptSteerAt { result, .. } => drop(result.send(Err(error))),
             Self::CarrySteers { result, .. } => drop(result.send(Err(error))),
-            Self::IdentifiedSteerAccepted { result, .. } => drop(result.send(Err(error))),
             Self::OperationTerminal { result, .. } => drop(result.send(Err(error))),
             Self::SteerReceipt { result, .. } => drop(result.send(Err(error))),
             Self::RetainedSteers { result, .. } => drop(result.send(Err(error))),
@@ -615,18 +600,6 @@ impl From<Command> for CommandRequest {
             nanocode_trace::Span::current(),
             nanocode_platform::now(),
         )))
-    }
-}
-
-impl Command {
-    const fn admission(&self) -> Option<&'static str> {
-        match self {
-            Self::Admit { .. } | Self::AdmitAutomatic { .. } => Some("admit"),
-            Self::BeginAttempt { .. } => Some("begin_attempt"),
-            Self::Continuation { peek: false, .. } => Some("continuation"),
-            Self::Continuation { peek: true, .. } => Some("peek_continuation"),
-            _ => None,
-        }
     }
 }
 
@@ -708,12 +681,12 @@ impl Ownership {
 
 enum Seed {
     Existing,
-    Described(crate::catalog::SessionRecord),
-    New(crate::catalog::SessionRecord),
+    Described(SessionRecord),
+    New(SessionRecord),
 }
 
 impl Seed {
-    const fn record(&self) -> Option<&crate::catalog::SessionRecord> {
+    const fn record(&self) -> Option<&SessionRecord> {
         match self {
             Self::Existing => None,
             Self::Described(record) | Self::New(record) => Some(record),
@@ -760,10 +733,6 @@ const fn origin_label(lineage: Option<&nanocode_agent_core::Lineage>) -> &'stati
     }
 }
 
-const OWNER_ACTIVE: u8 = 0;
-const OWNER_RELEASING: u8 = 1;
-const OWNER_RELEASED: u8 = 2;
-
 struct OwnerReleaseState {
     state: AtomicU8,
     completed: nanocode_sync::watch::Sender<bool>,
@@ -794,15 +763,130 @@ enum ReleaseSignal {
     Direct(OwnerId),
 }
 
+fn next_revision(revision: u64) -> Result<u64> {
+    revision
+        .checked_add(1)
+        .ok_or_else(|| Error::InvalidState("state revision exceeded the u64 range".to_owned()))
+}
+
+struct AcquiredState {
+    ownership: Ownership,
+    state: DurableState,
+    committed_records: HashSet<String>,
+    initial_committed: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn acquire_state(
+    store: &mut dyn StateStore,
+    state_id: &str,
+    seed: Option<&Seed>,
+    terminal_receipt_limit: Option<usize>,
+    deferred_start: bool,
+    initial: Option<crate::InitialSettings>,
+    checkpoint: Option<EncodedPayload>,
+    journal: Option<crate::child_journal::Seed>,
+) -> std::result::Result<AcquiredState, (Error, bool)> {
+    let exists = || Error::SessionExists {
+        session_id: state_id.to_owned(),
+    };
+    let (record, create) = match seed {
+        Some(Seed::Described(record)) => (Some(record.clone()), false),
+        Some(Seed::New(record)) => (Some(record.clone()), true),
+        Some(Seed::Existing) | None => (None, false),
+    };
+    if let Some(record) = &record
+        && spawned(record)
+        && let Some(colocation) = store.colocation()
+    {
+        colocation.colocate(state_id, &record.lineage.root_session_id);
+    }
+    if create {
+        let peeked = store.peek(state_id).await.map_err(|e| (e.into(), false))?;
+        if reduce(peeked).map_err(|e| (e, false))?.session().is_some() {
+            return Err((exists(), false));
+        }
+    }
+    let deferred = deferred_start
+        && create
+        && record
+            .as_ref()
+            .is_some_and(|record| record.lineage.parent_session_id.is_none());
+    let committed = Arc::new(AtomicBool::new(false));
+    let staged = Arc::clone(&committed);
+    let existed = Arc::new(AtomicBool::new(false));
+    let found = Arc::clone(&existed);
+    let update: crate::StoreUpdate = Box::new(move |stored| {
+        if create && reduce(stored.clone()).is_ok_and(|state| state.session().is_some()) {
+            found.store(true, Ordering::Release);
+            return Err(StoreError::NotCommitted(
+                "the session already exists".to_owned(),
+            ));
+        }
+        update_session(stored, record, initial, checkpoint, &staged)
+    });
+    let acquired = match journal.filter(crate::child_journal::Seed::awaited) {
+        Some(journal) => store
+            .acquire_with_companion(
+                state_id,
+                OwnerId::new(),
+                update,
+                &journal.state_id,
+                OwnerId::new(),
+            )
+            .await
+            .map(|(acquired, companion)| {
+                journal.resolve(companion);
+                acquired
+            }),
+        None if deferred => {
+            store
+                .acquire_with_settle(state_id, OwnerId::new(), update, Settle::Ordered)
+                .await
+        }
+        None => store.acquire_with(state_id, OwnerId::new(), update).await,
+    };
+    let acquired = match acquired {
+        Ok(acquired) => acquired,
+        Err(_) if existed.load(Ordering::Acquire) => return Err((exists(), false)),
+        Err(error @ (StoreError::NotCommitted(_) | StoreError::Queued { .. })) => {
+            return Err((error.into(), false));
+        }
+        Err(error) => return Err((error.into(), true)),
+    };
+    let mut state = reduce(acquired.state).map_err(|e| (e, true))?;
+    let mut committed_records = HashSet::new();
+    let receipts = !state.receipts_indexed() || terminal_receipt_limit.is_some();
+    state
+        .hydrate(store, state_id, &mut committed_records, receipts)
+        .await
+        .map_err(|e| (e, true))?;
+    let ownership = if deferred {
+        Ownership::Deferred(acquired.owner)
+    } else {
+        Ownership::Owned(acquired.owner)
+    };
+    Ok(AcquiredState {
+        ownership,
+        state,
+        committed_records,
+        initial_committed: committed.load(Ordering::Acquire),
+    })
+}
+
 impl Driver {
+    fn drain_releases(&mut self) {
+        for _ in 0..RELEASE_BURST_LIMIT {
+            let Ok(release) = self.releases.try_recv() else {
+                break;
+            };
+            self.handle_release(release);
+        }
+    }
+
     async fn run(&mut self) {
         loop {
-            for _ in 0..RELEASE_BURST_LIMIT {
-                let Ok(release) = self.releases.try_recv() else {
-                    break;
-                };
-                self.handle_release(release);
-            }
+            self.drain_releases();
             let command = nanocode_sync::select! {
                 command = self.commands.recv() => command,
                 Some(release) = self.releases.recv() => {
@@ -814,13 +898,7 @@ impl Driver {
                 break;
             };
             let (command, span, queued) = *request;
-
-            for _ in 0..RELEASE_BURST_LIMIT {
-                let Ok(release) = self.releases.try_recv() else {
-                    break;
-                };
-                self.handle_release(release);
-            }
+            self.drain_releases();
             let span = match command.admission() {
                 Some(kind) => {
                     let waited = nanocode_platform::now().saturating_duration_since(queued);
@@ -852,6 +930,48 @@ impl Driver {
         });
     }
 
+    async fn prepare_receipts(&mut self, command: &Command) -> Result<()> {
+        if !self.needs_receipts(command) {
+            return Ok(());
+        }
+        if matches!(
+            command,
+            Command::IdentifiedSteerAccepted { .. } | Command::SteerReceipt { .. }
+        ) {
+            self.state
+                .index_steers(
+                    &mut *self.store,
+                    &self.state_id,
+                    &mut self.committed_records,
+                )
+                .await?;
+            return Ok(());
+        }
+        if let Some(operation_id) = command.receipt_id() {
+            let operation_id = operation_id.to_owned();
+            if self
+                .state
+                .hydrate_claimed(
+                    &mut *self.store,
+                    &self.state_id,
+                    &mut self.committed_records,
+                    &operation_id,
+                )
+                .await?
+            {
+                return Ok(());
+            }
+        }
+        self.state
+            .hydrate(
+                &mut *self.store,
+                &self.state_id,
+                &mut self.committed_records,
+                true,
+            )
+            .await
+    }
+
     async fn handle_command(&mut self, command: Command) {
         self.settle_committed();
         if matches!(self.ownership, Ownership::Unacquired(_))
@@ -866,112 +986,43 @@ impl Driver {
             command.reject(error);
             return;
         }
-        if self.needs_receipts(&command)
-            && matches!(
-                command,
-                Command::IdentifiedSteerAccepted { .. } | Command::SteerReceipt { .. }
-            )
-            && let Err(error) = self
-                .state
-                .index_steers(
-                    &mut *self.store,
-                    &self.state_id,
-                    &mut self.committed_records,
-                )
-                .await
-        {
+        if let Err(error) = self.prepare_receipts(&command).await {
             self.poisoned = true;
             command.reject(error);
             return;
         }
-        let claimed = match Self::receipt_id(&command) {
-            Some(operation_id)
-                if self.needs_receipts(&command)
-                    && !matches!(
-                        command,
-                        Command::IdentifiedSteerAccepted { .. } | Command::SteerReceipt { .. }
-                    ) =>
-            {
-                let operation_id = operation_id.to_owned();
-                match self
-                    .state
-                    .hydrate_claimed(
-                        &mut *self.store,
-                        &self.state_id,
-                        &mut self.committed_records,
-                        &operation_id,
-                    )
-                    .await
-                {
-                    Ok(claimed) => claimed,
-                    Err(error) => {
-                        self.poisoned = true;
-                        command.reject(error);
-                        return;
-                    }
-                }
-            }
-            _ => false,
-        };
-        if !claimed
-            && self.needs_receipts(&command)
-            && let Err(error) = self
-                .state
-                .hydrate(
-                    &mut *self.store,
-                    &self.state_id,
-                    &mut self.committed_records,
-                    true,
-                )
-                .await
+        if let Some(caller) = command.caller()
+            && let Err(error) = self.authorize(caller)
         {
-            self.poisoned = true;
             command.reject(error);
             return;
         }
         match command {
+            Command::Unit { caller, op, result } => {
+                drop(result.send(self.handle_unit(&caller, op).await));
+            }
             Command::LoadPayloads {
-                caller,
-                payloads,
-                result,
+                payloads, result, ..
             } => {
-                let outcome = match caller
-                    .as_ref()
-                    .map_or(Ok(()), |caller| self.authorize(caller))
-                {
-                    Ok(()) => {
-                        EncodedPayload::load_many_noting(
-                            &payloads,
-                            &mut *self.store,
-                            &self.state_id,
-                            &mut self.committed_records,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
+                let outcome = EncodedPayload::load_many_noting(
+                    &payloads,
+                    &mut *self.store,
+                    &self.state_id,
+                    &mut self.committed_records,
+                )
+                .await;
                 drop(result.send(outcome));
             }
             Command::LoadPayload {
-                caller,
-                payload,
-                result,
+                payload, result, ..
             } => {
-                let outcome = match caller
-                    .as_ref()
-                    .map_or(Ok(()), |caller| self.authorize(caller))
-                {
-                    Ok(()) => {
-                        payload
-                            .load_noting(
-                                &mut *self.store,
-                                &self.state_id,
-                                &mut self.committed_records,
-                            )
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
+                let outcome = payload
+                    .load_noting(
+                        &mut *self.store,
+                        &self.state_id,
+                        &mut self.committed_records,
+                    )
+                    .await;
                 drop(result.send(outcome));
             }
             Command::Continuation {
@@ -981,10 +1032,8 @@ impl Driver {
                 result,
             } => {
                 let outcome = async {
-                    self.authorize(&caller)?;
                     if !peek {
-                        self.require_claimed(&caller, &operation_id)?;
-                        self.require_running(&operation_id)?;
+                        self.require_claimed_running(&caller, &operation_id)?;
                     }
                     match self
                         .state
@@ -1000,41 +1049,14 @@ impl Driver {
                 .await;
                 drop(result.send(outcome));
             }
-            Command::Advance {
-                caller,
-                operation_id,
-                continuation,
-                deferred,
-                result,
-            } => {
-                let outcome = async {
-                    self.authorize(&caller)?;
-                    self.require_claimed(&caller, &operation_id)?;
-                    self.require_running(&operation_id)?;
-                    let transition = Transition::ExecutionAdvanced {
-                        operation_id,
-                        continuation,
-                    };
-                    if deferred {
-                        let revision = self.state.revision();
-                        self.state.apply_within(revision, transition)?;
-                        self.deferred_writes = true;
-                        Ok(())
-                    } else {
-                        self.apply(transition).await
-                    }
-                }
-                .await;
-                drop(result.send(outcome));
-            }
             Command::RecoverFailure {
-                caller,
                 operation_id,
                 result,
+                ..
             } => {
-                let outcome = self.authorize(&caller).and_then(|()| {
+                let outcome = (|| {
                     let operation = self.state.operation(&operation_id);
-                    if operation.is_some_and(|operation| !operation.status.is_terminal())
+                    if operation.is_some_and(|op| !op.status.is_terminal())
                         && let Some((pending_id, _)) = self.state.first_pending_operation()
                         && pending_id != operation_id
                     {
@@ -1043,8 +1065,8 @@ impl Driver {
                             pending_id: pending_id.to_owned(),
                         });
                     }
-                    Ok(operation.map(|operation| operation.status.clone()))
-                });
+                    Ok(operation.map(|op| op.status.clone()))
+                })();
                 drop(result.send(outcome));
             }
             Command::CurrentOwner { result } => {
@@ -1065,7 +1087,7 @@ impl Driver {
                     .pending_operations()
                     .into_iter()
                     .next()
-                    .map(|(id, operation)| (id.to_owned(), operation.input.clone()));
+                    .map(|(id, op)| (id.to_owned(), op.input.clone()));
                 let outcome = match (&self.ownership, pending) {
                     (Ownership::Unacquired(_), _) => Ok(PendingTurn::Unacquired),
                     (Ownership::Deferred(_) | Ownership::Owned(_), None) => Ok(PendingTurn::Idle),
@@ -1118,14 +1140,8 @@ impl Driver {
                 result,
             } => {
                 let admitted_id = operation_id.clone();
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => self.admit(&caller, operation_id, input).await,
-                    Err(error) => Err(error),
-                };
-                let claimed = matches!(
-                    &outcome,
-                    Ok(StoredAdmission::Accepted | StoredAdmission::Pending)
-                );
+                let outcome = self.admit(&caller, operation_id, input).await;
+                let claimed = outcome.as_ref().is_ok_and(Admission::is_claimed);
                 if result.send(outcome).is_err() {
                     self.release_claim_if_owned(&caller, &admitted_id);
                 } else if claimed {
@@ -1140,15 +1156,11 @@ impl Driver {
                 release_commands,
                 result,
             } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        self.admit_automatic(&caller, candidate_operation_id, input)
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
+                let outcome = self
+                    .admit_automatic(&caller, candidate_operation_id, input)
+                    .await;
                 let claimed_id = match &outcome {
-                    Ok((operation_id, StoredAdmission::Accepted | StoredAdmission::Pending)) => {
+                    Ok((operation_id, admission)) if admission.is_claimed() => {
                         Some(operation_id.clone())
                     }
                     _ => None,
@@ -1159,80 +1171,27 @@ impl Driver {
                     spawn_claim_ack(release_commands, acknowledged, caller, operation_id);
                 }
             }
-            Command::Release {
-                caller,
-                operation_id,
-                result,
-            } => {
-                let outcome = match self
-                    .authorize(&caller)
-                    .and_then(|()| self.require_claimed(&caller, &operation_id))
-                {
-                    Ok(()) if self.deferred_writes => self.persist_deferred().await,
-                    outcome => outcome,
-                };
-                let outcome = outcome.and_then(|()| self.release_claim(&caller, &operation_id));
-                drop(result.send(outcome));
-            }
-            Command::BeginAttempt {
-                caller,
-                operation_id,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => self.begin_attempt(&caller, operation_id).await,
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
             Command::AcceptSteer {
                 message_id,
                 caller,
                 operation_id,
-                accepted_after_model_call_index,
+                model_call_index,
+                at_least,
                 input,
                 identity,
                 result,
             } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        self.accept_steer(
-                            &caller,
-                            operation_id,
-                            accepted_after_model_call_index,
-                            input,
-                            message_id,
-                            identity,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
-            Command::AcceptSteerAt {
-                message_id,
-                caller,
-                operation_id,
-                minimum_after_model_call_index,
-                input,
-                identity,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        self.accept_steer_at(
-                            &caller,
-                            operation_id,
-                            minimum_after_model_call_index,
-                            input,
-                            message_id,
-                            identity,
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                };
+                let outcome = self
+                    .accept_steer(
+                        &caller,
+                        operation_id,
+                        model_call_index,
+                        at_least,
+                        input,
+                        message_id,
+                        identity,
+                    )
+                    .await;
                 drop(result.send(outcome));
             }
             Command::CarrySteers {
@@ -1241,19 +1200,16 @@ impl Driver {
                 steers,
                 result,
             } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => self.carry_steers(&caller, operation_id, steers).await,
-                    Err(error) => Err(error),
-                };
+                let outcome = self.carry_steers(&caller, operation_id, steers).await;
                 drop(result.send(outcome));
             }
             Command::IdentifiedSteerAccepted {
-                caller,
                 message_id,
                 input,
                 result,
+                ..
             } => {
-                let outcome = self.authorize(&caller).and_then(|()| {
+                let outcome = (|| {
                     let mut accepted = false;
                     for operation in self.state.operations().values() {
                         if let Some(receipt) = operation.steer_receipts.get(&message_id) {
@@ -1267,82 +1223,67 @@ impl Driver {
                         }
                     }
                     Ok(accepted)
-                });
+                })();
                 drop(result.send(outcome));
             }
             Command::OperationTerminal {
-                caller,
                 operation_id,
                 result,
+                ..
             } => {
-                let outcome = self.authorize(&caller).map(|()| {
-                    self.state
-                        .operation(&operation_id)
-                        .map(|operation| operation.status.is_terminal())
-                });
-                drop(result.send(outcome));
+                let terminal = self
+                    .state
+                    .operation(&operation_id)
+                    .map(|op| op.status.is_terminal());
+                drop(result.send(Ok(terminal)));
             }
             Command::SteerReceipt {
-                caller,
                 message_id,
                 input,
                 result,
+                ..
             } => {
-                let outcome = self.authorize(&caller).map(|()| {
-                    let receipts: Vec<_> = self
-                        .state
-                        .operations()
-                        .values()
-                        .filter_map(|operation| operation.steer_receipts.get(&message_id))
-                        .collect();
-                    if receipts
-                        .iter()
-                        .any(|receipt| !input.matches_key(&receipt.input_key))
-                    {
-                        SteerReceiptStatus::Different
-                    } else if receipts.iter().any(|receipt| !receipt.withdrawn) {
-                        SteerReceiptStatus::Accepted
-                    } else if !receipts.is_empty() {
-                        SteerReceiptStatus::Withdrawn
-                    } else if self.terminal_receipt_limit.is_none()
-                        && self.state.steer_receipts_complete(&message_id)
-                    {
-                        SteerReceiptStatus::Absent
-                    } else {
-                        SteerReceiptStatus::Unknown
-                    }
-                });
-                drop(result.send(outcome));
+                let receipts: Vec<_> = self
+                    .state
+                    .operations()
+                    .values()
+                    .filter_map(|op| op.steer_receipts.get(&message_id))
+                    .collect();
+                let status = if receipts
+                    .iter()
+                    .any(|receipt| !input.matches_key(&receipt.input_key))
+                {
+                    SteerReceiptStatus::Different
+                } else if receipts.iter().any(|receipt| !receipt.withdrawn) {
+                    SteerReceiptStatus::Accepted
+                } else if !receipts.is_empty() {
+                    SteerReceiptStatus::Withdrawn
+                } else if self.terminal_receipt_limit.is_none()
+                    && self.state.steer_receipts_complete(&message_id)
+                {
+                    SteerReceiptStatus::Absent
+                } else {
+                    SteerReceiptStatus::Unknown
+                };
+                drop(result.send(Ok(status)));
             }
             Command::RetainedSteers {
                 caller,
                 operation_id,
                 result,
             } => {
-                let outcome = self
-                    .authorize(&caller)
-                    .and_then(|()| self.retained_steers(&caller, &operation_id));
-                let outcome = match outcome {
-                    Ok(mut steers) => {
-                        let mut error = None;
-                        for steer in &mut steers {
-                            match steer
-                                .state
-                                .input
-                                .load(&mut *self.store, &self.state_id)
-                                .await
-                            {
-                                Ok(value) => steer.state.input = value,
-                                Err(failure) => {
-                                    error = Some(failure);
-                                    break;
-                                }
-                            }
-                        }
-                        error.map_or(Ok(steers), Err)
+                let outcome = async {
+                    let mut steers = self.retained_steers(&caller, &operation_id)?;
+                    for steer in &mut steers {
+                        steer.state.input = steer
+                            .state
+                            .input
+                            .load(&mut *self.store, &self.state_id)
+                            .await?;
                     }
-                    Err(error) => Err(error),
-                };
+                    Ok(steers)
+                }
+                .await;
                 drop(result.send(outcome));
             }
             Command::ModelCallsStarted {
@@ -1351,39 +1292,8 @@ impl Driver {
                 result,
             } => {
                 let outcome = self
-                    .authorize(&caller)
-                    .and_then(|()| self.model_calls_started(&caller, &operation_id));
-                drop(result.send(outcome));
-            }
-            Command::WithdrawSteer {
-                caller,
-                operation_id,
-                steer_index,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        self.withdraw_steer(&caller, operation_id, steer_index)
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
-            Command::BindSteer {
-                caller,
-                operation_id,
-                steers,
-                model_call_index,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        self.bind_steers(&caller, operation_id, steers, model_call_index)
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
+                    .require_claimed_running_op(&caller, &operation_id)
+                    .map(OperationState::model_calls_started);
                 drop(result.send(outcome));
             }
             Command::BeginStep {
@@ -1394,31 +1304,9 @@ impl Driver {
                 input,
                 result,
             } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        self.begin_step(&caller, operation_id, step_id, kind, input)
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
-            Command::CompleteStep {
-                caller,
-                operation_id,
-                step_id,
-                output,
-                deferred,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) if deferred => self.defer_step(&caller, operation_id, step_id, output),
-                    Ok(()) => {
-                        self.complete_step(&caller, operation_id, step_id, output)
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
+                let outcome = self
+                    .begin_step(&caller, operation_id, step_id, kind, input)
+                    .await;
                 drop(result.send(outcome));
             }
             Command::CommitWrites {
@@ -1428,175 +1316,203 @@ impl Driver {
                 deferred,
                 result,
             } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        self.commit_writes(&caller, operation_id, writes, deferred)
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
-            Command::Complete {
-                caller,
-                operation_id,
-                checkpoint,
-                output,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        self.complete(&caller, operation_id, checkpoint, output)
-                            .await
-                    }
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
-            Command::Fail {
-                caller,
-                operation_id,
-                checkpoint,
-                error,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => self.fail(&caller, operation_id, checkpoint, error).await,
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
-            Command::FailAttempt {
-                caller,
-                operation_id,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        let outcome = match self.require_claimed(&caller, &operation_id) {
-                            Ok(()) => self.require_running(&operation_id),
-                            Err(error) => Err(error),
-                        };
-                        let outcome = match outcome {
-                            Ok(()) if self.deferred_writes => self.persist_deferred().await,
-                            outcome => outcome,
-                        };
-                        if finishing_attempt_releases_claim(&outcome) {
-                            self.release_claim_if_owned(&caller, &operation_id);
-                        }
-                        outcome
-                    }
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
-            Command::Cancel {
-                caller,
-                operation_id,
-                checkpoint,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        let outcome = match self.require_claimed(&caller, &operation_id) {
-                            Ok(()) => {
-                                let admissible = match checkpoint.as_ref() {
-                                    Some(_) => self.require_running(&operation_id),
-                                    None if self.running.contains(&operation_id)
-                                        || self.state.operation(&operation_id).is_some_and(
-                                            |operation| {
-                                                operation.cancellation_requires_checkpoint()
-                                            },
-                                        ) =>
-                                    {
-                                        Err(Error::CancellationCheckpointRequired {
-                                            operation_id: operation_id.clone(),
-                                        })
-                                    }
-                                    None => Ok(()),
-                                }
-                                .and_then(|()| {
-                                    self.state
-                                        .operation(&operation_id)
-                                        .filter(|operation| !operation.status.is_terminal())
-                                        .ok_or_else(|| Error::OperationTerminal {
-                                            operation_id: operation_id.clone(),
-                                        })
-                                        .map(|_| ())
-                                });
-                                match admissible {
-                                    Ok(()) => {
-                                        self.apply_terminal(Transition::OperationCancelled {
-                                            operation_id: operation_id.clone(),
-                                            checkpoint,
-                                        })
-                                        .await
-                                    }
-                                    Err(error) => Err(error),
-                                }
-                            }
-                            Err(error) => Err(error),
-                        };
-                        if finishing_attempt_releases_claim(&outcome) {
-                            self.release_claim_if_owned(&caller, &operation_id);
-                        }
-                        outcome
-                    }
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
-            Command::PruneReceipts { caller, result } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => self.prune_retained(true).await,
-                    Err(error) => Err(error),
-                };
+                let outcome = self
+                    .commit_writes(&caller, operation_id, writes, deferred)
+                    .await;
                 drop(result.send(outcome));
             }
             Command::CommitCheckpoint {
-                caller,
                 checkpoint,
                 write,
                 result,
+                ..
             } => {
-                let outcome = self.commit_standalone(&caller, checkpoint, write).await;
+                let outcome = self.commit_standalone(checkpoint, write).await;
                 drop(result.send(outcome));
             }
             Command::Stage { write, result } => drop(result.send(self.stage(write))),
             Command::Append { write, result } => drop(result.send(self.append(write).await)),
-            Command::DiscardUnused { caller, result } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => self.discard_unused().await,
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
-            Command::Abandonable {
-                caller,
-                kinds,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => {
-                        self.abandonable = kinds.into_iter().collect();
-                        self.abandon_stale("").await
-                    }
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
-            }
-            Command::Describe {
-                caller,
-                record,
-                result,
-            } => {
-                let outcome = match self.authorize(&caller) {
-                    Ok(()) => self.describe(record).await,
-                    Err(error) => Err(error),
-                };
-                drop(result.send(outcome));
+            Command::Describe { record, result, .. } => {
+                drop(result.send(self.describe(record).await));
             }
         }
+    }
+
+    async fn handle_unit(&mut self, caller: &Caller, op: UnitOp) -> Result<()> {
+        match op {
+            UnitOp::Advance {
+                operation_id,
+                continuation,
+                deferred,
+            } => {
+                self.require_claimed_running(caller, &operation_id)?;
+                let transition = Transition::ExecutionAdvanced {
+                    operation_id,
+                    continuation,
+                };
+                if deferred {
+                    let revision = self.state.revision();
+                    self.state.apply_within(revision, transition)?;
+                    self.deferred_writes = true;
+                    Ok(())
+                } else {
+                    self.apply(transition).await
+                }
+            }
+            UnitOp::Release { operation_id } => {
+                self.require_claimed(caller, &operation_id)?;
+                if self.deferred_writes {
+                    self.persist_deferred().await?;
+                }
+                self.release_claim(caller, &operation_id)
+            }
+            UnitOp::BeginAttempt { operation_id } => self.begin_attempt(caller, operation_id).await,
+            UnitOp::WithdrawSteer {
+                operation_id,
+                steer_index,
+            } => {
+                self.require_claimed_running(caller, &operation_id)?;
+                self.apply(Transition::SteerWithdrawn {
+                    operation_id,
+                    steer_index,
+                })
+                .await
+            }
+            UnitOp::BindSteer {
+                operation_id,
+                steers,
+                model_call_index,
+            } => {
+                self.bind_steers(caller, operation_id, steers, model_call_index)
+                    .await
+            }
+            UnitOp::CompleteStep {
+                operation_id,
+                step_id,
+                output,
+                deferred,
+            } => {
+                if deferred {
+                    self.defer_step(caller, operation_id, step_id, output)
+                } else {
+                    self.complete_step(caller, operation_id, step_id, output)
+                        .await
+                }
+            }
+            UnitOp::Complete {
+                operation_id,
+                checkpoint,
+                output,
+            } => {
+                self.finish_operation(
+                    caller,
+                    &operation_id,
+                    Transition::OperationCompleted {
+                        operation_id: operation_id.clone(),
+                        checkpoint,
+                        output,
+                    },
+                )
+                .await
+            }
+            UnitOp::Fail {
+                operation_id,
+                checkpoint,
+                error,
+            } => {
+                self.finish_operation(
+                    caller,
+                    &operation_id,
+                    Transition::OperationFailed {
+                        operation_id: operation_id.clone(),
+                        checkpoint,
+                        error,
+                    },
+                )
+                .await
+            }
+            UnitOp::FailAttempt { operation_id } => {
+                let outcome = match self.require_claimed_running(caller, &operation_id) {
+                    Ok(()) if self.deferred_writes => self.persist_deferred().await,
+                    outcome => outcome,
+                };
+                if finishing_attempt_releases_claim(&outcome) {
+                    self.release_claim_if_owned(caller, &operation_id);
+                }
+                outcome
+            }
+            UnitOp::Cancel {
+                operation_id,
+                checkpoint,
+            } => {
+                self.cancel_operation(caller, operation_id, checkpoint)
+                    .await
+            }
+            UnitOp::PruneReceipts => self.prune_retained().await,
+            UnitOp::DiscardUnused => self.discard_unused().await,
+            UnitOp::Abandonable { kinds } => {
+                self.abandonable = kinds.into_iter().collect();
+                self.abandon_stale("").await
+            }
+        }
+    }
+
+    async fn finish_operation(
+        &mut self,
+        caller: &Caller,
+        operation_id: &str,
+        entry: Transition,
+    ) -> Result<()> {
+        self.require_claimed_running(caller, operation_id)?;
+        let outcome = self.apply(entry).await;
+        if finishing_attempt_releases_claim(&outcome) {
+            self.release_claim_if_owned(caller, operation_id);
+        }
+        outcome
+    }
+
+    async fn cancel_operation(
+        &mut self,
+        caller: &Caller,
+        operation_id: String,
+        checkpoint: Option<EncodedPayload>,
+    ) -> Result<()> {
+        let outcome = async {
+            self.require_claimed(caller, &operation_id)?;
+            match checkpoint.as_ref() {
+                Some(_) => self.require_running(&operation_id)?,
+                None if self.running.contains(&operation_id)
+                    || self
+                        .state
+                        .operation(&operation_id)
+                        .is_some_and(OperationState::cancellation_requires_checkpoint) =>
+                {
+                    return Err(Error::CancellationCheckpointRequired {
+                        operation_id: operation_id.clone(),
+                    });
+                }
+                None => {}
+            }
+            if !self
+                .state
+                .operation(&operation_id)
+                .is_some_and(|op| !op.status.is_terminal())
+            {
+                return Err(Error::OperationTerminal {
+                    operation_id: operation_id.clone(),
+                });
+            }
+            self.apply(Transition::OperationCancelled {
+                operation_id: operation_id.clone(),
+                checkpoint,
+            })
+            .await
+        }
+        .await;
+        if finishing_attempt_releases_claim(&outcome) {
+            self.release_claim_if_owned(caller, &operation_id);
+        }
+        outcome
     }
 
     fn needs_receipts(&self, command: &Command) -> bool {
@@ -1608,68 +1524,20 @@ impl Driver {
         {
             return !self.state.receipts_exclude_steer(message_id);
         }
-        match Self::receipt_id(command) {
+        match command.receipt_id() {
             Some(operation_id) => {
                 self.state.operation(operation_id).is_none()
                     && !self.state.receipts_exclude(operation_id)
             }
             None => matches!(
                 command,
-                Command::DiscardUnused { .. }
-                    | Command::CarrySteers { .. }
-                    | Command::PruneReceipts { .. }
+                Command::Unit {
+                    op: UnitOp::DiscardUnused | UnitOp::PruneReceipts,
+                    ..
+                } | Command::CarrySteers { .. }
                     | Command::State { .. }
             ),
         }
-    }
-
-    fn receipt_id(command: &Command) -> Option<&str> {
-        let id = match command {
-            Command::IdentifiedSteerAccepted { message_id, .. }
-            | Command::SteerReceipt { message_id, .. } => message_id,
-            Command::Abandonable { .. }
-            | Command::AcquireAgent { .. }
-            | Command::Append { .. }
-            | Command::CommitCheckpoint { .. }
-            | Command::CurrentOwner { .. }
-            | Command::Describe { .. }
-            | Command::LatestCheckpoint { .. }
-            | Command::LoadPayload { .. }
-            | Command::LoadPayloads { .. }
-            | Command::PendingTurn { .. }
-            | Command::Record { .. }
-            | Command::Stage { .. }
-            | Command::DiscardUnused { .. }
-            | Command::CarrySteers { .. }
-            | Command::PruneReceipts { .. }
-            | Command::State { .. } => return None,
-            Command::Admit { operation_id, .. }
-            | Command::AdmitAutomatic {
-                candidate_operation_id: operation_id,
-                ..
-            }
-            | Command::Advance { operation_id, .. }
-            | Command::AcceptSteer { operation_id, .. }
-            | Command::AcceptSteerAt { operation_id, .. }
-            | Command::BeginAttempt { operation_id, .. }
-            | Command::BeginStep { operation_id, .. }
-            | Command::BindSteer { operation_id, .. }
-            | Command::Cancel { operation_id, .. }
-            | Command::CommitWrites { operation_id, .. }
-            | Command::Complete { operation_id, .. }
-            | Command::CompleteStep { operation_id, .. }
-            | Command::Continuation { operation_id, .. }
-            | Command::Fail { operation_id, .. }
-            | Command::FailAttempt { operation_id, .. }
-            | Command::Operation { operation_id, .. }
-            | Command::RecoverFailure { operation_id, .. }
-            | Command::Release { operation_id, .. }
-            | Command::RetainedSteers { operation_id, .. }
-            | Command::ModelCallsStarted { operation_id, .. }
-            | Command::OperationTerminal { operation_id, .. }
-            | Command::WithdrawSteer { operation_id, .. } => operation_id,
-        };
-        Some(id)
     }
 
     fn handle_release(&mut self, release: ReleaseSignal) {
@@ -1683,14 +1551,14 @@ impl Driver {
                 release.state.finish();
             }
             ReleaseSignal::Direct(caller_id) => {
-                let released = self
+                let target = Caller::Direct(caller_id);
+                let released: Vec<_> = self
                     .claimed
                     .iter()
-                    .filter(|(_, caller)| *caller == &Caller::Direct(caller_id.clone()))
+                    .filter(|(_, caller)| **caller == target)
                     .map(|(operation_id, _)| operation_id.clone())
-                    .collect::<Vec<_>>();
-                self.claimed
-                    .retain(|_, caller| caller != &Caller::Direct(caller_id.clone()));
+                    .collect();
+                self.claimed.retain(|_, caller| *caller != target);
                 for operation_id in released {
                     self.running.remove(&operation_id);
                 }
@@ -1713,118 +1581,37 @@ impl Driver {
         checkpoint: Option<EncodedPayload>,
         journal: Option<crate::child_journal::Seed>,
     ) -> Result<bool> {
-        let (record, create) = match &self.ownership {
-            Ownership::Unacquired(Seed::Described(record)) => (Some(record.clone()), false),
-            Ownership::Unacquired(Seed::New(record)) => (Some(record.clone()), true),
-            Ownership::Unacquired(Seed::Existing)
-            | Ownership::Deferred(_)
-            | Ownership::Owned(_) => (None, false),
+        let seed = match &self.ownership {
+            Ownership::Unacquired(seed) => Some(seed),
+            Ownership::Deferred(_) | Ownership::Owned(_) => None,
         };
-        if let Some(record) = &record
-            && record.lineage.origin == nanocode_agent_core::Origin::Subagent
-            && let Some(colocation) = self.store.colocation()
+        let acquired = match acquire_state(
+            &mut *self.store,
+            &self.state_id,
+            seed,
+            self.terminal_receipt_limit,
+            self.deferred_start,
+            initial,
+            checkpoint,
+            journal,
+        )
+        .await
         {
-            colocation.colocate(&self.state_id, &record.lineage.root_session_id);
-        }
-        if create
-            && reduce(self.store.peek(&self.state_id).await?)?
-                .session()
-                .is_some()
-        {
-            return Err(self.exists());
-        }
-        let deferred = self.deferred_start
-            && create
-            && record
-                .as_ref()
-                .is_some_and(|record| record.lineage.parent_session_id.is_none());
-        let committed = Arc::new(AtomicBool::new(false));
-        let staged = Arc::clone(&committed);
-        let existed = Arc::new(AtomicBool::new(false));
-        let found = Arc::clone(&existed);
-        let update: crate::StoreUpdate = Box::new(move |stored| {
-            if create && reduce(stored.clone()).is_ok_and(|state| state.session().is_some()) {
-                found.store(true, Ordering::Release);
-                return Err(StoreError::NotCommitted(
-                    "the session already exists".to_owned(),
-                ));
-            }
-            update_session(stored, record, initial, checkpoint, &staged)
-        });
-        let acquired = match journal.filter(crate::child_journal::Seed::awaited) {
-            Some(journal) => self
-                .store
-                .acquire_with_companion(
-                    &self.state_id,
-                    OwnerId::new(),
-                    update,
-                    &journal.state_id,
-                    OwnerId::new(),
-                )
-                .await
-                .map(|(acquired, companion)| {
-                    journal.resolve(companion);
-                    acquired
-                }),
-            None if deferred => {
-                self.store
-                    .acquire_with_settle(&self.state_id, OwnerId::new(), update, Settle::Ordered)
-                    .await
-            }
-            None => {
-                self.store
-                    .acquire_with(&self.state_id, OwnerId::new(), update)
-                    .await
-            }
-        };
-        let acquired = match acquired {
             Ok(acquired) => acquired,
-            Err(_) if existed.load(Ordering::Acquire) => return Err(self.exists()),
-            Err(error @ (StoreError::NotCommitted(_) | StoreError::Queued { .. })) => {
-                return Err(error.into());
-            }
-            Err(error) => {
-                self.poisoned = true;
-                return Err(error.into());
-            }
-        };
-        let mut state = match reduce(acquired.state) {
-            Ok(state) => state,
-            Err(error) => {
-                self.poisoned = true;
+            Err((error, poison)) => {
+                if poison {
+                    self.poisoned = true;
+                }
                 return Err(error);
             }
         };
-        self.committed_records.clear();
+        self.committed_records = acquired.committed_records;
         self.committed = CommittedKeys::default();
         self.preview = None;
-        let receipts = !state.receipts_indexed() || self.terminal_receipt_limit.is_some();
-        if let Err(error) = state
-            .hydrate(
-                &mut *self.store,
-                &self.state_id,
-                &mut self.committed_records,
-                receipts,
-            )
-            .await
-        {
-            self.poisoned = true;
-            return Err(error);
-        }
-        self.ownership = if deferred {
-            Ownership::Deferred(acquired.owner)
-        } else {
-            Ownership::Owned(acquired.owner)
-        };
-        self.state = state;
+        self.ownership = acquired.ownership;
+        self.state = acquired.state;
         self.next_event = None;
-        Ok(committed.load(Ordering::Acquire))
-    }
-
-    fn exists(&self) -> Error {
-        Error::SessionExists {
-            session_id: self.state_id.to_string(),
-        }
+        Ok(acquired.initial_committed)
     }
 
     async fn acquire_agent(
@@ -1835,52 +1622,48 @@ impl Driver {
         preloaded: Option<LoadedCheckpoint>,
     ) -> Result<AgentAcquisition> {
         let initial_committed = self.acquire(initial, checkpoint, journal).await?;
-        let generation = match self.next_agent_generation.checked_add(1) {
-            Some(generation) => generation,
-            None => {
-                self.poisoned = true;
-                return Err(Error::InvalidState(
-                    "model-owner generation exceeded the u64 range".to_owned(),
-                ));
-            }
+        let Some(generation) = self.next_agent_generation.checked_add(1) else {
+            self.poisoned = true;
+            return Err(Error::InvalidState(
+                "model-owner generation exceeded the u64 range".to_owned(),
+            ));
         };
         self.claimed.clear();
         self.running.clear();
         self.next_agent_generation = generation;
         self.active_agent_generation = Some(generation);
+        let checkpoint = match self.state.latest_checkpoint() {
+            Some(value) => Some(
+                match preloaded.filter(|(payload, _)| payload.key() == value.key()) {
+                    Some((payload, records)) => {
+                        self.committed_records.extend(records.iter().cloned());
+                        payload
+                    }
+                    None => {
+                        value
+                            .load_noting(
+                                &mut *self.store,
+                                &self.state_id,
+                                &mut self.committed_records,
+                            )
+                            .await?
+                    }
+                },
+            ),
+            None => None,
+        };
         Ok(AgentAcquisition {
             generation,
-            checkpoint: match self.state.latest_checkpoint() {
-                Some(value) => Some(
-                    match preloaded.filter(|(payload, _)| payload.key() == value.key()) {
-                        Some((payload, records)) => {
-                            self.committed_records.extend(records.iter().cloned());
-                            payload
-                        }
-                        None => {
-                            value
-                                .load_noting(
-                                    &mut *self.store,
-                                    &self.state_id,
-                                    &mut self.committed_records,
-                                )
-                                .await?
-                        }
-                    },
-                ),
-                None => None,
-            },
+            checkpoint,
             initial_committed,
         })
     }
 
     async fn commit_standalone(
         &mut self,
-        caller: &Caller,
         checkpoint: EncodedPayload,
         write: SessionWrite,
     ) -> Result<SessionReceipt> {
-        self.authorize(caller)?;
         self.abandon_stale("").await?;
         if let Some((pending_id, _)) = self.state.first_pending_operation() {
             return Err(Error::OperationBlocked {
@@ -1890,7 +1673,10 @@ impl Driver {
         }
         self.stage(write)?;
         let persisted = self
-            .applied(Transition::CheckpointCommitted { checkpoint })
+            .applied_settling(
+                Transition::CheckpointCommitted { checkpoint },
+                Settle::Durable,
+            )
             .await?;
         Ok(self.receipt(persisted))
     }
@@ -1919,16 +1705,14 @@ impl Driver {
             }
             let checkpoint = match checkpoint {
                 Some(Some(checkpoint)) => Some(checkpoint),
-                Some(None) => {
-                    return Err(Error::CancellationCheckpointRequired { operation_id });
-                }
+                Some(None) => return Err(Error::CancellationCheckpointRequired { operation_id }),
                 None => None,
             };
             nanocode_trace::warn!(
                 operation = operation_id,
                 "abandoning a maintenance operation left pending without a live attempt"
             );
-            self.apply_terminal(Transition::OperationCancelled {
+            self.apply(Transition::OperationCancelled {
                 operation_id,
                 checkpoint,
             })
@@ -1967,7 +1751,7 @@ impl Driver {
         caller: &Caller,
         operation_id: String,
         input: EncodedPayload,
-    ) -> Result<StoredAdmission> {
+    ) -> Result<Admission> {
         self.ownership.require_acquired()?;
         self.abandon_stale(&operation_id).await?;
         if let Some(operation) = self.state.operation(&operation_id) {
@@ -1983,12 +1767,10 @@ impl Driver {
             })?;
             return match &operation.status {
                 OperationStatus::Pending => {
-                    self.claimed.insert(operation_id.clone(), caller.clone());
-                    Ok(StoredAdmission::Pending)
+                    self.claimed.insert(operation_id, caller.clone());
+                    Ok(Admission::Pending)
                 }
                 OperationStatus::Completed { checkpoint, output } => {
-                    // The head with nothing in flight: the live state is this
-                    // checkpoint, so skip loading a second full copy of it.
                     let head = self.claimed.is_empty()
                         && self.state.first_pending_operation_where(|_| true).is_none()
                         && self
@@ -2000,16 +1782,16 @@ impl Driver {
                     } else {
                         Some(checkpoint.load(&mut *self.store, &self.state_id).await?)
                     };
-                    Ok(StoredAdmission::Completed {
+                    Ok(Admission::Completed {
                         checkpoint,
                         output: output.load(&mut *self.store, &self.state_id).await?,
                     })
                 }
-                OperationStatus::Failed { checkpoint, error } => Ok(StoredAdmission::Failed {
+                OperationStatus::Failed { checkpoint, error } => Ok(Admission::Failed {
                     checkpoint: checkpoint.load(&mut *self.store, &self.state_id).await?,
                     error: error.clone(),
                 }),
-                OperationStatus::Cancelled { .. } => Ok(StoredAdmission::Cancelled),
+                OperationStatus::Cancelled { .. } => Ok(Admission::Cancelled),
             };
         }
         if let Some((pending_id, _)) = self
@@ -2052,7 +1834,7 @@ impl Driver {
         }
         self.ownership.settle_initial()?;
         self.claimed.insert(operation_id, caller.clone());
-        Ok(StoredAdmission::Accepted)
+        Ok(Admission::Accepted)
     }
 
     async fn admit_automatic(
@@ -2060,26 +1842,23 @@ impl Driver {
         caller: &Caller,
         candidate_operation_id: String,
         input: EncodedPayload,
-    ) -> Result<(String, StoredAdmission)> {
+    ) -> Result<(String, Admission)> {
         self.ownership.require_acquired()?;
         self.abandon_stale(&candidate_operation_id).await?;
         if let Some((pending_id, operation)) = self
             .state
             .first_pending_operation_where(|pending_id| !self.claimed.contains_key(pending_id))
         {
-            let (recovered_operation_id, stored) = (pending_id.to_owned(), operation.input.clone());
+            let (recovered_id, stored) = (pending_id.to_owned(), operation.input.clone());
             if !self.same_input(&stored, &input).await? {
                 return Err(Error::OperationBlocked {
                     operation_id: candidate_operation_id,
-                    pending_id: recovered_operation_id,
+                    pending_id: recovered_id,
                 });
             }
-            let admission = self
-                .admit(caller, recovered_operation_id.clone(), stored)
-                .await?;
-            return Ok((recovered_operation_id, admission));
+            let admission = self.admit(caller, recovered_id.clone(), stored).await?;
+            return Ok((recovered_id, admission));
         }
-
         let admission = self
             .admit(caller, candidate_operation_id.clone(), input)
             .await?;
@@ -2097,33 +1876,34 @@ impl Driver {
                 pending_id: pending_id.to_owned(),
             });
         }
-        let operation = self.state.operation(&operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
+        let operation = self.accepted_operation(&operation_id)?;
         if operation.status.is_terminal() {
             return Err(Error::OperationTerminal { operation_id });
         }
         if self.running.contains(&operation_id) {
             return Err(Error::AttemptActive { operation_id });
         }
-        self.running.insert(operation_id.clone());
+        self.running.insert(operation_id);
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn accept_steer(
         &mut self,
         caller: &Caller,
         operation_id: String,
-        accepted_after_model_call_index: u32,
+        model_call_index: u32,
+        at_least: bool,
         input: EncodedPayload,
         message_id: Option<String>,
         identity: Option<EncodedPayload>,
-    ) -> Result<Option<u32>> {
-        self.require_claimed(caller, &operation_id)?;
-        self.require_running(&operation_id)?;
-        let operation = self.state.operation(&operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
+    ) -> Result<Option<(u32, u32)>> {
+        let operation = self.require_claimed_running_op(caller, &operation_id)?;
+        let boundary = if at_least {
+            model_call_index.max(operation.model_calls_started())
+        } else {
+            model_call_index
+        };
         let identity = identity.as_ref().unwrap_or(&input);
         if let Some(id) = &message_id
             && let Some(receipt) = operation.steer_receipts.get(id)
@@ -2153,33 +1933,12 @@ impl Driver {
             message_id,
             operation_id,
             steer_index,
-            accepted_after_model_call_index,
+            accepted_after_model_call_index: boundary,
             input,
             input_key,
         })
         .await?;
-        Ok(Some(steer_index))
-    }
-
-    async fn accept_steer_at(
-        &mut self,
-        caller: &Caller,
-        operation_id: String,
-        minimum_after_model_call_index: u32,
-        input: EncodedPayload,
-        message_id: Option<String>,
-        identity: Option<EncodedPayload>,
-    ) -> Result<Option<(u32, u32)>> {
-        self.require_claimed(caller, &operation_id)?;
-        self.require_running(&operation_id)?;
-        let operation = self.state.operation(&operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
-        let boundary = minimum_after_model_call_index.max(operation.model_calls_started());
-        let index = self
-            .accept_steer(caller, operation_id, boundary, input, message_id, identity)
-            .await?;
-        Ok(index.map(|index| (index, boundary)))
+        Ok(Some((steer_index, boundary)))
     }
 
     fn carried(
@@ -2230,11 +1989,7 @@ impl Driver {
         operation_id: String,
         steers: Vec<(String, EncodedPayload, EncodedPayload)>,
     ) -> Result<Vec<Option<(u32, u32)>>> {
-        self.require_claimed(caller, &operation_id)?;
-        self.require_running(&operation_id)?;
-        let operation = self.state.operation(&operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
+        let operation = self.require_claimed_running_op(caller, &operation_id)?;
         let boundary = operation.model_calls_started();
         let held = u32::try_from(operation.steers.len())
             .ok()
@@ -2253,11 +2008,7 @@ impl Driver {
         if !accepted.contains(&true) {
             return Ok(vec![None; steers.len()]);
         }
-        let revision = self.state.revision().checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
-        let base = self.state.clone();
-        self.batch = Some(revision);
+        let base = self.begin_batch(next_revision(self.state.revision())?);
         let mut outcome = Ok(());
         let mut carried = Vec::with_capacity(steers.len());
         for ((message_id, input, identity), accept) in steers.into_iter().zip(accepted) {
@@ -2270,35 +2021,26 @@ impl Driver {
                     caller,
                     operation_id.clone(),
                     boundary,
+                    false,
                     input,
                     Some(message_id),
                     Some(identity),
                 )
                 .await
             {
-                Ok(index) => carried.push(index.map(|index| (index, boundary))),
+                Ok(entry) => carried.push(entry),
                 Err(error) => {
                     outcome = Err(error);
                     break;
                 }
             }
         }
-        self.batch = None;
-        let mut next = std::mem::replace(&mut self.state, base);
-        outcome?;
-        if let Some(limit) = self.terminal_receipt_limit {
-            let _ = next.retain_terminal_receipts(limit);
-        }
-        self.persist(next).await?;
+        self.commit_batch(base, outcome, Settle::Durable).await?;
         Ok(carried)
     }
 
     fn retained_steers(&self, caller: &Caller, operation_id: &str) -> Result<Vec<StoredSteer>> {
-        self.require_claimed(caller, operation_id)?;
-        self.require_running(operation_id)?;
-        let operation = self.state.operation(operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
+        let operation = self.require_claimed_running_op(caller, operation_id)?;
         operation
             .steers
             .iter()
@@ -2318,39 +2060,14 @@ impl Driver {
             .collect()
     }
 
-    fn model_calls_started(&self, caller: &Caller, operation_id: &str) -> Result<u32> {
-        self.require_claimed(caller, operation_id)?;
-        self.require_running(operation_id)?;
-        let operation = self.state.operation(operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
-        Ok(operation.model_calls_started())
-    }
-
-    async fn withdraw_steer(
-        &mut self,
-        caller: &Caller,
-        operation_id: String,
-        steer_index: u32,
-    ) -> Result<()> {
-        self.require_claimed(caller, &operation_id)?;
-        self.require_running(&operation_id)?;
-        self.apply(Transition::SteerWithdrawn {
-            operation_id,
-            steer_index,
-        })
-        .await
-    }
-
     async fn bind_steers(
         &mut self,
         caller: &Caller,
         operation_id: String,
-        steers: std::ops::RangeInclusive<u32>,
+        steers: RangeInclusive<u32>,
         model_call_index: u32,
     ) -> Result<()> {
-        self.require_claimed(caller, &operation_id)?;
-        self.require_running(&operation_id)?;
+        self.require_claimed_running(caller, &operation_id)?;
         let mut unbound = Vec::new();
         for steer_index in steers {
             let retained = self
@@ -2358,13 +2075,9 @@ impl Driver {
                 .operation(&operation_id)
                 .and_then(|operation| {
                     steer_index
-                        .checked_sub(operation.retired_steers)
-                        .and_then(|index| index.checked_sub(1))
-                        .and_then(|index| {
-                            usize::try_from(index)
-                                .ok()
-                                .and_then(|index| operation.steers.get(index))
-                        })
+                        .checked_sub(operation.retired_steers)?
+                        .checked_sub(1)
+                        .and_then(|index| operation.steers.get(usize::try_from(index).ok()?))
                 })
                 .ok_or_else(|| {
                     Error::InvalidState(format!(
@@ -2384,11 +2097,7 @@ impl Driver {
         if unbound.is_empty() {
             return Ok(());
         }
-        let revision = self.state.revision().checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
-        let base = self.state.clone();
-        self.batch = Some(revision);
+        let base = self.begin_batch(next_revision(self.state.revision())?);
         let mut outcome = Ok(());
         for steer_index in unbound {
             outcome = self
@@ -2402,14 +2111,7 @@ impl Driver {
                 break;
             }
         }
-        self.batch = None;
-        let mut next = std::mem::replace(&mut self.state, base);
-        outcome?;
-        if let Some(limit) = self.terminal_receipt_limit {
-            let _ = next.retain_terminal_receipts(limit);
-        }
-        self.persist(next).await?;
-        Ok(())
+        self.commit_batch(base, outcome, Settle::Durable).await
     }
 
     async fn begin_step(
@@ -2419,7 +2121,7 @@ impl Driver {
         step_id: String,
         kind: String,
         input: EncodedPayload,
-    ) -> Result<StoredBeginStep> {
+    ) -> Result<BeginStep> {
         self.require_claimed(caller, &operation_id)?;
         if let Some((pending_id, _)) = self.state.first_pending_operation()
             && pending_id != operation_id
@@ -2433,32 +2135,30 @@ impl Driver {
         if let Some(step) = self
             .state
             .operation(&operation_id)
-            .and_then(|operation| operation.steps.get(&step_id))
+            .and_then(|op| op.steps.get(&step_id))
             .cloned()
         {
             if step.kind != kind || !self.same_input(&step.input, &input).await? {
                 return Err(Error::StepChanged {
-                    operation_id: operation_id.to_string(),
-                    step_id: step_id.to_string(),
+                    operation_id,
+                    step_id,
                 });
             }
-            match &step.status {
-                StepStatus::Completed(output) => {
-                    return Ok(StoredBeginStep::Replay(
-                        output.load(&mut *self.store, &self.state_id).await?,
-                    ));
-                }
-                StepStatus::EffectPending => return Ok(StoredBeginStep::Interrupted),
-            }
+            return match &step.status {
+                StepStatus::Completed(output) => Ok(BeginStep::Replay(
+                    output.load(&mut *self.store, &self.state_id).await?,
+                )),
+                StepStatus::EffectPending => Ok(BeginStep::Interrupted),
+            };
         }
-        let entry = Transition::StepStarted {
-            operation_id: operation_id.clone(),
+        self.apply(Transition::StepStarted {
+            operation_id,
             step_id,
             kind,
             input,
-        };
-        self.apply(entry).await?;
-        Ok(StoredBeginStep::Execute)
+        })
+        .await?;
+        Ok(BeginStep::Execute)
     }
 
     async fn complete_step(
@@ -2472,7 +2172,7 @@ impl Driver {
         let Some(step) = self
             .state
             .operation(&operation_id)
-            .and_then(|operation| operation.steps.get(&step_id))
+            .and_then(|op| op.steps.get(&step_id))
         else {
             return Err(Error::StepNotStarted {
                 operation_id,
@@ -2503,12 +2203,11 @@ impl Driver {
         step_id: String,
         output: EncodedPayload,
     ) -> Result<()> {
-        self.require_claimed(caller, &operation_id)?;
-        self.require_running(&operation_id)?;
+        self.require_claimed_running(caller, &operation_id)?;
         match self
             .state
             .operation(&operation_id)
-            .and_then(|operation| operation.steps.get(&step_id))
+            .and_then(|op| op.steps.get(&step_id))
             .map(|step| &step.status)
         {
             None => Err(Error::StepNotStarted {
@@ -2538,46 +2237,10 @@ impl Driver {
         }
     }
 
-    async fn complete(
-        &mut self,
-        caller: &Caller,
-        operation_id: String,
-        checkpoint: EncodedPayload,
-        output: EncodedPayload,
-    ) -> Result<()> {
-        self.require_claimed(caller, &operation_id)?;
-        self.require_running(&operation_id)?;
-        let entry = Transition::OperationCompleted {
-            operation_id: operation_id.clone(),
-            checkpoint,
-            output,
-        };
-        let outcome = self.apply_terminal(entry).await;
-        if finishing_attempt_releases_claim(&outcome) {
-            self.release_claim_if_owned(caller, &operation_id);
-        }
-        outcome
-    }
-
-    async fn fail(
-        &mut self,
-        caller: &Caller,
-        operation_id: String,
-        checkpoint: EncodedPayload,
-        error: String,
-    ) -> Result<()> {
-        self.require_claimed(caller, &operation_id)?;
-        self.require_running(&operation_id)?;
-        let entry = Transition::OperationFailed {
-            operation_id: operation_id.clone(),
-            checkpoint,
-            error,
-        };
-        let outcome = self.apply_terminal(entry).await;
-        if finishing_attempt_releases_claim(&outcome) {
-            self.release_claim_if_owned(caller, &operation_id);
-        }
-        outcome
+    fn accepted_operation(&self, operation_id: &str) -> Result<&OperationState> {
+        self.state.operation(operation_id).ok_or_else(|| {
+            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
+        })
     }
 
     fn require_claimed(&self, caller: &Caller, operation_id: &str) -> Result<()> {
@@ -2591,9 +2254,7 @@ impl Driver {
     }
 
     fn require_running(&self, operation_id: &str) -> Result<()> {
-        let operation = self.state.operation(operation_id).ok_or_else(|| {
-            Error::InvalidState(format!("operation `{operation_id}` was not accepted"))
-        })?;
+        let operation = self.accepted_operation(operation_id)?;
         if operation.status.is_terminal() {
             return Err(Error::OperationTerminal {
                 operation_id: operation_id.to_owned(),
@@ -2605,6 +2266,20 @@ impl Driver {
             });
         }
         Ok(())
+    }
+
+    fn require_claimed_running(&self, caller: &Caller, operation_id: &str) -> Result<()> {
+        self.require_claimed(caller, operation_id)?;
+        self.require_running(operation_id)
+    }
+
+    fn require_claimed_running_op(
+        &self,
+        caller: &Caller,
+        operation_id: &str,
+    ) -> Result<&OperationState> {
+        self.require_claimed_running(caller, operation_id)?;
+        self.accepted_operation(operation_id)
     }
 
     fn release_claim(&mut self, caller: &Caller, operation_id: &str) -> Result<()> {
@@ -2621,6 +2296,28 @@ impl Driver {
         }
     }
 
+    fn begin_batch(&mut self, revision: u64) -> DurableState {
+        let base = self.state.clone();
+        self.batch = Some(revision);
+        base
+    }
+
+    async fn commit_batch(
+        &mut self,
+        base: DurableState,
+        outcome: Result<()>,
+        settle: Settle,
+    ) -> Result<()> {
+        self.batch = None;
+        let mut next = std::mem::replace(&mut self.state, base);
+        outcome?;
+        if let Some(limit) = self.terminal_receipt_limit {
+            let _ = next.retain_terminal_receipts(limit);
+        }
+        self.persist_settling(next, settle).await?;
+        Ok(())
+    }
+
     async fn apply(&mut self, entry: Transition) -> Result<()> {
         if let Some(revision) = self.batch {
             return if self.state.revision() == revision {
@@ -2629,7 +2326,7 @@ impl Driver {
                 self.state.apply_transition(revision, entry)
             };
         }
-        self.applied(entry).await?;
+        self.applied_settling(entry, Settle::Durable).await?;
         Ok(())
     }
 
@@ -2654,12 +2351,9 @@ impl Driver {
         let revision = if deferred {
             self.state.revision()
         } else {
-            self.state.revision().checked_add(1).ok_or_else(|| {
-                Error::InvalidState("state revision exceeded the u64 range".to_owned())
-            })?
+            next_revision(self.state.revision())?
         };
-        let base = self.state.clone();
-        self.batch = Some(revision);
+        let base = self.begin_batch(revision);
         let mut outcomes = Vec::with_capacity(writes.len());
         let mut failure = None;
         let mut begun = Vec::new();
@@ -2667,10 +2361,7 @@ impl Driver {
         for write in writes {
             let outcome = match write {
                 OwnerWrite::Advance { continuation } => {
-                    match self
-                        .require_claimed(caller, &operation_id)
-                        .and_then(|()| self.require_running(&operation_id))
-                    {
+                    match self.require_claimed_running(caller, &operation_id) {
                         Ok(()) => self
                             .apply(Transition::ExecutionAdvanced {
                                 operation_id: operation_id.clone(),
@@ -2689,7 +2380,7 @@ impl Driver {
                     begun.push((operation_id.clone(), step_id.clone()));
                     self.begin_step(caller, operation_id.clone(), step_id, kind, input)
                         .await
-                        .map(|step| WriteOutcome::Began(step.into()))
+                        .map(WriteOutcome::Began)
                 }
                 OwnerWrite::CompleteStep { step_id, output } => {
                     completed.push((operation_id.clone(), step_id.clone()));
@@ -2737,14 +2428,8 @@ impl Driver {
         }
     }
 
-    async fn applied(&mut self, entry: Transition) -> Result<Persisted> {
-        self.applied_settling(entry, Settle::Durable).await
-    }
-
     async fn applied_settling(&mut self, entry: Transition, settle: Settle) -> Result<Persisted> {
-        let expected_revision = self.state.revision().checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
+        let expected_revision = next_revision(self.state.revision())?;
         let mut next = self.state.clone();
         next.apply_transition(expected_revision, entry)?;
         if let Some(limit) = self.terminal_receipt_limit {
@@ -2772,15 +2457,12 @@ impl Driver {
     }
 
     async fn persist_deferred(&mut self) -> Result<()> {
-        let revision = self.state.revision().checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
         let mut next = self.state.clone();
-        next.advance_revision(revision)?;
+        next.advance_revision(next_revision(self.state.revision())?)?;
         if let Some(limit) = self.terminal_receipt_limit {
             let _ = next.retain_terminal_receipts(limit);
         }
-        self.persist(next).await?;
+        self.persist_settling(next, Settle::Durable).await?;
         assert!(
             !self.deferred_writes,
             "a commit leaves no deferred writes behind"
@@ -2790,12 +2472,9 @@ impl Driver {
 
     async fn append(&mut self, write: SessionWrite) -> Result<SessionReceipt> {
         self.stage(write)?;
-        let revision = self.state.revision().checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
         let mut next = self.state.clone();
-        next.advance_revision(revision)?;
-        let persisted = self.persist(next).await?;
+        next.advance_revision(next_revision(self.state.revision())?)?;
+        let persisted = self.persist_settling(next, Settle::Durable).await?;
         Ok(self.receipt(persisted))
     }
 
@@ -2823,12 +2502,6 @@ impl Driver {
         Ok(preview)
     }
 
-    async fn persist(&mut self, next: DurableState) -> Result<Persisted> {
-        self.persist_settling(next, Settle::Durable).await
-    }
-
-    /// Moves the keys the last command noted into the compact committed set. The mutation keeps
-    /// them as strings, as every session did before.
     fn settle_committed(&mut self) {
         if crate::sim::mutated(crate::sim::Mutation::CommittedKeysOwned) {
             return;
@@ -2843,9 +2516,7 @@ impl Driver {
         mut next: DurableState,
         settle: Settle,
     ) -> Result<Persisted> {
-        let expected_revision = self.state.revision().checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
+        let expected_revision = next_revision(self.state.revision())?;
         if next.revision() != expected_revision {
             return Err(Error::InvalidState(format!(
                 "next current state has revision {}, expected {expected_revision}",
@@ -2881,8 +2552,7 @@ impl Driver {
             next.seal_receipts()?;
         }
         self.settle_committed();
-        let records = if self.store.facts_only()
-            && matches!(self.checkpoints, Checkpoints::Unread)
+        let records = if self.store.facts_only() && matches!(self.checkpoints, Checkpoints::Unread)
         {
             Vec::new()
         } else {
@@ -3034,10 +2704,7 @@ impl Driver {
         }
     }
 
-    async fn describe(
-        &mut self,
-        record: crate::catalog::SessionRecord,
-    ) -> Result<crate::catalog::SessionRecord> {
+    async fn describe(&mut self, record: SessionRecord) -> Result<SessionRecord> {
         if record.session_id != *self.state_id {
             return Err(Error::InvalidState(format!(
                 "session record {} does not describe state {}",
@@ -3053,11 +2720,8 @@ impl Driver {
         }
         let mut next = self.state.clone();
         next.set_session(Some(merged.clone()));
-        let revision = self.state.revision().checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
-        next.advance_revision(revision)?;
-        self.persist(next).await?;
+        next.advance_revision(next_revision(self.state.revision())?)?;
+        self.persist_settling(next, Settle::Durable).await?;
         Ok(self.state.session().cloned().unwrap_or(merged))
     }
 
@@ -3071,18 +2735,15 @@ impl Driver {
         if self.state.session().is_none() && self.state.latest_checkpoint().is_none() {
             return Ok(());
         }
-        let revision = self.state.revision().checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
-        self.persist(DurableState::retracted(revision)).await?;
+        self.persist_settling(
+            DurableState::retracted(next_revision(self.state.revision())?),
+            Settle::Durable,
+        )
+        .await?;
         Ok(())
     }
 
-    async fn apply_terminal(&mut self, entry: Transition) -> Result<()> {
-        self.apply(entry).await
-    }
-
-    async fn prune_retained(&mut self, _explicit: bool) -> Result<()> {
+    async fn prune_retained(&mut self) -> Result<()> {
         let Some(limit) = self.terminal_receipt_limit else {
             return Ok(());
         };
@@ -3090,11 +2751,8 @@ impl Driver {
         if !next.retain_terminal_receipts(limit) {
             return Ok(());
         }
-        let revision = self.state.revision().checked_add(1).ok_or_else(|| {
-            Error::InvalidState("state revision exceeded the u64 range".to_owned())
-        })?;
-        next.advance_revision(revision)?;
-        self.persist(next).await?;
+        next.advance_revision(next_revision(self.state.revision())?)?;
+        self.persist_settling(next, Settle::Durable).await?;
         Ok(())
     }
 }
@@ -3112,7 +2770,7 @@ fn store_update_error(error: Error) -> StoreError {
 
 fn update_session(
     stored: &StoredState,
-    record: Option<crate::catalog::SessionRecord>,
+    record: Option<SessionRecord>,
     initial: Option<crate::InitialSettings>,
     checkpoint: Option<EncodedPayload>,
     committed: &AtomicBool,
@@ -3138,29 +2796,20 @@ fn update_session(
             return Ok(None);
         }
         state.set_session(merged);
-        return prepare_update(state).map(Some).map_err(store_update_error);
+        let revision = next_revision(state.revision()).map_err(store_update_error)?;
+        state
+            .advance_revision(revision)
+            .map_err(store_update_error)?;
+        return staged_update(state).map(Some).map_err(store_update_error);
     };
     state.set_session(merged);
-    let revision = state.revision().checked_add(1).ok_or_else(|| {
-        store_update_error(Error::InvalidState(
-            "state revision exceeded the u64 range".to_owned(),
-        ))
-    })?;
+    let revision = next_revision(state.revision()).map_err(store_update_error)?;
     state
         .apply_transition(revision, Transition::CheckpointCommitted { checkpoint })
         .map_err(store_update_error)?;
     let replacement = staged_update(state).map_err(store_update_error)?;
     committed.store(true, Ordering::Release);
     Ok(Some(replacement))
-}
-
-fn prepare_update(mut state: DurableState) -> Result<StoreReplacement> {
-    let revision = state
-        .revision()
-        .checked_add(1)
-        .ok_or_else(|| Error::InvalidState("state revision exceeded the u64 range".to_owned()))?;
-    state.advance_revision(revision)?;
-    staged_update(state)
 }
 
 fn staged_update(mut state: DurableState) -> Result<StoreReplacement> {
@@ -3253,39 +2902,31 @@ impl WeakDurableSession {
             .map(|ch| ch.commands.clone())
     }
 
+    async fn request<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T>>) -> Command,
+    ) -> Result<T> {
+        let commands = self.commands().await.ok_or(Error::DriverStopped)?;
+        send_request(&commands, build).await
+    }
+
     pub async fn is_current_owner(&self) -> Result<bool> {
         let Some(commands) = self.commands().await else {
             return Ok(false);
         };
-        let (result, receiver) = oneshot::channel();
-        commands
-            .send(Command::CurrentOwner { result }.into())
-            .await
-            .map_err(|_| Error::DriverStopped)?;
-        match receive(receiver).await {
+        match send_request(&commands, |result| Command::CurrentOwner { result }).await {
             Err(Error::DriverStopped) => Ok(false),
             outcome => outcome,
         }
     }
 
-    pub async fn record(&self) -> Result<Option<crate::catalog::SessionRecord>> {
-        let commands = self.commands().await.ok_or(Error::DriverStopped)?;
-        let (result, receiver) = oneshot::channel();
-        commands
-            .send(Command::Record { result }.into())
-            .await
-            .map_err(|_| Error::DriverStopped)?;
-        receive(receiver).await
+    pub async fn record(&self) -> Result<Option<SessionRecord>> {
+        self.request(|result| Command::Record { result }).await
     }
 
     pub async fn append(&self, write: SessionWrite) -> Result<SessionReceipt> {
-        let commands = self.commands().await.ok_or(Error::DriverStopped)?;
-        let (result, receiver) = oneshot::channel();
-        commands
-            .send(Command::Append { write, result }.into())
+        self.request(|result| Command::Append { write, result })
             .await
-            .map_err(|_| Error::DriverStopped)?;
-        receive(receiver).await
     }
 }
 
@@ -3296,25 +2937,13 @@ fn spawn_born(
     terminal_receipt_limit: Option<usize>,
     is_subagent: bool,
 ) -> Result<DriverChannels> {
-    let birth_opt = birth.swap(None);
-    let birth_arc = birth_opt.ok_or_else(|| {
-        Error::InvalidState(
-            "session birth consumed before driver spawn".to_owned(),
-        )
+    let birth_arc = birth.swap(None).ok_or_else(|| {
+        Error::InvalidState("session birth consumed before driver spawn".to_owned())
     })?;
-    let bs = Arc::try_unwrap(birth_arc).map_err(|_| {
-        Error::InvalidState(
-            "session birth shared during driver spawn".to_owned(),
-        )
+    let bs = Arc::try_unwrap(birth_arc).map_err(|arc| {
+        birth.store(Some(arc));
+        Error::InvalidState("session birth shared during driver spawn".to_owned())
     })?;
-    let DriverBirthState {
-        state,
-        checkpoints,
-        ownership,
-        committed_records,
-        next_agent_generation,
-        active_agent_generation,
-    } = bs;
     let (commands_tx, commands_rx) = mpsc::channel(COMMAND_CAPACITY);
     let (releases_tx, releases_rx) = mpsc::unbounded_channel();
     if is_subagent {
@@ -3329,14 +2958,14 @@ fn spawn_born(
     spawn_driver(Driver {
         store: Box::new(store.clone()),
         state_id: Arc::clone(state_id),
-        state,
-        checkpoints,
+        state: bs.state,
+        checkpoints: bs.checkpoints,
         terminal_receipt_limit,
         logged_prompts: store.logged_prompts,
         deferred_start: store.deferred_start,
-        ownership,
-        next_agent_generation,
-        active_agent_generation,
+        ownership: bs.ownership,
+        next_agent_generation: bs.next_agent_generation,
+        active_agent_generation: bs.active_agent_generation,
         claimed: HashMap::new(),
         running: HashSet::new(),
         abandonable: HashSet::new(),
@@ -3347,7 +2976,7 @@ fn spawn_born(
         rerun_steps: HashSet::new(),
         unsaved_results: HashSet::new(),
         deferred_writes: false,
-        committed_records,
+        committed_records: bs.committed_records,
         committed: CommittedKeys::default(),
         next_event: None,
         sessions: Arc::clone(&store.sessions),
@@ -3378,7 +3007,6 @@ struct SessionSlots {
     preload: SwapOption<CheckpointPreload>,
     adopted: SwapOption<crate::JournalClaim>,
     birth: SwapOption<DriverBirthState>,
-    deferred_rx: SwapOption<DeferredReceivers>,
 }
 
 pub struct DurableSession {
@@ -3389,8 +3017,8 @@ pub struct DurableSession {
     caller_id: OwnerId,
     active_claims: AtomicUsize,
     seeded: Seeded,
-    described: Option<crate::SessionRecord>,
-    stored: Option<crate::SessionRecord>,
+    described: Option<SessionRecord>,
+    stored: Option<SessionRecord>,
     slots: Arc<SessionSlots>,
 }
 
@@ -3428,55 +3056,65 @@ impl Clone for DurableSession {
 
 impl Drop for DurableSession {
     fn drop(&mut self) {
-        if self.active_claims.load(Ordering::Acquire) > 0 {
-            if let Some(ch) = self.channels.get() {
-                let _ = ch
-                    .releases
-                    .send(ReleaseSignal::Direct(self.caller_id.clone()));
-            }
+        if self.active_claims.load(Ordering::Acquire) > 0
+            && let Some(ch) = self.channels.get()
+        {
+            let _ = ch
+                .releases
+                .send(ReleaseSignal::Direct(self.caller_id.clone()));
         }
     }
 }
 
 impl DurableSession {
-    pub async fn open<S>(store: S, state_id: impl Into<String>) -> Result<Self>
-    where
-        S: StateStore + 'static,
-    {
-        Self::open_inner(store, state_id.into(), None).await
+    fn is_subagent(&self) -> bool {
+        self.described.as_ref().is_some_and(spawned)
     }
 
-    pub async fn open_with_terminal_receipt_limit<S>(
-        store: S,
-        state_id: impl Into<String>,
-        limit: usize,
-    ) -> Result<Self>
-    where
-        S: StateStore + 'static,
-    {
-        Self::open_inner(store, state_id.into(), Some(limit)).await
+    fn direct(&self) -> Caller {
+        Caller::Direct(self.caller_id.clone())
     }
 
-    pub async fn prune_receipts(&self) -> Result<()> {
+    async fn request<T>(
+        &self,
+        build: impl FnOnce(oneshot::Sender<Result<T>>) -> Command,
+    ) -> Result<T> {
         let (result, receiver) = oneshot::channel();
-        self.send(Command::PruneReceipts {
-            caller: Caller::Direct(self.caller_id.clone()),
-            result,
-        })
-        .await?;
+        self.send(build(result)).await?;
         receive(receiver).await
     }
 
-    async fn open_inner<S>(
+    async fn request_unit(&self, op: UnitOp) -> Result<()> {
+        let caller = self.direct();
+        self.request(|result| Command::Unit { caller, op, result })
+            .await
+    }
+
+    async fn finish_claim(&self, op: UnitOp) -> Result<()> {
+        let outcome = self.request_unit(op).await;
+        if finishing_attempt_releases_claim(&outcome) {
+            self.release_one_claim();
+        }
+        outcome
+    }
+
+    pub async fn open<S: StateStore + 'static>(
         store: S,
-        state_id: String,
-        terminal_receipt_limit: Option<usize>,
-    ) -> Result<Self>
-    where
-        S: StateStore + 'static,
-    {
-        let store = SharedStore::new(store)?;
-        Self::open_shared(store, state_id, terminal_receipt_limit).await
+        state_id: impl Into<String>,
+    ) -> Result<Self> {
+        Self::open_shared(SharedStore::new(store)?, state_id.into(), None).await
+    }
+
+    pub async fn open_with_terminal_receipt_limit<S: StateStore + 'static>(
+        store: S,
+        state_id: impl Into<String>,
+        limit: usize,
+    ) -> Result<Self> {
+        Self::open_shared(SharedStore::new(store)?, state_id.into(), Some(limit)).await
+    }
+
+    pub async fn prune_receipts(&self) -> Result<()> {
+        self.request_unit(UnitOp::PruneReceipts).await
     }
 
     pub async fn open_shared(
@@ -3491,7 +3129,7 @@ impl DurableSession {
         store: SharedStore,
         state_id: String,
         terminal_receipt_limit: Option<usize>,
-        record: Option<crate::SessionRecord>,
+        record: Option<SessionRecord>,
     ) -> Result<Self> {
         Self::prepare_shared_described(store, state_id, terminal_receipt_limit, record)
             .await?
@@ -3499,14 +3137,11 @@ impl DurableSession {
             .await
     }
 
-    pub async fn open_scratch<S>(
+    pub async fn open_scratch<S: StateStore + 'static>(
         store: S,
         state_id: impl Into<String>,
         terminal_receipt_limit: Option<usize>,
-    ) -> Result<Self>
-    where
-        S: StateStore + 'static,
-    {
+    ) -> Result<Self> {
         Self::prepare(
             SharedStore::new(store)?,
             state_id.into(),
@@ -3519,111 +3154,34 @@ impl DurableSession {
     }
 
     async fn acquired(mut self) -> Result<Self> {
-        let birth_arc = self.slots.birth.swap(None).ok_or_else(|| {
-            Error::InvalidState("session birth already consumed".to_owned())
-        })?;
-        let mut bs = Arc::try_unwrap(birth_arc).map_err(|_| {
-            Error::InvalidState("session birth shared unexpectedly".to_owned())
-        })?;
-        let seed = match std::mem::replace(
-            &mut bs.ownership,
-            Ownership::Unacquired(Seed::Existing),
-        ) {
-            Ownership::Unacquired(seed) => seed,
-            other => {
-                bs.ownership = other;
-                self.slots.birth.store(Some(Arc::new(bs)));
-                return Ok(self);
-            }
+        let birth_arc = self
+            .slots
+            .birth
+            .swap(None)
+            .ok_or_else(|| Error::InvalidState("session birth already consumed".to_owned()))?;
+        let mut bs = Arc::try_unwrap(birth_arc)
+            .map_err(|_| Error::InvalidState("session birth shared unexpectedly".to_owned()))?;
+        let Ownership::Unacquired(seed) = &bs.ownership else {
+            self.slots.birth.store(Some(Arc::new(bs)));
+            return Ok(self);
         };
-        let (record, create) = match &seed {
-            Seed::Described(record) => (Some(record.clone()), false),
-            Seed::New(record) => (Some(record.clone()), true),
-            Seed::Existing => (None, false),
-        };
-        let mut store: Box<dyn StateStore> = Box::new(self.store.clone());
-        if let Some(record) = &record
-            && record.lineage.origin == nanocode_agent_core::Origin::Subagent
-            && let Some(colocation) = store.colocation()
-        {
-            colocation.colocate(&self.state_id, &record.lineage.root_session_id);
-        }
-        if create {
-            let peeked = store.peek(&self.state_id).await?;
-            if reduce(peeked)?.session().is_some() {
-                return Err(Error::SessionExists {
-                    session_id: self.state_id.to_string(),
-                });
-            }
-        }
-        let deferred = self.store.deferred_start
-            && create
-            && record
-                .as_ref()
-                .is_some_and(|r| r.lineage.parent_session_id.is_none());
-        let committed = Arc::new(AtomicBool::new(false));
-        let staged = Arc::clone(&committed);
-        let existed = Arc::new(AtomicBool::new(false));
-        let found = Arc::clone(&existed);
-        let update: crate::StoreUpdate = Box::new(move |stored| {
-            if create
-                && reduce(stored.clone()).is_ok_and(|state| state.session().is_some())
-            {
-                found.store(true, Ordering::Release);
-                return Err(StoreError::NotCommitted(
-                    "the session already exists".to_owned(),
-                ));
-            }
-            update_session(stored, record, None, None, &staged)
-        });
-        let acquired = if deferred {
-            store
-                .acquire_with_settle(
-                    &self.state_id,
-                    OwnerId::new(),
-                    update,
-                    Settle::Ordered,
-                )
-                .await
-        } else {
-            store
-                .acquire_with(&self.state_id, OwnerId::new(), update)
-                .await
-        };
-        let acquired = match acquired {
-            Ok(acquired) => acquired,
-            Err(_) if existed.load(Ordering::Acquire) => {
-                return Err(Error::SessionExists {
-                    session_id: self.state_id.to_string(),
-                });
-            }
-            Err(error @ (StoreError::NotCommitted(_) | StoreError::Queued { .. })) => {
-                return Err(error.into());
-            }
-            Err(error) => return Err(error.into()),
-        };
-        let mut state = reduce(acquired.state)?;
-        let receipts =
-            !state.receipts_indexed() || self.terminal_receipt_limit.is_some();
-        bs.committed_records.clear();
-        if let Err(error) = state
-            .hydrate(
-                &mut *store,
-                &self.state_id,
-                &mut bs.committed_records,
-                receipts,
-            )
-            .await
-        {
-            return Err(error);
-        }
-        bs.committed_records.shrink_to_fit();
-        bs.ownership = if deferred {
-            Ownership::Deferred(acquired.owner)
-        } else {
-            Ownership::Owned(acquired.owner)
-        };
-        bs.state = state;
+        let mut store = self.store.clone();
+        let mut acquired = acquire_state(
+            &mut store,
+            &self.state_id,
+            Some(seed),
+            self.terminal_receipt_limit,
+            self.store.deferred_start,
+            None,
+            None,
+            None,
+        )
+        .await
+        .map_err(|(e, _)| e)?;
+        acquired.committed_records.shrink_to_fit();
+        bs.committed_records = acquired.committed_records;
+        bs.ownership = acquired.ownership;
+        bs.state = acquired.state;
         if self.described.is_none() {
             self.stored = bs.state.session().cloned();
         }
@@ -3632,7 +3190,7 @@ impl DurableSession {
     }
 
     #[must_use]
-    pub(crate) fn stored_as(mut self, record: Option<crate::SessionRecord>) -> Self {
+    pub(crate) fn stored_as(mut self, record: Option<SessionRecord>) -> Self {
         assert!(
             record
                 .as_ref()
@@ -3649,7 +3207,7 @@ impl DurableSession {
         store: SharedStore,
         state_id: String,
         terminal_receipt_limit: Option<usize>,
-        record: Option<crate::SessionRecord>,
+        record: Option<SessionRecord>,
     ) -> Result<Self> {
         if record.as_ref().is_some_and(spawned) {
             store.spawned(&state_id).await?;
@@ -3666,10 +3224,7 @@ impl DurableSession {
         )
     }
 
-    pub(crate) async fn prepare_new(
-        store: SharedStore,
-        record: crate::SessionRecord,
-    ) -> Result<Self> {
+    pub(crate) async fn prepare_new(store: SharedStore, record: SessionRecord) -> Result<Self> {
         if spawned(&record) {
             store.spawned(&record.session_id).await?;
         }
@@ -3691,13 +3246,7 @@ impl DurableSession {
         } else {
             Seed::New(record)
         };
-        Self::prepare(
-            store,
-            state_id,
-            None,
-            seed,
-            Checkpoints::Stored,
-        )
+        Self::prepare(store, state_id, None, seed, Checkpoints::Stored)
     }
 
     fn prepare(
@@ -3724,12 +3273,9 @@ impl DurableSession {
             .or_else(|| store.facts_only().then_some(32));
         let described = seed.record().cloned();
         let seeded = seed.seeded();
-        if let Some(record) = described.as_ref()
-            .filter(|record| record.lineage.origin == nanocode_agent_core::Origin::Subagent)
-        {
+        if let Some(record) = described.as_ref().filter(|r| spawned(r)) {
             store.adopt(&state_id, &record.lineage.root_session_id);
         }
-        let state_id = Arc::<str>::from(state_id);
         let birth_state = DriverBirthState {
             state: DurableState::default(),
             checkpoints,
@@ -3739,7 +3285,7 @@ impl DurableSession {
             active_agent_generation: None,
         };
         Ok(Self {
-            state_id,
+            state_id: Arc::from(state_id),
             store,
             terminal_receipt_limit,
             channels: Arc::new(nanocode_sync::OnceCell::new()),
@@ -3752,7 +3298,6 @@ impl DurableSession {
                 preload: SwapOption::empty(),
                 adopted: SwapOption::empty(),
                 birth: SwapOption::from_pointee(birth_state),
-                deferred_rx: SwapOption::empty(),
             }),
         })
     }
@@ -3787,7 +3332,8 @@ impl DurableSession {
     }
 
     pub fn take_checkpoint_preload_hydrated(&self, key: &str) -> Option<HydratedPreload> {
-        self.slots.preload
+        self.slots
+            .preload
             .swap(None)
             .filter(|preloaded| preloaded.key == key)
             .map(|preloaded| {
@@ -3813,24 +3359,18 @@ impl DurableSession {
             })
     }
 
-    pub async fn describe(
-        &self,
-        record: crate::catalog::SessionRecord,
-    ) -> Result<crate::catalog::SessionRecord> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Describe {
-            caller: Caller::Direct(self.caller_id.clone()),
+    pub async fn describe(&self, record: SessionRecord) -> Result<SessionRecord> {
+        let caller = self.direct();
+        self.request(|result| Command::Describe {
+            caller,
             record,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
-    pub async fn record(&self) -> Result<Option<crate::catalog::SessionRecord>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Record { result }).await?;
-        receive(receiver).await
+    pub async fn record(&self) -> Result<Option<SessionRecord>> {
+        self.request(|result| Command::Record { result }).await
     }
 
     pub async fn open_sibling(&self, state_id: impl Into<String>) -> Result<Self> {
@@ -3843,9 +3383,8 @@ impl DurableSession {
     }
 
     pub async fn is_current_owner(&self) -> Result<bool> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::CurrentOwner { result }).await?;
-        receive(receiver).await
+        self.request(|result| Command::CurrentOwner { result })
+            .await
     }
 
     #[must_use]
@@ -3856,9 +3395,7 @@ impl DurableSession {
             store: self.store.clone(),
             state_id: Arc::clone(&self.state_id),
             terminal_receipt_limit: self.terminal_receipt_limit,
-            is_subagent: self.described.as_ref().is_some_and(|r| {
-                r.lineage.origin == nanocode_agent_core::Origin::Subagent
-            }),
+            is_subagent: self.is_subagent(),
         }
     }
 
@@ -3938,47 +3475,39 @@ impl DurableSession {
     }
 
     pub async fn state(&self) -> Result<DurableState> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::State { result }).await?;
-        receive(receiver).await
+        self.request(|result| Command::State { result }).await
     }
 
     pub async fn operation(&self, operation_id: String) -> Result<Option<OperationState>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Operation {
+        self.request(|result| Command::Operation {
             operation_id,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn resolve_many(&self, payloads: Vec<EncodedPayload>) -> Result<Vec<EncodedPayload>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::LoadPayloads {
+        self.request(|result| Command::LoadPayloads {
             caller: None,
             payloads,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn resolve(&self, payload: &EncodedPayload) -> Result<EncodedPayload> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::LoadPayload {
+        let payload = payload.clone();
+        self.request(|result| Command::LoadPayload {
             caller: None,
-            payload: payload.clone(),
+            payload,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn latest_checkpoint(&self) -> Result<Option<EncodedPayload>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::LatestCheckpoint { result }).await?;
-        receive(receiver).await
+        self.request(|result| Command::LatestCheckpoint { result })
+            .await
     }
 
     pub async fn acquire_agent(&self) -> Result<(DurableOwner, Option<EncodedPayload>)> {
@@ -4041,13 +3570,11 @@ impl DurableSession {
     }
 
     #[must_use]
-    pub const fn described_record(&self) -> Option<&crate::SessionRecord> {
+    pub const fn described_record(&self) -> Option<&SessionRecord> {
         self.described.as_ref()
     }
 
-    fn try_acquire_inline(
-        &self,
-    ) -> Option<Result<(DurableOwner, Option<EncodedPayload>, bool)>> {
+    fn try_acquire_inline(&self) -> Option<Result<(DurableOwner, Option<EncodedPayload>, bool)>> {
         if self.channels.get().is_some() {
             return None;
         }
@@ -4059,29 +3586,20 @@ impl DurableSession {
                 return None;
             }
         };
-        match &bs.ownership {
-            Ownership::Owned(_) | Ownership::Deferred(_) => {}
-            _ => {
-                self.slots.birth.store(Some(Arc::new(bs)));
-                return None;
-            }
+        if !matches!(bs.ownership, Ownership::Owned(_) | Ownership::Deferred(_)) {
+            self.slots.birth.store(Some(Arc::new(bs)));
+            return None;
         }
-        let generation = match bs.next_agent_generation.checked_add(1) {
-            Some(g) => g,
-            None => {
-                self.slots.birth.store(Some(Arc::new(bs)));
-                return Some(Err(Error::InvalidState(
-                    "agent generation overflow".to_owned(),
-                )));
-            }
+        let Some(generation) = bs.next_agent_generation.checked_add(1) else {
+            self.slots.birth.store(Some(Arc::new(bs)));
+            return Some(Err(Error::InvalidState(
+                "agent generation overflow".to_owned(),
+            )));
         };
         let no_pending = bs.state.first_pending_operation().is_none();
         let checkpoint = bs.state.latest_checkpoint().cloned();
         bs.next_agent_generation = generation;
         bs.active_agent_generation = Some(generation);
-        let is_subagent = self.described.as_ref().is_some_and(|r| {
-            r.lineage.origin == nanocode_agent_core::Origin::Subagent
-        });
         self.slots.birth.store(Some(Arc::new(bs)));
         let owner = DurableOwner {
             generation,
@@ -4090,11 +3608,8 @@ impl DurableSession {
                 slots: Arc::clone(&self.slots),
                 store: self.store.clone(),
                 state_id: Arc::clone(&self.state_id),
-                sessions: Arc::clone(&self.store.sessions),
                 terminal_receipt_limit: self.terminal_receipt_limit,
-                logged_prompts: self.store.logged_prompts,
-                deferred_start: self.store.deferred_start,
-                is_subagent,
+                is_subagent: self.is_subagent(),
             },
             release: Arc::new(OwnerReleaseState::new()),
             no_pending,
@@ -4108,27 +3623,28 @@ impl DurableSession {
         checkpoint: Option<EncodedPayload>,
         journal: Option<crate::child_journal::Seed>,
     ) -> Result<(DurableOwner, Option<EncodedPayload>, bool)> {
-        if checkpoint.is_none() && journal.is_none() {
-            if let Some(result) = self.try_acquire_inline() {
-                return result;
-            }
+        if checkpoint.is_none()
+            && journal.is_none()
+            && let Some(result) = self.try_acquire_inline()
+        {
+            return result;
         }
-        let (result, receiver) = oneshot::channel();
         let preloaded = self
-            .slots.preload
+            .slots
+            .preload
             .load()
             .as_ref()
             .and_then(|preload| preload.loaded.clone());
         let adopted = preloaded.as_ref().map(|(_, records)| Arc::clone(records));
-        self.send(Command::AcquireAgent {
-            initial,
-            checkpoint,
-            journal,
-            preloaded,
-            result,
-        })
-        .await?;
-        let acquired = receive(receiver).await?;
+        let acquired = self
+            .request(|result| Command::AcquireAgent {
+                initial,
+                checkpoint,
+                journal,
+                preloaded,
+                result,
+            })
+            .await?;
         if let Some(memo) = self.store.payload_memo.as_deref() {
             memo.release(
                 acquired.checkpoint.iter().map(EncodedPayload::key).chain(
@@ -4151,14 +3667,13 @@ impl DurableSession {
         Ok((owner, acquired.checkpoint, acquired.initial_committed))
     }
 
-    pub async fn admit<I>(&self, operation_id: impl Into<String>, input: &I) -> Result<Admission>
-    where
-        I: Serialize + ?Sized,
-    {
-        Ok(self
-            .admit_encoded(operation_id.into(), EncodedPayload::encode(input)?)
-            .await?
-            .into_encoded())
+    pub async fn admit<I: Serialize + ?Sized>(
+        &self,
+        operation_id: impl Into<String>,
+        input: &I,
+    ) -> Result<Admission> {
+        self.admit_encoded(operation_id.into(), EncodedPayload::encode(input)?)
+            .await
     }
 
     pub async fn admit_typed<I, C, O>(
@@ -4176,14 +3691,11 @@ impl DurableSession {
             .decode()
     }
 
-    pub async fn admit_automatic<I>(
+    pub async fn admit_automatic<I: Serialize + ?Sized>(
         &self,
         candidate_operation_id: impl Into<String>,
         input: &I,
-    ) -> Result<AutomaticAdmission>
-    where
-        I: Serialize + ?Sized,
-    {
+    ) -> Result<AutomaticAdmission> {
         let (operation_id, admission) = self
             .admit_automatic_encoded(
                 candidate_operation_id.into(),
@@ -4192,7 +3704,7 @@ impl DurableSession {
             .await?;
         Ok(AutomaticAdmission {
             operation_id,
-            admission: admission.into_encoded(),
+            admission,
         })
     }
 
@@ -4212,84 +3724,87 @@ impl DurableSession {
                 EncodedPayload::encode(input)?,
             )
             .await?;
-        let admission = admission.decode()?;
         Ok(AutomaticAdmission {
             operation_id,
-            admission,
+            admission: admission.decode()?,
         })
+    }
+
+    async fn request_admit<T>(
+        &self,
+        is_claimed: impl FnOnce(&T) -> bool,
+        build: impl FnOnce(
+            Caller,
+            oneshot::Receiver<()>,
+            mpsc::Sender<CommandRequest>,
+            oneshot::Sender<Result<T>>,
+        ) -> Command,
+    ) -> Result<T> {
+        let ch = match self.channels.get() {
+            Some(ch) => ch,
+            None => self.ensure_channels().await?,
+        };
+        let (result, receiver) = oneshot::channel();
+        let (acknowledge, acknowledged) = oneshot::channel();
+        self.send(build(
+            self.direct(),
+            acknowledged,
+            ch.commands.clone(),
+            result,
+        ))
+        .await?;
+        let admission = receive(receiver).await?;
+        if is_claimed(&admission) {
+            self.active_claims.fetch_add(1, Ordering::AcqRel);
+        }
+        let _ = acknowledge.send(());
+        Ok(admission)
     }
 
     async fn admit_encoded(
         &self,
         operation_id: String,
         input: EncodedPayload,
-    ) -> Result<StoredAdmission> {
-        let ch = match self.channels.get() {
-            Some(ch) => ch,
-            None => self.ensure_channels().await?,
-        };
-        let (result, receiver) = oneshot::channel();
-        let (acknowledge, acknowledged) = oneshot::channel();
-        self.send(Command::Admit {
-            caller: Caller::Direct(self.caller_id.clone()),
-            operation_id,
-            input,
-            acknowledged,
-            release_commands: ch.commands.clone(),
-            result,
-        })
-        .await?;
-        let admission = receive(receiver).await?;
-        if matches!(
-            &admission,
-            StoredAdmission::Accepted | StoredAdmission::Pending
-        ) {
-            self.active_claims.fetch_add(1, Ordering::AcqRel);
-        }
-        let _ = acknowledge.send(());
-        Ok(admission)
+    ) -> Result<Admission> {
+        self.request_admit(
+            Admission::is_claimed,
+            |caller, acknowledged, release_commands, result| Command::Admit {
+                caller,
+                operation_id,
+                input,
+                acknowledged,
+                release_commands,
+                result,
+            },
+        )
+        .await
     }
 
     async fn admit_automatic_encoded(
         &self,
         candidate_operation_id: String,
         input: EncodedPayload,
-    ) -> Result<(String, StoredAdmission)> {
-        let ch = match self.channels.get() {
-            Some(ch) => ch,
-            None => self.ensure_channels().await?,
-        };
-        let (result, receiver) = oneshot::channel();
-        let (acknowledge, acknowledged) = oneshot::channel();
-        self.send(Command::AdmitAutomatic {
-            caller: Caller::Direct(self.caller_id.clone()),
-            candidate_operation_id,
-            input,
-            acknowledged,
-            release_commands: ch.commands.clone(),
-            result,
-        })
-        .await?;
-        let admission = receive(receiver).await?;
-        if matches!(
-            &admission.1,
-            StoredAdmission::Accepted | StoredAdmission::Pending
-        ) {
-            self.active_claims.fetch_add(1, Ordering::AcqRel);
-        }
-        let _ = acknowledge.send(());
-        Ok(admission)
+    ) -> Result<(String, Admission)> {
+        self.request_admit(
+            |(_, admission): &(String, Admission)| admission.is_claimed(),
+            |caller, acknowledged, release_commands, result| Command::AdmitAutomatic {
+                caller,
+                candidate_operation_id,
+                input,
+                acknowledged,
+                release_commands,
+                result,
+            },
+        )
+        .await
     }
 
     pub async fn release(&self, operation_id: impl Into<String>) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Release {
-            caller: Caller::Direct(self.caller_id.clone()),
-            operation_id: operation_id.into(),
-            result,
-        })
-        .await?;
-        let outcome = receive(receiver).await;
+        let outcome = self
+            .request_unit(UnitOp::Release {
+                operation_id: operation_id.into(),
+            })
+            .await;
         if outcome.is_ok() {
             self.release_one_claim();
         }
@@ -4297,39 +3812,35 @@ impl DurableSession {
     }
 
     pub async fn begin_attempt(&self, operation_id: impl Into<String>) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::BeginAttempt {
-            caller: Caller::Direct(self.caller_id.clone()),
+        self.request_unit(UnitOp::BeginAttempt {
             operation_id: operation_id.into(),
-            result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
-    pub async fn begin_step<I>(
+    pub async fn begin_step<I: Serialize + ?Sized>(
         &self,
         operation_id: impl Into<String>,
         step_id: impl Into<String>,
         kind: impl Into<String>,
         input: &I,
-    ) -> Result<BeginStep>
-    where
-        I: Serialize + ?Sized,
-    {
-        match self
-            .begin_step_encoded(
-                operation_id.into(),
-                step_id.into(),
-                kind.into(),
-                EncodedPayload::encode(input)?,
-            )
-            .await?
-        {
-            StoredBeginStep::Execute => Ok(BeginStep::Execute),
-            StoredBeginStep::Interrupted => Ok(BeginStep::Interrupted),
-            StoredBeginStep::Replay(output) => Ok(BeginStep::Replay(output)),
-        }
+    ) -> Result<BeginStep> {
+        let caller = self.direct();
+        let (operation_id, step_id, kind, input) = (
+            operation_id.into(),
+            step_id.into(),
+            kind.into(),
+            EncodedPayload::encode(input)?,
+        );
+        self.request(|result| Command::BeginStep {
+            caller,
+            operation_id,
+            step_id,
+            kind,
+            input,
+            result,
+        })
+        .await
     }
 
     pub async fn begin_step_typed<I, O>(
@@ -4343,39 +3854,9 @@ impl DurableSession {
         I: Serialize + ?Sized,
         O: DeserializeOwned,
     {
-        match self
-            .begin_step_encoded(
-                operation_id.into(),
-                step_id.into(),
-                kind.into(),
-                EncodedPayload::encode(input)?,
-            )
+        self.begin_step(operation_id, step_id, kind, input)
             .await?
-        {
-            StoredBeginStep::Execute => Ok(BeginStep::Execute),
-            StoredBeginStep::Interrupted => Ok(BeginStep::Interrupted),
-            StoredBeginStep::Replay(output) => Ok(BeginStep::Replay(output.decode()?)),
-        }
-    }
-
-    async fn begin_step_encoded(
-        &self,
-        operation_id: String,
-        step_id: String,
-        kind: String,
-        input: EncodedPayload,
-    ) -> Result<StoredBeginStep> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::BeginStep {
-            caller: Caller::Direct(self.caller_id.clone()),
-            operation_id,
-            step_id,
-            kind,
-            input,
-            result,
-        })
-        .await?;
-        receive(receiver).await
+            .decode()
     }
 
     pub async fn complete_step<T: Serialize + ?Sized>(
@@ -4384,17 +3865,13 @@ impl DurableSession {
         step_id: impl Into<String>,
         output: &T,
     ) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::CompleteStep {
-            caller: Caller::Direct(self.caller_id.clone()),
+        self.request_unit(UnitOp::CompleteStep {
             operation_id: operation_id.into(),
             step_id: step_id.into(),
             output: EncodedPayload::encode(output)?,
             deferred: false,
-            result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn complete<C: Serialize + ?Sized, O: Serialize + ?Sized>(
@@ -4403,20 +3880,12 @@ impl DurableSession {
         checkpoint: &C,
         output: &O,
     ) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Complete {
-            caller: Caller::Direct(self.caller_id.clone()),
+        self.finish_claim(UnitOp::Complete {
             operation_id: operation_id.into(),
             checkpoint: EncodedPayload::encode(checkpoint)?,
             output: EncodedPayload::encode(output)?,
-            result,
         })
-        .await?;
-        let outcome = receive(receiver).await;
-        if finishing_attempt_releases_claim(&outcome) {
-            self.release_one_claim();
-        }
-        outcome
+        .await
     }
 
     pub async fn fail<C: Serialize + ?Sized>(
@@ -4425,20 +3894,12 @@ impl DurableSession {
         checkpoint: &C,
         error: impl Into<String>,
     ) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Fail {
-            caller: Caller::Direct(self.caller_id.clone()),
+        self.finish_claim(UnitOp::Fail {
             operation_id: operation_id.into(),
             checkpoint: EncodedPayload::encode(checkpoint)?,
             error: error.into(),
-            result,
         })
-        .await?;
-        let outcome = receive(receiver).await;
-        if finishing_attempt_releases_claim(&outcome) {
-            self.release_one_claim();
-        }
-        outcome
+        .await
     }
 
     pub async fn fail_attempt(
@@ -4446,30 +3907,20 @@ impl DurableSession {
         operation_id: impl Into<String>,
         _error: impl Into<String>,
     ) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::FailAttempt {
-            caller: Caller::Direct(self.caller_id.clone()),
+        self.finish_claim(UnitOp::FailAttempt {
             operation_id: operation_id.into(),
-            result,
         })
-        .await?;
-        let outcome = receive(receiver).await;
-        if finishing_attempt_releases_claim(&outcome) {
-            self.release_one_claim();
-        }
-        outcome
+        .await
     }
 
     pub async fn stage(&self, write: SessionWrite) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Stage { write, result }).await?;
-        receive(receiver).await
+        self.request(|result| Command::Stage { write, result })
+            .await
     }
 
     pub async fn append(&self, write: SessionWrite) -> Result<SessionReceipt> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Append { write, result }).await?;
-        receive(receiver).await
+        self.request(|result| Command::Append { write, result })
+            .await
     }
 
     pub async fn commit_checkpoint(
@@ -4477,37 +3928,26 @@ impl DurableSession {
         checkpoint: EncodedPayload,
         write: SessionWrite,
     ) -> Result<SessionReceipt> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::CommitCheckpoint {
-            caller: Caller::Direct(self.caller_id.clone()),
+        let caller = self.direct();
+        self.request(|result| Command::CommitCheckpoint {
+            caller,
             checkpoint,
             write,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn cancel(&self, operation_id: impl Into<String>) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Cancel {
-            caller: Caller::Direct(self.caller_id.clone()),
+        self.finish_claim(UnitOp::Cancel {
             operation_id: operation_id.into(),
             checkpoint: None,
-            result,
         })
-        .await?;
-        let outcome = receive(receiver).await;
-        if finishing_attempt_releases_claim(&outcome) {
-            self.release_one_claim();
-        }
-        outcome
+        .await
     }
 
     async fn ensure_channels(&self) -> Result<&DriverChannels> {
-        let is_subagent = self.described.as_ref().is_some_and(|r| {
-            r.lineage.origin == nanocode_agent_core::Origin::Subagent
-        });
+        let is_subagent = self.is_subagent();
         self.channels
             .get_or_try_init(|| async {
                 spawn_born(
@@ -4521,83 +3961,15 @@ impl DurableSession {
             .await
     }
 
-    fn spawn_deferred_driver(&self) -> Result<()> {
-        let Some(rx_arc) = self.slots.deferred_rx.swap(None) else {
-            return Ok(());
-        };
-        let rx = Arc::try_unwrap(rx_arc).map_err(|_| {
-            Error::InvalidState("deferred receivers shared unexpectedly".to_owned())
-        })?;
-        let Some(birth_arc) = self.slots.birth.swap(None) else {
-            return Err(Error::InvalidState(
-                "birth state consumed before deferred driver spawn".to_owned(),
-            ));
-        };
-        let bs = Arc::try_unwrap(birth_arc).map_err(|_| {
-            Error::InvalidState(
-                "birth state shared during deferred driver spawn".to_owned(),
-            )
-        })?;
-        let is_subagent = self.described.as_ref().is_some_and(|r| {
-            r.lineage.origin == nanocode_agent_core::Origin::Subagent
-        });
-        if is_subagent {
-            if let Some(ch) = self.channels.get() {
-                self.store.sessions.insert(
-                    Arc::clone(&self.state_id),
-                    Live {
-                        state_id: Arc::clone(&self.state_id),
-                        commands: ch.commands.downgrade(),
-                    },
-                );
-            }
-        }
-        spawn_driver(Driver {
-            store: Box::new(self.store.clone()),
-            state_id: Arc::clone(&self.state_id),
-            state: bs.state,
-            checkpoints: bs.checkpoints,
-            terminal_receipt_limit: self.terminal_receipt_limit,
-            logged_prompts: self.store.logged_prompts,
-            deferred_start: self.store.deferred_start,
-            ownership: bs.ownership,
-            next_agent_generation: bs.next_agent_generation,
-            active_agent_generation: bs.active_agent_generation,
-            claimed: HashMap::new(),
-            running: HashSet::new(),
-            abandonable: HashSet::new(),
-            poisoned: false,
-            staged: Vec::new(),
-            preview: None,
-            batch: None,
-            rerun_steps: HashSet::new(),
-            unsaved_results: HashSet::new(),
-            deferred_writes: false,
-            committed_records: bs.committed_records,
-            committed: CommittedKeys::default(),
-            next_event: None,
-            sessions: Arc::clone(&self.store.sessions),
-            commands: rx.commands,
-            releases: rx.releases,
-        })
-    }
-
     async fn send(&self, command: Command) -> Result<()> {
-        if let Some(ch) = self.channels.get() {
-            if self.slots.deferred_rx.load().is_some() {
-                self.spawn_deferred_driver()?;
-            }
-            ch.commands
-                .send(command.into())
-                .await
-                .map_err(|_| Error::DriverStopped)
-        } else {
-            let ch = self.ensure_channels().await?;
-            ch.commands
-                .send(command.into())
-                .await
-                .map_err(|_| Error::DriverStopped)
-        }
+        let ch = match self.channels.get() {
+            Some(ch) => ch,
+            None => self.ensure_channels().await?,
+        };
+        ch.commands
+            .send(command.into())
+            .await
+            .map_err(|_| Error::DriverStopped)
     }
 
     fn release_one_claim(&self) {
@@ -4607,11 +3979,6 @@ impl DurableSession {
                 claims.checked_sub(1)
             });
     }
-}
-
-struct DeferredReceivers {
-    commands: mpsc::Receiver<CommandRequest>,
-    releases: mpsc::UnboundedReceiver<ReleaseSignal>,
 }
 
 pub struct DurableOwner {
@@ -4631,38 +3998,133 @@ enum OwnerChannels {
         slots: Arc<SessionSlots>,
         store: SharedStore,
         state_id: Arc<str>,
-        sessions: Arc<Sessions>,
         terminal_receipt_limit: Option<usize>,
-        logged_prompts: bool,
-        deferred_start: bool,
         is_subagent: bool,
     },
 }
 
+impl OwnerChannels {
+    fn commands(&self) -> Option<&mpsc::Sender<CommandRequest>> {
+        match self {
+            Self::Ready { commands, .. } => Some(commands),
+            Self::Deferred { channels_cell, .. } => channels_cell.get().map(|ch| &ch.commands),
+        }
+    }
+
+    fn releases(&self) -> Option<&mpsc::UnboundedSender<ReleaseSignal>> {
+        match self {
+            Self::Ready { releases, .. } => Some(releases),
+            Self::Deferred { channels_cell, .. } => channels_cell.get().map(|ch| &ch.releases),
+        }
+    }
+}
+
 impl DurableOwner {
+    fn caller(&self) -> Result<Caller> {
+        if self.release.state.load(Ordering::Acquire) != OWNER_ACTIVE {
+            Err(Error::ModelOwnerFenced)
+        } else {
+            Ok(Caller::Agent(self.generation))
+        }
+    }
+
+    async fn ensure_spawned(&self) -> Result<&DriverChannels> {
+        let OwnerChannels::Deferred {
+            channels_cell,
+            slots,
+            store,
+            state_id,
+            terminal_receipt_limit,
+            is_subagent,
+        } = &self.channels
+        else {
+            return Err(Error::InvalidState("already spawned".to_owned()));
+        };
+        channels_cell
+            .get_or_try_init(|| async {
+                spawn_born(
+                    &slots.birth,
+                    store,
+                    state_id,
+                    *terminal_receipt_limit,
+                    *is_subagent,
+                )
+            })
+            .await
+    }
+
+    async fn send(&self, command: Command) -> Result<()> {
+        let commands = match &self.channels {
+            OwnerChannels::Ready { commands, .. } => commands,
+            OwnerChannels::Deferred { .. } => &self.ensure_spawned().await?.commands,
+        };
+        commands
+            .send(command.into())
+            .await
+            .map_err(|_| Error::DriverStopped)
+    }
+
+    async fn request<T>(
+        &self,
+        build: impl FnOnce(Caller, oneshot::Sender<Result<T>>) -> Command,
+    ) -> Result<T> {
+        let caller = self.caller()?;
+        let (result, receiver) = oneshot::channel();
+        self.send(build(caller, result)).await?;
+        receive(receiver).await
+    }
+
+    async fn request_unit(&self, op: UnitOp) -> Result<()> {
+        self.request(|caller, result| Command::Unit { caller, op, result })
+            .await
+    }
+
+    async fn request_admit<T>(
+        &self,
+        build: impl FnOnce(
+            Caller,
+            oneshot::Receiver<()>,
+            mpsc::Sender<CommandRequest>,
+            oneshot::Sender<Result<T>>,
+        ) -> Command,
+    ) -> Result<T> {
+        if let OwnerChannels::Deferred { .. } = &self.channels {
+            self.ensure_spawned().await?;
+        }
+        let caller = self.caller()?;
+        let release_commands = self
+            .channels
+            .commands()
+            .cloned()
+            .ok_or(Error::DriverStopped)?;
+        let (result, receiver) = oneshot::channel();
+        let (acknowledge, acknowledged) = oneshot::channel();
+        self.send(build(caller, acknowledged, release_commands, result))
+            .await?;
+        let outcome = receive(receiver).await?;
+        let _ = acknowledge.send(());
+        Ok(outcome)
+    }
+
     pub async fn load_payloads(
         &self,
         payloads: Vec<EncodedPayload>,
     ) -> Result<Vec<EncodedPayload>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::LoadPayloads {
-            caller: Some(self.caller()?),
+        self.request(|caller, result| Command::LoadPayloads {
+            caller: Some(caller),
             payloads,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn load_payload(&self, payload: EncodedPayload) -> Result<EncodedPayload> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::LoadPayload {
-            caller: Some(self.caller()?),
+        self.request(|caller, result| Command::LoadPayload {
+            caller: Some(caller),
             payload,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn continuation(&self, operation_id: String) -> Result<Option<EncodedPayload>> {
@@ -4678,19 +4140,22 @@ impl DurableOwner {
         operation_id: String,
         peek: bool,
     ) -> Result<Option<EncodedPayload>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Continuation {
-            caller: self.caller()?,
+        self.request(|caller, result| Command::Continuation {
+            caller,
             operation_id,
             peek,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn advance(&self, operation_id: String, continuation: EncodedPayload) -> Result<()> {
-        self.send_advance(operation_id, continuation, false).await
+        self.request_unit(UnitOp::Advance {
+            operation_id,
+            continuation,
+            deferred: false,
+        })
+        .await
     }
 
     pub async fn advance_deferred(
@@ -4698,181 +4163,31 @@ impl DurableOwner {
         operation_id: String,
         continuation: EncodedPayload,
     ) -> Result<()> {
-        self.send_advance(operation_id, continuation, true).await
-    }
-
-    async fn send_advance(
-        &self,
-        operation_id: String,
-        continuation: EncodedPayload,
-        deferred: bool,
-    ) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Advance {
-            caller: self.caller()?,
+        self.request_unit(UnitOp::Advance {
             operation_id,
             continuation,
-            deferred,
-            result,
+            deferred: true,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn abandon_stale_kinds(&self, kinds: &[&str]) -> Result<()> {
         if kinds.is_empty() || self.no_pending {
             return Ok(());
         }
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Abandonable {
-            caller: self.caller()?,
+        self.request_unit(UnitOp::Abandonable {
             kinds: kinds.iter().map(|kind| (*kind).to_owned()).collect(),
-            result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn recover_failure(&self, operation_id: String) -> Result<Option<OperationStatus>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::RecoverFailure {
-            caller: self.caller()?,
+        self.request(|caller, result| Command::RecoverFailure {
+            caller,
             operation_id,
             result,
         })
-        .await?;
-        receiver.await.map_err(|_| Error::DriverStopped)?
-    }
-
-    fn caller(&self) -> Result<Caller> {
-        if self.release.state.load(Ordering::Acquire) != OWNER_ACTIVE {
-            Err(Error::ModelOwnerFenced)
-        } else {
-            Ok(Caller::Agent(self.generation))
-        }
-    }
-
-    fn commands_sender(&self) -> Result<mpsc::Sender<CommandRequest>> {
-        match &self.channels {
-            OwnerChannels::Ready { commands, .. } => Ok(commands.clone()),
-            OwnerChannels::Deferred { channels_cell, .. } => channels_cell
-                .get()
-                .map(|ch| ch.commands.clone())
-                .ok_or(Error::DriverStopped),
-        }
-    }
-
-    async fn ensure_spawned(&self) -> Result<&DriverChannels> {
-        match &self.channels {
-            OwnerChannels::Ready { .. } => {
-                Err(Error::InvalidState("already spawned".to_owned()))
-            }
-            OwnerChannels::Deferred {
-                channels_cell,
-                slots,
-                store,
-                state_id,
-                sessions,
-                terminal_receipt_limit,
-                logged_prompts,
-                deferred_start,
-                is_subagent,
-            } => {
-                channels_cell
-                    .get_or_try_init(|| {
-                        let store = store.clone();
-                        let state_id = Arc::clone(state_id);
-                        let sessions = Arc::clone(sessions);
-                        let terminal_receipt_limit = *terminal_receipt_limit;
-                        let logged_prompts = *logged_prompts;
-                        let deferred_start = *deferred_start;
-                        let is_subagent = *is_subagent;
-                        let slots = Arc::clone(slots);
-                        async move {
-                            let birth_arc = slots.birth.swap(None).ok_or_else(|| {
-                                Error::InvalidState(
-                                    "birth consumed before deferred owner spawn"
-                                        .to_owned(),
-                                )
-                            })?;
-                            let bs =
-                                Arc::try_unwrap(birth_arc).map_err(|arc| {
-                                    slots.birth.store(Some(arc));
-                                    Error::InvalidState(
-                                        "birth shared during deferred owner spawn"
-                                            .to_owned(),
-                                    )
-                                })?;
-                            let (commands_tx, commands_rx) =
-                                mpsc::channel(COMMAND_CAPACITY);
-                            let (releases_tx, releases_rx) =
-                                mpsc::unbounded_channel();
-                            if is_subagent {
-                                sessions.insert(
-                                    Arc::clone(&state_id),
-                                    Live {
-                                        state_id: Arc::clone(&state_id),
-                                        commands: commands_tx.downgrade(),
-                                    },
-                                );
-                            }
-                            spawn_driver(Driver {
-                                store: Box::new(store),
-                                state_id,
-                                state: bs.state,
-                                checkpoints: bs.checkpoints,
-                                terminal_receipt_limit,
-                                logged_prompts,
-                                deferred_start,
-                                ownership: bs.ownership,
-                                next_agent_generation: bs
-                                    .next_agent_generation,
-                                active_agent_generation: bs
-                                    .active_agent_generation,
-                                claimed: HashMap::new(),
-                                running: HashSet::new(),
-                                abandonable: HashSet::new(),
-                                poisoned: false,
-                                staged: Vec::new(),
-                                preview: None,
-                                batch: None,
-                                rerun_steps: HashSet::new(),
-                                unsaved_results: HashSet::new(),
-                                deferred_writes: false,
-                                committed_records: bs.committed_records,
-                                committed: CommittedKeys::default(),
-                                next_event: None,
-                                sessions,
-                                commands: commands_rx,
-                                releases: releases_rx,
-                            })?;
-                            Ok(DriverChannels {
-                                commands: commands_tx,
-                                releases: releases_tx,
-                            })
-                        }
-                    })
-                    .await
-            }
-        }
-    }
-
-    async fn send(&self, command: Command) -> Result<()> {
-        match &self.channels {
-            OwnerChannels::Ready { commands, .. } => {
-                commands
-                    .send(command.into())
-                    .await
-                    .map_err(|_| Error::DriverStopped)
-            }
-            OwnerChannels::Deferred { .. } => {
-                let ch = self.ensure_spawned().await?;
-                ch.commands
-                    .send(command.into())
-                    .await
-                    .map_err(|_| Error::DriverStopped)
-            }
-        }
+        .await
     }
 
     pub async fn admit_typed<I, C, O>(
@@ -4885,23 +4200,19 @@ impl DurableOwner {
         C: DeserializeOwned,
         O: DeserializeOwned,
     {
-        if let OwnerChannels::Deferred { .. } = &self.channels {
-            self.ensure_spawned().await?;
-        }
-        let (result, receiver) = oneshot::channel();
-        let (acknowledge, acknowledged) = oneshot::channel();
-        self.send(Command::Admit {
-            caller: self.caller()?,
-            operation_id,
-            input: EncodedPayload::encode(input)?,
-            acknowledged,
-            release_commands: self.commands_sender()?,
-            result,
-        })
-        .await?;
-        let admission = receive(receiver).await?;
-        let _ = acknowledge.send(());
-        admission.decode()
+        let input = EncodedPayload::encode(input)?;
+        self.request_admit(
+            |caller, acknowledged, release_commands, result| Command::Admit {
+                caller,
+                operation_id,
+                input,
+                acknowledged,
+                release_commands,
+                result,
+            },
+        )
+        .await?
+        .decode()
     }
 
     pub async fn admit_automatic_typed<I, C, O>(
@@ -4914,22 +4225,19 @@ impl DurableOwner {
         C: DeserializeOwned,
         O: DeserializeOwned,
     {
-        if let OwnerChannels::Deferred { .. } = &self.channels {
-            self.ensure_spawned().await?;
-        }
-        let (result, receiver) = oneshot::channel();
-        let (acknowledge, acknowledged) = oneshot::channel();
-        self.send(Command::AdmitAutomatic {
-            caller: self.caller()?,
-            candidate_operation_id,
-            input: EncodedPayload::encode(input)?,
-            acknowledged,
-            release_commands: self.commands_sender()?,
-            result,
-        })
-        .await?;
-        let (operation_id, admission) = receive(receiver).await?;
-        let _ = acknowledge.send(());
+        let input = EncodedPayload::encode(input)?;
+        let (operation_id, admission) = self
+            .request_admit(|caller, acknowledged, release_commands, result| {
+                Command::AdmitAutomatic {
+                    caller,
+                    candidate_operation_id,
+                    input,
+                    acknowledged,
+                    release_commands,
+                    result,
+                }
+            })
+            .await?;
         Ok(AutomaticAdmission {
             operation_id,
             admission: admission.decode()?,
@@ -4937,25 +4245,34 @@ impl DurableOwner {
     }
 
     pub async fn release_claim(&self, operation_id: String) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Release {
-            caller: self.caller()?,
-            operation_id,
-            result,
-        })
-        .await?;
-        receive(receiver).await
+        self.request_unit(UnitOp::Release { operation_id }).await
     }
 
     pub async fn begin_attempt(&self, operation_id: String) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::BeginAttempt {
-            caller: self.caller()?,
+        self.request_unit(UnitOp::BeginAttempt { operation_id })
+            .await
+    }
+
+    async fn send_accept_steer(
+        &self,
+        operation_id: String,
+        model_call_index: u32,
+        at_least: bool,
+        input: EncodedPayload,
+        message_id: Option<String>,
+        identity: Option<EncodedPayload>,
+    ) -> Result<Option<(u32, u32)>> {
+        self.request(|caller, result| Command::AcceptSteer {
+            message_id,
+            caller,
             operation_id,
+            model_call_index,
+            at_least,
+            input,
+            identity,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn accept_steer<I: Serialize + ?Sized>(
@@ -4965,18 +4282,17 @@ impl DurableOwner {
         input: &I,
         message_id: Option<String>,
     ) -> Result<Option<u32>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::AcceptSteer {
-            message_id,
-            caller: self.caller()?,
-            operation_id,
-            accepted_after_model_call_index,
-            input: EncodedPayload::encode(input)?,
-            identity: None,
-            result,
-        })
-        .await?;
-        receive(receiver).await
+        Ok(self
+            .send_accept_steer(
+                operation_id,
+                accepted_after_model_call_index,
+                false,
+                EncodedPayload::encode(input)?,
+                message_id,
+                None,
+            )
+            .await?
+            .map(|(index, _)| index))
     }
 
     pub async fn accept_identified_steer<K: Serialize + ?Sized, I: Serialize + ?Sized>(
@@ -4987,18 +4303,17 @@ impl DurableOwner {
         identity: &K,
         input: &I,
     ) -> Result<Option<u32>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::AcceptSteer {
-            message_id: Some(message_id),
-            caller: self.caller()?,
-            operation_id,
-            accepted_after_model_call_index,
-            input: EncodedPayload::encode(input)?,
-            identity: Some(EncodedPayload::encode(identity)?),
-            result,
-        })
-        .await?;
-        receive(receiver).await
+        Ok(self
+            .send_accept_steer(
+                operation_id,
+                accepted_after_model_call_index,
+                false,
+                EncodedPayload::encode(input)?,
+                Some(message_id),
+                Some(EncodedPayload::encode(identity)?),
+            )
+            .await?
+            .map(|(index, _)| index))
     }
 
     pub async fn accept_steer_at<I: Serialize + ?Sized>(
@@ -5008,18 +4323,15 @@ impl DurableOwner {
         input: &I,
         message_id: Option<String>,
     ) -> Result<Option<(u32, u32)>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::AcceptSteerAt {
-            message_id,
-            caller: self.caller()?,
+        self.send_accept_steer(
             operation_id,
             minimum_after_model_call_index,
-            input: EncodedPayload::encode(input)?,
-            identity: None,
-            result,
-        })
-        .await?;
-        receive(receiver).await
+            true,
+            EncodedPayload::encode(input)?,
+            message_id,
+            None,
+        )
+        .await
     }
 
     pub async fn accept_identified_steer_at<K: Serialize + ?Sized, I: Serialize + ?Sized>(
@@ -5030,18 +4342,15 @@ impl DurableOwner {
         identity: &K,
         input: &I,
     ) -> Result<Option<(u32, u32)>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::AcceptSteerAt {
-            message_id: Some(message_id),
-            caller: self.caller()?,
+        self.send_accept_steer(
             operation_id,
             minimum_after_model_call_index,
-            input: EncodedPayload::encode(input)?,
-            identity: Some(EncodedPayload::encode(identity)?),
-            result,
-        })
-        .await?;
-        receive(receiver).await
+            true,
+            EncodedPayload::encode(input)?,
+            Some(message_id),
+            Some(EncodedPayload::encode(identity)?),
+        )
+        .await
     }
 
     pub async fn carry_steers<K: Serialize, I: Serialize>(
@@ -5059,15 +4368,13 @@ impl DurableOwner {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::CarrySteers {
-            caller: self.caller()?,
+        self.request(|caller, result| Command::CarrySteers {
+            caller,
             operation_id,
             steers,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn identified_steer_accepted<I: Serialize + ?Sized>(
@@ -5075,15 +4382,14 @@ impl DurableOwner {
         message_id: String,
         input: &I,
     ) -> Result<bool> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::IdentifiedSteerAccepted {
-            caller: self.caller()?,
+        let input = EncodedPayload::encode(input)?;
+        self.request(|caller, result| Command::IdentifiedSteerAccepted {
+            caller,
             message_id,
-            input: EncodedPayload::encode(input)?,
+            input,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn unfinished_operation(&self, operation_id: String) -> Result<bool> {
@@ -5095,14 +4401,12 @@ impl DurableOwner {
     }
 
     async fn operation_terminal(&self, operation_id: String) -> Result<Option<bool>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::OperationTerminal {
-            caller: self.caller()?,
+        self.request(|caller, result| Command::OperationTerminal {
+            caller,
             operation_id,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn steer_receipt<I: Serialize + ?Sized>(
@@ -5110,49 +4414,40 @@ impl DurableOwner {
         message_id: String,
         input: &I,
     ) -> Result<SteerReceiptStatus> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::SteerReceipt {
-            caller: self.caller()?,
+        let input = EncodedPayload::encode(input)?;
+        self.request(|caller, result| Command::SteerReceipt {
+            caller,
             message_id,
-            input: EncodedPayload::encode(input)?,
+            input,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn retained_steers(&self, operation_id: String) -> Result<Vec<StoredSteer>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::RetainedSteers {
-            caller: self.caller()?,
+        self.request(|caller, result| Command::RetainedSteers {
+            caller,
             operation_id,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn model_calls_started(&self, operation_id: String) -> Result<u32> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::ModelCallsStarted {
-            caller: self.caller()?,
+        self.request(|caller, result| Command::ModelCallsStarted {
+            caller,
             operation_id,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn withdraw_steer(&self, operation_id: String, steer_index: u32) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::WithdrawSteer {
-            caller: self.caller()?,
+        self.request_unit(UnitOp::WithdrawSteer {
             operation_id,
             steer_index,
-            result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn bind_steer(
@@ -5168,46 +4463,34 @@ impl DurableOwner {
     pub async fn bind_steers(
         &self,
         operation_id: String,
-        steers: std::ops::RangeInclusive<u32>,
+        steers: RangeInclusive<u32>,
         model_call_index: u32,
     ) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::BindSteer {
-            caller: self.caller()?,
+        self.request_unit(UnitOp::BindSteer {
             operation_id,
             steers,
             model_call_index,
-            result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
-    pub async fn begin_step<I>(
+    pub async fn begin_step<I: Serialize + ?Sized>(
         &self,
         operation_id: String,
         step_id: String,
         kind: String,
         input: &I,
-    ) -> Result<BeginStep>
-    where
-        I: Serialize + ?Sized,
-    {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::BeginStep {
-            caller: self.caller()?,
+    ) -> Result<BeginStep> {
+        let input = EncodedPayload::encode(input)?;
+        self.request(|caller, result| Command::BeginStep {
+            caller,
             operation_id,
             step_id,
             kind,
-            input: EncodedPayload::encode(input)?,
+            input,
             result,
         })
-        .await?;
-        match receive(receiver).await? {
-            StoredBeginStep::Execute => Ok(BeginStep::Execute),
-            StoredBeginStep::Interrupted => Ok(BeginStep::Interrupted),
-            StoredBeginStep::Replay(output) => Ok(BeginStep::Replay(output)),
-        }
+        .await
     }
 
     pub async fn complete_step<T: Serialize + ?Sized>(
@@ -5216,12 +4499,12 @@ impl DurableOwner {
         step_id: String,
         output: &T,
     ) -> Result<()> {
-        self.send_completion(
+        self.request_unit(UnitOp::CompleteStep {
             operation_id,
             step_id,
-            EncodedPayload::encode(output)?,
-            false,
-        )
+            output: EncodedPayload::encode(output)?,
+            deferred: false,
+        })
         .await
     }
 
@@ -5231,8 +4514,13 @@ impl DurableOwner {
         step_id: String,
         output: &T,
     ) -> Result<()> {
-        self.send_completion(operation_id, step_id, EncodedPayload::encode(output)?, true)
-            .await
+        self.request_unit(UnitOp::CompleteStep {
+            operation_id,
+            step_id,
+            output: EncodedPayload::encode(output)?,
+            deferred: true,
+        })
+        .await
     }
 
     pub async fn complete_step_deferred_encoded(
@@ -5241,8 +4529,13 @@ impl DurableOwner {
         step_id: String,
         output: EncodedPayload,
     ) -> Result<()> {
-        self.send_completion(operation_id, step_id, output, true)
-            .await
+        self.request_unit(UnitOp::CompleteStep {
+            operation_id,
+            step_id,
+            output,
+            deferred: true,
+        })
+        .await
     }
 
     pub async fn complete_step_at(
@@ -5252,12 +4545,12 @@ impl DurableOwner {
         output: EncodedPayload,
         timing: ResultTiming,
     ) -> Result<()> {
-        self.send_completion(
+        self.request_unit(UnitOp::CompleteStep {
             operation_id,
             step_id,
             output,
-            timing == ResultTiming::NextCommit,
-        )
+            deferred: timing == ResultTiming::NextCommit,
+        })
         .await
     }
 
@@ -5286,26 +4579,6 @@ impl DurableOwner {
         }
     }
 
-    async fn send_completion(
-        &self,
-        operation_id: String,
-        step_id: String,
-        output: EncodedPayload,
-        deferred: bool,
-    ) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::CompleteStep {
-            caller: self.caller()?,
-            operation_id,
-            step_id,
-            output,
-            deferred,
-            result,
-        })
-        .await?;
-        receive(receiver).await
-    }
-
     pub async fn commit_writes(
         &self,
         operation_id: String,
@@ -5328,16 +4601,14 @@ impl DurableOwner {
         writes: Vec<OwnerWrite>,
         deferred: bool,
     ) -> Result<Vec<WriteOutcome>> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::CommitWrites {
-            caller: self.caller()?,
+        self.request(|caller, result| Command::CommitWrites {
+            caller,
             operation_id,
             writes,
             deferred,
             result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn complete<O: Serialize + ?Sized>(
@@ -5346,16 +4617,12 @@ impl DurableOwner {
         checkpoint: EncodedPayload,
         output: &O,
     ) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Complete {
-            caller: self.caller()?,
+        self.request_unit(UnitOp::Complete {
             operation_id,
             checkpoint,
             output: EncodedPayload::encode(output)?,
-            result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn fail(
@@ -5364,27 +4631,17 @@ impl DurableOwner {
         checkpoint: EncodedPayload,
         error: String,
     ) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Fail {
-            caller: self.caller()?,
+        self.request_unit(UnitOp::Fail {
             operation_id,
             checkpoint,
             error,
-            result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn fail_attempt(&self, operation_id: String, _error: String) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::FailAttempt {
-            caller: self.caller()?,
-            operation_id,
-            result,
-        })
-        .await?;
-        receive(receiver).await
+        self.request_unit(UnitOp::FailAttempt { operation_id })
+            .await
     }
 
     pub async fn cancel(
@@ -5392,37 +4649,25 @@ impl DurableOwner {
         operation_id: String,
         checkpoint: Option<EncodedPayload>,
     ) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::Cancel {
-            caller: self.caller()?,
+        self.request_unit(UnitOp::Cancel {
             operation_id,
             checkpoint,
-            result,
         })
-        .await?;
-        receive(receiver).await
+        .await
     }
 
     pub async fn discard_unused(&self) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::DiscardUnused {
-            caller: self.caller()?,
-            result,
-        })
-        .await?;
-        receive(receiver).await
+        self.request_unit(UnitOp::DiscardUnused).await
     }
 
     pub async fn commit_checkpoint(&self, checkpoint: EncodedPayload) -> Result<()> {
-        let (result, receiver) = oneshot::channel();
-        self.send(Command::CommitCheckpoint {
-            caller: self.caller()?,
+        self.request(|caller, result| Command::CommitCheckpoint {
+            caller,
             checkpoint,
             write: SessionWrite::default(),
             result,
         })
         .await?;
-        receive(receiver).await?;
         Ok(())
     }
 
@@ -5434,21 +4679,14 @@ impl DurableOwner {
             Ordering::Acquire,
         ) {
             Ok(OWNER_ACTIVE) => {
-                let releases = match &self.channels {
-                    OwnerChannels::Ready { releases, .. } => Some(releases.clone()),
-                    OwnerChannels::Deferred { channels_cell, .. } => {
-                        channels_cell.get().map(|ch| ch.releases.clone())
-                    }
-                };
-                let sent = releases
-                    .as_ref()
-                    .is_some_and(|r| {
-                        r.send(ReleaseSignal::Agent(AgentRelease {
-                            generation: self.generation,
-                            state: Arc::clone(&self.release),
-                        }))
-                        .is_ok()
-                    });
+                let releases = self.channels.releases();
+                let sent = releases.is_some_and(|r| {
+                    r.send(ReleaseSignal::Agent(AgentRelease {
+                        generation: self.generation,
+                        state: Arc::clone(&self.release),
+                    }))
+                    .is_ok()
+                });
                 if !sent {
                     self.release.finish();
                     return if releases.is_some() {
@@ -5470,22 +4708,14 @@ impl DurableOwner {
         if *completed.borrow() {
             return Ok(());
         }
-        let commands = match &self.channels {
-            OwnerChannels::Ready { commands, .. } => Some(commands.clone()),
-            OwnerChannels::Deferred { channels_cell, .. } => {
-                channels_cell.get().map(|ch| ch.commands.clone())
-            }
-        };
-        match commands {
-            Some(commands) => {
-                nanocode_sync::select! {
-                    changed = completed.changed() => changed.map_err(|_| Error::DriverStopped),
-                    () = commands.closed() => {
-                        self.release.finish();
-                        Err(Error::DriverStopped)
-                    }
+        match self.channels.commands() {
+            Some(commands) => nanocode_sync::select! {
+                changed = completed.changed() => changed.map_err(|_| Error::DriverStopped),
+                () = commands.closed() => {
+                    self.release.finish();
+                    Err(Error::DriverStopped)
                 }
-            }
+            },
             None => {
                 self.release.finish();
                 Ok(())
@@ -5506,28 +4736,32 @@ impl Drop for DurableOwner {
                 Ordering::Acquire,
             )
             .is_ok()
+            && let Some(releases) = self.channels.releases()
         {
-            let releases = match &self.channels {
-                OwnerChannels::Ready { releases, .. } => Some(releases),
-                OwnerChannels::Deferred { channels_cell, .. } => {
-                    channels_cell.get().map(|ch| &ch.releases)
-                }
-            };
-            if let Some(releases) = releases {
-                let _ = releases.send(ReleaseSignal::Agent(AgentRelease {
-                    generation: self.generation,
-                    state: Arc::clone(&self.release),
-                }));
-            }
+            let _ = releases.send(ReleaseSignal::Agent(AgentRelease {
+                generation: self.generation,
+                state: Arc::clone(&self.release),
+            }));
         }
     }
+}
+
+async fn send_request<T>(
+    commands: &mpsc::Sender<CommandRequest>,
+    build: impl FnOnce(oneshot::Sender<Result<T>>) -> Command,
+) -> Result<T> {
+    let (result, receiver) = oneshot::channel();
+    commands
+        .send(build(result).into())
+        .await
+        .map_err(|_| Error::DriverStopped)?;
+    receive(receiver).await
 }
 
 async fn receive<T>(receiver: oneshot::Receiver<Result<T>>) -> Result<T> {
     receiver.await.map_err(|_| Error::DriverStopped)?
 }
 
-#[cfg(not(target_family = "wasm"))]
 fn spawn_claim_ack(
     commands: mpsc::Sender<CommandRequest>,
     acknowledged: oneshot::Receiver<()>,
@@ -5540,9 +4774,9 @@ fn spawn_claim_ack(
             drop(
                 commands
                     .send(
-                        Command::Release {
+                        Command::Unit {
                             caller,
-                            operation_id,
+                            op: UnitOp::Release { operation_id },
                             result,
                         }
                         .into(),
@@ -5551,35 +4785,12 @@ fn spawn_claim_ack(
             );
         }
     };
+    #[cfg(not(target_family = "wasm"))]
     if let Ok(runtime) = nanocode_platform::Handle::try_current() {
         runtime.spawn(release);
     }
-}
-
-#[cfg(target_family = "wasm")]
-fn spawn_claim_ack(
-    commands: mpsc::Sender<CommandRequest>,
-    acknowledged: oneshot::Receiver<()>,
-    caller: Caller,
-    operation_id: String,
-) {
-    nanocode_platform::spawn_local(async move {
-        if acknowledged.await.is_err() {
-            let (result, _receiver) = oneshot::channel();
-            drop(
-                commands
-                    .send(
-                        Command::Release {
-                            caller,
-                            operation_id,
-                            result,
-                        }
-                        .into(),
-                    )
-                    .await,
-            );
-        }
-    });
+    #[cfg(target_family = "wasm")]
+    nanocode_platform::spawn_local(release);
 }
 
 #[cfg(not(target_family = "wasm"))]
@@ -5596,7 +4807,7 @@ fn spawn_driver(mut driver: Driver) -> Result<()> {
     Ok(())
 }
 
-async fn described_facts(store: &SharedStore, record: &crate::SessionRecord) -> Result<()> {
+async fn described_facts(store: &SharedStore, record: &SessionRecord) -> Result<()> {
     if store.facts_only()
         && let Some(facts) = store.facts()
     {
@@ -5607,19 +4818,10 @@ async fn described_facts(store: &SharedStore, record: &crate::SessionRecord) -> 
     Ok(())
 }
 
-fn spawned(record: &crate::SessionRecord) -> bool {
+fn spawned(record: &SessionRecord) -> bool {
     record.lineage.origin == nanocode_agent_core::Origin::Subagent
 }
 
-/// The record keys a session knows are committed, so staging skips records the store holds. A
-/// content key (a short prefix, a colon and 64 hex digits, such as c: or b3:) keeps the first 128
-/// bits of its hash under its prefix, any other key its string. Keys live in two generations: a
-/// lookup that finds a key in the older one renews it, and every ROTATE_PERSISTS persists the
-/// older generation is dropped. A session keeps the keys it uses again (the few its every state
-/// carries, the chunks a new record shares with recent ones) and forgets the rest, so the set
-/// stays flat however long the session runs. A forgotten key costs at most one rewrite of a
-/// record the store already holds: a store keeps the first value of a key, and a released
-/// payload stages nothing.
 #[derive(Default)]
 struct CommittedKeys {
     current: KeyGeneration,
@@ -5627,8 +4829,6 @@ struct CommittedKeys {
     renewed: std::cell::RefCell<Vec<String>>,
     persists: u32,
 }
-
-const ROTATE_PERSISTS: u32 = 256;
 
 #[derive(Default)]
 struct KeyGeneration {
@@ -5711,7 +4911,6 @@ impl CommittedKeys {
         found
     }
 
-    /// Moves the keys a lookup found only in the older generation into the current one.
     fn renew(&mut self) {
         for key in std::mem::take(self.renewed.get_mut()) {
             self.current.insert(&key);

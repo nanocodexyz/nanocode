@@ -1,9 +1,11 @@
-pub use nanocode_code_mode::{code_mode, code_mode_description, code_mode_spec};
+pub use nanocode_code_mode::{
+    CodeModeToolObservation, code_mode, code_mode_description, code_mode_spec,
+};
 pub use nanocode_home::SessionEnvironment;
-pub mod image;
 pub use nanocode_tools::{
     Tool, ToolContext, ToolDefinition, ToolInput, ToolOutput, ToolResult, tool,
 };
+pub use nanocode_types_core::turn_types;
 
 pub mod contract {
     pub use nanocode_tools::*;
@@ -12,9 +14,37 @@ pub mod contract {
 pub mod deadline;
 pub mod effects;
 pub mod embedded;
+#[cfg(not(target_family = "wasm"))]
+mod escalation;
 mod function_tool;
 pub mod hold;
-pub use nanocode_types_core::turn_types;
+pub mod image;
+mod pins;
+mod policy;
+mod selection;
+pub mod sim;
+mod wrap;
+
+#[cfg(not(target_family = "wasm"))]
+pub mod attachment;
+#[cfg(not(target_family = "wasm"))]
+pub mod runtime;
+#[cfg(not(target_family = "wasm"))]
+pub mod workspace_runtime;
+
+#[cfg(not(target_family = "wasm"))]
+pub use escalation::ESCALATION_INPUTS;
+pub use function_tool::{Failure, FunctionHandler, FunctionTool, MaybeSend, TypedHandler};
+pub(crate) use nanocode_code_mode::code_mode_order;
+#[cfg(not(target_family = "wasm"))]
+pub(crate) use nanocode_tools::ToolOutputContent;
+pub use pins::TextPins;
+pub use policy::{CodeModeToolPolicy, FileAccess, WorkspaceToolRouting, append_nested_files};
+#[cfg(not(target_family = "wasm"))]
+pub use selection::{AttachTarget, RemoteRunnerTools};
+pub use selection::{ToolExposure, ToolSource, Tools, ToolsBuildError, ToolsBuilder};
+#[cfg(not(target_family = "wasm"))]
+pub use workspace_runtime::WorkspaceTools;
 
 pub trait ToolRecovery: Send + Sync + 'static {
     fn recover<'a>(
@@ -23,33 +53,6 @@ pub trait ToolRecovery: Send + Sync + 'static {
         context: nanocode_tools::ToolContext<'a>,
     ) -> embedded::HostFuture<'a, Option<nanocode_tools::ToolOutput>>;
 }
-
-pub use function_tool::{Failure, FunctionHandler, FunctionTool, MaybeSend, TypedHandler};
-#[cfg(not(target_family = "wasm"))]
-mod escalation;
-mod pins;
-mod policy;
-mod selection;
-pub mod sim;
-#[cfg(not(target_family = "wasm"))]
-pub use escalation::ESCALATION_INPUTS;
-pub use nanocode_code_mode::CodeModeToolObservation;
-pub use pins::TextPins;
-pub use policy::{CodeModeToolPolicy, FileAccess, WorkspaceToolRouting, append_nested_files};
-#[cfg(not(target_family = "wasm"))]
-pub use selection::{AttachTarget, RemoteRunnerTools};
-pub use selection::{ToolExposure, ToolSource, Tools, ToolsBuildError, ToolsBuilder};
-#[cfg(not(target_family = "wasm"))]
-pub mod attachment;
-#[cfg(not(target_family = "wasm"))]
-pub mod runtime;
-#[cfg(not(target_family = "wasm"))]
-pub mod workspace_runtime;
-#[cfg(not(target_family = "wasm"))]
-pub(crate) use nanocode_tools::ToolOutputContent;
-#[cfg(not(target_family = "wasm"))]
-pub use workspace_runtime::WorkspaceTools;
-mod code_mode_order;
 
 pub fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
     match payload.downcast::<String>() {

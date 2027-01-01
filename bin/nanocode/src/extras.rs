@@ -1,7 +1,7 @@
 use std::{
     path::{Path, PathBuf},
     sync::atomic::{AtomicUsize, Ordering},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use nanocode::agent::input::{Prompt, UserInput};
@@ -18,13 +18,12 @@ use crate::{
 };
 
 pub const IMAGE_EXTENSIONS: [&str; 5] = ["png", "jpg", "jpeg", "gif", "webp"];
-
 const SHELL_TIMEOUT: Duration = Duration::from_secs(2 * 60 * 60);
 const SHELL_OUTPUT_BYTES: usize = 1024 * 1024;
 
 pub(crate) struct Shell {
     index: usize,
-    started: std::time::Instant,
+    started: Instant,
     pending: Vec<u8>,
     task: nanocode_executor::AbortHandle,
 }
@@ -89,7 +88,7 @@ pub(crate) async fn attach_rex_prompt(
     tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>,
 ) -> Prompt {
     crate::rex_mentions::attach_prompt(prompt, &|level, text| {
-        drop(tx.send(AppEvent::Notice(level, text)));
+        drop(tx.send(AppEvent::Notice(level, text)))
     })
     .await
 }
@@ -99,7 +98,7 @@ pub(crate) async fn attach_rex_text(
     tx: &nanocode_sync::mpsc::UnboundedSender<AppEvent>,
 ) -> String {
     crate::rex_mentions::attach_text(&mut text, &|level, text| {
-        drop(tx.send(AppEvent::Notice(level, text)));
+        drop(tx.send(AppEvent::Notice(level, text)))
     })
     .await;
     text
@@ -110,30 +109,29 @@ pub fn image_path(text: &str, workspace: &Path) -> Option<PathBuf> {
     if trimmed.contains('\n') || trimmed.is_empty() {
         return None;
     }
-    let unescaped = trimmed.replace("\\ ", " ");
-    let path = PathBuf::from(&unescaped);
+    let path = PathBuf::from(trimmed.replace("\\ ", " "));
     let path = if path.is_absolute() {
         path
     } else {
         workspace.join(path)
     };
-    let extension = path.extension()?.to_str()?.to_lowercase();
-    (IMAGE_EXTENSIONS.contains(&extension.as_str()) && path.is_file()).then_some(path)
+    let ext = path.extension()?.to_str()?.to_lowercase();
+    (IMAGE_EXTENSIONS.contains(&ext.as_str()) && path.is_file()).then_some(path)
 }
 
 pub(crate) fn over_ssh() -> bool {
     ["SSH_TTY", "SSH_CONNECTION", "SSH_CLIENT"]
         .into_iter()
-        .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+        .any(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
 }
 
 pub fn open_url(url: &str) -> bool {
     let mut command = if cfg!(target_os = "macos") {
         nanocode_executor::process::Command::new("open")
     } else if cfg!(windows) {
-        let mut command = nanocode_executor::process::Command::new("rundll32");
-        command.arg("url.dll,FileProtocolHandler");
-        command
+        let mut c = nanocode_executor::process::Command::new("rundll32");
+        c.arg("url.dll,FileProtocolHandler");
+        c
     } else {
         nanocode_executor::process::Command::new("xdg-open")
     };
@@ -158,22 +156,20 @@ fn workspace_files(workspace: &Path) -> Result<Vec<String>, String> {
             .map(str::to_owned)
             .collect());
     }
-    let mut files = Vec::new();
-    let mut pending = vec![workspace.to_path_buf()];
-    while let Some(directory) = pending.pop() {
-        let entries = std::fs::read_dir(&directory)
-            .map_err(|error| format!("could not read {}: {error}", directory.display()))?;
+    let (mut files, mut pending) = (Vec::new(), vec![workspace.to_path_buf()]);
+    while let Some(dir) = pending.pop() {
+        let entries = std::fs::read_dir(&dir)
+            .map_err(|e| format!("could not read {}: {e}", dir.display()))?;
         for entry in entries.flatten() {
-            let name = entry.file_name();
-            if name.to_string_lossy().starts_with('.') {
+            if entry.file_name().to_string_lossy().starts_with('.') {
                 continue;
             }
             let path = entry.path();
             match entry.file_type() {
-                Ok(kind) if kind.is_dir() => pending.push(path),
-                Ok(kind) if kind.is_file() => {
-                    if let Ok(relative) = path.strip_prefix(workspace) {
-                        files.push(relative.to_string_lossy().into_owned());
+                Ok(k) if k.is_dir() => pending.push(path),
+                Ok(k) if k.is_file() => {
+                    if let Ok(rel) = path.strip_prefix(workspace) {
+                        files.push(rel.to_string_lossy().into_owned());
                     }
                 }
                 _ => {}
@@ -194,7 +190,7 @@ fn clipboard_image(path: &Path) -> Result<(), String> {
         let output = std::process::Command::new("osascript")
             .args(["-e", &script])
             .output()
-            .map_err(|error| format!("could not run osascript: {error}"))?;
+            .map_err(|e| format!("could not run osascript: {e}"))?;
         if output.status.success() {
             return Ok(());
         }
@@ -213,9 +209,9 @@ fn clipboard_image(path: &Path) -> Result<(), String> {
         let mut errors = Vec::new();
         for (program, args) in attempts {
             match std::process::Command::new(program).args(args).output() {
-                Ok(output) if output.status.success() && !output.stdout.is_empty() => {
-                    return std::fs::write(path, output.stdout)
-                        .map_err(|error| format!("could not write {}: {error}", path.display()));
+                Ok(out) if out.status.success() && !out.stdout.is_empty() => {
+                    return std::fs::write(path, out.stdout)
+                        .map_err(|e| format!("could not write {}: {e}", path.display()));
                 }
                 Ok(_) => errors.push(format!("{program} found no image")),
                 Err(error) => errors.push(format!("{program}: {error}")),
@@ -226,16 +222,24 @@ fn clipboard_image(path: &Path) -> Result<(), String> {
 }
 
 impl App {
+    pub(crate) fn action_span(&self, name: &'static str) -> impl Drop + use<> {
+        nanocode_trace::info_span!(
+            target: "nanocode",
+            "nc.action",
+            action.name = name,
+            session.id = self.agent.as_ref().map(|agent| agent.session_id())
+        )
+        .entered()
+    }
+
     pub(crate) fn update_finder(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "update_finder", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("update_finder");
         let Some((mention, start, query)) =
-            [Mention::File, Mention::Skill]
-                .into_iter()
-                .find_map(|mention| {
-                    self.composer
-                        .mention(mention.sigil())
-                        .map(|(start, query)| (mention, start, query.to_owned()))
-                })
+            [Mention::File, Mention::Skill].into_iter().find_map(|m| {
+                self.composer
+                    .mention(m.sigil())
+                    .map(|(start, q)| (m, start, q.to_owned()))
+            })
         else {
             self.finder = None;
             self.finder_dismissed = None;
@@ -245,11 +249,7 @@ impl App {
         if self.finder_dismissed == Some(start) {
             return;
         }
-        if self
-            .finder
-            .as_ref()
-            .is_some_and(|finder| finder.mention != mention)
-        {
+        if self.finder.as_ref().is_some_and(|f| f.mention != mention) {
             self.finder = None;
         }
         if mention == Mention::Skill {
@@ -266,7 +266,7 @@ impl App {
                     finder: match &self.finder_panes {
                         FinderPanes::Listed(panes) => FileFinder::with_choices(
                             files.clone(),
-                            panes.iter().map(|pane| pane.choice().to_owned()).collect(),
+                            panes.iter().map(|p| p.choice().to_owned()).collect(),
                         ),
                         _ => FileFinder::new(files.clone()),
                     },
@@ -276,8 +276,7 @@ impl App {
             }
             None if !self.files_loading => {
                 self.files_loading = true;
-                let workspace = self.host.config.workspace.clone();
-                let tx = self.tx.clone();
+                let (workspace, tx) = (self.host.config.workspace.clone(), self.tx.clone());
                 nanocode_platform::spawn_blocking(move || {
                     drop(tx.send(AppEvent::Files(workspace_files(&workspace))));
                 });
@@ -315,7 +314,7 @@ impl App {
         if self
             .finder
             .as_ref()
-            .is_some_and(|finder| finder.mention == Mention::File)
+            .is_some_and(|f| f.mention == Mention::File)
         {
             self.finder = None;
         }
@@ -336,7 +335,7 @@ impl App {
                     home.skills_for(&home.project(&self.host.config.workspace))
                         .skills
                         .into_iter()
-                        .map(|skill| skill.name)
+                        .map(|s| s.name)
                         .collect::<Vec<_>>()
                 });
                 match loaded {
@@ -378,7 +377,7 @@ impl App {
     }
 
     pub(crate) fn accept_finder(&mut self, open: bool) -> bool {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "accept_finder", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("accept_finder");
         let Some(mut finder) = self.finder.take() else {
             return false;
         };
@@ -388,10 +387,7 @@ impl App {
         };
         if finder.mention == Mention::File
             && let FinderPanes::Listed(panes) = &self.finder_panes
-            && let Some(pane) = finder
-                .finder
-                .selected_choice()
-                .and_then(|index| panes.get(index))
+            && let Some(pane) = finder.finder.selected_choice().and_then(|i| panes.get(i))
         {
             self.composer
                 .replace_before_cursor(finder.start, &format!("{} ", pane.token()));
@@ -420,15 +416,21 @@ impl App {
     }
 
     pub(crate) fn run_shell(&mut self, command: String) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "run_shell", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("run_shell");
         let mut cell = ToolCell::new(self.local_id_pub("shell"), "shell");
         cell.title = command.clone();
         cell.output_body = ToolBody::Text;
         let index = self.transcript.push(CellKind::Tool(cell));
         self.transcript.scroll_to_bottom();
-        let workspace = self.host.config.workspace.clone();
-        let tx = self.tx.clone();
-        let span = nanocode_trace::info_span!(target: "nanocode", "nc.shell", command.bytes = command.len(), session.id = self.agent.as_ref().map(|agent| agent.session_id()), exit.code = nanocode_trace::field::Empty, otel.status_code = nanocode_trace::field::Empty);
+        let (workspace, tx) = (self.host.config.workspace.clone(), self.tx.clone());
+        let span = nanocode_trace::info_span!(
+            target: "nanocode",
+            "nc.shell",
+            command.bytes = command.len(),
+            session.id = self.agent.as_ref().map(|agent| agent.session_id()),
+            exit.code = nanocode_trace::field::Empty,
+            otel.status_code = nanocode_trace::field::Empty
+        );
         let task = nanocode_platform::spawn_task(nanocode_trace::Instrument::instrument(
             async move {
                 let sink = ShellSink {
@@ -447,9 +449,9 @@ impl App {
                 )
                 .await;
                 match &outcome {
-                    Ok(output) => {
-                        nanocode_trace::Span::current().record("exit.code", output.exit_code);
-                        if output.exit_code != 0 {
+                    Ok(out) => {
+                        nanocode_trace::Span::current().record("exit.code", out.exit_code);
+                        if out.exit_code != 0 {
                             nanocode_trace::Span::current().record("otel.status_code", "ERROR");
                         }
                     }
@@ -460,14 +462,14 @@ impl App {
                 let cut = sink.sent.load(Ordering::Relaxed) > SHELL_OUTPUT_BYTES;
                 drop(tx.send(AppEvent::ShellDone {
                     index,
-                    result: outcome.map(|output| (output.exit_code, cut || output.truncated)),
+                    result: outcome.map(|o| (o.exit_code, cut || o.truncated)),
                 }));
             },
             span,
         ));
         self.shells.push(Shell {
             index,
-            started: std::time::Instant::now(),
+            started: Instant::now(),
             pending: Vec::new(),
             task: task.abort_handle(),
         });
@@ -478,14 +480,13 @@ impl App {
     }
 
     pub(crate) fn shell_output(&mut self, index: usize, bytes: &[u8]) {
-        let Some(shell) = self.shells.iter_mut().find(|shell| shell.index == index) else {
+        let Some(shell) = self.shells.iter_mut().find(|s| s.index == index) else {
             return;
         };
         shell.pending.extend_from_slice(bytes);
         let whole = match std::str::from_utf8(&shell.pending) {
-            Ok(_) => shell.pending.len(),
             Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            Err(_) => shell.pending.len(),
+            _ => shell.pending.len(),
         };
         let text = String::from_utf8_lossy(&shell.pending[..whole]).into_owned();
         shell.pending.drain(..whole);
@@ -496,57 +497,14 @@ impl App {
         });
     }
 
-    pub(crate) fn interrupt_shells(&mut self) {
-        for shell in std::mem::take(&mut self.shells) {
-            shell.task.abort();
-            let duration = shell.started.elapsed();
-            let rest = String::from_utf8_lossy(&shell.pending).into_owned();
-            self.transcript.update(shell.index, |cell| {
-                if let CellKind::Tool(tool) = cell {
-                    tool.duration = Some(duration);
-                    tool.status = ToolStatus::Cancelled;
-                    tool.output.push_str(&rest);
-                    if !tool.output.is_empty() && !tool.output.ends_with('\n') {
-                        tool.output.push('\n');
-                    }
-                    tool.output.push_str(&format!(
-                        "interrupted after {:.1}s; its process group was killed",
-                        duration.as_secs_f64()
-                    ));
-                }
-            });
-        }
-    }
-
-    pub(crate) fn shell_done(&mut self, index: usize, result: Result<(i32, bool), String>) {
-        let Some(position) = self.shells.iter().position(|shell| shell.index == index) else {
-            return;
-        };
-        let shell = self.shells.swap_remove(position);
+    fn finish_shell(&mut self, shell: Shell, status: ToolStatus, ending: Option<String>) {
         let duration = shell.started.elapsed();
         let rest = String::from_utf8_lossy(&shell.pending).into_owned();
-        self.transcript.update(index, |cell| {
+        self.transcript.update(shell.index, |cell| {
             if let CellKind::Tool(tool) = cell {
                 tool.duration = Some(duration);
+                tool.status = status;
                 tool.output.push_str(&rest);
-                let ending = match result {
-                    Ok((0, cut)) => {
-                        tool.status = ToolStatus::Completed;
-                        cut.then(|| format!("output past {SHELL_OUTPUT_BYTES} bytes not shown"))
-                    }
-                    Ok((code, cut)) => {
-                        tool.status = ToolStatus::Failed;
-                        Some(if cut {
-                            format!("output past {SHELL_OUTPUT_BYTES} bytes not shown\nexit {code}")
-                        } else {
-                            format!("exit {code}")
-                        })
-                    }
-                    Err(error) => {
-                        tool.status = ToolStatus::Failed;
-                        Some(error)
-                    }
-                };
                 if let Some(ending) = ending {
                     if !tool.output.is_empty() && !tool.output.ends_with('\n') {
                         tool.output.push('\n');
@@ -557,15 +515,48 @@ impl App {
         });
     }
 
+    pub(crate) fn interrupt_shells(&mut self) {
+        for shell in std::mem::take(&mut self.shells) {
+            shell.task.abort();
+            let ending = format!(
+                "interrupted after {:.1}s; its process group was killed",
+                shell.started.elapsed().as_secs_f64()
+            );
+            self.finish_shell(shell, ToolStatus::Cancelled, Some(ending));
+        }
+    }
+
+    pub(crate) fn shell_done(&mut self, index: usize, result: Result<(i32, bool), String>) {
+        let Some(pos) = self.shells.iter().position(|s| s.index == index) else {
+            return;
+        };
+        let shell = self.shells.swap_remove(pos);
+        let (status, ending) = match result {
+            Ok((0, cut)) => (
+                ToolStatus::Completed,
+                cut.then(|| format!("output past {SHELL_OUTPUT_BYTES} bytes not shown")),
+            ),
+            Ok((code, true)) => (
+                ToolStatus::Failed,
+                Some(format!(
+                    "output past {SHELL_OUTPUT_BYTES} bytes not shown\nexit {code}"
+                )),
+            ),
+            Ok((code, false)) => (ToolStatus::Failed, Some(format!("exit {code}"))),
+            Err(error) => (ToolStatus::Failed, Some(error)),
+        };
+        self.finish_shell(shell, status, ending);
+    }
+
     pub(crate) fn paste_image(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "paste_image", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("paste_image");
         let directory = self.home.join("images");
         let path = directory.join(format!("{}.png", nanocode::platform::uuid_v7()));
         let tx = self.tx.clone();
         self.flash("reading the clipboard…");
         nanocode_platform::spawn_blocking(move || {
             let result = std::fs::create_dir_all(&directory)
-                .map_err(|error| format!("could not create {}: {error}", directory.display()))
+                .map_err(|e| format!("could not create {}: {e}", directory.display()))
                 .and_then(|()| clipboard_image(&path))
                 .map(|()| path);
             drop(tx.send(AppEvent::ImagePasted(result)));
@@ -573,26 +564,26 @@ impl App {
     }
 
     pub(crate) fn attach(&mut self, path: PathBuf) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "attach", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("attach");
         self.flash(format!("attached {}", path.display()));
         self.attachments.push(path);
     }
 
     pub(crate) fn open_theme_picker(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "open_theme_picker", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("open_theme_picker");
         let current = self.theme.mode();
-        let items = [ThemeMode::Auto, ThemeMode::Dark, ThemeMode::Light]
-            .into_iter()
-            .map(|mode| {
-                PickerItem::choice(theme_name(mode))
-                    .detail(match mode {
-                        ThemeMode::Auto => "follow the terminal (dark when unknown)",
-                        ThemeMode::Dark => "dark palette",
-                        ThemeMode::Light => "light palette",
-                    })
-                    .current(mode == current)
-            })
-            .collect();
+        let items = [
+            (ThemeMode::Auto, "follow the terminal (dark when unknown)"),
+            (ThemeMode::Dark, "dark palette"),
+            (ThemeMode::Light, "light palette"),
+        ]
+        .into_iter()
+        .map(|(mode, detail)| {
+            PickerItem::choice(theme_name(mode))
+                .detail(detail)
+                .current(mode == current)
+        })
+        .collect();
         self.overlay = Some(Overlay::Picker(
             PickerPurpose::Theme,
             Picker::new("Theme", items).footer("enter select · esc cancel"),
@@ -600,7 +591,7 @@ impl App {
     }
 
     pub(crate) fn set_theme(&mut self, name: &str) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "set_theme", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("set_theme");
         let mode = match name {
             "auto" => ThemeMode::Auto,
             "dark" => ThemeMode::Dark,
@@ -619,7 +610,7 @@ impl App {
     }
 
     pub(crate) fn copy_last_reply(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "copy_last_reply", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("copy_last_reply");
         let transcript = if self.panes.side_active() {
             self.active_transcript()
         } else {
@@ -627,7 +618,7 @@ impl App {
         };
         let reply = (0..transcript.len())
             .rev()
-            .find_map(|index| match transcript.get(index) {
+            .find_map(|i| match transcript.get(i) {
                 Some(CellKind::Assistant(text)) => Some(text.clone()),
                 Some(CellKind::Btw {
                     answer, done: true, ..
@@ -636,37 +627,38 @@ impl App {
             });
         match reply {
             Some(text) => {
-                self.pending_copy = Some((text, "copied the last reply to the clipboard"));
+                self.pending_copy = Some((text, "copied the last reply to the clipboard"))
             }
             None => self.flash("no assistant reply to copy"),
         }
     }
 
     pub(crate) fn context_report(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "context_report", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
-        let usage = self.mapper.session_usage();
-        let last = self.mapper.last_usage();
+        let _span = self.action_span("context_report");
+        let (usage, last) = (self.mapper.session_usage(), self.mapper.last_usage());
         let session = self.session_id().unwrap_or_else(|| "not started".into());
-        let cells = self.transcript.len();
-        let report = format!(
-            "context · session {session} · {} ({})\nlast turn: {} input tokens ({} cached), {} output\nsession total: {} turns · {} input ({} cached) · {} output · {} tool calls\ntranscript: {cells} entries · workspace {}",
-            self.model,
-            self.model.display_name(),
-            last.input,
-            last.cached,
-            last.output,
-            usage.turns,
-            usage.input,
-            usage.cached,
-            usage.output,
-            usage.tool_calls,
-            self.host.config.workspace.display(),
+        self.notice(
+            NoticeLevel::Info,
+            format!(
+                "context · session {session} · {} ({})\nlast turn: {} input tokens ({} cached), {} output\nsession total: {} turns · {} input ({} cached) · {} output · {} tool calls\ntranscript: {} entries · workspace {}",
+                self.model,
+                self.model.display_name(),
+                last.input,
+                last.cached,
+                last.output,
+                usage.turns,
+                usage.input,
+                usage.cached,
+                usage.output,
+                usage.tool_calls,
+                self.transcript.len(),
+                self.host.config.workspace.display(),
+            ),
         );
-        self.notice(NoticeLevel::Info, report);
     }
 
     pub(crate) fn open_skills(&mut self) {
-        let _span = nanocode_trace::info_span!(target: "nanocode", "nc.action", action.name = "open_skills", session.id = self.agent.as_ref().map(|agent| agent.session_id())).entered();
+        let _span = self.action_span("open_skills");
         let skills = match nanocode_home::AgentHome::from_env() {
             Ok(home) => home.skills_for(&home.project(&self.host.config.workspace)),
             Err(error) => {
@@ -678,17 +670,11 @@ impl App {
             self.flash("no skills found for this workspace");
             return;
         }
-        let names = skills
-            .skills
-            .iter()
-            .map(|skill| skill.name.clone())
-            .collect::<Vec<_>>();
+        let names: Vec<_> = skills.skills.iter().map(|s| s.name.clone()).collect();
         let items = skills
             .skills
             .iter()
-            .map(|skill| {
-                PickerItem::choice(skill.name.clone()).detail(skill.dir.display().to_string())
-            })
+            .map(|s| PickerItem::choice(s.name.clone()).detail(s.dir.display().to_string()))
             .collect();
         self.overlay = Some(Overlay::Picker(
             PickerPurpose::Skill(names),

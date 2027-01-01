@@ -6,9 +6,7 @@ use nanocode_tempo::{
 use super::error::Fault;
 use super::keys::{AccessKey, KeyError, KeySigner, SignedTransaction, calls_allowed, unix_now};
 use super::rpc::Rpc;
-use super::tx::{self, KeyInfo};
-
-const HASH_BYTES: usize = 32;
+use super::tx;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum KeychainVersion {
@@ -29,9 +27,9 @@ pub(crate) enum TempoSigningMode {
 
 impl TempoSigningMode {
     #[allow(clippy::wrong_self_convention)]
-    pub(crate) const fn from_address(&self, signer_address: Address) -> Address {
+    pub(crate) const fn from_address(&self, signer: Address) -> Address {
         match self {
-            Self::Direct => signer_address,
+            Self::Direct => signer,
             Self::Keychain { wallet, .. } => *wallet,
         }
     }
@@ -39,18 +37,15 @@ impl TempoSigningMode {
     pub(crate) fn call_scopes(&self) -> Option<&[CallScope]> {
         match self {
             Self::Keychain {
-                key_authorization: Some(authorization),
+                key_authorization: Some(a),
                 ..
-            } => authorization.authorization.allowed_calls.as_deref(),
+            } => a.authorization.allowed_calls.as_deref(),
             _ => None,
         }
     }
 }
 
-pub(crate) fn effective_signing_hash(
-    hash: [u8; HASH_BYTES],
-    mode: &TempoSigningMode,
-) -> [u8; HASH_BYTES] {
+pub(crate) fn effective_signing_hash(hash: [u8; 32], mode: &TempoSigningMode) -> [u8; 32] {
     match mode {
         TempoSigningMode::Direct => hash,
         TempoSigningMode::Keychain {
@@ -62,18 +57,18 @@ pub(crate) fn effective_signing_hash(
 }
 
 pub(crate) const fn build_tempo_signature_primitive(
-    primitive: PrimitiveSignature,
+    signature: PrimitiveSignature,
     mode: &TempoSigningMode,
 ) -> TempoSignature {
     match mode {
-        TempoSigningMode::Direct => TempoSignature::Primitive(primitive),
+        TempoSigningMode::Direct => TempoSignature::Primitive(signature),
         TempoSigningMode::Keychain {
             wallet,
             version: KeychainVersion::V2,
             ..
         } => TempoSignature::Keychain(KeychainSignature {
             account: *wallet,
-            signature: primitive,
+            signature,
         }),
     }
 }
@@ -85,195 +80,128 @@ pub(crate) enum PrimitiveSigner {
 }
 
 impl From<KeySigner> for PrimitiveSigner {
-    fn from(value: KeySigner) -> Self {
-        Self::Key(value)
+    fn from(v: KeySigner) -> Self {
+        Self::Key(v)
     }
 }
 
 impl From<AccessKey> for PrimitiveSigner {
-    fn from(value: AccessKey) -> Self {
-        Self::Accounts(value)
+    fn from(v: AccessKey) -> Self {
+        Self::Accounts(v)
     }
 }
 
 impl PrimitiveSigner {
-    pub(crate) const fn signature_type(&self) -> SignatureType {
+    const fn key(&self) -> &KeySigner {
         match self {
-            Self::Key(signer) => signer.signature_type(),
-            Self::Accounts(signer) => signer.signature_type(),
+            Self::Key(s) => s,
+            Self::Accounts(a) => a.signer(),
         }
+    }
+
+    pub(crate) const fn signature_type(&self) -> SignatureType {
+        self.key().signature_type()
     }
 
     pub(crate) fn address(&self) -> Address {
-        match self {
-            Self::Key(signer) => signer.address(),
-            Self::Accounts(signer) => signer.address(),
-        }
+        self.key().address()
     }
 
-    pub(crate) fn sign_hash(
-        &self,
-        hash: &[u8; HASH_BYTES],
-    ) -> Result<PrimitiveSignature, KeyError> {
-        match self {
-            Self::Key(signer) => signer.sign_hash(hash),
-            Self::Accounts(signer) => signer.sign_hash(hash),
-        }
+    pub(crate) fn sign_hash(&self, hash: &[u8; 32]) -> Result<PrimitiveSignature, KeyError> {
+        self.key().sign_hash(hash)
     }
 }
 
 fn signed(
-    transaction: &TempoTransaction,
+    tx: &TempoTransaction,
     signer: &PrimitiveSigner,
     mode: &TempoSigningMode,
 ) -> Result<TempoSignature, Fault> {
-    if !calls_allowed(mode.call_scopes(), &transaction.calls) {
+    if !calls_allowed(mode.call_scopes(), &tx.calls) {
         return Err(Fault::config(
             "a payment transaction call is outside the Tempo ID access key's scopes",
         ));
     }
-    let hash = effective_signing_hash(transaction.signature_hash(), mode);
-    let signature = signer
+    let hash = effective_signing_hash(tx.signature_hash(), mode);
+    let sig = signer
         .sign_hash(&hash)
-        .map_err(|error| Fault::http(format!("failed to sign transaction: {error}")))?;
-    Ok(build_tempo_signature_primitive(signature, mode))
+        .map_err(|e| Fault::http(format!("failed to sign transaction: {e}")))?;
+    Ok(build_tempo_signature_primitive(sig, mode))
 }
 
-pub(crate) fn sign_and_encode(
-    transaction: TempoTransaction,
-    signer: &PrimitiveSigner,
-    mode: &TempoSigningMode,
-) -> Result<Vec<u8>, Fault> {
-    let signature = signed(&transaction, signer, mode)?;
-    Ok(transaction.encode_signed(&signature))
-}
-
-pub(crate) async fn sign_and_encode_primitive_async(
-    transaction: TempoTransaction,
-    signer: &PrimitiveSigner,
-    mode: &TempoSigningMode,
-) -> Result<Vec<u8>, Fault> {
-    sign_and_encode(transaction, signer, mode)
-}
-
-fn check_envelope(transaction: &TempoTransaction, what: &str) -> Result<(), Fault> {
-    if transaction.fee_payer_signature.is_none() {
-        return Err(Fault::config(format!(
-            "fee payer {what} requires fee_payer_signature placeholder; build tx with TempoTxOptions {{ fee_payer: true }}"
-        )));
-    }
-    if transaction.fee_token.is_some() {
-        return Err(Fault::config(format!(
-            "fee payer {what} must not include fee_token (server chooses)"
-        )));
-    }
-    if transaction.nonce_key != U256::MAX {
-        return Err(Fault::config(format!(
-            "fee payer {what} must use expiring nonce key (U256::MAX)"
-        )));
-    }
-    if transaction.valid_before.is_none() {
-        return Err(Fault::config(format!(
-            "fee payer {what} must include valid_before"
-        )));
+fn check_envelope(tx: &TempoTransaction) -> Result<(), Fault> {
+    for (bad, msg) in [
+        (
+            tx.fee_payer_signature.is_none(),
+            "fee payer envelope requires fee_payer_signature placeholder; build tx with TempoTxOptions { fee_payer: true }",
+        ),
+        (
+            tx.fee_token.is_some(),
+            "fee payer envelope must not include fee_token (server chooses)",
+        ),
+        (
+            tx.nonce_key != U256::MAX,
+            "fee payer envelope must use expiring nonce key (U256::MAX)",
+        ),
+        (
+            tx.valid_before.is_none(),
+            "fee payer envelope must include valid_before",
+        ),
+    ] {
+        if bad {
+            return Err(Fault::config(msg));
+        }
     }
     Ok(())
 }
 
-pub(crate) fn sign_and_encode_fee_payer_envelope(
-    transaction: TempoTransaction,
+pub(crate) async fn sign_and_encode_primitive_async(
+    tx: TempoTransaction,
+    signer: &PrimitiveSigner,
+    mode: &TempoSigningMode,
+) -> Result<Vec<u8>, Fault> {
+    Ok(tx.encode_signed(&signed(&tx, signer, mode)?))
+}
+
+pub(crate) async fn sign_and_encode_fee_payer_envelope_primitive_async(
+    tx: TempoTransaction,
     signer: &PrimitiveSigner,
     mode: &TempoSigningMode,
 ) -> Result<Vec<u8>, Fault> {
     let sender = mode.from_address(signer.address());
-    check_envelope(&transaction, "envelope")?;
-    let signature = signed(&transaction, signer, mode)?;
-    Ok(transaction.encode_fee_payer_envelope(&sender, &signature))
-}
-
-pub(crate) async fn sign_and_encode_fee_payer_envelope_primitive_async(
-    transaction: TempoTransaction,
-    signer: &PrimitiveSigner,
-    mode: &TempoSigningMode,
-) -> Result<Vec<u8>, Fault> {
-    sign_and_encode_fee_payer_envelope(transaction, signer, mode)
+    check_envelope(&tx)?;
+    Ok(tx.encode_fee_payer_envelope(&sender, &signed(&tx, signer, mode)?))
 }
 
 pub(crate) fn encode_signed_fee_payer_envelope(
     signed: SignedTransaction,
     sender: Address,
 ) -> Result<Vec<u8>, Fault> {
-    let SignedTransaction {
-        transaction,
-        signature,
-    } = signed;
-    if transaction.fee_payer_signature.is_none() {
-        return Err(Fault::config(
-            "fee payer envelope requires a fee_payer_signature placeholder",
-        ));
-    }
-    if transaction.fee_token.is_some() {
-        return Err(Fault::config(
-            "fee payer envelope must not include fee_token",
-        ));
-    }
-    if transaction.nonce_key != U256::MAX {
-        return Err(Fault::config(
-            "fee payer envelope must use the expiring nonce key",
-        ));
-    }
-    if transaction.valid_before.is_none() {
-        return Err(Fault::config(
-            "fee payer envelope must include valid_before",
-        ));
-    }
-    Ok(transaction.encode_fee_payer_envelope(&sender, &signature))
+    check_envelope(&signed.transaction)?;
+    Ok(signed
+        .transaction
+        .encode_fee_payer_envelope(&sender, &signed.signature))
 }
 
 pub(crate) async fn resolve_key_authorization(
     rpc: &Rpc,
-    signing_mode: &TempoSigningMode,
-    key_address: Address,
+    mode: &TempoSigningMode,
+    key: Address,
 ) -> Result<Option<SignedKeyAuthorization>, Fault> {
     let TempoSigningMode::Keychain {
         wallet,
-        key_authorization: Some(key_authorization),
+        key_authorization: Some(auth),
         ..
-    } = signing_mode
+    } = mode
     else {
         return Ok(None);
     };
     let now = unix_now();
-    if key_authorization
-        .authorization
-        .expiry
-        .is_some_and(|expiry| expiry <= now)
-    {
+    if auth.authorization.expiry.is_some_and(|e| e <= now) {
         return Ok(None);
     }
-    let key_info = tx::get_key(rpc, *wallet, key_address)
+    let info = tx::get_key(rpc, *wallet, key)
         .await
-        .map_err(|error| {
-            Fault::http(format!("failed to query key authorization state: {error}"))
-        })?;
-    match should_attach_key_authorization(key_authorization, &key_info, key_address, now) {
-        true => Ok(Some(key_authorization.as_ref().clone())),
-        false => Ok(None),
-    }
-}
-
-fn should_attach_key_authorization(
-    key_authorization: &SignedKeyAuthorization,
-    key_info: &KeyInfo,
-    key_address: Address,
-    now: u64,
-) -> bool {
-    if key_authorization
-        .authorization
-        .expiry
-        .is_some_and(|expiry| expiry <= now)
-    {
-        return false;
-    }
-    key_info.key_id != key_address || key_info.is_revoked || key_info.expiry <= now
+        .map_err(|e| Fault::http(format!("failed to query key authorization state: {e}")))?;
+    Ok((info.key_id != key || info.is_revoked || info.expiry <= now).then(|| (**auth).clone()))
 }

@@ -1,7 +1,8 @@
 use std::collections::{BTreeMap, HashSet};
 
-use crate::{EncodedPayload, Result, SessionRecord, StateReader, StateStore, StoreRecord};
 use nanocode_durability_core::{DurableCheckpoint, FirstReceipt, JournalState};
+
+use crate::{EncodedPayload, Result, SessionRecord, StateReader, StateStore, StoreRecord};
 
 pub use nanocode_durability_core::{
     IdentifiedSteerReceipt, OperationState, OperationStatus, Operations, SteerState, StepState,
@@ -9,6 +10,7 @@ pub use nanocode_durability_core::{
 };
 
 pub(crate) type RetainedCheckpoint = nanocode_durability_core::RetainedCheckpoint<SessionRecord>;
+type Ops = BTreeMap<String, OperationState>;
 
 #[derive(Clone, Debug, Default)]
 pub struct DurableState {
@@ -60,11 +62,7 @@ impl DurableState {
 
     pub(crate) fn set_session(&mut self, session: Option<SessionRecord>) {
         self.session = session;
-        if !self.has_operations()
-            && let Some(checkpoint) = self.journal.latest_checkpoint()
-        {
-            pin_start(self.session.as_mut(), checkpoint);
-        }
+        self.pin_if(!self.has_operations());
     }
 
     pub(crate) const fn session_mut(&mut self) -> Option<&mut SessionRecord> {
@@ -91,9 +89,12 @@ impl DurableState {
         self.journal.checkpoint_payload(self.session.as_ref())
     }
 
+    const fn unpruned(&self) -> bool {
+        matches!(&self.session, Some(s) if !s.history_pruned)
+    }
+
     pub(crate) const fn receipts_complete(&self) -> bool {
-        self.journal.receipts_loaded()
-            && matches!(&self.session, Some(session) if !session.history_pruned)
+        self.journal.receipts_loaded() && self.unpruned()
     }
 
     pub(crate) fn seal_receipts(&mut self) -> Result<()> {
@@ -117,74 +118,70 @@ impl DurableState {
     }
 
     pub(crate) fn steer_receipts_complete(&self, message_id: &str) -> bool {
-        self.journal.receipts_exclude_steer(message_id)
-            && matches!(&self.session, Some(session) if !session.history_pruned)
+        self.journal.receipts_exclude_steer(message_id) && self.unpruned()
     }
 
     pub(crate) async fn first_input(
         &self,
         store: &mut dyn StateStore,
-        state_id: &str,
+        id: &str,
     ) -> Result<Option<EncodedPayload>> {
         let Some(mut page) = self.journal.first_receipt_page() else {
             return Ok(self
                 .operations()
                 .first_accepted()
-                .map(|(_, operation)| operation.input.clone()));
+                .map(|(_, op)| op.input.clone()));
         };
         loop {
-            let loaded = page.load(store, state_id).await?;
+            let loaded = page.load(store, id).await?;
             match JournalState::first_in_receipt_page(&loaded)? {
                 FirstReceipt::Page(child) => page = child,
-                FirstReceipt::Operation(_, operation) => return Ok(Some(operation.input)),
+                FirstReceipt::Operation(_, op) => return Ok(Some(op.input)),
             }
         }
     }
 
-    pub(crate) async fn sealed(
-        &mut self,
+    async fn sealed_until(
+        &self,
         store: &mut dyn StateStore,
-        state_id: &str,
-    ) -> Result<BTreeMap<String, OperationState>> {
+        id: &str,
+        stop: Option<&str>,
+    ) -> Result<Ops> {
         let mut sealed = BTreeMap::new();
         let mut pages = self.journal.receipt_pages_oldest_first();
         while let Some(page) = pages.pop() {
-            let loaded = page.load(store, state_id).await?;
-            let (operations, children) = JournalState::receipt_page(&loaded)?;
+            let loaded = page.load(store, id).await?;
+            let (ops, children) = JournalState::receipt_page(&loaded)?;
             pages.extend(children);
-            sealed.extend(operations);
-        }
-        Ok(sealed)
-    }
-
-    pub(crate) async fn sealed_since(
-        &mut self,
-        store: &mut dyn StateStore,
-        state_id: &str,
-        operation_id: &str,
-    ) -> Result<BTreeMap<String, OperationState>> {
-        let mut sealed = BTreeMap::new();
-        if self.operation(operation_id).is_some() || self.receipts_exclude(operation_id) {
-            return Ok(sealed);
-        }
-        let mut pages = self.journal.receipt_pages_oldest_first();
-        while let Some(page) = pages.pop() {
-            let loaded = page.load(store, state_id).await?;
-            let (operations, children) = JournalState::receipt_page(&loaded)?;
-            pages.extend(children);
-            let found = operations.contains_key(operation_id);
-            sealed.extend(operations);
-            if found {
+            let done = stop.is_some_and(|op| ops.contains_key(op));
+            sealed.extend(ops);
+            if done {
                 break;
             }
         }
         Ok(sealed)
     }
 
+    pub(crate) async fn sealed(&mut self, store: &mut dyn StateStore, id: &str) -> Result<Ops> {
+        self.sealed_until(store, id, None).await
+    }
+
+    pub(crate) async fn sealed_since(
+        &mut self,
+        store: &mut dyn StateStore,
+        id: &str,
+        op: &str,
+    ) -> Result<Ops> {
+        if self.operation(op).is_some() || self.receipts_exclude(op) {
+            return Ok(BTreeMap::new());
+        }
+        self.sealed_until(store, id, Some(op)).await
+    }
+
     pub(crate) async fn index_steers(
         &mut self,
         store: &mut dyn StateStore,
-        state_id: &str,
+        id: &str,
         read: &mut HashSet<String>,
     ) -> Result<()> {
         let Some(mut scan) = self.journal.steer_scan() else {
@@ -195,7 +192,7 @@ impl DurableState {
             if pages.is_empty() {
                 break;
             }
-            let loaded = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
+            let loaded = EncodedPayload::load_many_noting(&pages, store, id, read).await?;
             assert_eq!(
                 loaded.len(),
                 pages.len(),
@@ -211,29 +208,22 @@ impl DurableState {
         Ok(())
     }
 
-    /// Loads only the sealed receipt pages whose index filters claim this id, for a lookup that
-    /// the index cannot rule out: an id it holds is among them, and a filter's false positive
-    /// costs that filter's pages rather than every sealed page. Ok(false) when only a whole
-    /// hydrate can answer.
     pub(crate) async fn hydrate_claimed(
         &mut self,
         store: &mut dyn StateStore,
-        state_id: &str,
+        id: &str,
         read: &mut HashSet<String>,
-        operation_id: &str,
+        op: &str,
     ) -> Result<bool> {
-        let Some(ranges) = self.journal.claimed_receipts(operation_id) else {
+        let Some(ranges) = self.journal.claimed_receipts(op) else {
             return Ok(false);
         };
         let mut pending = self.journal.receipt_pages_covering(&ranges)?;
         let mut leaves = Vec::new();
         while !pending.is_empty() {
             crate::sim::hydrated(pending.len());
-            let pages = pending
-                .iter()
-                .map(|covered| covered.page.clone())
-                .collect::<Vec<_>>();
-            let loaded = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
+            let pages: Vec<_> = pending.iter().map(|c| c.page.clone()).collect();
+            let loaded = EncodedPayload::load_many_noting(&pages, store, id, read).await?;
             let mut next = Vec::new();
             for (covered, page) in pending.into_iter().zip(loaded) {
                 if covered.level == 0 {
@@ -246,13 +236,13 @@ impl DurableState {
             }
             pending = next;
         }
-        self.journal.absorb_claimed(operation_id, leaves)
+        self.journal.absorb_claimed(op, leaves)
     }
 
     pub(crate) async fn hydrate(
         &mut self,
         store: &mut dyn StateStore,
-        state_id: &str,
+        id: &str,
         read: &mut HashSet<String>,
         receipts: bool,
     ) -> Result<()> {
@@ -263,19 +253,18 @@ impl DurableState {
         };
         while !pages.is_empty() {
             crate::sim::hydrated(pages.len());
-            let loaded = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
+            let loaded = EncodedPayload::load_many_noting(&pages, store, id, read).await?;
             pages = self.journal.absorb_receipt_pages(loaded)?;
         }
-        for (operation_id, mut levels) in self.journal.steer_pages() {
+        for (op, mut levels) in self.journal.steer_pages() {
             let mut pages = Vec::new();
             while let Some(level) = levels.pop() {
-                let loaded =
-                    EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
+                let loaded = EncodedPayload::load_many_noting(&pages, store, id, read).await?;
                 pages = JournalState::steer_page_children(&loaded)?;
                 pages.extend(level);
             }
-            let slots = EncodedPayload::load_many_noting(&pages, store, state_id, read).await?;
-            self.journal.absorb_steers(&operation_id, &slots)?;
+            let slots = EncodedPayload::load_many_noting(&pages, store, id, read).await?;
+            self.journal.absorb_steers(&op, &slots)?;
         }
         Ok(())
     }
@@ -283,22 +272,22 @@ impl DurableState {
     pub(crate) async fn hydrate_read(
         &mut self,
         reader: &mut dyn StateReader,
-        state_id: &str,
+        id: &str,
     ) -> Result<()> {
         let mut pages = self.journal.receipt_pages();
         while !pages.is_empty() {
-            let loaded = EncodedPayload::read_many(&pages, reader, state_id).await?;
+            let loaded = EncodedPayload::read_many(&pages, reader, id).await?;
             pages = self.journal.absorb_receipt_pages(loaded)?;
         }
-        for (operation_id, mut levels) in self.journal.steer_pages() {
+        for (op, mut levels) in self.journal.steer_pages() {
             let mut pages = Vec::new();
             while let Some(level) = levels.pop() {
-                let loaded = EncodedPayload::read_many(&pages, reader, state_id).await?;
+                let loaded = EncodedPayload::read_many(&pages, reader, id).await?;
                 pages = JournalState::steer_page_children(&loaded)?;
                 pages.extend(level);
             }
-            let slots = EncodedPayload::read_many(&pages, reader, state_id).await?;
-            self.journal.absorb_steers(&operation_id, &slots)?;
+            let slots = EncodedPayload::read_many(&pages, reader, id).await?;
+            self.journal.absorb_steers(&op, &slots)?;
         }
         Ok(())
     }
@@ -321,21 +310,31 @@ impl DurableState {
         })
     }
 
+    fn pin_if(&mut self, pin: bool) {
+        if pin
+            && let Some(checkpoint) = self.journal.latest_checkpoint()
+            && let Some(record) = &mut self.session
+            && record.branch.is_none()
+            && matches!(
+                record.lineage.origin,
+                nanocode_agent_core::Origin::Fork | nanocode_agent_core::Origin::SideConversation
+            )
+        {
+            record.start_checkpoint = Some(checkpoint.key().to_owned());
+        }
+    }
+
     pub(crate) fn apply_transition(&mut self, revision: u64, entry: Transition) -> Result<()> {
         let pin = !self.has_operations() && matches!(entry, Transition::CheckpointCommitted { .. });
         self.journal.apply_transition(revision, entry)?;
-        if pin && let Some(checkpoint) = self.journal.latest_checkpoint() {
-            pin_start(self.session.as_mut(), checkpoint);
-        }
+        self.pin_if(pin);
         Ok(())
     }
 
     pub(crate) fn apply_within(&mut self, revision: u64, entry: Transition) -> Result<()> {
         let pin = !self.has_operations() && matches!(entry, Transition::CheckpointCommitted { .. });
         self.journal.apply_within(revision, entry)?;
-        if pin && let Some(checkpoint) = self.journal.latest_checkpoint() {
-            pin_start(self.session.as_mut(), checkpoint);
-        }
+        self.pin_if(pin);
         Ok(())
     }
 
@@ -348,17 +347,5 @@ impl DurableState {
 
     pub(crate) fn advance_revision(&mut self, revision: u64) -> Result<()> {
         self.journal.advance_revision(revision)
-    }
-}
-
-fn pin_start(session: Option<&mut SessionRecord>, checkpoint: &EncodedPayload) {
-    if let Some(record) = session
-        && record.branch.is_none()
-        && matches!(
-            record.lineage.origin,
-            nanocode_agent_core::Origin::Fork | nanocode_agent_core::Origin::SideConversation
-        )
-    {
-        record.start_checkpoint = Some(checkpoint.key().to_owned());
     }
 }

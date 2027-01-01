@@ -37,9 +37,8 @@ pub(crate) struct Credential {
 }
 
 impl std::fmt::Debug for Credential {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("Credential")
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Credential")
             .field("source", &self.source)
             .field("secret", &"[redacted]")
             .finish()
@@ -72,50 +71,40 @@ pub(crate) enum OpenAi {
     Custom(OpenAiEndpoint),
 }
 
-fn environment_format(environment: Environment<'_>) -> Result<Option<ApiFormat>, String> {
-    environment(API_FORMAT)
-        .map(|value| {
-            value
-                .parse()
-                .map_err(|error| format!("{API_FORMAT}: {error}"))
-        })
-        .transpose()
-}
-
 pub(crate) fn requested_format(
     flags: &Flags<'_>,
-    environment: Environment<'_>,
+    env: Environment<'_>,
 ) -> Result<Option<ApiFormat>, String> {
     match flags.api_format {
         Some(format) => Ok(Some(format)),
-        None => environment_format(environment),
+        None => env(API_FORMAT)
+            .map(|v| v.parse().map_err(|e| format!("{API_FORMAT}: {e}")))
+            .transpose(),
     }
 }
 
 fn endpoint(format: ApiFormat, source: &str, url: &str) -> Result<String, String> {
-    format
-        .endpoint(url)
-        .map_err(|error| format!("{source}: {error}"))
+    format.endpoint(url).map_err(|e| format!("{source}: {e}"))
 }
 
-fn first(names: &[&str], environment: Environment<'_>) -> Option<Credential> {
+fn first(names: &[&str], env: Environment<'_>) -> Option<Credential> {
     names.iter().find_map(|name| {
-        environment(name).map(|secret| Credential {
+        env(name).map(|secret| Credential {
             source: (*name).to_owned(),
             secret,
         })
     })
 }
 
-fn anthropic_credential(environment: Environment<'_>) -> Option<(AnthropicScheme, Credential)> {
+fn anthropic_credential(env: Environment<'_>) -> Option<(AnthropicScheme, Credential)> {
     ANTHROPIC_CREDENTIALS
         .iter()
-        .find_map(|(name, scheme)| Some((*scheme, first(&[*name], environment)?)))
+        .find_map(|(name, scheme)| Some((*scheme, first(&[*name], env)?)))
 }
 
 pub(crate) fn session(
     flags: &Flags<'_>,
-    environment: Environment<'_>,
+    env: Environment<'_>,
 ) -> Result<Option<SessionEndpoint>, String> {
     let Some(url) = flags.base_url else {
         return Ok(None);
@@ -125,7 +114,7 @@ pub(crate) fn session(
             "--base-url cannot be combined with --gateway or --gateway-base-url".to_owned(),
         );
     }
-    let format = requested_format(flags, environment)?.ok_or_else(|| {
+    let format = requested_format(flags, env)?.ok_or_else(|| {
         format!(
             "--base-url needs --api-format openai-chat, openai-responses or anthropic (or {API_FORMAT})"
         )
@@ -136,47 +125,46 @@ pub(crate) fn session(
             SessionEndpoint::OpenAi(OpenAiEndpoint {
                 format,
                 url,
-                key: first(&OPENAI_CREDENTIALS, environment),
+                key: first(&OPENAI_CREDENTIALS, env),
             })
         }
         ApiFormat::Anthropic => SessionEndpoint::Anthropic(AnthropicEndpoint {
             url,
-            credential: anthropic_credential(environment),
+            credential: anthropic_credential(env),
         }),
     }))
 }
 
-pub(crate) fn anthropic(environment: Environment<'_>) -> Result<Option<AnthropicEndpoint>, String> {
-    let Some(base) = first(&ANTHROPIC_BASE_URLS, environment) else {
+pub(crate) fn anthropic(env: Environment<'_>) -> Result<Option<AnthropicEndpoint>, String> {
+    let Some(base) = first(&ANTHROPIC_BASE_URLS, env) else {
         return Ok(None);
     };
     Ok(Some(AnthropicEndpoint {
         url: endpoint(ApiFormat::Anthropic, &base.source, &base.secret)?,
-        credential: anthropic_credential(environment),
+        credential: anthropic_credential(env),
     }))
 }
 
 pub(crate) fn openai(
     flags: &Flags<'_>,
-    environment: Environment<'_>,
+    env: Environment<'_>,
     saved: Saved<'_>,
 ) -> Result<OpenAi, String> {
-    if flags.api_format == Some(ApiFormat::Anthropic)
-        && first(&ANTHROPIC_BASE_URLS, environment).is_none()
+    if flags.api_format == Some(ApiFormat::Anthropic) && first(&ANTHROPIC_BASE_URLS, env).is_none()
     {
         return Err(format!(
             "--api-format anthropic needs --base-url, {} or {}",
             ANTHROPIC_BASE_URLS[0], ANTHROPIC_BASE_URLS[1]
         ));
     }
-    let key = first(&OPENAI_CREDENTIALS, environment);
+    let key = first(&OPENAI_CREDENTIALS, env);
     let names = if flags.gateway {
         &OPENAI_BASE_URLS[..1]
     } else {
         &OPENAI_BASE_URLS[..]
     };
     let remember = key.is_some();
-    let (base, key) = match (first(names, environment), key) {
+    let (base, key) = match (first(names, env), key) {
         (Some(base), key) => (Some(base), key),
         (None, Some(key)) => (None, Some(key)),
         (None, None) if flags.gateway => (None, None),
@@ -199,7 +187,7 @@ pub(crate) fn openai(
             key => OpenAi::Unset(key),
         });
     };
-    let format = match requested_format(flags, environment)? {
+    let format = match requested_format(flags, env)? {
         Some(ApiFormat::OpenAiChat) => ApiFormat::OpenAiChat,
         Some(ApiFormat::OpenAiResponses | ApiFormat::Anthropic) | None => {
             ApiFormat::OpenAiResponses

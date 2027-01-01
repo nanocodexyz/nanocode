@@ -14,28 +14,21 @@ use nanocode_agent_core::{
 use serde_json::{Value, json};
 
 use crate::{
-    acp::{
-        cards::{
-            build_edit_content, failed_edit_title, parent_cell_id, script_card_content, text_block,
-            tool_kind, tool_locations, unwrap_transcript_arguments, unwrap_transcript_result,
-        },
-        protocol::{
-            ContentBlock, Cost, EmbeddedResourceBody, PromptCapabilities, RpcError, SessionUpdate,
-            ToolCallContent, ToolCallStatus, ToolCallUpdate, ToolKind, UsageUpdate,
-        },
+    acp::protocol::{
+        ContentBlock, Cost, EmbeddedResourceBody, PromptCapabilities, RpcError, SessionUpdate,
+        ToolCallContent, ToolCallLocation, ToolCallStatus, ToolCallUpdate, ToolKind, UsageUpdate,
     },
     tool_display::{
-        CodeStatus, ToolCategory, cell_id_argument, describe_tool_in, extract_code,
-        extract_text_from_value, parse_tool_outcome, resolve_path, script_title,
+        CodeStatus, PatchChunk, PatchHunk, ToolCategory, cell_id_argument, describe_tool_in,
+        extract_code, extract_edit_pairs, extract_text_from_value, extract_write_target,
+        parse_patch_hunks, parse_tool_outcome, patch_text, resolve_path, script_title,
+        truncate_chars,
     },
 };
 
 const CURSOR_PREFIX: &str = "acp-offset:";
 const NANO_USD_PER_USD: f64 = 1_000_000_000.0;
-const MS_PER_SECOND: u64 = 1_000;
-const SECONDS_PER_DAY: u64 = 86_400;
-const SECONDS_PER_HOUR: u64 = 3_600;
-const SECONDS_PER_MINUTE: u64 = 60;
+const MAX_ERROR_TITLE_CHARS: usize = 96;
 
 pub fn prompt_from_blocks(
     blocks: &[ContentBlock],
@@ -49,9 +42,7 @@ pub fn prompt_from_blocks(
     let mut parts = Vec::with_capacity(blocks.len());
     for block in blocks {
         match block {
-            ContentBlock::Text { text } => {
-                parts.push(UserInput::Text { text: text.clone() });
-            }
+            ContentBlock::Text { text } => parts.push(UserInput::Text { text: text.clone() }),
             ContentBlock::Image {
                 data, mime_type, ..
             } => {
@@ -82,14 +73,9 @@ pub fn prompt_from_blocks(
                     ));
                 }
                 match &resource.body {
-                    EmbeddedResourceBody::Text { text } => {
-                        parts.push(UserInput::Text {
-                            text: format!(
-                                "<resource uri=\"{}\">\n{}\n</resource>",
-                                resource.uri, text
-                            ),
-                        });
-                    }
+                    EmbeddedResourceBody::Text { text } => parts.push(UserInput::Text {
+                        text: format!("<resource uri=\"{}\">\n{}\n</resource>", resource.uri, text),
+                    }),
                     EmbeddedResourceBody::Blob { blob } => {
                         let mime = resource.mime_type.as_deref().unwrap_or_default();
                         if mime.starts_with("image/")
@@ -116,16 +102,13 @@ pub fn prompt_from_blocks(
                 ..
             } => {
                 let mut line = format!("[resource: {name}]({uri})");
-                if let Some(title) = title.as_deref().filter(|value| !value.trim().is_empty()) {
+                if let Some(t) = title.as_deref().filter(|v| !v.trim().is_empty()) {
                     line.push_str(" - ");
-                    line.push_str(title);
+                    line.push_str(t);
                 }
-                if let Some(description) = description
-                    .as_deref()
-                    .filter(|value| !value.trim().is_empty())
-                {
+                if let Some(d) = description.as_deref().filter(|v| !v.trim().is_empty()) {
                     line.push_str(": ");
-                    line.push_str(description);
+                    line.push_str(d);
                 }
                 parts.push(UserInput::Text { text: line });
             }
@@ -137,7 +120,7 @@ pub fn prompt_from_blocks(
     };
     prompt
         .validate()
-        .map_err(|error| RpcError::invalid_params(error.to_string()))?;
+        .map_err(|e| RpcError::invalid_params(e.to_string()))?;
     Ok(prompt)
 }
 
@@ -148,36 +131,37 @@ pub fn classify_tool_kind(name: &str) -> ToolKind {
         return tool_kind(cat);
     }
     let lower = name.to_ascii_lowercase();
+    let s = lower.as_str();
     if matches!(
-        lower.as_str(),
+        s,
         "read" | "read_file" | "view_file" | "cat" | "ls" | "list_dir"
-    ) || lower.starts_with("read_")
+    ) || s.starts_with("read_")
     {
         ToolKind::Read
     } else if matches!(
-        lower.as_str(),
+        s,
         "edit" | "write" | "write_file" | "multiedit" | "notebookedit" | "apply_patch"
-    ) || lower.starts_with("write_")
-        || lower.starts_with("edit_")
+    ) || s.starts_with("write_")
+        || s.starts_with("edit_")
     {
         ToolKind::Edit
-    } else if lower.contains("delete") || lower.contains("remove") {
+    } else if s.contains("delete") || s.contains("remove") {
         ToolKind::Delete
-    } else if lower.contains("move") || lower.contains("rename") {
+    } else if s.contains("move") || s.contains("rename") {
         ToolKind::Move
-    } else if matches!(lower.as_str(), "glob" | "grep" | "find" | "search" | "rg")
-        || lower.contains("search")
-        || lower.contains("find")
+    } else if matches!(s, "glob" | "grep" | "find" | "search" | "rg")
+        || s.contains("search")
+        || s.contains("find")
     {
         ToolKind::Search
     } else if matches!(
-        lower.as_str(),
+        s,
         "bash" | "shell" | "exec" | "exec_command" | "wait" | "run_command"
     ) {
         ToolKind::Execute
-    } else if lower.contains("fetch") || lower.contains("web") || lower.contains("http") {
+    } else if s.contains("fetch") || s.contains("web") || s.contains("http") {
         ToolKind::Fetch
-    } else if lower.contains("think") || lower.contains("plan") {
+    } else if s.contains("think") || s.contains("plan") {
         ToolKind::Think
     } else {
         ToolKind::Other
@@ -263,6 +247,24 @@ impl TurnStreamMapper {
         self.last_context_tokens
     }
 
+    fn record_message(
+        &mut self,
+        item_id: Option<&str>,
+        call_idx: u32,
+        text: String,
+        skip_seen: bool,
+    ) -> Vec<SessionUpdate> {
+        let key = item_id.map_or_else(|| format!("call-{call_idx}"), str::to_owned);
+        if skip_seen && self.streamed_messages.contains(&key) {
+            return Vec::new();
+        }
+        self.message_calls.entry(key.clone()).or_insert(call_idx);
+        self.streamed_messages.insert(key);
+        vec![SessionUpdate::AgentMessageChunk {
+            content: ContentBlock::Text { text },
+        }]
+    }
+
     pub fn map_event(&mut self, event: &AgentEvent) -> Vec<SessionUpdate> {
         if matches!(
             event.kind,
@@ -310,10 +312,10 @@ impl TurnStreamMapper {
                         .as_str()
                         .or_else(|| p["data"].as_str())
                         .unwrap_or_default();
-                    if data.is_empty() {
-                        return Vec::new();
-                    }
-                    let Some(active) = self.active_tools.get_mut(id) else {
+                    let Some(active) = (!data.is_empty())
+                        .then(|| self.active_tools.get_mut(id))
+                        .flatten()
+                    else {
                         return Vec::new();
                     };
                     active.streamed = true;
@@ -351,41 +353,20 @@ impl TurnStreamMapper {
             return Vec::new();
         };
         match data {
-            AgentEventData::Assistant(AssistantEvent::Delta(delta)) if !delta.text.is_empty() => {
-                let key = message_key(delta.item_id.as_deref(), delta.model_call_index);
-                self.message_calls
-                    .entry(key.clone())
-                    .or_insert(delta.model_call_index);
-                self.streamed_messages.insert(key);
-                vec![SessionUpdate::AgentMessageChunk {
-                    content: ContentBlock::Text { text: delta.text },
-                }]
+            AgentEventData::Assistant(AssistantEvent::Delta(d)) if !d.text.is_empty() => {
+                self.record_message(d.item_id.as_deref(), d.model_call_index, d.text, false)
             }
-            AgentEventData::Assistant(AssistantEvent::Message(message))
-                if !message.text.is_empty() =>
-            {
-                let key = message_key(message.item_id.as_deref(), message.model_call_index);
-                if self.streamed_messages.contains(&key) {
-                    return Vec::new();
-                }
-                self.message_calls
-                    .entry(key.clone())
-                    .or_insert(message.model_call_index);
-                self.streamed_messages.insert(key);
-                vec![SessionUpdate::AgentMessageChunk {
-                    content: ContentBlock::Text { text: message.text },
-                }]
+            AgentEventData::Assistant(AssistantEvent::Message(m)) if !m.text.is_empty() => {
+                self.record_message(m.item_id.as_deref(), m.model_call_index, m.text, true)
             }
-            AgentEventData::Reasoning(ReasoningEvent::SummaryDelta(delta))
-                if !delta.text.is_empty() =>
-            {
+            AgentEventData::Reasoning(ReasoningEvent::SummaryDelta(d)) if !d.text.is_empty() => {
                 vec![SessionUpdate::AgentThoughtChunk {
-                    content: ContentBlock::Text { text: delta.text },
+                    content: ContentBlock::Text { text: d.text },
                 }]
             }
-            AgentEventData::Model(ModelEvent::CallCompleted(completed)) => {
-                if let Some(usage) = completed.usage {
-                    let tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+            AgentEventData::Model(ModelEvent::CallCompleted(c)) => {
+                if let Some(u) = c.usage {
+                    let tokens = u.input_tokens.saturating_add(u.output_tokens);
                     if tokens > 0 {
                         self.last_context_tokens = Some(tokens);
                     }
@@ -405,11 +386,7 @@ impl TurnStreamMapper {
                 upd(&id, ToolCallStatus::Failed, None, None)
             });
         }
-        let shell_status = if cancelled {
-            ToolCallStatus::Failed
-        } else {
-            ToolCallStatus::Completed
-        };
+        let shell_status = done_status(cancelled);
         for (_, s) in std::mem::take(&mut self.shell_sessions) {
             out.push(finalize_shell(&s, shell_status, None, None));
         }
@@ -604,13 +581,6 @@ impl TurnStreamMapper {
         structured: &Value,
         failed: bool,
     ) -> Vec<SessionUpdate> {
-        let raw_out = || {
-            if structured.is_null() {
-                Value::String(raw.to_owned())
-            } else {
-                structured.clone()
-            }
-        };
         if let Some(mut cell) = self.pending_cells.remove(id) {
             let parsed = parse_tool_outcome(&cell.name, raw, structured, true);
             append_output(&mut cell.output, &parsed.text);
@@ -621,7 +591,13 @@ impl TurnStreamMapper {
                 self.pending_cells.insert(id.into(), cell);
                 return Vec::new();
             }
-            return settle_cell(id, &cell, parsed.code_status, failed, raw_out());
+            return settle_cell(
+                id,
+                &cell,
+                parsed.code_status,
+                failed,
+                raw_output(raw, structured),
+            );
         }
         if let Some(def) = self.pending_deferred.remove(id) {
             return self.finish_deferred(id, def, raw, structured, failed);
@@ -633,15 +609,14 @@ impl TurnStreamMapper {
             } else {
                 describe_tool_in(hint, &Value::Null, Some(&self.cwd), &self.agent_roles).acp_title
             };
-            let st = if failed {
-                ToolCallStatus::Failed
-            } else {
-                ToolCallStatus::Completed
-            };
-            let content = (!raw.is_empty()).then(|| vec![text_block(raw.into())]);
             return vec![
                 simple_call(id, title, name, classify_tool_kind(name), None),
-                upd(id, st, content, Some(raw_out())),
+                upd(
+                    id,
+                    done_status(failed),
+                    opt_text(raw.into()),
+                    Some(raw_output(raw, structured)),
+                ),
             ];
         };
         let name = if active.name.is_empty() {
@@ -656,16 +631,11 @@ impl TurnStreamMapper {
         if active.is_edit {
             return self.finish_edit(id, &active, name, raw, structured, failed);
         }
-        let st = if failed {
-            ToolCallStatus::Failed
-        } else {
-            ToolCallStatus::Completed
-        };
         vec![upd(
             id,
-            st,
-            (!raw.is_empty()).then(|| vec![text_block(raw.into())]),
-            Some(raw_out()),
+            done_status(failed),
+            opt_text(raw.into()),
+            Some(raw_output(raw, structured)),
         )]
     }
 
@@ -678,11 +648,7 @@ impl TurnStreamMapper {
         failed: bool,
     ) -> Vec<SessionUpdate> {
         let parsed = parse_tool_outcome(&def.name, raw, structured, true);
-        let raw_out = if structured.is_null() {
-            Value::String(raw.to_owned())
-        } else {
-            structured.clone()
-        };
+        let raw_out = raw_output(raw, structured);
         if def.name == "wait" {
             if parsed.code_status == Some(CodeStatus::Yielded) {
                 if let Some(oid) = def.origin.as_deref()
@@ -704,16 +670,7 @@ impl TurnStreamMapper {
                     parsed.code_status,
                     Some(CodeStatus::Failed | CodeStatus::Cancelled)
                 );
-            return if is_err || !parsed.text.trim().is_empty() {
-                let st = if is_err {
-                    ToolCallStatus::Failed
-                } else {
-                    ToolCallStatus::Completed
-                };
-                self.emit_deferred(id, def, st, parsed.text, raw_out)
-            } else {
-                Vec::new()
-            };
+            return self.maybe_emit_deferred(id, def, is_err, parsed.text, raw_out);
         }
         if let Some(sid) = def.session_id.or(parsed.session_id)
             && let Some(mut sh) = self.shell_sessions.remove(&sid)
@@ -738,35 +695,25 @@ impl TurnStreamMapper {
             return out;
         }
         let is_err = failed || parsed.exit_code.is_some_and(|c| c != 0);
-        if is_err || !parsed.text.trim().is_empty() {
-            let st = if is_err {
-                ToolCallStatus::Failed
-            } else {
-                ToolCallStatus::Completed
-            };
-            return self.emit_deferred(id, def, st, parsed.text, raw_out);
-        }
-        Vec::new()
+        self.maybe_emit_deferred(id, def, is_err, parsed.text, raw_out)
     }
 
-    fn emit_deferred(
+    fn maybe_emit_deferred(
         &self,
         id: &str,
         def: Deferred,
-        st: ToolCallStatus,
+        is_err: bool,
         text: String,
         raw_out: Value,
     ) -> Vec<SessionUpdate> {
+        if !is_err && text.trim().is_empty() {
+            return Vec::new();
+        }
         let title =
             describe_tool_in(&def.name, &def.args, Some(&self.cwd), &self.agent_roles).acp_title;
         vec![
             simple_call(id, title, &def.name, ToolKind::Other, def.raw_input),
-            upd(
-                id,
-                st,
-                (!text.is_empty()).then(|| vec![text_block(text)]),
-                Some(raw_out),
-            ),
+            upd(id, done_status(is_err), opt_text(text), Some(raw_out)),
         ]
     }
 
@@ -784,11 +731,10 @@ impl TurnStreamMapper {
             && parsed.exit_code.is_none()
             && !failed
         {
-            let out = if active.terminal && !parsed.text.is_empty() && !active.streamed {
-                vec![term_out(id, &parsed.text)]
-            } else {
-                Vec::new()
-            };
+            let out = (active.terminal && !parsed.text.is_empty() && !active.streamed)
+                .then(|| term_out(id, &parsed.text))
+                .into_iter()
+                .collect();
             self.shell_sessions.insert(
                 sid,
                 ActiveShell {
@@ -803,11 +749,7 @@ impl TurnStreamMapper {
             .exit_code
             .or((!failed && !parsed.background).then_some(0));
         let st = cmd_status(exit_code, failed);
-        let raw_out = Some(if structured.is_null() {
-            Value::String(raw.to_owned())
-        } else {
-            structured.clone()
-        });
+        let raw_out = Some(raw_output(raw, structured));
         if active.terminal {
             let mut out = Vec::new();
             if !parsed.text.is_empty() && !active.streamed {
@@ -816,12 +758,7 @@ impl TurnStreamMapper {
             out.push(term_exit(id, st, exit_code, raw_out));
             return out;
         }
-        vec![upd(
-            id,
-            st,
-            (!parsed.text.is_empty()).then(|| vec![text_block(parsed.text)]),
-            raw_out,
-        )]
+        vec![upd(id, st, opt_text(parsed.text), raw_out)]
     }
 
     fn finish_edit(
@@ -833,20 +770,15 @@ impl TurnStreamMapper {
         structured: &Value,
         failed: bool,
     ) -> Vec<SessionUpdate> {
-        let raw_out = Some(if structured.is_null() {
-            Value::String(raw.to_owned())
-        } else {
-            structured.clone()
-        });
+        let raw_out = Some(raw_output(raw, structured));
         if failed && !crate::sim::mutated(crate::sim::Mutation::AcpShowsFailedPatchDiff) {
             let clean = raw.trim();
-            let content = (!clean.is_empty()).then(|| vec![text_block(clean.into())]);
             return vec![SessionUpdate::ToolCallUpdate {
                 update: ToolCallUpdate {
                     tool_call_id: id.into(),
                     title: failed_edit_title(&active.title, clean),
                     status: Some(ToolCallStatus::Failed),
-                    content,
+                    content: opt_text(clean.into()),
                     raw_output: raw_out,
                     ..ToolCallUpdate::default()
                 },
@@ -858,16 +790,7 @@ impl TurnStreamMapper {
         } else {
             Some(items)
         };
-        vec![upd(
-            id,
-            if failed {
-                ToolCallStatus::Failed
-            } else {
-                ToolCallStatus::Completed
-            },
-            content,
-            raw_out,
-        )]
+        vec![upd(id, done_status(failed), content, raw_out)]
     }
 
     fn record_agent_role(&mut self, name: &str, args: &Value, raw: &str, structured: &Value) {
@@ -894,6 +817,287 @@ impl TurnStreamMapper {
     }
 }
 
+const fn done_status(failed: bool) -> ToolCallStatus {
+    if failed {
+        ToolCallStatus::Failed
+    } else {
+        ToolCallStatus::Completed
+    }
+}
+
+fn raw_output(raw: &str, structured: &Value) -> Value {
+    if structured.is_null() {
+        Value::String(raw.to_owned())
+    } else {
+        structured.clone()
+    }
+}
+
+fn opt_text(text: String) -> Option<Vec<ToolCallContent>> {
+    (!text.is_empty()).then(|| vec![text_block(text)])
+}
+
+const fn text_block(text: String) -> ToolCallContent {
+    ToolCallContent::Content {
+        content: ContentBlock::Text { text },
+    }
+}
+
+const fn tool_kind(cat: ToolCategory) -> ToolKind {
+    match cat {
+        ToolCategory::Read => ToolKind::Read,
+        ToolCategory::Edit => ToolKind::Edit,
+        ToolCategory::Delete => ToolKind::Delete,
+        ToolCategory::Move => ToolKind::Move,
+        ToolCategory::Search => ToolKind::Search,
+        ToolCategory::Execute => ToolKind::Execute,
+        ToolCategory::Think => ToolKind::Think,
+        ToolCategory::Fetch => ToolKind::Fetch,
+        ToolCategory::Other => ToolKind::Other,
+    }
+}
+
+fn tool_locations(files: &[String], line: Option<u32>, cwd: &Path) -> Vec<ToolCallLocation> {
+    let mut out: Vec<ToolCallLocation> = Vec::new();
+    for raw in files.iter().filter(|r| !r.trim().is_empty()) {
+        let path = resolve_path(cwd, raw).display().to_string();
+        if !out.iter().any(|l| l.path == path) {
+            out.push(ToolCallLocation { path, line });
+        }
+    }
+    out
+}
+
+fn parent_cell_id(call_id: &str, explicit: Option<&str>) -> Option<String> {
+    if let Some(p) = explicit.filter(|p| !p.is_empty()) {
+        return Some(p.into());
+    }
+    let (pre, suf) = call_id.rsplit_once("/code-")?;
+    (!pre.is_empty() && !suf.is_empty() && suf.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| pre.into())
+}
+
+fn unwrap_transcript_arguments(raw: &str) -> Value {
+    let t = raw.trim();
+    if t.is_empty() {
+        return Value::Null;
+    }
+    let Ok(v) = serde_json::from_str::<Value>(t) else {
+        return Value::String(raw.into());
+    };
+    let Some(m) = v.as_object() else { return v };
+    let inner = match m.get("type").and_then(Value::as_str) {
+        Some("function_call" | "toolCall") => m.get("arguments"),
+        Some("custom_tool_call" | "tool_use" | "server_tool_use" | "mcp_tool_use") => {
+            m.get("input")
+        }
+        _ => m
+            .get("functionCall")
+            .or_else(|| m.get("function_call"))
+            .and_then(|f| f.get("args")),
+    };
+    match inner {
+        Some(Value::String(s)) if matches!(s.trim().as_bytes().first(), Some(b'{' | b'[')) => {
+            serde_json::from_str(s.trim()).unwrap_or_else(|_| Value::String(s.clone()))
+        }
+        Some(other) => other.clone(),
+        None => v,
+    }
+}
+
+fn unwrap_transcript_result(raw: &str, raw_failed: bool) -> (String, Value, bool) {
+    let t = raw.trim();
+    if t.starts_with('{')
+        && let Ok(Value::Object(m)) = serde_json::from_str::<Value>(t)
+    {
+        let text_of = |k: &str| m.get(k).map(extract_text_from_value).unwrap_or_default();
+        let is_err = || m.get("is_error").and_then(Value::as_bool) == Some(true);
+        let failed_ok = || m.get("success").and_then(Value::as_bool) == Some(false);
+        match m.get("type").and_then(Value::as_str) {
+            Some("function_call_output" | "custom_tool_call_output")
+                if m.contains_key("output") =>
+            {
+                return (text_of("output"), Value::Null, raw_failed);
+            }
+            Some("tool_result") => {
+                return (text_of("content"), Value::Null, raw_failed || is_err());
+            }
+            _ => {}
+        }
+        if m.contains_key("output")
+            && (m.contains_key("success") || m.contains_key("structured_result"))
+        {
+            let structured = m.get("structured_result").cloned().unwrap_or(Value::Null);
+            return (text_of("output"), structured, raw_failed || failed_ok());
+        }
+        if m.contains_key("tool_name") && m.contains_key("content") {
+            return (
+                text_of("content"),
+                Value::Null,
+                raw_failed || is_err() || failed_ok(),
+            );
+        }
+    }
+    (raw.into(), Value::Null, raw_failed)
+}
+
+fn script_card_content(code: &str, output: &str, failed: bool) -> Vec<ToolCallContent> {
+    let mut parts = Vec::new();
+    if !code.trim_end().is_empty() {
+        parts.push(fenced("js", code.trim_end()));
+    }
+    let out = output.trim_start_matches('\n');
+    let out = if failed {
+        out.strip_prefix("Script error:\n")
+            .or_else(|| out.strip_prefix("Script failed:\n"))
+            .unwrap_or(out)
+    } else {
+        out
+    };
+    if !out.trim().is_empty() {
+        parts.push(format!(
+            "{}\n{}",
+            if failed { "Error:" } else { "Output:" },
+            fenced("", out.trim())
+        ));
+    }
+    if parts.is_empty() {
+        Vec::new()
+    } else {
+        vec![text_block(parts.join("\n\n"))]
+    }
+}
+
+fn fenced(lang: &str, body: &str) -> String {
+    let bt = char::from(b'`');
+    let n = body
+        .split(|c| c != bt)
+        .map(str::len)
+        .max()
+        .unwrap_or(0)
+        .max(2)
+        + 1;
+    let f: String = std::iter::repeat_n(bt, n).collect();
+    format!("{f}{lang}\n{body}\n{f}")
+}
+
+fn lang_for_path(path: &str) -> &'static str {
+    match Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or_default()
+    {
+        "rs" => "rust",
+        "py" => "python",
+        "js" | "mjs" | "cjs" => "js",
+        "ts" | "tsx" => "ts",
+        "json" => "json",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "md" => "markdown",
+        "sh" | "bash" => "bash",
+        "html" => "html",
+        "css" => "css",
+        "sql" => "sql",
+        "go" => "go",
+        _ => "",
+    }
+}
+
+fn failed_edit_title(base: &str, err: &str) -> Option<String> {
+    let r = err.lines().map(str::trim).find(|l| !l.is_empty())?;
+    Some(format!(
+        "{base} — {}",
+        truncate_chars(r, MAX_ERROR_TITLE_CHARS)
+    ))
+}
+
+fn build_edit_content(
+    name: &str,
+    args: &Value,
+    cwd: &Path,
+    structured: &Value,
+) -> Vec<ToolCallContent> {
+    let diff = |path: String, old_text: Option<String>, new_text: String| ToolCallContent::Diff {
+        path,
+        old_text,
+        new_text,
+    };
+    let resolve = |p: &str| resolve_path(cwd, p).display().to_string();
+    match name {
+        "apply_patch" => {
+            let mut out = Vec::new();
+            for h in parse_patch_hunks(&patch_text(args)) {
+                match h {
+                    PatchHunk::Add { path, content } => {
+                        out.push(diff(resolve(&path), None, content))
+                    }
+                    PatchHunk::Delete { .. } => {}
+                    PatchHunk::Update {
+                        path,
+                        move_to,
+                        chunks,
+                    } => {
+                        let p = resolve(move_to.as_deref().unwrap_or(&path));
+                        for c in &chunks {
+                            let (o, n) = format_chunk(c);
+                            out.push(diff(p.clone(), Some(o), n));
+                        }
+                    }
+                }
+            }
+            out
+        }
+        "Edit" | "edit_file" | "MultiEdit" | "edit" | "NotebookEdit" => {
+            let (path, edits) = extract_edit_pairs(args);
+            if path.trim().is_empty() {
+                return Vec::new();
+            }
+            let p = resolve(&path);
+            edits
+                .into_iter()
+                .filter(|(o, n)| !o.is_empty() || !n.is_empty())
+                .map(|(o, n)| diff(p.clone(), Some(o), n))
+                .collect()
+        }
+        "Write" | "write" | "write_file" => {
+            let (path, content) = extract_write_target(args);
+            if path.trim().is_empty() {
+                return Vec::new();
+            }
+            let p = resolve(&path);
+            if args["Append"].as_bool() != Some(true) {
+                if let Some(orig) = structured["originalFile"]
+                    .as_str()
+                    .or_else(|| structured["old_content"].as_str())
+                {
+                    return vec![diff(p, Some(orig.to_owned()), content)];
+                }
+                if structured["type"].as_str() == Some("create") {
+                    return vec![diff(p, None, content)];
+                }
+            }
+            if content.is_empty() {
+                Vec::new()
+            } else {
+                vec![text_block(fenced(lang_for_path(&path), content.trim_end()))]
+            }
+        }
+        _ => Vec::new(),
+    }
+}
+
+fn format_chunk(c: &PatchChunk) -> (String, String) {
+    let (mut o, mut n) = (c.old_lines.join("\n"), c.new_lines.join("\n"));
+    if !c.old_lines.is_empty() && !c.is_end_of_file {
+        o.push('\n');
+    }
+    if !c.new_lines.is_empty() && !c.is_end_of_file {
+        n.push('\n');
+    }
+    (o, n)
+}
+
 fn append_output(buf: &mut String, part: &str) {
     if part.is_empty() {
         return;
@@ -918,17 +1122,7 @@ fn settle_cell(
     {
         return Vec::new();
     }
-    emit_script(
-        id,
-        cell,
-        if failed {
-            ToolCallStatus::Failed
-        } else {
-            ToolCallStatus::Completed
-        },
-        &cell.output,
-        Some(raw_out),
-    )
+    emit_script(id, cell, done_status(failed), &cell.output, Some(raw_out))
 }
 
 fn emit_script(
@@ -1009,15 +1203,14 @@ fn term_exit(
     exit_code: Option<i64>,
     raw_output: Option<Value>,
 ) -> SessionUpdate {
-    let meta = Some(
-        json!({ "terminal_exit": { "terminal_id": id, "exit_code": exit_code, "signal": Value::Null } }),
-    );
     SessionUpdate::ToolCallUpdate {
         update: ToolCallUpdate {
             tool_call_id: id.into(),
             status: Some(status),
             raw_output,
-            meta,
+            meta: Some(
+                json!({ "terminal_exit": { "terminal_id": id, "exit_code": exit_code, "signal": Value::Null } }),
+            ),
             ..ToolCallUpdate::default()
         },
     }
@@ -1025,11 +1218,7 @@ fn term_exit(
 
 fn cmd_status(code: Option<i64>, raw_failed: bool) -> ToolCallStatus {
     let failed = raw_failed || code.is_some_and(|c| c != 0);
-    if failed && !crate::sim::mutated(crate::sim::Mutation::AcpMarksNonZeroExitCompleted) {
-        ToolCallStatus::Failed
-    } else {
-        ToolCallStatus::Completed
-    }
+    done_status(failed && !crate::sim::mutated(crate::sim::Mutation::AcpMarksNonZeroExitCompleted))
 }
 
 fn finalize_shell(
@@ -1044,7 +1233,7 @@ fn finalize_shell(
         upd(
             &sh.call_id,
             status,
-            (!sh.accumulated.is_empty()).then(|| vec![text_block(sh.accumulated.clone())]),
+            opt_text(sh.accumulated.clone()),
             raw_out,
         )
     }
@@ -1058,25 +1247,28 @@ fn json_id(v: &Value) -> Option<String> {
 
 #[must_use]
 pub fn usage_meta(usage: &TurnUsage) -> Value {
-    let mut map = serde_json::Map::new();
-    map.insert("inputTokens".to_owned(), json!(usage.input_tokens()));
-    map.insert(
-        "cachedInputTokens".to_owned(),
-        json!(usage.cached_input_tokens()),
-    );
-    map.insert(
-        "cacheWriteInputTokens".to_owned(),
-        json!(usage.cache_write_input_tokens()),
-    );
-    map.insert("outputTokens".to_owned(), json!(usage.output_tokens()));
-    map.insert(
-        "reasoningOutputTokens".to_owned(),
-        json!(usage.reasoning_output_tokens()),
-    );
-    map.insert("totalTokens".to_owned(), json!(usage.total_tokens()));
+    let mut map = serde_json::Map::from_iter([
+        ("inputTokens".into(), json!(usage.input_tokens())),
+        (
+            "cachedInputTokens".into(),
+            json!(usage.cached_input_tokens()),
+        ),
+        (
+            "cacheWriteInputTokens".into(),
+            json!(usage.cache_write_input_tokens()),
+        ),
+        ("outputTokens".into(), json!(usage.output_tokens())),
+        (
+            "reasoningOutputTokens".into(),
+            json!(usage.reasoning_output_tokens()),
+        ),
+        ("totalTokens".into(), json!(usage.total_tokens())),
+    ]);
     if let Some(cost) = usage.estimated_cost() {
-        let usd = cost.amount().nano_usd() as f64 / NANO_USD_PER_USD;
-        map.insert("costUsd".to_owned(), json!(usd));
+        map.insert(
+            "costUsd".into(),
+            json!(cost.amount().nano_usd() as f64 / NANO_USD_PER_USD),
+        );
     }
     json!({ "usage": Value::Object(map) })
 }
@@ -1087,18 +1279,14 @@ pub fn usage_update(
     context_window_tokens: u64,
     cumulative_nano_usd: Option<u64>,
 ) -> Option<SessionUpdate> {
-    if context_window_tokens == 0 {
-        return None;
-    }
-    let cost = cumulative_nano_usd.map(|nano| Cost {
-        amount: nano as f64 / NANO_USD_PER_USD,
-        currency: "USD".to_owned(),
-    });
-    Some(SessionUpdate::UsageUpdate {
+    (context_window_tokens > 0).then(|| SessionUpdate::UsageUpdate {
         usage: UsageUpdate {
             used: used_tokens,
             size: context_window_tokens,
-            cost,
+            cost: cumulative_nano_usd.map(|nano| Cost {
+                amount: nano as f64 / NANO_USD_PER_USD,
+                currency: "USD".to_owned(),
+            }),
         },
     })
 }
@@ -1123,23 +1311,23 @@ pub fn encode_cursor(offset: usize) -> String {
 }
 
 pub fn decode_cursor(cursor: &str) -> Result<usize, RpcError> {
-    let rest = cursor
+    cursor
         .strip_prefix(CURSOR_PREFIX)
-        .ok_or_else(|| RpcError::invalid_params("invalid session/list cursor"))?;
-    rest.parse::<usize>()
-        .map_err(|_| RpcError::invalid_params("invalid session/list cursor"))
+        .and_then(|rest| rest.parse().ok())
+        .ok_or_else(|| RpcError::invalid_params("invalid session/list cursor"))
 }
 
 #[must_use]
 pub fn format_unix_ms_iso8601(ms: u64) -> String {
-    let total_secs = ms / MS_PER_SECOND;
-    let days = (total_secs / SECONDS_PER_DAY) as i64;
-    let rem = total_secs % SECONDS_PER_DAY;
-    let hour = rem / SECONDS_PER_HOUR;
-    let minute = (rem % SECONDS_PER_HOUR) / SECONDS_PER_MINUTE;
-    let second = rem % SECONDS_PER_MINUTE;
+    let total_secs = ms / 1_000;
+    let (days, rem) = ((total_secs / 86_400) as i64, total_secs % 86_400);
     let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}Z")
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        rem / 3_600,
+        (rem % 3_600) / 60,
+        rem % 60
+    )
 }
 
 const fn civil_from_days(days: i64) -> (i64, u32, u32) {
@@ -1152,15 +1340,7 @@ const fn civil_from_days(days: i64) -> (i64, u32, u32) {
     let mp = (5 * doy + 2) / 153;
     let d = doy - (153 * mp + 2) / 5 + 1;
     let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = if m <= 2 { y + 1 } else { y };
-    (year, m as u32, d as u32)
-}
-
-fn message_key(item_id: Option<&str>, model_call_index: u32) -> String {
-    match item_id {
-        Some(id) => id.to_owned(),
-        None => format!("call-{model_call_index}"),
-    }
+    (if m <= 2 { y + 1 } else { y }, m as u32, d as u32)
 }
 
 fn decode_args(raw: Option<&Value>) -> Value {

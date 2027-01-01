@@ -26,6 +26,24 @@ pub struct Modifiers {
     pub shift: bool,
 }
 
+impl Modifiers {
+    pub(crate) fn apply_name(&mut self, name: &str) -> Result<(), String> {
+        let flag = match name.trim().to_ascii_lowercase().as_str() {
+            "cmd" | "command" | "meta" | "super" | "win" => &mut self.command,
+            "ctrl" | "control" => &mut self.control,
+            "alt" | "option" | "opt" => &mut self.alt,
+            "shift" => &mut self.shift,
+            other => {
+                return Err(format!(
+                    "{other} is not a modifier; use cmd, ctrl, alt or shift"
+                ));
+            }
+        };
+        *flag = true;
+        Ok(())
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord {
     pub key: Key,
@@ -44,19 +62,8 @@ impl Chord {
             None => spec.rsplit_once('+').unwrap_or(("", spec)),
         };
         let mut modifiers = Modifiers::default();
-        for part in mods.split('+').filter(|part| !part.is_empty()) {
-            let flag = match part.trim().to_ascii_lowercase().as_str() {
-                "cmd" | "command" | "meta" | "super" | "win" => &mut modifiers.command,
-                "ctrl" | "control" => &mut modifiers.control,
-                "alt" | "option" | "opt" => &mut modifiers.alt,
-                "shift" => &mut modifiers.shift,
-                other => {
-                    return Err(format!(
-                        "{other} is not a modifier; use cmd, ctrl, alt or shift"
-                    ));
-                }
-            };
-            *flag = true;
+        for part in mods.split('+').filter(|p| !p.is_empty()) {
+            modifiers.apply_name(part)?;
         }
         let key =
             Key::named(last).ok_or_else(|| format!("{last} is not a key this engine knows"))?;
@@ -96,8 +103,8 @@ impl Key {
             "comma" => Self::Char(','),
             "period" => Self::Char('.'),
             "slash" => Self::Char('/'),
-            _ => match name.strip_prefix('f').map(str::parse::<u8>) {
-                Some(Ok(number)) if (1..=12).contains(&number) => Self::F(number),
+            _ => match name.strip_prefix('f').and_then(|n| n.parse::<u8>().ok()) {
+                Some(n @ 1..=12) => Self::F(n),
                 _ => return None,
             },
         })
@@ -106,7 +113,7 @@ impl Key {
 
 #[cfg(target_os = "macos")]
 pub mod mac {
-    use super::{Chord, Key};
+    use super::{Chord, Key, Modifiers};
 
     pub const SHIFT: u64 = 0x2_0000;
     pub const CONTROL: u64 = 0x4_0000;
@@ -115,33 +122,27 @@ pub mod mac {
 
     const PLAIN: &str = "asdfhgzxcv\0bqweryt123465=97-80]ou[ip\0lj'k;\\,/nm.\0 \u{60}";
     const SHIFTED: &str = "ASDFHGZXCV\0BQWERYT!@#$^%+(&_*)}OU{IP\0LJ\"K:|<?NM>\0\0~";
+    const F_CODES: [usize; 12] = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111];
+
+    pub(crate) const fn flags(m: Modifiers) -> u64 {
+        (if m.command { COMMAND } else { 0 })
+            | (if m.control { CONTROL } else { 0 })
+            | (if m.alt { OPTION } else { 0 })
+            | (if m.shift { SHIFT } else { 0 })
+    }
 
     pub fn code(chord: &Chord) -> Result<(u16, u64), String> {
         let (code, shift) = match chord.key {
             Key::Char(c) => PLAIN
                 .chars()
                 .position(|p| p == c)
-                .map(|code| (code, false))
-                .or_else(|| {
-                    SHIFTED
-                        .chars()
-                        .position(|p| p == c)
-                        .map(|code| (code, true))
-                })
+                .map(|c| (c, false))
+                .or_else(|| SHIFTED.chars().position(|p| p == c).map(|c| (c, true)))
                 .ok_or_else(|| format!("{c} is not a key this engine knows"))?,
             other => (named(other), false),
         };
-        let modifiers = chord.modifiers;
-        let flags = [
-            (modifiers.command, COMMAND),
-            (modifiers.control, CONTROL),
-            (modifiers.alt, OPTION),
-            (modifiers.shift || shift, SHIFT),
-        ]
-        .into_iter()
-        .filter(|(on, _)| *on)
-        .fold(0, |flags, (_, flag)| flags | flag);
-        Ok((code as u16, flags))
+        let f = flags(chord.modifiers) | if shift { SHIFT } else { 0 };
+        Ok((code as u16, f))
     }
 
     const fn named(key: Key) -> usize {
@@ -160,20 +161,7 @@ pub mod mac {
             Key::Right => 124,
             Key::Down => 125,
             Key::Up => 126,
-            Key::F(number) => match number {
-                1 => 122,
-                2 => 120,
-                3 => 99,
-                4 => 118,
-                5 => 96,
-                6 => 97,
-                7 => 98,
-                8 => 100,
-                9 => 101,
-                10 => 109,
-                11 => 103,
-                _ => 111,
-            },
+            Key::F(n) => F_CODES[(n.saturating_sub(1) as usize).min(11)],
         }
     }
 }

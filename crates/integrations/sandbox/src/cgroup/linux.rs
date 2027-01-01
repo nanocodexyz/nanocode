@@ -13,10 +13,7 @@ use std::{
 };
 
 const ROOT: &str = "/sys/fs/cgroup";
-const MEMBERSHIP: &str = "/proc/self/cgroup";
-const UNIFIED: &str = "0::";
 const PROBE: &str = "probe-";
-const SETTLE_POLL: Duration = Duration::from_millis(1);
 
 pub struct Tree {
     base: PathBuf,
@@ -37,8 +34,7 @@ pub fn detect() -> Result<Tree, Unavailable> {
     if !root.join("cgroup.controllers").is_file() {
         return Err(Unavailable::NotUnified);
     }
-    let own = own_cgroup().ok_or(Unavailable::NotUnified)?;
-    let own = root.join(own);
+    let own = root.join(own_cgroup().ok_or(Unavailable::NotUnified)?);
     let mut candidates = vec![own.clone()];
     if own != root {
         candidates.extend(own.parent().map(Path::to_path_buf));
@@ -61,90 +57,72 @@ pub fn detect() -> Result<Tree, Unavailable> {
 }
 
 pub fn join(procs: &Path) -> io::Result<()> {
-    fs::write(procs, std::process::id().to_string())
-        .map_err(|error| context(error, "joining", procs))
+    fs::write(procs, std::process::id().to_string()).map_err(|e| ctx(e, "joining", procs))
 }
 
 fn own_cgroup() -> Option<PathBuf> {
-    let membership = fs::read_to_string(MEMBERSHIP).ok()?;
-    let path = membership
-        .lines()
-        .find_map(|line| line.strip_prefix(UNIFIED))?;
-    let path = Path::new(path);
+    let text = fs::read_to_string("/proc/self/cgroup").ok()?;
+    let path = Path::new(text.lines().find_map(|l| l.strip_prefix("0::"))?);
     path.components()
-        .all(|part| matches!(part, Component::RootDir | Component::Normal(_)))
+        .all(|p| matches!(p, Component::RootDir | Component::Normal(_)))
         .then(|| path.strip_prefix("/").unwrap_or(path).to_path_buf())
 }
 
-fn claim(base: &Path) -> Result<Controllers, Reason> {
-    let available = fs::read_to_string(base.join("cgroup.controllers"))
-        .map(|text| parse_controllers(&text))
-        .map_err(|_| Reason::Unreadable)?;
-    if available == Controllers::default() {
-        return Err(Reason::NoControllers);
-    }
-    let enabled = fs::read_to_string(base.join("cgroup.subtree_control"))
-        .map(|text| parse_controllers(&text))
-        .map_err(|_| Reason::Unreadable)?;
-    let probe = base.join(format!("{PROBE}{}", nanocode_platform::uuid_v4().simple()));
-    fs::create_dir(&probe).map_err(|error| refusal(&error))?;
-    fs::remove_dir(&probe).map_err(|error| refusal(&error))?;
-    let wanted = [
-        (available.cpu && !enabled.cpu, "+cpu"),
-        (available.memory && !enabled.memory, "+memory"),
-        (available.pids && !enabled.pids, "+pids"),
-        (available.io && !enabled.io, "+io"),
-    ];
-    let change: Vec<&str> = wanted
-        .iter()
-        .filter_map(|(want, token)| want.then_some(*token))
-        .collect();
-    if !change.is_empty() {
-        fs::write(base.join("cgroup.subtree_control"), change.join(" "))
-            .map_err(|error| refusal(&error))?;
-    }
-    let enabled = fs::read_to_string(base.join("cgroup.subtree_control"))
-        .map(|text| parse_controllers(&text))
-        .map_err(|_| Reason::Unreadable)?;
-    if enabled == Controllers::default() {
-        return Err(Reason::NoControllers);
-    }
-    Ok(enabled)
-}
-
-fn refusal(error: &io::Error) -> Reason {
-    match error.raw_os_error() {
-        Some(EBUSY) => Reason::InternalProcesses,
-        Some(EACCES | EPERM | EROFS) => Reason::NotWritable,
-        _ => Reason::Unreadable,
-    }
-}
-
-fn parse_controllers(text: &str) -> Controllers {
-    let mut controllers = Controllers::default();
+fn read_controllers(path: PathBuf) -> Result<Controllers, Reason> {
+    let text = fs::read_to_string(path).map_err(|_| Reason::Unreadable)?;
+    let mut c = Controllers::default();
     for name in text.split_whitespace() {
         match name {
-            "cpu" => controllers.cpu = true,
-            "memory" => controllers.memory = true,
-            "pids" => controllers.pids = true,
-            "io" => controllers.io = true,
+            "cpu" => c.cpu = true,
+            "memory" => c.memory = true,
+            "pids" => c.pids = true,
+            "io" => c.io = true,
             _ => {}
         }
     }
-    controllers
+    Ok(c)
 }
 
-fn context(error: io::Error, doing: &str, path: &Path) -> io::Error {
-    io::Error::new(error.kind(), format!("{doing} {}: {error}", path.display()))
+fn claim(base: &Path) -> Result<Controllers, Reason> {
+    let avail = read_controllers(base.join("cgroup.controllers"))?;
+    if avail == Controllers::default() {
+        return Err(Reason::NoControllers);
+    }
+    let enabled = read_controllers(base.join("cgroup.subtree_control"))?;
+    let probe = base.join(format!("{PROBE}{}", nanocode_platform::uuid_v4().simple()));
+    let refuse = |e: io::Error| match e.raw_os_error() {
+        Some(EBUSY) => Reason::InternalProcesses,
+        Some(EACCES | EPERM | EROFS) => Reason::NotWritable,
+        _ => Reason::Unreadable,
+    };
+    fs::create_dir(&probe).map_err(refuse)?;
+    fs::remove_dir(&probe).map_err(refuse)?;
+    let change: Vec<&str> = [
+        (avail.cpu && !enabled.cpu, "+cpu"),
+        (avail.memory && !enabled.memory, "+memory"),
+        (avail.pids && !enabled.pids, "+pids"),
+        (avail.io && !enabled.io, "+io"),
+    ]
+    .into_iter()
+    .filter_map(|(w, t)| w.then_some(t))
+    .collect();
+    if !change.is_empty() {
+        fs::write(base.join("cgroup.subtree_control"), change.join(" ")).map_err(refuse)?;
+    }
+    let enabled = read_controllers(base.join("cgroup.subtree_control"))?;
+    (enabled != Controllers::default())
+        .then_some(enabled)
+        .ok_or(Reason::NoControllers)
 }
 
-fn missing(controller: &str, base: &Path) -> io::Error {
+fn ctx(e: io::Error, doing: &str, path: &Path) -> io::Error {
+    io::Error::new(e.kind(), format!("{doing} {}: {e}", path.display()))
+}
+
+fn malformed(path: &Path, line: &str) -> io::Error {
     io::Error::new(
-        ErrorKind::Unsupported,
-        format!(
-            "the cgroup subtree at {} does not delegate the {controller} controller",
-            base.display()
-        ),
+        ErrorKind::InvalidData,
+        format!("{} has a malformed line: {line}", path.display()),
     )
 }
 
@@ -165,63 +143,60 @@ impl Tree {
     }
 
     pub fn create(&self, name: &str, limits: &Limits) -> io::Result<Group> {
-        assert!(!name.is_empty());
-        assert!(!name.contains('/'));
-        assert!(!name.starts_with(PROBE));
-        let writes = self.writes(limits)?;
-        let path = self.base.join(name);
-        fs::create_dir(&path).map_err(|error| context(error, "creating", &path))?;
-        let group = Group {
-            procs: path.join("cgroup.procs"),
-            path,
-            controllers: self.controllers,
-            removed: false,
-            stranded: Arc::clone(&self.stranded),
-        };
-        for (file, value) in writes {
-            let file = group.path.join(file);
-            fs::write(&file, &value)
-                .map_err(|error| context(error, &format!("writing {value} to"), &file))?;
-        }
-        Ok(group)
-    }
-
-    fn writes(&self, limits: &Limits) -> io::Result<Vec<(&'static str, String)>> {
+        assert!(!name.is_empty() && !name.contains('/') && !name.starts_with(PROBE));
         let mut writes = Vec::with_capacity(6);
-        if let Some(cpu) = limits.cpu {
-            if !self.controllers.cpu {
-                return Err(missing("cpu", &self.base));
+        let c = self.controllers;
+        let mut add = |has, ctrl, file, val| -> io::Result<()> {
+            if !has {
+                return Err(io::Error::new(
+                    ErrorKind::Unsupported,
+                    format!(
+                        "the cgroup subtree at {} does not delegate the {ctrl} controller",
+                        self.base.display()
+                    ),
+                ));
             }
-            let value = format!("{} {}", cpu.quota.as_micros(), cpu.period.as_micros());
-            writes.push(("cpu.max", value));
+            writes.push((file, val));
+            Ok(())
+        };
+        if let Some(cpu) = limits.cpu {
+            add(
+                c.cpu,
+                "cpu",
+                "cpu.max",
+                format!("{} {}", cpu.quota.as_micros(), cpu.period.as_micros()),
+            )?;
         }
-        let memory = [
+        for (file, bytes) in [
             ("memory.high", limits.memory_high),
             ("memory.max", limits.memory_max),
             ("memory.swap.max", limits.swap_max),
-        ];
-        for (file, bytes) in memory {
-            if let Some(bytes) = bytes {
-                if !self.controllers.memory {
-                    return Err(missing("memory", &self.base));
-                }
-                writes.push((file, bytes.to_string()));
+        ] {
+            if let Some(b) = bytes {
+                add(c.memory, "memory", file, b.to_string())?;
             }
         }
         if let Some(pids) = limits.pids_max {
-            if !self.controllers.pids {
-                return Err(missing("pids", &self.base));
-            }
-            writes.push(("pids.max", pids.to_string()));
+            add(c.pids, "pids", "pids.max", pids.to_string())?;
         }
-        if let Some(weight) = limits.io_weight {
-            if !self.controllers.io {
-                return Err(missing("io", &self.base));
-            }
-            writes.push(("io.weight", format!("default {weight}")));
+        if let Some(w) = limits.io_weight {
+            add(c.io, "io", "io.weight", format!("default {w}"))?;
         }
         assert!(writes.len() <= 6);
-        Ok(writes)
+        let path = self.base.join(name);
+        fs::create_dir(&path).map_err(|e| ctx(e, "creating", &path))?;
+        let group = Group {
+            procs: path.join("cgroup.procs"),
+            path,
+            controllers: c,
+            removed: false,
+            stranded: Arc::clone(&self.stranded),
+        };
+        for (file, val) in writes {
+            let p = group.path.join(file);
+            fs::write(&p, &val).map_err(|e| ctx(e, &format!("writing {val} to"), &p))?;
+        }
+        Ok(group)
     }
 }
 
@@ -239,42 +214,43 @@ impl Group {
     pub fn kill(&self) -> io::Result<()> {
         assert!(!self.removed);
         let file = self.path.join("cgroup.kill");
-        fs::write(&file, "1").map_err(|error| context(error, "writing 1 to", &file))
+        fs::write(&file, "1").map_err(|e| ctx(e, "writing 1 to", &file))
     }
 
     pub fn usage(&self) -> io::Result<Usage> {
         assert!(!self.removed);
         let cpu = self.keyed("cpu.stat")?;
-        let micros = |key| value(&cpu, key, "cpu.stat").map(Duration::from_micros);
+        let micros = |k| val(&cpu, k, "cpu.stat").map(Duration::from_micros);
         let memory = if self.controllers.memory {
-            let events = self.keyed("memory.events")?;
-            let count = |key| value(&events, key, "memory.events");
+            let ev = self.keyed("memory.events")?;
+            let get = |k| val(&ev, k, "memory.events");
             Some(Memory {
                 peak: self.single("memory.peak")?,
-                high: count("high")?,
-                max: count("max")?,
-                oom: count("oom")?,
-                oom_kill: count("oom_kill")?,
+                high: get("high")?,
+                max: get("max")?,
+                oom: get("oom")?,
+                oom_kill: get("oom_kill")?,
             })
         } else {
             None
         };
         let pids = if self.controllers.pids {
-            let events = self.keyed("pids.events")?;
+            let ev = self.keyed("pids.events")?;
             Some(Pids {
                 peak: self.single("pids.peak")?,
-                max: value(&events, "max", "pids.events")?,
+                max: val(&ev, "max", "pids.events")?,
             })
+        } else {
+            None
+        };
+        let throttled = if self.controllers.cpu {
+            Some(micros("throttled_usec")?)
         } else {
             None
         };
         Ok(Usage {
             cpu: micros("usage_usec")?,
-            throttled: if self.controllers.cpu {
-                Some(micros("throttled_usec")?)
-            } else {
-                None
-            },
+            throttled,
             memory,
             pids,
         })
@@ -289,22 +265,21 @@ impl Group {
                     self.removed = true;
                     return Ok(());
                 }
-                Err(error) if error.raw_os_error() == Some(EBUSY) && began.elapsed() < settle => {
-                    sleep(SETTLE_POLL).await;
+                Err(e) if e.raw_os_error() == Some(EBUSY) && began.elapsed() < settle => {
+                    sleep(Duration::from_millis(1)).await;
                 }
-                Err(error) => return Err(context(error, "removing", &self.path)),
+                Err(e) => return Err(ctx(e, "removing", &self.path)),
             }
         }
     }
 
     fn keyed(&self, file: &str) -> io::Result<Vec<(String, u64)>> {
         let path = self.path.join(file);
-        let text = fs::read_to_string(&path).map_err(|error| context(error, "reading", &path))?;
+        let text = fs::read_to_string(&path).map_err(|e| ctx(e, "reading", &path))?;
         text.lines()
-            .map(|line| {
-                let (key, number) = line.split_once(' ').ok_or_else(|| malformed(&path, line))?;
-                let number = number.parse().map_err(|_| malformed(&path, line))?;
-                Ok((key.to_owned(), number))
+            .map(|l| {
+                let (k, n) = l.split_once(' ').ok_or_else(|| malformed(&path, l))?;
+                Ok((k.to_owned(), n.parse().map_err(|_| malformed(&path, l))?))
             })
             .collect()
     }
@@ -312,38 +287,30 @@ impl Group {
     fn single(&self, file: &str) -> io::Result<Option<u64>> {
         let path = self.path.join(file);
         match fs::read_to_string(&path) {
-            Ok(text) => text
+            Ok(t) => t
                 .trim()
                 .parse()
                 .map(Some)
-                .map_err(|_| malformed(&path, text.trim())),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
-            Err(error) => Err(context(error, "reading", &path)),
+                .map_err(|_| malformed(&path, t.trim())),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(ctx(e, "reading", &path)),
         }
     }
 }
 
-fn value(entries: &[(String, u64)], key: &str, file: &str) -> io::Result<u64> {
+fn val(entries: &[(String, u64)], key: &str, file: &str) -> io::Result<u64> {
     entries
         .iter()
-        .find_map(|(name, number)| (name == key).then_some(*number))
+        .find_map(|(k, n)| (k == key).then_some(*n))
         .ok_or_else(|| io::Error::new(ErrorKind::InvalidData, format!("{file} has no {key}")))
-}
-
-fn malformed(path: &Path, line: &str) -> io::Error {
-    io::Error::new(
-        ErrorKind::InvalidData,
-        format!("{} has a malformed line: {line}", path.display()),
-    )
 }
 
 impl Drop for Group {
     fn drop(&mut self) {
-        if self.removed {
-            return;
-        }
-        let killed = fs::write(self.path.join("cgroup.kill"), "1");
-        if killed.is_err() || fs::remove_dir(&self.path).is_err() {
+        if !self.removed
+            && (fs::write(self.path.join("cgroup.kill"), "1").is_err()
+                || fs::remove_dir(&self.path).is_err())
+        {
             self.stranded.fetch_add(1, Ordering::Relaxed);
         }
     }

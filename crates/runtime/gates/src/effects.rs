@@ -6,7 +6,7 @@ use nanocode_tool_host::effects::{EffectCall, EffectClass, EffectGate, RecordCla
 use nanocode_tool_host::embedded::HostFuture;
 use nanocode_workspace_fs::{Manifest, Store};
 
-use crate::facts::{GateFactLog, GateFacts};
+use crate::facts::{GateConfig, GateFactLog, GateFacts};
 use crate::roots::GateRoots;
 
 pub trait Tools: Send + Sync {
@@ -50,27 +50,33 @@ impl GateEffects {
     }
 }
 
+fn record_class(config: &GateConfig, tool: &str) -> RecordClass {
+    if config.workspace.is_some() && config.tools.reads(tool) {
+        RecordClass::Reproducible
+    } else {
+        RecordClass::Recorded
+    }
+}
+
+fn gate_before(log: Arc<GateFactLog>, call_id: String) -> HostFuture<'static, Result<(), String>> {
+    Box::pin(async move {
+        log.apply(Some(call_id))
+            .await
+            .map_err(|error| error.to_string())
+    })
+}
+
 impl EffectGate for GateEffects {
     fn effect(&self, tool: &str) -> EffectClass {
         self.log.config.tools.effect(tool)
     }
 
     fn record(&self, tool: &str) -> RecordClass {
-        if self.log.config.workspace.is_some() && self.log.config.tools.reads(tool) {
-            RecordClass::Reproducible
-        } else {
-            RecordClass::Recorded
-        }
+        record_class(&self.log.config, tool)
     }
 
     fn before<'a>(&'a self, call: EffectCall<'a>) -> HostFuture<'a, Result<(), String>> {
-        let call_id = call.call_id.to_owned();
-        Box::pin(async move {
-            self.log
-                .apply(Some(call_id))
-                .await
-                .map_err(|error| error.to_string())
-        })
+        gate_before(Arc::clone(&self.log), call.call_id.to_owned())
     }
 
     fn key(&self, call_id: &str) -> Option<EffectKey> {
@@ -96,11 +102,7 @@ impl EffectGate for GateFacts {
     }
 
     fn record(&self, tool: &str) -> RecordClass {
-        if self.config().workspace.is_some() && self.config().tools.reads(tool) {
-            RecordClass::Reproducible
-        } else {
-            RecordClass::Recorded
-        }
+        record_class(self.config(), tool)
     }
 
     fn before<'a>(&'a self, call: EffectCall<'a>) -> HostFuture<'a, Result<(), String>> {
@@ -108,11 +110,7 @@ impl EffectGate for GateFacts {
         let log = self.log(call.session_id);
         self.calls
             .insert(call_id.clone(), call.session_id.to_owned());
-        Box::pin(async move {
-            log.apply(Some(call_id))
-                .await
-                .map_err(|error| error.to_string())
-        })
+        gate_before(log, call_id)
     }
 
     fn key(&self, call_id: &str) -> Option<EffectKey> {

@@ -11,13 +11,7 @@ use nanocode_tempo::{
 use serde::{Deserialize, Deserializer, de};
 use serde_json::Value;
 
-const NANOCODE_HOME: &str = "NANOCODE_HOME";
-const DEFAULT_NANOCODE_HOME: &str = ".nanocode";
 const CREDENTIALS: &str = "tempo-id/credentials.json";
-const HEX_RADIX: u64 = 16;
-const DECIMAL_RADIX: u64 = 10;
-const WORD: usize = 32;
-const SELECTOR: usize = 4;
 
 #[derive(Debug)]
 pub enum AccountsError {
@@ -48,11 +42,9 @@ impl fmt::Display for AccountsError {
                 "no Tempo ID sign-in at {}: {source}; /login tempo signs in",
                 path.display()
             ),
-            Self::Decode { path, source } => write!(
-                f,
-                "invalid Tempo ID sign-in at {}: {source}",
-                path.display()
-            ),
+            Self::Decode { path, source } => {
+                write!(f, "invalid Tempo ID sign-in at {}: {source}", path.display())
+            }
             Self::MissingChainId => f.write_str("the Tempo ID access key needs a chain ID"),
             Self::AuthorizationResolutionRequired => f.write_str(
                 "the Tempo ID access key has an unresolved authorization; call prepare_request or use the payer as a provider filler",
@@ -68,37 +60,28 @@ impl fmt::Display for AccountsError {
 
 impl std::error::Error for AccountsError {}
 
+fn de_str<'de, D: Deserializer<'de>, T, E: fmt::Display>(
+    d: D,
+    parse: impl FnOnce(&str) -> Result<T, E>,
+) -> Result<T, D::Error> {
+    parse(&String::deserialize(d)?).map_err(de::Error::custom)
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct Hex(pub(crate) Address);
 
 impl<'de> Deserialize<'de> for Hex {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
-        Address::from_str(&text)
-            .map(Self)
-            .map_err(de::Error::custom)
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        de_str(d, Address::from_str).map(Self)
     }
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct Word(pub(crate) [u8; WORD]);
+pub(crate) struct Word(pub(crate) [u8; 32]);
 
 impl<'de> Deserialize<'de> for Word {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
-        hex::decode_array(&text)
-            .map(Self)
-            .map_err(de::Error::custom)
-    }
-}
-
-#[derive(Clone)]
-pub(crate) struct HexBytes(pub(crate) Vec<u8>);
-
-impl<'de> Deserialize<'de> for HexBytes {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let text = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
-        hex::decode(&text).map(Self).map_err(de::Error::custom)
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        de_str(d, hex::decode_array).map(Self)
     }
 }
 
@@ -106,30 +89,24 @@ impl<'de> Deserialize<'de> for HexBytes {
 pub(crate) struct Quantity(pub(crate) U256);
 
 impl<'de> Deserialize<'de> for Quantity {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Visitor;
-
-        impl de::Visitor<'_> for Visitor {
-            type Value = Quantity;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a non-negative integer or hex quantity")
-            }
-
-            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
-                Ok(Quantity(U256::from_u64(value)))
-            }
-
-            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
-                let parsed = match value.strip_prefix("0x") {
-                    Some(digits) => U256::from_str_radix(digits, HEX_RADIX),
-                    None => U256::from_str_radix(value, DECIMAL_RADIX),
-                };
-                parsed.map(Quantity).map_err(E::custom)
-            }
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Raw {
+            Num(u64),
+            Str(String),
         }
-
-        deserializer.deserialize_any(Visitor)
+        match Raw::deserialize(d)? {
+            Raw::Num(v) => Ok(Self(U256::from_u64(v))),
+            Raw::Str(s) => s
+                .strip_prefix("0x")
+                .map_or_else(
+                    || U256::from_str_radix(&s, 10),
+                    |h| U256::from_str_radix(h, 16),
+                )
+                .map(Self)
+                .map_err(de::Error::custom),
+        }
     }
 }
 
@@ -137,9 +114,8 @@ impl<'de> Deserialize<'de> for Quantity {
 pub(crate) struct Quantity64(pub(crate) u64);
 
 impl<'de> Deserialize<'de> for Quantity64 {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let value = Quantity::deserialize(deserializer)?;
-        value
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        Quantity::deserialize(d)?
             .0
             .to_u64()
             .map(Self)
@@ -180,33 +156,28 @@ impl PersistedKeyType {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct PersistedSelector(pub(crate) [u8; SELECTOR]);
+pub(crate) struct PersistedSelector(pub(crate) [u8; 4]);
 
 impl<'de> Deserialize<'de> for PersistedSelector {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let encoded = std::borrow::Cow::<'de, str>::deserialize(deserializer)?;
-        hex::decode_array(&encoded)
-            .map(Self)
-            .map_err(|_| de::Error::custom("call selector must be four-byte hex"))
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        de_str(d, |s| {
+            hex::decode_array(s).map_err(|_| "call selector must be four-byte hex")
+        })
+        .map(Self)
     }
 }
 
 #[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct RpcKeyAuthorization {
-    #[serde(default)]
     pub(crate) account: Option<Hex>,
-    #[serde(default)]
     pub(crate) allowed_calls: Option<Vec<RpcCallScope>>,
     pub(crate) chain_id: Quantity64,
-    #[serde(default)]
     pub(crate) expiry: Option<Quantity64>,
     pub(crate) key_id: Hex,
     pub(crate) key_type: PersistedKeyType,
-    #[serde(default)]
     pub(crate) limits: Option<Vec<RpcTokenLimit>>,
     pub(crate) signature: Value,
-    #[serde(default)]
     pub(crate) witness: Option<Word>,
 }
 
@@ -229,51 +200,23 @@ pub(crate) struct RpcSelectorRule {
 pub(crate) struct RpcTokenLimit {
     pub(crate) token: Hex,
     pub(crate) limit: Quantity,
-    #[serde(default)]
     pub(crate) period: Option<Quantity64>,
 }
 
-#[derive(Deserialize)]
-#[serde(tag = "type")]
-enum RpcPrimitiveSignature {
-    #[serde(rename = "secp256k1")]
-    Secp256k1 {
-        r: Quantity,
-        s: Quantity,
-        #[serde(rename = "yParity")]
-        y_parity: Quantity,
-    },
-    #[serde(rename = "p256")]
-    P256 {
-        r: Quantity,
-        s: Quantity,
-        #[serde(rename = "pubKeyX")]
-        public_x: Quantity,
-        #[serde(rename = "pubKeyY")]
-        public_y: Quantity,
-        #[serde(default, rename = "preHash")]
-        pre_hash: bool,
-    },
-    #[serde(rename = "webAuthn")]
-    WebAuthn {
-        r: Quantity,
-        s: Quantity,
-        #[serde(rename = "pubKeyX")]
-        public_x: Quantity,
-        #[serde(rename = "pubKeyY")]
-        public_y: Quantity,
-        #[serde(rename = "webauthnData")]
-        data: HexBytes,
-    },
-    #[serde(other)]
-    Unsupported,
+impl From<RpcTokenLimit> for nanocode_tempo::TokenLimit {
+    fn from(v: RpcTokenLimit) -> Self {
+        Self {
+            token: v.token.0,
+            limit: v.limit.0,
+            period: v.period.map_or(0, |p| p.0),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PersistedKeyError {
     UnsupportedKeyType,
     InvalidPrivateKey,
-    P256(super::keys::P256SignerError),
     UnsupportedAuthorizationSignature,
     InvalidConfigurableSignature(nanocode_tempo::Error),
     ConfigurableAccountMismatch,
@@ -288,12 +231,11 @@ impl fmt::Display for PersistedKeyError {
         f.write_str(match self {
             Self::UnsupportedKeyType => "unsupported access-key type",
             Self::InvalidPrivateKey => "invalid local private key",
-            Self::P256(error) => return write!(f, "invalid P-256 key: {error}"),
             Self::UnsupportedAuthorizationSignature => {
                 "unsupported key-authorization signature type"
             }
-            Self::InvalidConfigurableSignature(error) => {
-                return write!(f, "invalid configurable-account signature: {error}");
+            Self::InvalidConfigurableSignature(e) => {
+                return write!(f, "invalid configurable-account signature: {e}");
             }
             Self::ConfigurableAccountMismatch => {
                 "configurable-account signature does not match the key-authorization account"
@@ -310,91 +252,134 @@ impl fmt::Display for PersistedKeyError {
 
 impl std::error::Error for PersistedKeyError {}
 
-impl From<RpcTokenLimit> for nanocode_tempo::TokenLimit {
-    fn from(value: RpcTokenLimit) -> Self {
-        Self {
-            token: value.token.0,
-            limit: value.limit.0,
-            period: value.period.map_or(0, |period| period.0),
-        }
-    }
-}
-
-fn parity(value: U256) -> Result<bool, PersistedKeyError> {
-    match value {
-        value if value == U256::ZERO => Ok(false),
-        value if value == U256::ONE => Ok(true),
-        _ => Err(PersistedKeyError::InvalidYParity),
-    }
-}
-
 pub(crate) fn rpc_signature(value: &Value) -> Result<PrimitiveSignature, PersistedKeyError> {
-    let signature = RpcPrimitiveSignature::deserialize(value)
-        .map_err(|_| PersistedKeyError::UnsupportedAuthorizationSignature)?;
-    match signature {
-        RpcPrimitiveSignature::Secp256k1 { r, s, y_parity } => {
-            Ok(PrimitiveSignature::Secp256k1(Signature {
-                r: r.0.to_be_bytes(),
-                s: s.0.to_be_bytes(),
-                y_parity: parity(y_parity.0)?,
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Raw {
+        #[serde(rename = "type")]
+        kind: String,
+        r: Quantity,
+        s: Quantity,
+        y_parity: Option<Quantity>,
+        pub_key_x: Option<Quantity>,
+        pub_key_y: Option<Quantity>,
+        #[serde(default)]
+        pre_hash: bool,
+        webauthn_data: Option<String>,
+    }
+    let bad = || PersistedKeyError::UnsupportedAuthorizationSignature;
+    let raw = Raw::deserialize(value).map_err(|_| bad())?;
+    let (r, s) = (raw.r.0.to_be_bytes(), raw.s.0.to_be_bytes());
+    let xy = || {
+        Ok((
+            raw.pub_key_x.ok_or_else(bad)?.0.to_be_bytes(),
+            raw.pub_key_y.ok_or_else(bad)?.0.to_be_bytes(),
+        ))
+    };
+    match raw.kind.as_str() {
+        "secp256k1" => {
+            let y_parity = match raw.y_parity.ok_or_else(bad)?.0 {
+                v if v == U256::ZERO => false,
+                v if v == U256::ONE => true,
+                _ => return Err(PersistedKeyError::InvalidYParity),
+            };
+            Ok(PrimitiveSignature::Secp256k1(Signature { r, s, y_parity }))
+        }
+        "p256" => {
+            let (public_x, public_y) = xy()?;
+            Ok(PrimitiveSignature::P256(P256Signature {
+                r,
+                s,
+                public_x,
+                public_y,
+                pre_hash: raw.pre_hash,
             }))
         }
-        RpcPrimitiveSignature::P256 {
-            r,
-            s,
-            public_x,
-            public_y,
-            pre_hash,
-        } => Ok(PrimitiveSignature::P256(P256Signature {
-            r: r.0.to_be_bytes(),
-            s: s.0.to_be_bytes(),
-            public_x: public_x.0.to_be_bytes(),
-            public_y: public_y.0.to_be_bytes(),
-            pre_hash,
-        })),
-        RpcPrimitiveSignature::WebAuthn {
-            r,
-            s,
-            public_x,
-            public_y,
-            data,
-        } => Ok(PrimitiveSignature::WebAuthn(WebAuthnSignature {
-            r: r.0.to_be_bytes(),
-            s: s.0.to_be_bytes(),
-            public_x: public_x.0.to_be_bytes(),
-            public_y: public_y.0.to_be_bytes(),
-            data: data.0,
-        })),
-        RpcPrimitiveSignature::Unsupported => {
-            Err(PersistedKeyError::UnsupportedAuthorizationSignature)
+        "webAuthn" => {
+            let (public_x, public_y) = xy()?;
+            let data = hex::decode(&raw.webauthn_data.ok_or_else(bad)?).map_err(|_| bad())?;
+            Ok(PrimitiveSignature::WebAuthn(WebAuthnSignature {
+                r,
+                s,
+                public_x,
+                public_y,
+                data,
+            }))
         }
+        _ => Err(bad()),
     }
 }
 
-#[cfg(target_os = "linux")]
-fn process_home() -> Option<PathBuf> {
-    std::env::var_os("HOME")
-        .filter(|home| !home.is_empty())
+pub(crate) fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let mut b = fs::DirBuilder::new();
+    b.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut b, 0o700);
+    b.create(dir)
+}
+
+pub(crate) fn open_private(path: &Path, create_new: bool, truncate: bool) -> io::Result<fs::File> {
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true);
+    if create_new {
+        opts.create_new(true);
+    } else {
+        opts.create(true).truncate(truncate);
+    }
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+    opts.open(path)
+}
+
+pub(crate) fn write_private(
+    path: &Path,
+    temp: &Path,
+    bytes: &[u8],
+    create_new: bool,
+    sync: bool,
+    sync_dir: bool,
+) -> io::Result<()> {
+    if let Some(parent) = path.parent() {
+        create_private_dir(parent)?;
+    }
+    let mut file = open_private(temp, create_new, !create_new)?;
+    let res = (|| {
+        io::Write::write_all(&mut file, bytes)?;
+        if sync {
+            file.sync_all()?;
+        }
+        drop(file);
+        fs::rename(temp, path)?;
+        let _ = sync_dir;
+        #[cfg(unix)]
+        if sync_dir && let Some(parent) = path.parent() {
+            fs::File::open(parent)?.sync_all()?;
+        }
+        Ok(())
+    })();
+    if res.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    res
+}
+
+pub fn default_credentials_path() -> Result<PathBuf, AccountsError> {
+    if let Some(dir) = std::env::var_os("NANOCODE_HOME").filter(|p| !p.is_empty()) {
+        return Ok(PathBuf::from(dir).join(CREDENTIALS));
+    }
+    #[cfg(target_os = "linux")]
+    let home = std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
             nanocode_platform::unix::user_entry(nanocode_platform::unix::user_id())
                 .ok()
                 .flatten()
-                .map(|user| user.home)
-        })
-}
-
-#[cfg(not(target_os = "linux"))]
-fn process_home() -> Option<PathBuf> {
-    std::env::home_dir()
-}
-
-pub fn default_credentials_path() -> Result<PathBuf, AccountsError> {
-    if let Some(directory) = std::env::var_os(NANOCODE_HOME).filter(|path| !path.is_empty()) {
-        return Ok(PathBuf::from(directory).join(CREDENTIALS));
-    }
-    process_home()
-        .map(|directory| directory.join(DEFAULT_NANOCODE_HOME).join(CREDENTIALS))
+                .map(|u| u.home)
+        });
+    #[cfg(not(target_os = "linux"))]
+    let home = std::env::home_dir();
+    home.map(|dir| dir.join(".nanocode").join(CREDENTIALS))
         .ok_or(AccountsError::HomeUnavailable)
 }
 
@@ -410,5 +395,5 @@ pub(crate) fn load_credentials(path: &Path) -> Result<PersistedCredentials, Acco
 }
 
 pub fn default_active_account() -> Result<Address, AccountsError> {
-    load_credentials(&default_credentials_path()?).map(|credentials| credentials.account.0)
+    load_credentials(&default_credentials_path()?).map(|c| c.account.0)
 }

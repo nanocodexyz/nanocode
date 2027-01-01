@@ -126,19 +126,17 @@ impl RateLimitWindow {
             .get("used_percent")
             .and_then(Value::as_f64)
             .filter(|v| v.is_finite())?;
-        let limit_window_seconds = obj
-            .get("limit_window_seconds")
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
-        let reset_after_seconds = obj
-            .get("reset_after_seconds")
-            .or_else(|| obj.get("reset_after"))
-            .and_then(Value::as_u64)
-            .unwrap_or(0);
         Some(Self {
             used_percent: used_percent.clamp(0.0, 100.0),
-            limit_window_seconds,
-            reset_after_seconds,
+            limit_window_seconds: obj
+                .get("limit_window_seconds")
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
+            reset_after_seconds: obj
+                .get("reset_after_seconds")
+                .or_else(|| obj.get("reset_after"))
+                .and_then(Value::as_u64)
+                .unwrap_or(0),
         })
     }
 }
@@ -167,82 +165,74 @@ impl UsageSnapshot {
         let obj = val
             .as_object()
             .ok_or_else(|| "usage payload must be a JSON object".to_owned())?;
-        let plan_type = obj
-            .get("plan_type")
-            .or_else(|| obj.get("chatgpt_plan_type"))
-            .and_then(Value::as_str)
-            .map_or(PlanType::Unknown(String::new()), PlanType::parse);
         let rl = obj.get("rate_limit").unwrap_or(val);
-        let primary_window = rl
-            .get("primary_window")
-            .or_else(|| obj.get("primary_window"))
-            .and_then(RateLimitWindow::parse);
-        let secondary_window = rl
-            .get("secondary_window")
-            .or_else(|| obj.get("secondary_window"))
-            .and_then(RateLimitWindow::parse);
-        let rate_limit_reached = rl
-            .get("limit_reached")
-            .or_else(|| obj.get("rate_limit_reached"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let rate_limit_reached_type = obj
-            .get("rate_limit_reached_type")
-            .or_else(|| rl.get("rate_limit_reached_type"))
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(RateLimitReachedType::parse);
-        let blocked_model_slug = obj
-            .get("blocked_model_slug")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
-        let spend_control_reached = obj
-            .get("spend_control")
-            .and_then(|s| s.get("spend_control_reached"))
-            .or_else(|| obj.get("spend_control_reached"))
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
         let credits_val = obj.get("credits");
-        let credits = CreditState {
-            has_credits: credits_val
-                .and_then(|c| c.get("has_credits"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            unlimited: credits_val
-                .and_then(|c| c.get("unlimited"))
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            balance: credits_val.and_then(|c| c.get("balance")).and_then(|b| {
-                b.as_str()
-                    .map(str::to_owned)
-                    .or_else(|| b.as_f64().map(|n| format!("{n:.2}")))
-            }),
-        };
         Ok(Self {
-            plan_type,
-            primary_window,
-            secondary_window,
-            credits,
-            rate_limit_reached,
-            rate_limit_reached_type,
-            blocked_model_slug,
-            spend_control_reached,
+            plan_type: obj
+                .get("plan_type")
+                .or_else(|| obj.get("chatgpt_plan_type"))
+                .and_then(Value::as_str)
+                .map_or(PlanType::Unknown(String::new()), PlanType::parse),
+            primary_window: rl
+                .get("primary_window")
+                .or_else(|| obj.get("primary_window"))
+                .and_then(RateLimitWindow::parse),
+            secondary_window: rl
+                .get("secondary_window")
+                .or_else(|| obj.get("secondary_window"))
+                .and_then(RateLimitWindow::parse),
+            credits: CreditState {
+                has_credits: credits_val
+                    .and_then(|c| c.get("has_credits"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                unlimited: credits_val
+                    .and_then(|c| c.get("unlimited"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+                balance: credits_val.and_then(|c| c.get("balance")).and_then(|b| {
+                    b.as_str()
+                        .map(str::to_owned)
+                        .or_else(|| b.as_f64().map(|n| format!("{n:.2}")))
+                }),
+            },
+            rate_limit_reached: rl
+                .get("limit_reached")
+                .or_else(|| obj.get("rate_limit_reached"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            rate_limit_reached_type: obj
+                .get("rate_limit_reached_type")
+                .or_else(|| rl.get("rate_limit_reached_type"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(RateLimitReachedType::parse),
+            blocked_model_slug: obj
+                .get("blocked_model_slug")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            spend_control_reached: obj
+                .get("spend_control")
+                .and_then(|s| s.get("spend_control_reached"))
+                .or_else(|| obj.get("spend_control_reached"))
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
         })
     }
 
     #[must_use]
     pub fn peak_used_percent(&self) -> f64 {
-        let p = self.primary_window.map_or(0.0, |w| w.used_percent);
-        let s = self.secondary_window.map_or(0.0, |w| w.used_percent);
-        p.max(s)
+        self.primary_window
+            .map_or(0.0, |w| w.used_percent)
+            .max(self.secondary_window.map_or(0.0, |w| w.used_percent))
     }
 
     #[must_use]
     pub fn max_reset_after_seconds(&self) -> u64 {
-        let p = self.primary_window.map_or(0, |w| w.reset_after_seconds);
-        let s = self.secondary_window.map_or(0, |w| w.reset_after_seconds);
-        p.max(s)
+        self.primary_window
+            .map_or(0, |w| w.reset_after_seconds)
+            .max(self.secondary_window.map_or(0, |w| w.reset_after_seconds))
     }
 }
 
@@ -360,11 +350,8 @@ impl UsageMonitor {
                     UsageHudState::Healthy
                 }
             };
-
-            let milestone = if next == s.hud_state {
-                None
-            } else {
-                match &next {
+            let milestone = (next != s.hud_state)
+                .then(|| match &next {
                     UsageHudState::Warning { .. } => Some(UsageMilestone::NoticeShown),
                     UsageHudState::UsingCredits { .. } => Some(UsageMilestone::CreditsNoticeShown),
                     UsageHudState::Paused { .. } => Some(UsageMilestone::Paused),
@@ -375,8 +362,8 @@ impl UsageMonitor {
                         Some(UsageMilestone::Continued)
                     }
                     UsageHudState::Healthy => None,
-                }
-            };
+                })
+                .flatten();
             s.hud_state = next.clone();
             if let Some(m) = milestone {
                 s.milestones.push(m);
@@ -421,26 +408,33 @@ pub fn evaluate_readiness(input: &ReadinessInput) -> Result<(), Vec<ReadinessBlo
     {
         blockers.push(ReadinessBlocker::OsVersionUnsupported { current, minimum });
     }
-    if !input.feature_enabled {
-        blockers.push(ReadinessBlocker::FeatureDisabled);
-    }
-    if !input.network_unrestricted {
-        blockers.push(ReadinessBlocker::NetworkRestricted);
-    }
-    if !input.has_credentials {
-        blockers.push(ReadinessBlocker::CredentialsUnavailable);
-    }
-    if !input.account_matches {
-        blockers.push(ReadinessBlocker::AccountChanged);
-    }
-    if !input.accessibility_granted {
-        blockers.push(ReadinessBlocker::AccessibilityMissing);
-    }
-    if !input.screen_recording_granted {
-        blockers.push(ReadinessBlocker::ScreenRecordingMissing);
-    }
-    if input.require_microphone && !input.microphone_granted {
-        blockers.push(ReadinessBlocker::MicrophoneMissing);
+    for (blocked, blocker) in [
+        (!input.feature_enabled, ReadinessBlocker::FeatureDisabled),
+        (
+            !input.network_unrestricted,
+            ReadinessBlocker::NetworkRestricted,
+        ),
+        (
+            !input.has_credentials,
+            ReadinessBlocker::CredentialsUnavailable,
+        ),
+        (!input.account_matches, ReadinessBlocker::AccountChanged),
+        (
+            !input.accessibility_granted,
+            ReadinessBlocker::AccessibilityMissing,
+        ),
+        (
+            !input.screen_recording_granted,
+            ReadinessBlocker::ScreenRecordingMissing,
+        ),
+        (
+            input.require_microphone && !input.microphone_granted,
+            ReadinessBlocker::MicrophoneMissing,
+        ),
+    ] {
+        if blocked {
+            blockers.push(blocker);
+        }
     }
     if let UsageHudState::Denied { reached_type, .. } = &input.usage_state {
         blockers.push(ReadinessBlocker::UsageDenied(reached_type.clone()));

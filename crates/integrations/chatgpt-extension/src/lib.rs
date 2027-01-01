@@ -2,30 +2,23 @@
 
 mod bridge;
 mod browsers;
-mod choice;
-mod host;
 mod link;
-mod native;
 mod proxy;
-mod relay;
 mod steps;
-mod watch;
 
-pub use bridge::{Bridge, Launch, Launcher, Registration, Upstream, host_path};
-pub use browsers::{
-    browser_dirs, browser_for_bundle, cached_default_browser, chatgpt_installed, config_base,
-    default_browser, default_from_handlers, disable_reasons, extension_enabled, extension_on,
-    profiles,
+pub use bridge::{
+    Bridge, Choice, Launch, Launcher, Noticed, Registration, Upstream, Watch, host_path,
 };
-pub use choice::Choice;
-pub use host::{NativeHost, extension_origin, manifest_path};
+pub use browsers::{
+    NativeHost, browser_dirs, browser_for_bundle, cached_default_browser, chatgpt_installed,
+    config_base, default_browser, default_from_handlers, disable_reasons, extension_enabled,
+    extension_on, extension_origin, manifest_path, profiles,
+};
 pub use link::{ExtensionLink, ExtensionTool, relay_host};
-pub use native::{MAX_NATIVE, MAX_RESPONSE, read_body, standalone_reply, write_body};
-pub use proxy::Connection;
+pub use proxy::{Connection, MAX_NATIVE, MAX_RESPONSE, read_body, standalone_reply, write_body};
 pub use steps::{
     GROUP_TITLE_MAX, Numbering, Reference, Snapshot, Tabs, group_title, numbered, snapshot,
 };
-pub use watch::{Noticed, Watch};
 
 pub const EXTENSION_ID: &str = "hehggadaopoacecdllhhajmbjkdcmajg";
 pub const EDGE_EXTENSION_ID: &str = "odlomjlbamekndcpllcnffbgeohgkmjh";

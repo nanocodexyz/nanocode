@@ -1,6 +1,6 @@
 use nanocode_sync::{InOrder, StreamExt};
 use serde_json::{Value, json};
-use std::future::Future;
+use std::{fmt, future::Future};
 
 const MAX_INFLIGHT_CHUNKS: usize = 8;
 
@@ -11,12 +11,12 @@ pub enum ReadError<E> {
     Call(E),
 }
 
-impl<E: std::fmt::Display> std::fmt::Display for ReadError<E> {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+impl<E: fmt::Display> fmt::Display for ReadError<E> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Unreadable(value) => write!(formatter, "{value}"),
-            Self::Changed(value) => write!(formatter, "{value}"),
-            Self::Call(value) => std::fmt::Display::fmt(value, formatter),
+            Self::Unreadable(v) => f.write_str(v),
+            Self::Changed(v) => f.write_str(v),
+            Self::Call(v) => fmt::Display::fmt(v, f),
         }
     }
 }
@@ -24,7 +24,7 @@ impl<E: std::fmt::Display> std::fmt::Display for ReadError<E> {
 impl<E: std::error::Error> std::error::Error for ReadError<E> {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Call(value) => std::error::Error::source(value),
+            Self::Call(v) => v.source(),
             _ => None,
         }
     }
@@ -41,8 +41,12 @@ fn parse_chunk<E>(
     }
     let output = &outcome["output"];
     if output["success"] != true {
-        let refused = output["output"].as_str().unwrap_or("Hand read refused");
-        return Err(ReadError::Unreadable(refused.into()));
+        return Err(ReadError::Unreadable(
+            output["output"]
+                .as_str()
+                .unwrap_or("Hand read refused")
+                .into(),
+        ));
     }
     let piece = &output["structured_result"];
     if piece["exists"] == false {
@@ -89,9 +93,10 @@ where
     Fut: Future<Output = Result<Value, E>>,
 {
     let mut version = None;
-    let first_input = json!({"path": path, "offset": 0, "length": chunk});
-    let first_outcome = read(first_input).await.map_err(ReadError::Call)?;
-    let Some((size, first_data)) = parse_chunk(first_outcome, 0, limit, &mut version)? else {
+    let first = read(json!({"path": path, "offset": 0, "length": chunk}))
+        .await
+        .map_err(ReadError::Call)?;
+    let Some((size, first_data)) = parse_chunk(first, 0, limit, &mut version)? else {
         return Ok(None);
     };
     if first_data.len() as u64 > size {
@@ -107,12 +112,15 @@ where
     let stride = first_data.len() as u64;
     let mut next_offset = stride;
     let mut inflight = InOrder::new();
-    while next_offset < size && inflight.len() < MAX_INFLIGHT_CHUNKS {
-        let len = chunk.min(size - next_offset);
-        let input = json!({"path": path, "offset": next_offset, "length": len});
-        inflight.push(read(input));
-        next_offset = next_offset.saturating_add(stride);
-    }
+    let enqueue = |inflight: &mut InOrder<Fut>, next: &mut u64, target: u64, read: &mut F| {
+        while *next < target && inflight.len() < MAX_INFLIGHT_CHUNKS {
+            inflight.push(read(
+                json!({"path": path, "offset": *next, "length": chunk.min(target - *next)}),
+            ));
+            *next = next.saturating_add(stride);
+        }
+    };
+    enqueue(&mut inflight, &mut next_offset, size, &mut read);
     while let Some(result) = inflight.next().await {
         let outcome = result.map_err(ReadError::Call)?;
         let Some((chunk_size, data)) = parse_chunk(outcome, bytes.len(), limit, &mut version)?
@@ -130,16 +138,9 @@ where
             inflight = InOrder::new();
             next_offset = bytes.len() as u64;
         }
-        while next_offset < chunk_size && inflight.len() < MAX_INFLIGHT_CHUNKS {
-            let len = chunk.min(chunk_size - next_offset);
-            let input = json!({"path": path, "offset": next_offset, "length": len});
-            inflight.push(read(input));
-            next_offset = next_offset.saturating_add(stride);
-        }
+        enqueue(&mut inflight, &mut next_offset, chunk_size, &mut read);
     }
-    if bytes.len() as u64 == size {
-        Ok(Some(bytes))
-    } else {
-        Err(ReadError::Changed("file changed while reading"))
-    }
+    (bytes.len() as u64 == size)
+        .then_some(Some(bytes))
+        .ok_or(ReadError::Changed("file changed while reading"))
 }

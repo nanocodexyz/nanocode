@@ -1,4 +1,8 @@
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::Duration,
+};
 
 use nanocode::{
     codex::{
@@ -10,11 +14,13 @@ use nanocode::{
 use nanocode_sync::{Atom, SingleFlight};
 use serde_json::{Value, json};
 
+use crate::custom_endpoint::{bearer_header, remember, saved, saved_path};
+
 const CONSOLE: &str = "https://opencode.ai/console";
 const CLIENT_ID: &str = "nanocode";
 const SAVED: &str = "opencode-login.json";
 const TIMEOUT: Duration = Duration::from_secs(30);
-const REFRESH_AHEAD: Duration = Duration::from_secs(300);
+const REFRESH_AHEAD_MS: u64 = 300_000;
 const SLOW_DOWN: Duration = Duration::from_secs(5);
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
@@ -30,13 +36,15 @@ impl Tokens {
             payload[name]
                 .as_str()
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .filter(|v| !v.is_empty())
                 .map(str::to_owned)
-                .ok_or_else(|| format!("OpenCode Console returned no {name}; sign in again with nanocode login opencode"))
+                .ok_or_else(|| {
+                    format!("OpenCode Console returned no {name}; sign in again with nanocode login opencode")
+                })
         };
         let lifetime = payload["expires_in"]
             .as_u64()
-            .filter(|seconds| *seconds > 0)
+            .filter(|s| *s > 0)
             .ok_or("OpenCode Console returned no token lifetime; sign in again with nanocode login opencode")?;
         Ok(Self {
             access: text("access_token")?,
@@ -46,30 +54,30 @@ impl Tokens {
     }
 
     fn fresh(&self) -> bool {
-        self.expires_ms.saturating_sub(nanocode_platform::unix_millis()) > u64::try_from(REFRESH_AHEAD.as_millis()).unwrap_or(u64::MAX)
+        self.expires_ms
+            .saturating_sub(nanocode_platform::unix_millis())
+            > REFRESH_AHEAD_MS
     }
 }
 
-fn path() -> Result<PathBuf, String> {
-    Ok(nanocode_home::AgentHome::from_env()
-        .map_err(|error| error.to_string())?
-        .nanocode_home()
-        .join(SAVED))
-}
-
-fn read(path: &std::path::Path) -> Result<Option<Tokens>, String> {
-    crate::custom_endpoint::saved(path)?
+fn read(path: &Path) -> Result<Option<Tokens>, String> {
+    saved(path)?
         .map(|text| {
-            serde_json::from_str(&text).map_err(|error| {
-                format!("{}: {error}; sign in again with nanocode login opencode", path.display())
+            serde_json::from_str(&text).map_err(|e| {
+                format!(
+                    "{}: {e}; sign in again with nanocode login opencode",
+                    path.display()
+                )
             })
         })
         .transpose()
 }
 
-fn write(path: &std::path::Path, tokens: &Tokens) -> Result<(), String> {
-    let text = serde_json::to_string(tokens).map_err(|error| error.to_string())?;
-    crate::custom_endpoint::remember(path, &text)
+fn write(path: &Path, tokens: &Tokens) -> Result<(), String> {
+    remember(
+        path,
+        &serde_json::to_string(tokens).map_err(|e| e.to_string())?,
+    )
 }
 
 async fn post(endpoint: &str, fields: Value) -> Result<Result<Value, String>, String> {
@@ -78,19 +86,22 @@ async fn post(endpoint: &str, fields: Value) -> Result<Result<Value, String>, St
         body.extend(fields);
     }
     let url = format!("{CONSOLE}/auth/device/{endpoint}");
-    let response = nanocode_http::client()
+    let resp = nanocode_http::client()
         .post(&url)
         .timeout(TIMEOUT)
         .header("accept", "application/json")
         .header("content-type", "application/json")
-        .header("user-agent", concat!("nanocode/", env!("CARGO_PKG_VERSION")))
+        .header(
+            "user-agent",
+            concat!("nanocode/", env!("CARGO_PKG_VERSION")),
+        )
         .body(body.to_string())
         .send()
         .await
         .map(nanocode_http::decode_flate_response)
-        .map_err(|error| format!("{url}: {}", nanocode_http::error_detail(&error)))?;
-    let status = response.status();
-    let payload: Value = response
+        .map_err(|e| format!("{url}: {}", nanocode_http::error_detail(&e)))?;
+    let status = resp.status();
+    let payload: Value = resp
         .json()
         .await
         .map_err(|_| format!("{url} answered HTTP {status} without JSON"))?;
@@ -119,32 +130,30 @@ impl DeviceLogin {
         let text = |name: &str| {
             payload[name]
                 .as_str()
-                .filter(|value| !value.is_empty())
+                .filter(|v| !v.is_empty())
                 .map(str::to_owned)
                 .ok_or_else(|| format!("OpenCode Console's device answer has no {name}"))
         };
         let link = text("verification_uri_complete").or_else(|_| text("verification_uri"))?;
         let url = nanocode_http::Url::parse("https://opencode.ai/")
             .and_then(|base| base.join(&link))
-            .map_err(|error| format!("OpenCode Console's verification link {link:?}: {error}"))?;
+            .map_err(|e| format!("OpenCode Console's verification link {link:?}: {e}"))?;
         if url.origin().ascii_serialization() != "https://opencode.ai" {
             return Err(format!(
                 "OpenCode Console's verification link {url} is not on opencode.ai"
             ));
         }
-        let lifetime = payload["expires_in"]
-            .as_u64()
-            .ok_or("OpenCode Console's device answer has no expires_in")?;
+        let num = |name: &str| {
+            payload[name]
+                .as_u64()
+                .ok_or_else(|| format!("OpenCode Console's device answer has no {name}"))
+        };
         Ok(Self {
             device_code: text("device_code")?,
             user_code: text("user_code")?,
             url: url.to_string(),
-            interval: Duration::from_secs(
-                payload["interval"]
-                    .as_u64()
-                    .ok_or("OpenCode Console's device answer has no interval")?,
-            ),
-            expires_ms: nanocode_platform::unix_millis() + lifetime * 1_000,
+            interval: Duration::from_secs(num("interval")?),
+            expires_ms: nanocode_platform::unix_millis() + num("expires_in")? * 1_000,
         })
     }
 
@@ -157,35 +166,29 @@ impl DeviceLogin {
     }
 
     pub(crate) async fn complete(mut self) -> Result<PathBuf, String> {
-        let path = path()?;
+        let path = saved_path(SAVED)?;
+        let expired = "the OpenCode sign-in code expired; run nanocode login opencode again";
         loop {
             if nanocode_platform::unix_millis() >= self.expires_ms {
-                return Err("the OpenCode sign-in code expired; run nanocode login opencode again".to_owned());
+                return Err(expired.to_owned());
             }
             nanocode_platform::sleep(self.interval).await;
-            match post(
-                "token",
-                json!({
-                    "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
-                    "device_code": self.device_code,
-                }),
-            )
-            .await?
-            {
+            let body = json!({
+                "grant_type": "urn:ietf:params:oauth:grant-type:device_code",
+                "device_code": self.device_code,
+            });
+            match post("token", body).await? {
                 Ok(payload) => {
-                    let tokens = Tokens::parse(&payload)?;
-                    write(&path, &tokens)?;
+                    write(&path, &Tokens::parse(&payload)?)?;
                     return Ok(path);
                 }
-                Err(code) if code == "authorization_pending" => {}
-                Err(code) if code == "slow_down" => self.interval += SLOW_DOWN,
-                Err(code) if code == "access_denied" => {
+                Err(c) if c == "authorization_pending" => {}
+                Err(c) if c == "slow_down" => self.interval += SLOW_DOWN,
+                Err(c) if c == "access_denied" => {
                     return Err("the OpenCode sign-in was denied in the browser".to_owned());
                 }
-                Err(code) if code == "expired_token" => {
-                    return Err("the OpenCode sign-in code expired; run nanocode login opencode again".to_owned());
-                }
-                Err(code) => return Err(format!("OpenCode Console refused the sign-in: {code}")),
+                Err(c) if c == "expired_token" => return Err(expired.to_owned()),
+                Err(c) => return Err(format!("OpenCode Console refused the sign-in: {c}")),
             }
         }
     }
@@ -199,7 +202,7 @@ pub(crate) struct Console {
 
 impl Console {
     pub(crate) fn saved() -> Result<Option<Arc<Self>>, String> {
-        let path = path()?;
+        let path = saved_path(SAVED)?;
         Ok(read(&path)?.map(|tokens| {
             Arc::new(Self {
                 path,
@@ -225,12 +228,12 @@ impl Console {
                     return Ok(Arc::from(current.access.as_str()));
                 }
                 let path = self.path.clone();
-                let saved = nanocode_platform::spawn_blocking(move || read(&path))
+                let on_disk = nanocode_platform::spawn_blocking(move || read(&path))
                     .await
-                    .map_err(|error| error.to_string())??;
-                if let Some(saved) = saved.filter(|saved| saved.refresh != stale && saved.fresh()) {
-                    let access = Arc::from(saved.access.as_str());
-                    self.tokens.set(saved);
+                    .map_err(|e| e.to_string())??;
+                if let Some(tokens) = on_disk.filter(|t| t.refresh != stale && t.fresh()) {
+                    let access = Arc::from(tokens.access.as_str());
+                    self.tokens.set(tokens);
                     return Ok(access);
                 }
                 let payload = post(
@@ -238,14 +241,14 @@ impl Console {
                     json!({ "grant_type": "refresh_token", "refresh_token": stale }),
                 )
                 .await?
-                .map_err(|code| {
-                    format!("OpenCode Console refused to refresh the sign-in ({code}); run nanocode login opencode again")
+                .map_err(|c| {
+                    format!("OpenCode Console refused to refresh the sign-in ({c}); run nanocode login opencode again")
                 })?;
                 let tokens = Tokens::parse(&payload)?;
                 let (path, saved) = (self.path.clone(), tokens.clone());
                 nanocode_platform::spawn_blocking(move || write(&path, &saved))
                     .await
-                    .map_err(|error| error.to_string())??;
+                    .map_err(|e| e.to_string())??;
                 let access = Arc::from(tokens.access.as_str());
                 self.tokens.set(tokens);
                 Ok(access)
@@ -255,10 +258,10 @@ impl Console {
 
     async fn rejected(&self, bearer: &str) -> Result<(), String> {
         let tokens = self.tokens.get();
-        if tokens.access != bearer {
-            return Ok(());
+        if tokens.access == bearer {
+            self.refresh(&tokens.refresh).await?;
         }
-        self.refresh(&tokens.refresh).await.map(drop)
+        Ok(())
     }
 
     pub(crate) fn openai_auth(self: &Arc<Self>) -> OpenAiAuth {
@@ -283,7 +286,7 @@ impl OpenAiAuthSource for ConsoleAuth {
                 .0
                 .access()
                 .await
-                .map_err(|error| OpenAiAuthError::LoginRequired(Arc::from(error)))?;
+                .map_err(|e| OpenAiAuthError::LoginRequired(Arc::from(e)))?;
             Ok(OpenAiAuthSnapshot::new(
                 OpenAiAuthMode::ApiKey,
                 access,
@@ -303,7 +306,7 @@ impl OpenAiAuthSource for ConsoleAuth {
             self.0
                 .rejected(&bearer)
                 .await
-                .map_err(|error| OpenAiAuthError::Refresh(Arc::from(error)))
+                .map_err(|e| OpenAiAuthError::Refresh(Arc::from(e)))
         })
     }
 }
@@ -322,12 +325,9 @@ impl Layer for ConsoleBearer {
                 .0
                 .access()
                 .await
-                .map_err(|error| layer::Error::new(error).unsent(true))?;
-            let mut value = nanocode_http::types::header::HeaderValue::from_str(&format!(
-                "Bearer {access}"
-            ))
-            .map_err(|error| layer::Error::new(error.to_string()).unsent(true))?;
-            value.set_sensitive(true);
+                .map_err(|e| layer::Error::new(e).unsent(true))?;
+            let value = bearer_header(&access, "OpenCode Console")
+                .map_err(|e| layer::Error::new(e).unsent(true))?;
             request
                 .headers
                 .insert(nanocode_http::types::header::AUTHORIZATION, value);

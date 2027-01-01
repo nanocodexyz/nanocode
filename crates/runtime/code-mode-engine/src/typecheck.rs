@@ -1553,7 +1553,7 @@ impl<'a> Checker<'a> {
         let len = self.pos.saturating_sub(start);
         if self.eat_p(b'=') {
             let rhs = self.check_expr()?;
-            let k = |o| self.toks.get(start + o).map(|t| &t.kind);
+            let k = |o: usize| self.toks.get(start + o).map(|t| &t.kind);
             if len == 1
                 && let Some(Ident(name)) = k(0)
                 && let Some(b) = self.lookup(name)

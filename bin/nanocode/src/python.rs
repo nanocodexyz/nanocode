@@ -18,8 +18,6 @@ use std::{
 use nanocode_compression::xz::{Action, Status, Stream};
 use psh_engine::util::{BlockingOptions, LocalBoxFuture, Mode, SyncCtx, UtilCtx, UtilEntry};
 
-/// `python3` and `python`, run by nanocode-python, a program of its own that is
-/// downloaded the first time a command needs it.
 pub const UTILITY: UtilEntry = UtilEntry {
     names: &["python3", "python"],
     mode: Mode::SandboxOnly,
@@ -30,14 +28,10 @@ pub const UTILITY: UtilEntry = UtilEntry {
 const PROGRAM: &str = "nanocode-python";
 const DIGEST: Option<&str> = option_env!("NANOCODE_PYTHON_SHA256");
 const RELEASE: &str = "https://github.com/nanocodexyz/nanocode/releases/download/nanocode-cli";
-const RELEASE_VAR: &str = "NANOCODE_RELEASE";
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(600);
 const CANCEL_POLL: Duration = Duration::from_millis(20);
 const UNPACK_CHUNK: usize = 1 << 20;
-const PIPE_CAPACITY_BYTES: usize = 1 << 16;
-const STDIN_CHUNKS_IN_FLIGHT: usize = 1;
-#[cfg(unix)]
-const EXECUTABLE: u32 = 0o755;
+const PIPE_CAPACITY: usize = 1 << 16;
 
 fn utility<'a>(ctx: &'a mut UtilCtx<'_>, argv: &'a [Vec<u8>]) -> LocalBoxFuture<'a, i32> {
     Box::pin(ctx.run_blocking(BlockingOptions { stdin: true }, argv.to_vec(), body))
@@ -50,44 +44,46 @@ fn body(ctx: &mut SyncCtx, argv: Vec<Vec<u8>>) -> i32 {
         return 1;
     };
     let program = match program() {
-        Ok(program) => program,
-        Err(error) => {
-            ctx.error(&error);
+        Ok(p) => p,
+        Err(e) => {
+            ctx.error(&e);
             return 1;
         }
     };
     let cwd = match native(ctx.cwd()) {
-        Ok(cwd) => cwd,
-        Err(error) => {
-            ctx.error(&format!("cannot start: {error}"));
+        Ok(c) => c,
+        Err(e) => {
+            ctx.error(&format!("cannot start: {e}"));
             return 1;
         }
     };
-    let mut command = Command::new(&program);
-    if let Some((name, arguments)) = argv.split_first() {
-        named(&mut command, name);
-        command.args(arguments.iter().map(|argument| os(argument)));
+    let mut cmd = Command::new(&program);
+    if let Some((name, args)) = argv.split_first() {
+        #[cfg(unix)]
+        cmd.arg0(os(name));
+        let _ = name;
+        cmd.args(args.iter().map(|a| os(a)));
     }
-    command
-        .env_clear()
-        .envs(ctx.env().iter().map(|(key, value)| (os(key), os(value))))
+    cmd.env_clear()
+        .envs(ctx.env().iter().map(|(k, v)| (os(k), os(v))))
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    let mut child = match command.spawn() {
-        Ok(child) => child,
-        Err(error) => {
-            ctx.error(&format!("cannot start {}: {error}", program.display()));
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(e) => {
+            ctx.error(&format!("cannot start {}: {e}", program.display()));
             return 1;
         }
     };
     let stdout = forward(child.stdout.take(), ctx.writer(1));
     let stderr = forward(child.stderr.take(), ctx.writer(2));
     let stop = ctx.canceller();
-    let status = match feed(ctx, &mut child, &*stop) {
-        Fed::Cancelled => None,
-        Fed::Ended => wait(&mut child, &*stop),
+    let status = if feed(ctx, &mut child, &*stop) {
+        None
+    } else {
+        wait(&mut child, &*stop)
     };
     let Some(status) = status else {
         drop(child.kill());
@@ -97,57 +93,38 @@ fn body(ctx: &mut SyncCtx, argv: Vec<Vec<u8>>) -> i32 {
     drop(stdout.join());
     drop(stderr.join());
     match status {
-        Ok(status) => exit_code(status),
-        Err(error) => {
-            ctx.error(&format!("cannot wait for {}: {error}", program.display()));
+        Ok(s) => exit_code(s),
+        Err(e) => {
+            ctx.error(&format!("cannot wait for {}: {e}", program.display()));
             1
         }
     }
 }
 
-#[cfg(unix)]
 fn os(bytes: &[u8]) -> OsString {
-    std::ffi::OsStr::from_bytes(bytes).to_owned()
-}
-
-#[cfg(not(unix))]
-fn os(bytes: &[u8]) -> OsString {
+    #[cfg(unix)]
+    return std::ffi::OsStr::from_bytes(bytes).to_owned();
+    #[cfg(not(unix))]
     String::from_utf8_lossy(bytes).into_owned().into()
 }
 
-#[cfg(unix)]
-fn named(command: &mut Command, name: &[u8]) {
-    command.arg0(os(name));
-}
-
-#[cfg(not(unix))]
-const fn named(_: &mut Command, _: &[u8]) {}
-
-#[cfg(unix)]
 fn exit_code(status: ExitStatus) -> i32 {
-    status
+    #[cfg(unix)]
+    return status
         .code()
-        .unwrap_or_else(|| 128 + status.signal().unwrap_or_default())
-}
-
-#[cfg(not(unix))]
-fn exit_code(status: ExitStatus) -> i32 {
+        .unwrap_or_else(|| 128 + status.signal().unwrap_or_default());
+    #[cfg(not(unix))]
     status.code().unwrap_or(1)
 }
 
-#[cfg(unix)]
 fn executable(path: &Path) -> std::io::Result<()> {
-    fs::set_permissions(path, fs::Permissions::from_mode(EXECUTABLE))
-}
-
-#[cfg(not(unix))]
-const fn executable(_: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-enum Fed {
-    Ended,
-    Cancelled,
+    #[cfg(unix)]
+    return fs::set_permissions(path, fs::Permissions::from_mode(0o755));
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+        Ok(())
+    }
 }
 
 fn forward(
@@ -155,102 +132,74 @@ fn forward(
     mut writer: psh_engine::util::SyncWriter,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
-        let Some(mut pipe) = pipe else {
-            return;
-        };
-        let mut chunk = vec![0; PIPE_CAPACITY_BYTES];
+        let Some(mut pipe) = pipe else { return };
+        let mut buf = vec![0; PIPE_CAPACITY];
         loop {
-            match pipe.read(&mut chunk) {
+            match pipe.read(&mut buf) {
                 Ok(0) => return,
-                Ok(read) => {
-                    if writer.write_all(&chunk[..read]).is_err() {
-                        return;
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                Ok(n) if writer.write_all(&buf[..n]).is_err() => return,
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
                 Err(_) => return,
             }
         }
     })
 }
 
-fn feed(ctx: &mut SyncCtx, child: &mut Child, stop: &dyn Fn() -> bool) -> Fed {
+fn feed(ctx: &mut SyncCtx, child: &mut Child, stop: &dyn Fn() -> bool) -> bool {
     let Some(mut pipe) = child.stdin.take() else {
-        return Fed::Ended;
+        return false;
     };
     if !ctx.stdin_readable() {
-        return Fed::Ended;
+        return false;
     }
-    let (chunks, received) = mpsc::sync_channel::<Vec<u8>>(STDIN_CHUNKS_IN_FLIGHT);
+    let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(1);
     thread::spawn(move || {
-        while let Ok(chunk) = received.recv() {
+        while let Ok(chunk) = rx.recv() {
             if pipe.write_all(&chunk).is_err() {
                 return;
             }
         }
     });
-    let mut chunk = vec![0; PIPE_CAPACITY_BYTES];
+    let mut buf = vec![0; PIPE_CAPACITY];
     loop {
         if !matches!(child.try_wait(), Ok(None)) {
-            return Fed::Ended;
+            return false;
         }
-        let read = match ctx.stdin().read(&mut chunk) {
-            Ok(0) => return Fed::Ended,
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted && stop() => {
-                return Fed::Cancelled;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => {
-                ctx.error(&format!("read error: {error}"));
-                return Fed::Ended;
+        let n = match ctx.stdin().read(&mut buf) {
+            Ok(0) => return false,
+            Ok(n) => n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted && stop() => return true,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => {
+                ctx.error(&format!("read error: {e}"));
+                return false;
             }
         };
-        match hand_over(&chunks, chunk[..read].to_vec(), child, stop) {
-            Handed::Taken => {}
-            Handed::Closed => return Fed::Ended,
-            Handed::Cancelled => return Fed::Cancelled,
+        let mut chunk = buf[..n].to_vec();
+        loop {
+            match tx.try_send(chunk) {
+                Ok(()) => break,
+                Err(mpsc::TrySendError::Disconnected(_)) => return false,
+                Err(mpsc::TrySendError::Full(back)) => chunk = back,
+            }
+            if stop() {
+                return true;
+            }
+            if !matches!(child.try_wait(), Ok(None)) {
+                return false;
+            }
+            thread::sleep(CANCEL_POLL);
         }
     }
 }
 
-enum Handed {
-    Taken,
-    Closed,
-    Cancelled,
-}
-
-fn hand_over(
-    chunks: &mpsc::SyncSender<Vec<u8>>,
-    mut chunk: Vec<u8>,
-    child: &mut Child,
-    stop: &dyn Fn() -> bool,
-) -> Handed {
-    loop {
-        match chunks.try_send(chunk) {
-            Ok(()) => return Handed::Taken,
-            Err(mpsc::TrySendError::Disconnected(_)) => return Handed::Closed,
-            Err(mpsc::TrySendError::Full(back)) => chunk = back,
-        }
-        if stop() {
-            return Handed::Cancelled;
-        }
-        if !matches!(child.try_wait(), Ok(None)) {
-            return Handed::Closed;
-        }
-        thread::sleep(CANCEL_POLL);
-    }
-}
-
-fn wait(
-    child: &mut Child,
-    stop: &dyn Fn() -> bool,
-) -> Option<std::io::Result<std::process::ExitStatus>> {
+fn wait(child: &mut Child, stop: &dyn Fn() -> bool) -> Option<std::io::Result<ExitStatus>> {
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Some(Ok(status)),
+            Ok(Some(s)) => return Some(Ok(s)),
             Ok(None) => {}
-            Err(error) => return Some(Err(error)),
+            Err(e) => return Some(Err(e)),
         }
         if stop() {
             return None;
@@ -259,65 +208,53 @@ fn wait(
     }
 }
 
-/// The program: in a release build the one whose SHA-256 the build recorded, kept in
-/// nanocode's home and downloaded from the release the first time; in any other build
-/// the one built beside this executable.
 fn program() -> Result<PathBuf, String> {
+    let suffix = std::env::consts::EXE_SUFFIX;
     let Some(digest) = DIGEST else {
         let beside = std::env::current_exe()
-            .map_err(|error| error.to_string())?
-            .with_file_name(format!("{PROGRAM}{}", std::env::consts::EXE_SUFFIX));
-        return if beside.is_file() {
-            Ok(beside)
-        } else {
-            Err(format!(
-                "this build of nanocode has no Python: build {PROGRAM} beside it (cargo build -p nanocode-python-cli)"
-            ))
-        };
+            .map_err(|e| e.to_string())?
+            .with_file_name(format!("{PROGRAM}{suffix}"));
+        return beside.is_file().then_some(beside).ok_or_else(|| {
+            format!("this build of nanocode has no Python: build {PROGRAM} beside it (cargo build -p nanocode-python-cli)")
+        });
     };
-    let home = nanocode_home::AgentHome::from_env().map_err(|error| error.to_string())?;
-    let directory = home.nanocode_home().join("bin");
-    let path = directory.join(format!(
-        "{PROGRAM}-{digest}{}",
-        std::env::consts::EXE_SUFFIX
-    ));
+    let dir = nanocode_home::AgentHome::from_env()
+        .map_err(|e| e.to_string())?
+        .nanocode_home()
+        .join("bin");
+    let path = dir.join(format!("{PROGRAM}-{digest}{suffix}"));
     if path.is_file() {
         return Ok(path);
     }
-    let release = std::env::var(RELEASE_VAR).unwrap_or_else(|_| RELEASE.to_owned());
+    let release = std::env::var("NANOCODE_RELEASE").unwrap_or_else(|_| RELEASE.to_owned());
     let url = format!("{release}/{PROGRAM}-{digest}.xz");
     let bytes = fetch(&url, digest).map_err(|reason| {
-        format!(
-            "Python is downloaded the first time a command runs it, and getting {url} failed: {reason}; connect to the network and run the command again"
-        )
+        format!("Python is downloaded the first time a command runs it, and getting {url} failed: {reason}; connect to the network and run the command again")
     })?;
-    let partial = directory.join(format!(".{PROGRAM}-{digest}.{}", std::process::id()));
-    let installed = fs::create_dir_all(&directory)
+    let partial = dir.join(format!(".{PROGRAM}-{digest}.{}", std::process::id()));
+    let installed = fs::create_dir_all(&dir)
         .and_then(|()| fs::write(&partial, &bytes))
         .and_then(|()| executable(&partial))
         .and_then(|()| fs::rename(&partial, &path));
-    if let Err(error) = installed {
+    if let Err(e) = installed {
         drop(fs::remove_file(&partial));
-        return Err(format!(
-            "cannot install Python at {}: {error}",
-            path.display()
-        ));
+        return Err(format!("cannot install Python at {}: {e}", path.display()));
     }
     Ok(path)
 }
 
 fn fetch(url: &str, digest: &str) -> Result<Vec<u8>, String> {
-    let response = nanocode_http::blocking::Client::builder()
+    let resp = nanocode_http::blocking::Client::builder()
         .timeout(DOWNLOAD_TIMEOUT)
         .build()
-        .and_then(|client| client.get(url).send())
+        .and_then(|c| c.get(url).send())
         .and_then(nanocode_http::blocking::Response::error_for_status)
         .and_then(nanocode_http::blocking::Response::bytes)
-        .map_err(|error| error.to_string())?;
-    let bytes = unpack(&response).map_err(|error| format!("it is not an xz stream ({error:?})"))?;
+        .map_err(|e| e.to_string())?;
+    let bytes = unpack(&resp).map_err(|e| format!("it is not an xz stream ({e:?})"))?;
     let found: String = nanocode_tempo::sha256(&bytes)
         .iter()
-        .map(|byte| format!("{byte:02x}"))
+        .map(|b| format!("{b:02x}"))
         .collect();
     if found == digest {
         Ok(bytes)

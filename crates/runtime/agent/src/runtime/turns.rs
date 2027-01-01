@@ -1,6 +1,7 @@
 use std::fmt;
 
 use super::{AgentRuntime, catalog_error};
+use crate::durability::facts::COMPLETION_REQUEST_PREFIX;
 use crate::{
     Agent, ExecutionPolicyDisposition, HarnessFamily, NanocodeError, PromptRequest,
     durability::{StoreError, TurnStatus},
@@ -8,7 +9,6 @@ use crate::{
     session_log::{TurnRecord, TurnState},
     turn_log::TurnLog,
 };
-use crate::durability::facts::COMPLETION_REQUEST_PREFIX;
 
 fn gate_error(error: StoreError) -> NanocodeError {
     NanocodeError::Backend {

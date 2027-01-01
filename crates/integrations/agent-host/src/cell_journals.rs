@@ -10,7 +10,8 @@ use nanocode_tool_host::embedded::HostFuture;
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
-    sync::{Arc, Weak},
+    fmt::Display,
+    sync::{Arc, LazyLock, Weak},
 };
 
 const VERSION: u32 = 2;
@@ -72,6 +73,22 @@ struct Link {
     update: CellJournalUpdate,
 }
 
+fn err_str(error: impl Display) -> String {
+    error.to_string()
+}
+
+fn state_id(session_id: &str) -> String {
+    format!("{session_id}:cells")
+}
+
+fn cell_key(cell_id: u64, seq: u64) -> String {
+    format!("{cell_id}/{seq}")
+}
+
+fn keeps_head() -> bool {
+    crate::sim::mutated(crate::sim::Mutation::CellJournalKeepsHead)
+}
+
 impl DurableCellJournals {
     pub(crate) fn new(store: SharedStore) -> Arc<Self> {
         Arc::new(Self {
@@ -82,54 +99,57 @@ impl DurableCellJournals {
 
     fn catalog(tools: &Arc<[Value]>) -> Result<EncodedPayload, String> {
         type Catalogs = Vec<(Weak<[Value]>, EncodedPayload)>;
-        static CATALOGS: std::sync::LazyLock<Atom<Catalogs>> =
-            std::sync::LazyLock::new(Atom::default);
-        let known = CATALOGS.read(|catalogs| {
-            catalogs
-                .iter()
+        static CATALOGS: LazyLock<Atom<Catalogs>> = LazyLock::new(Atom::default);
+        if let Some(catalog) = CATALOGS.read(|list| {
+            list.iter()
                 .find(|(held, _)| std::ptr::eq(held.as_ptr(), Arc::as_ptr(tools)))
-                .map(|(_, catalog)| catalog.clone())
-        });
-        if let Some(catalog) = known {
+                .map(|(_, c)| c.clone())
+        }) {
             return Ok(catalog);
         }
-        let catalog = EncodedPayload::encode(&**tools).map_err(|error| error.to_string())?;
-        CATALOGS.update(|catalogs| {
-            catalogs.retain(|(held, _)| held.strong_count() > 0);
-            catalogs.push((Arc::downgrade(tools), catalog.clone()));
+        let catalog = EncodedPayload::encode(&**tools).map_err(err_str)?;
+        CATALOGS.update(|list| {
+            list.retain(|(held, _)| held.strong_count() > 0);
+            list.push((Arc::downgrade(tools), catalog.clone()));
         });
         Ok(catalog)
     }
+
+    fn on_session<T, F>(&self, session_id: String, f: F) -> HostFuture<'static, Result<T, String>>
+    where
+        T: Send + 'static,
+        F: FnOnce(SharedStore, String, &mut Session) -> HostFuture<'_, Result<T, String>>
+            + Send
+            + 'static,
+    {
+        let (store, sessions) = (self.store.clone(), Arc::clone(&self.sessions));
+        Box::pin(async move {
+            let actor = get_session(&sessions, &session_id)?;
+            actor
+                .run(move |slot| f(store, session_id, slot))
+                .await
+                .map_err(err_str)?
+        })
+    }
 }
 
-fn session(
+fn get_session(
     sessions: &Atom<HashMap<String, Actor<Session>>>,
     session_id: &str,
 ) -> Result<Actor<Session>, String> {
-    let running = |sessions: &HashMap<String, Actor<Session>>| {
-        sessions
-            .get(session_id)
-            .filter(|session| !session.is_stopped())
-            .cloned()
+    let running = |map: &HashMap<String, Actor<Session>>| {
+        map.get(session_id).filter(|s| !s.is_stopped()).cloned()
     };
-    if let Some(session) = sessions.read(running) {
-        return Ok(session);
+    if let Some(s) = sessions.read(running) {
+        return Ok(s);
     }
-    let spawned = Actor::spawn(Session::Unread).map_err(|error| error.to_string())?;
-    Ok(sessions.update(|sessions| {
-        running(sessions).unwrap_or_else(|| {
-            sessions.insert(session_id.to_owned(), spawned.clone());
+    let spawned = Actor::spawn(Session::Unread).map_err(err_str)?;
+    Ok(sessions.update(|map| {
+        running(map).unwrap_or_else(|| {
+            map.insert(session_id.to_owned(), spawned.clone());
             spawned.clone()
         })
     }))
-}
-
-fn state_id(session_id: &str) -> String {
-    format!("{session_id}:cells")
-}
-
-fn key(cell_id: u64, seq: u64) -> String {
-    format!("{cell_id}/{seq}")
 }
 
 async fn chain(store: &SharedStore, state: &str, tip: String) -> Result<Vec<String>, String> {
@@ -138,8 +158,8 @@ async fn chain(store: &SharedStore, state: &str, tip: String) -> Result<Vec<Stri
         let link: Link = EncodedPayload::by_key(key)
             .load(&mut store.clone(), state)
             .await
-            .and_then(|payload| payload.decode())
-            .map_err(|error| error.to_string())?;
+            .and_then(|p| p.decode())
+            .map_err(err_str)?;
         match link.previous {
             Some(previous) => keys.push(previous),
             None => break,
@@ -168,7 +188,7 @@ async fn owned<'a>(
             .clone()
             .acquire(&state, OwnerId::new())
             .await
-            .map_err(|error| error.to_string())?;
+            .map_err(err_str)?;
         let head = match owned.state.payload.as_deref() {
             None => Head {
                 version: VERSION,
@@ -177,18 +197,17 @@ async fn owned<'a>(
                 stored: None,
             },
             Some(payload) => {
-                let versioned = serde_json::from_str::<Versioned>(payload)
-                    .map_err(|error| error.to_string())?
+                if serde_json::from_str::<Versioned>(payload)
+                    .map_err(err_str)?
                     .version
-                    .is_some();
-                if versioned {
-                    serde_json::from_str(payload).map_err(|error| error.to_string())?
+                    .is_some()
+                {
+                    serde_json::from_str(payload).map_err(err_str)?
                 } else {
                     Head {
                         version: VERSION,
                         cells: BTreeMap::new(),
-                        numbered: serde_json::from_str(payload)
-                            .map_err(|error| error.to_string())?,
+                        numbered: serde_json::from_str(payload).map_err(err_str)?,
                         stored: None,
                     }
                 }
@@ -200,11 +219,11 @@ async fn owned<'a>(
                 head.version
             ));
         }
-        let mut cells = head
+        let mut cells: BTreeMap<_, _> = head
             .numbered
             .into_iter()
-            .map(|(cell, seqs)| (cell, Cell::Numbered(seqs)))
-            .collect::<BTreeMap<_, _>>();
+            .map(|(c, seqs)| (c, Cell::Numbered(seqs)))
+            .collect();
         for (cell, tip) in head.cells {
             cells.insert(cell, Cell::Chained(chain(store, &state, tip).await?));
         }
@@ -226,21 +245,16 @@ async fn owned<'a>(
     }
 }
 
-/// Takes a session's cache out of its slot for one write, leaving the slot
-/// unread until the caller puts the cache back after the write succeeds. A
-/// commit can reach the store and still fail its caller (the caller's future is
-/// dropped while the shared store runs it, or the store reports an error after
-/// applying it), so a cache kept after a failed or abandoned write holds a
-/// revision and cells the store has moved past: every later write of the session
-/// conflicts, including the forget that keeps a restart from resuming the cell
-/// from an older journal and repeating its effects. The next write re-reads the
-/// head instead.
-const fn writing(slot: &mut Session) -> Session {
-    std::mem::replace(slot, Session::Unread)
-}
-
-fn keeps_head() -> bool {
-    crate::sim::mutated(crate::sim::Mutation::CellJournalKeepsHead)
+async fn write_slot<F>(slot: &mut Session, keep_on_err: bool, f: F) -> Result<(), String>
+where
+    F: for<'a> FnOnce(&'a mut Session) -> HostFuture<'a, Result<(), String>>,
+{
+    let mut session = std::mem::replace(slot, Session::Unread);
+    let res = f(&mut session).await;
+    if res.is_ok() || keep_on_err {
+        *slot = session;
+    }
+    res
 }
 
 async fn replace(
@@ -270,7 +284,7 @@ async fn replace(
             }
         }
     }
-    let payload = serde_json::to_string(&head).map_err(|error| error.to_string())?;
+    let payload = serde_json::to_string(&head).map_err(err_str)?;
     let committed = store
         .clone()
         .commit(
@@ -286,7 +300,7 @@ async fn replace(
             },
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(err_str)?;
     owned.state = StoredState {
         revision: committed.revision,
         payload: Some(payload),
@@ -296,7 +310,7 @@ async fn replace(
 
 fn blanked(cell_id: u64, cell: Cell) -> Vec<StoreRecord> {
     let keys = match cell {
-        Cell::Numbered(seqs) => seqs.into_iter().map(|seq| key(cell_id, seq)).collect(),
+        Cell::Numbered(seqs) => seqs.into_iter().map(|seq| cell_key(cell_id, seq)).collect(),
         Cell::Chained(keys) => keys,
     };
     keys.into_iter()
@@ -313,7 +327,7 @@ fn settlement(update: &CellJournalUpdate) -> Settle {
     let completed = update
         .calls
         .iter()
-        .all(|call| matches!(call.state, JournaledCallState::Completed { .. }));
+        .all(|c| matches!(c.state, JournaledCallState::Completed { .. }));
     if dropped || !completed {
         Settle::Durable
     } else {
@@ -342,7 +356,7 @@ async fn append(
                 store
                     .pool(&state_id(&update.session_id), pooled)
                     .await
-                    .map_err(|error| error.to_string())?;
+                    .map_err(err_str)?;
             }
             (Vec::new(), Some(catalog.key().to_owned()))
         }
@@ -362,7 +376,7 @@ async fn append(
         catalog,
         update,
     })
-    .map_err(|error| error.to_string())?;
+    .map_err(err_str)?;
     keys.push(link.key().to_owned());
     link.stage(&mut records);
     cells.insert(cell_id, Cell::Chained(keys));
@@ -380,72 +394,42 @@ async fn append(
 
 impl CellJournalSink for DurableCellJournals {
     fn save(&self, mut update: CellJournalUpdate) -> HostFuture<'static, Result<(), String>> {
-        let store = self.store.clone();
-        let sessions = Arc::clone(&self.sessions);
         let settle = settlement(&update);
         let catalog = update
             .header
             .as_mut()
-            .map(|header| Self::catalog(&std::mem::take(&mut header.tools)));
-        Box::pin(async move {
-            let session = session(&sessions, &update.session_id)?;
-            let ran = session.run(move |slot| {
-                Box::pin(async move {
-                    let mut session = writing(slot);
-                    let saved = append(&store, &mut session, update, catalog, settle).await;
-                    if saved.is_ok() || keeps_head() {
-                        *slot = session;
-                    }
-                    saved
-                })
-            });
-            ran.await.map_err(|stopped| stopped.to_string())?
+            .map(|h| Self::catalog(&std::mem::take(&mut h.tools)));
+        self.on_session(update.session_id.clone(), move |store, _, slot| {
+            Box::pin(write_slot(slot, keeps_head(), move |s| {
+                Box::pin(async move { append(&store, s, update, catalog, settle).await })
+            }))
         })
     }
 
     fn forget(&self, session_id: &str, cell_id: u64) -> HostFuture<'static, ()> {
-        let store = self.store.clone();
-        let sessions = Arc::clone(&self.sessions);
-        let session_id = session_id.to_owned();
-        Box::pin(async move {
-            let ran = session(&sessions, &session_id).map(|session| {
-                session.run(move |slot| {
-                    Box::pin(async move {
-                        let mut session = writing(slot);
-                        let forgotten = async {
-                            let (owned, cells, _, stored) =
-                                owned(&store, &session_id, &mut session).await?;
-                            let Some(cell) = cells.remove(&cell_id) else {
-                                return Ok(());
-                            };
-                            let records = blanked(cell_id, cell);
-                            replace(
-                                &store,
-                                &session_id,
-                                owned,
-                                cells,
-                                stored.as_deref(),
-                                &records,
-                                Settle::Ordered,
-                            )
-                            .await
-                        };
-                        let forgotten = forgotten.await;
-                        if forgotten.is_ok() || keeps_head() {
-                            *slot = session;
-                        }
-                        forgotten
-                    })
-                })
-            });
-            let forgotten = match ran {
-                Ok(ran) => ran
+        let fut = self.on_session(session_id.to_owned(), move |store, sid, slot| {
+            Box::pin(write_slot(slot, keeps_head(), move |s| {
+                Box::pin(async move {
+                    let (owned, cells, _, stored) = owned(&store, &sid, s).await?;
+                    let Some(cell) = cells.remove(&cell_id) else {
+                        return Ok(());
+                    };
+                    let records = blanked(cell_id, cell);
+                    replace(
+                        &store,
+                        &sid,
+                        owned,
+                        cells,
+                        stored.as_deref(),
+                        &records,
+                        Settle::Ordered,
+                    )
                     .await
-                    .map_err(|stopped| stopped.to_string())
-                    .and_then(|forgotten| forgotten),
-                Err(error) => Err(error),
-            };
-            if let Err(error) = forgotten {
+                })
+            }))
+        });
+        Box::pin(async move {
+            if let Err(error) = fut.await {
                 nanocode_trace::warn!(cell_id, %error, "a Code Mode cell journal could not be forgotten");
             }
         })
@@ -460,13 +444,8 @@ impl CellJournalSink for DurableCellJournals {
         &self,
         session_id: &str,
     ) -> HostFuture<'static, Result<(Vec<CellJournal>, bool), String>> {
-        let store = self.store.clone();
-        let sessions = Arc::clone(&self.sessions);
-        let session_id = session_id.to_owned();
-        Box::pin(async move {
-            let ran = session(&sessions, &session_id)?
-                .run(move |session| Box::pin(load(store, session_id, session)));
-            ran.await.map_err(|stopped| stopped.to_string())?
+        self.on_session(session_id.to_owned(), |store, sid, slot| {
+            Box::pin(load(store, sid, slot))
         })
     }
 
@@ -475,24 +454,16 @@ impl CellJournalSink for DurableCellJournals {
         session_id: &str,
         stored: String,
     ) -> HostFuture<'static, Result<(), String>> {
-        let store = self.store.clone();
-        let sessions = Arc::clone(&self.sessions);
-        let session_id = session_id.to_owned();
-        Box::pin(async move {
-            let ran = session(&sessions, &session_id)?
-                .run(move |slot| Box::pin(save_stored(store, session_id, stored, slot)));
-            ran.await.map_err(|stopped| stopped.to_string())?
+        self.on_session(session_id.to_owned(), move |store, sid, slot| {
+            Box::pin(write_slot(slot, false, move |s| {
+                Box::pin(async move { save_stored(&store, &sid, stored, s).await })
+            }))
         })
     }
 
     fn load_stored(&self, session_id: &str) -> HostFuture<'static, Result<Option<String>, String>> {
-        let store = self.store.clone();
-        let sessions = Arc::clone(&self.sessions);
-        let session_id = session_id.to_owned();
-        Box::pin(async move {
-            let ran = session(&sessions, &session_id)?
-                .run(move |session| Box::pin(load_stored(store, session_id, session)));
-            ran.await.map_err(|stopped| stopped.to_string())?
+        self.on_session(session_id.to_owned(), |store, sid, slot| {
+            Box::pin(load_stored(store, sid, slot))
         })
     }
 }
@@ -510,43 +481,31 @@ async fn load(
         let mut updates = Vec::new();
         match cell {
             Cell::Numbered(seqs) => {
-                let keys = seqs
-                    .iter()
-                    .map(|seq| key(*cell_id, *seq))
-                    .collect::<Vec<_>>();
+                let keys: Vec<_> = seqs.iter().map(|seq| cell_key(*cell_id, *seq)).collect();
                 let values = store
                     .clone()
                     .read_records(&state, &keys)
                     .await
-                    .map_err(|error| error.to_string())?;
-                for value in values
-                    .into_iter()
-                    .flatten()
-                    .filter(|value| !value.is_empty())
-                {
-                    updates.push(
-                        serde_json::from_str::<CellJournalUpdate>(&value)
-                            .map_err(|error| error.to_string())?,
-                    );
+                    .map_err(err_str)?;
+                for value in values.into_iter().flatten().filter(|v| !v.is_empty()) {
+                    updates
+                        .push(serde_json::from_str::<CellJournalUpdate>(&value).map_err(err_str)?);
                 }
             }
             Cell::Chained(keys) => {
-                let links = keys
-                    .iter()
-                    .map(|key| EncodedPayload::by_key(key))
-                    .collect::<Vec<_>>();
-                let loaded = EncodedPayload::load_many(&links, &mut store.clone(), &state)
+                let links: Vec<_> = keys.iter().map(|k| EncodedPayload::by_key(k)).collect();
+                for payload in EncodedPayload::load_many(&links, &mut store.clone(), &state)
                     .await
-                    .map_err(|error| error.to_string())?;
-                for payload in loaded {
-                    let mut link: Link = payload.decode().map_err(|error| error.to_string())?;
+                    .map_err(err_str)?
+                {
+                    let mut link: Link = payload.decode().map_err(err_str)?;
                     if let (Some(header), Some(catalog)) = (&mut link.update.header, &link.catalog)
                     {
                         header.tools = EncodedPayload::by_key(catalog)
                             .load(&mut store.clone(), &state)
                             .await
-                            .and_then(|payload| payload.decode())
-                            .map_err(|error| error.to_string())?;
+                            .and_then(|p| p.decode())
+                            .map_err(err_str)?;
                     }
                     updates.push(link.update);
                 }
@@ -558,45 +517,38 @@ async fn load(
 }
 
 async fn save_stored(
-    store: SharedStore,
-    session_id: String,
+    store: &SharedStore,
+    session_id: &str,
     stored: String,
-    slot: &mut Session,
+    session: &mut Session,
 ) -> Result<(), String> {
-    let mut session = writing(slot);
-    let written = async {
-        let (owned, cells, _, saved) = owned(&store, &session_id, &mut session).await?;
-        let mut payload = EncodedPayload::from_json(stored.into());
-        if saved.as_deref() == Some(payload.key()) {
-            return Ok(());
-        }
-        let mut records = Vec::new();
-        if let Some(previous) = saved.clone() {
-            records.push(StoreRecord {
-                key: previous,
-                value: Default::default(),
-            });
-        }
-        let key = payload.key().to_owned();
-        payload.stage(&mut records);
-        replace(
-            &store,
-            &session_id,
-            owned,
-            cells,
-            Some(&key),
-            &records,
-            Settle::Ordered,
-        )
-        .await?;
-        *saved = Some(key);
-        Ok(())
+    let (owned, cells, _, saved) = owned(store, session_id, session).await?;
+    let mut payload = EncodedPayload::from_json(stored.into());
+    if saved.as_deref() == Some(payload.key()) {
+        return Ok(());
     }
-    .await;
-    if written.is_ok() {
-        *slot = session;
-    }
-    written
+    let mut records = saved
+        .clone()
+        .map(|key| StoreRecord {
+            key,
+            value: Default::default(),
+        })
+        .into_iter()
+        .collect::<Vec<_>>();
+    let key = payload.key().to_owned();
+    payload.stage(&mut records);
+    replace(
+        store,
+        session_id,
+        owned,
+        cells,
+        Some(&key),
+        &records,
+        Settle::Ordered,
+    )
+    .await?;
+    *saved = Some(key);
+    Ok(())
 }
 
 async fn load_stored(
@@ -611,7 +563,7 @@ async fn load_stored(
     EncodedPayload::by_key(&key)
         .load(&mut store.clone(), &state_id(&session_id))
         .await
-        .and_then(|payload| payload.json().map(str::to_owned))
+        .and_then(|p| p.json().map(str::to_owned))
         .map(Some)
-        .map_err(|error| error.to_string())
+        .map_err(err_str)
 }

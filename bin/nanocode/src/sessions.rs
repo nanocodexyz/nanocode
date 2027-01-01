@@ -4,7 +4,7 @@ use nanocode::durability::{SessionSummary, TranscriptItem};
 use nanocode_executor::JoinHandle;
 use nanocode_tui::{
     picker::{Picker, PickerItem},
-    transcript::{CellKind, ToolStatus, Transcript},
+    transcript::{CellKind, NoticeLevel, ToolStatus, Transcript},
 };
 
 use crate::rex::{self, LiveSessions};
@@ -28,7 +28,7 @@ impl SessionPicker {
     pub(crate) fn session_id(&self, index: usize) -> Option<&str> {
         self.sessions
             .get(index)
-            .map(|session| session.record.session_id.as_str())
+            .map(|s| s.record.session_id.as_str())
     }
 
     pub(crate) async fn refresh_live(&mut self, picker: &mut Picker) -> bool {
@@ -49,10 +49,10 @@ impl SessionPicker {
             }
         };
         picker.update_details(|index, detail| {
-            let windows = live
+            let windows: Vec<_> = live
                 .windows(self.session_id(index)?)
                 .map(|window| format!("Rex tab {window:?}"))
-                .collect::<Vec<_>>();
+                .collect();
             (!windows.is_empty()).then(|| format!("{} · {detail}", windows.join(" · ")))
         })
     }
@@ -61,15 +61,12 @@ impl SessionPicker {
 pub fn age(updated_at_ms: u64) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        });
-    let seconds = now.saturating_sub(updated_at_ms) / 1000;
-    match seconds {
-        0..60 => format!("{seconds}s ago"),
-        60..3600 => format!("{}m ago", seconds / 60),
-        3600..86_400 => format!("{}h ago", seconds / 3600),
-        _ => format!("{}d ago", seconds / 86_400),
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
+    match now.saturating_sub(updated_at_ms) / 1000 {
+        s @ 0..60 => format!("{s}s ago"),
+        s @ 60..3600 => format!("{}m ago", s / 60),
+        s @ 3600..86_400 => format!("{}h ago", s / 3600),
+        s => format!("{}d ago", s / 86_400),
     }
 }
 
@@ -77,11 +74,11 @@ pub fn title(session: &SessionSummary) -> String {
     session
         .record
         .title
-        .clone()
-        .or_else(|| session.preview.clone())
-        .map(|text| text.lines().next().unwrap_or_default().to_owned())
+        .as_deref()
+        .or(session.preview.as_deref())
+        .and_then(|text| text.lines().next())
         .filter(|text| !text.trim().is_empty())
-        .unwrap_or_else(|| "(no prompt yet)".into())
+        .map_or_else(|| "(no prompt yet)".into(), str::to_owned)
 }
 
 pub fn model(record: &nanocode::durability::SessionRecord) -> String {
@@ -123,7 +120,7 @@ pub fn replay(transcript: &mut Transcript, history: Vec<TranscriptItem>) {
         match item {
             TranscriptItem::User(text) if text.trim_start().starts_with("<turn_aborted>") => {
                 transcript.push(CellKind::Notice(
-                    nanocode_tui::transcript::NoticeLevel::Warning,
+                    NoticeLevel::Warning,
                     "turn interrupted".to_owned(),
                 ));
             }
@@ -142,33 +139,36 @@ pub fn replay(transcript: &mut Transcript, history: Vec<TranscriptItem>) {
             TranscriptItem::Assistant(text) => {
                 transcript.push(CellKind::Assistant(text));
             }
-            TranscriptItem::Reasoning(text) => {
-                if !text.trim().is_empty() {
-                    transcript.push(CellKind::Reasoning(text));
-                }
+            TranscriptItem::Reasoning(text) if !text.trim().is_empty() => {
+                transcript.push(CellKind::Reasoning(text));
             }
+            TranscriptItem::Reasoning(_) => {}
             TranscriptItem::Tool {
                 call_id,
                 name,
                 arguments,
                 parent_call_id,
-            } => mapper.replay_tool_call(
-                transcript,
-                &call_id,
-                &name,
-                &arguments,
-                parent_call_id.as_deref(),
-            ),
+            } => {
+                mapper.replay_tool_call(
+                    transcript,
+                    &call_id,
+                    &name,
+                    &arguments,
+                    parent_call_id.as_deref(),
+                );
+            }
             TranscriptItem::ToolResult {
                 call_id,
                 output,
                 outcome,
-            } => mapper.replay_tool_result(
-                transcript,
-                &call_id,
-                output,
-                matches!(outcome, nanocode::agent::session::ToolOutcome::Failed),
-            ),
+            } => {
+                mapper.replay_tool_result(
+                    transcript,
+                    &call_id,
+                    output,
+                    matches!(outcome, nanocode::agent::session::ToolOutcome::Failed),
+                );
+            }
         }
     }
     transcript.finish_running_tools(ToolStatus::Completed);

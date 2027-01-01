@@ -33,12 +33,10 @@ struct Payload<'a> {
 
 impl Payload<'_> {
     fn key(&self) -> Cow<'_, str> {
-        match &self.item_id {
-            Some(id) => Cow::Borrowed(id),
-            None => Cow::Owned(match self.model_call_index {
-                Some(index) => format!("call-{index}"),
-                None => "call-null".to_owned(),
-            }),
+        match (&self.item_id, self.model_call_index) {
+            (Some(id), _) => Cow::Borrowed(id),
+            (None, Some(index)) => Cow::Owned(format!("call-{index}")),
+            (None, None) => Cow::Borrowed("call-null"),
         }
     }
 }
@@ -46,12 +44,7 @@ impl Payload<'_> {
 struct Pipe {
     call: Option<u64>,
     written: Vec<u8>,
-    replay: Option<Replay>,
-}
-
-struct Replay {
-    shown: Vec<u8>,
-    matched: usize,
+    replay: Option<(Vec<u8>, usize)>,
 }
 
 pub struct Printer<O> {
@@ -92,26 +85,24 @@ impl<O: Write> Printer<O> {
     }
 
     pub fn event(&mut self, event: &AgentEvent, delta: Option<TextDeltaRef<'_>>) -> io::Result<()> {
-        if !matches!(
-            event.kind,
+        match event.kind {
+            AgentEventKind::ModelAttemptRetrying => {
+                let payload =
+                    serde_json::from_str::<Value>(event.payload.get()).unwrap_or_default();
+                return self.retrying(&payload);
+            }
             AgentEventKind::ReasoningSummaryDelta
-                | AgentEventKind::AssistantDelta
-                | AgentEventKind::AssistantMessage
-                | AgentEventKind::ToolCall
-                | AgentEventKind::RunError
-                | AgentEventKind::ModelAttemptRetrying
-        ) {
-            return Ok(());
-        }
-        if event.kind == AgentEventKind::ModelAttemptRetrying {
-            let payload = serde_json::from_str::<Value>(event.payload.get()).unwrap_or_default();
-            return self.retrying(&payload);
+            | AgentEventKind::AssistantDelta
+            | AgentEventKind::AssistantMessage
+            | AgentEventKind::ToolCall
+            | AgentEventKind::RunError => {}
+            _ => return Ok(()),
         }
         let payload = match delta {
-            Some(delta) => Payload {
-                text: Some(delta.text),
-                item_id: delta.item_id,
-                model_call_index: Some(delta.model_call_index.into()),
+            Some(d) => Payload {
+                text: Some(d.text),
+                item_id: d.item_id,
+                model_call_index: Some(d.model_call_index.into()),
                 ..Payload::default()
             },
             None => serde_json::from_str::<Payload>(event.payload.get()).unwrap_or_default(),
@@ -136,18 +127,15 @@ impl<O: Write> Printer<O> {
             AgentEventKind::ToolCall => {
                 self.notice(&format!("· {}", payload.tool.as_deref().unwrap_or("tool")))
             }
-            AgentEventKind::RunError
-                if payload.observational.as_ref() == Some(&Value::Bool(true)) =>
-            {
-                self.notice(&format!(
+            AgentEventKind::RunError if payload.observational == Some(Value::Bool(true)) => self
+                .notice(&format!(
                     "warning: {}",
                     payload
                         .error
                         .as_ref()
                         .and_then(Value::as_str)
                         .unwrap_or_default()
-                ))
-            }
+                )),
             _ => Ok(()),
         }
     }
@@ -168,27 +156,24 @@ impl<O: Write> Printer<O> {
 
     fn retrying(&mut self, payload: &Value) -> io::Result<()> {
         let call = payload["model_call_index"].as_u64();
-        let dead: Vec<String> = self
-            .calls
-            .iter()
-            .filter(|(_, owner)| **owner == call)
-            .map(|(key, _)| key.clone())
-            .collect();
         let mut shown = false;
-        for key in dead {
-            self.calls.remove(&key);
-            shown |= self.streamed.remove(&key);
-        }
+        self.calls.retain(|key, owner| {
+            let dead = *owner == call;
+            if dead {
+                shown |= self.streamed.remove(key);
+            }
+            !dead
+        });
         let notice = crate::events::retry_notice(payload);
         if let Some(pipe) = &mut self.pipe {
             if pipe.call == call {
-                let shown = match pipe.replay.take() {
-                    Some(replay) => replay.shown,
-                    None => std::mem::take(&mut pipe.written),
-                };
+                let prev = pipe
+                    .replay
+                    .take()
+                    .map_or_else(|| std::mem::take(&mut pipe.written), |(s, _)| s);
                 pipe.written.clear();
-                if !shown.is_empty() {
-                    pipe.replay = Some(Replay { shown, matched: 0 });
+                if !prev.is_empty() {
+                    pipe.replay = Some((prev, 0));
                     if matches!(self.block, Some(Block::Answer(_))) {
                         self.block = None;
                         self.open = false;
@@ -197,13 +182,12 @@ impl<O: Write> Printer<O> {
             }
             return self.notice(&format!("nanocode: {notice}"));
         }
-        if shown {
-            self.notice(&format!(
-                "nanocode: {notice}; the partial reply above is discarded"
-            ))
+        let suffix = if shown {
+            "; the partial reply above is discarded"
         } else {
-            self.notice(&format!("nanocode: {notice}"))
-        }
+            ""
+        };
+        self.notice(&format!("nanocode: {notice}{suffix}"))
     }
 
     fn answer(&mut self, key: &str, call: Option<u64>, text: &str) -> io::Result<()> {
@@ -232,13 +216,13 @@ impl<O: Write> Printer<O> {
             return self.answers.write_all(bytes);
         };
         pipe.written.extend_from_slice(bytes);
-        let Some(replay) = &mut pipe.replay else {
+        let Some((shown, matched)) = &mut pipe.replay else {
             return self.answers.write_all(bytes);
         };
-        let rest = &replay.shown[replay.matched..];
+        let rest = &shown[*matched..];
         let same = rest.iter().zip(bytes).take_while(|(a, b)| a == b).count();
         if same == bytes.len() {
-            replay.matched += same;
+            *matched += same;
             Ok(())
         } else if same == rest.len() {
             pipe.replay = None;
@@ -249,15 +233,14 @@ impl<O: Write> Printer<O> {
     }
 
     fn settle(&mut self) -> io::Result<()> {
-        match self.pipe.as_ref().and_then(|pipe| pipe.replay.as_ref()) {
-            Some(replay) if replay.matched < replay.shown.len() => self.diverge(),
-            _ => {
-                if let Some(pipe) = &mut self.pipe {
-                    pipe.replay = None;
-                }
-                Ok(())
-            }
+        if matches!(self.pipe.as_ref().and_then(|p| p.replay.as_ref()), Some((s, m)) if *m < s.len())
+        {
+            return self.diverge();
         }
+        if let Some(pipe) = &mut self.pipe {
+            pipe.replay = None;
+        }
+        Ok(())
     }
 
     fn diverge(&mut self) -> io::Result<()> {
@@ -267,7 +250,7 @@ impl<O: Write> Printer<O> {
         if pipe
             .replay
             .take()
-            .is_some_and(|replay| !replay.shown.ends_with(b"\n"))
+            .is_some_and(|(shown, _)| !shown.ends_with(b"\n"))
         {
             self.answers.write_all(b"\n")?;
         }
@@ -312,9 +295,7 @@ impl<O: Write> Printer<O> {
                 }
                 self.notices.push(b'\n');
             }
-            Some(Block::Answer(_)) if self.open => {
-                self.emit(b"\n")?;
-            }
+            Some(Block::Answer(_)) if self.open => self.emit(b"\n")?,
             _ => {}
         }
         self.block = None;

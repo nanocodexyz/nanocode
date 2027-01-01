@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{BTreeMap, HashMap, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -7,8 +7,10 @@ use std::{
 };
 
 use nanocode_sync::{Atom, Signal};
+use nanocode_trace::Instrument;
+use serde_json::Value;
 
-use crate::FileAccess;
+use crate::{CodeModeToolPolicy, FileAccess};
 
 type OriginKey = Option<Arc<str>>;
 
@@ -161,7 +163,56 @@ impl GateState {
 }
 
 impl AdmissionGate {
-    pub(super) async fn admit(&self, access: FileAccess, origin: Option<&str>) -> Admission<'_> {
+    pub(super) async fn admit_paths(
+        &self,
+        policies: &[Arc<dyn CodeModeToolPolicy>],
+        name: &str,
+        input: &Value,
+        origin: Option<&str>,
+        span: &nanocode_trace::Span,
+    ) -> (Vec<Admission<'_>>, Vec<String>) {
+        let queued_at = nanocode_platform::now();
+        let mut paths = BTreeMap::<String, bool>::new();
+        for access in policies
+            .iter()
+            .flat_map(|policy| policy.file_access(name, input))
+        {
+            let (path, writes) = match access {
+                FileAccess::Read(path) => (path, false),
+                FileAccess::Write(path) => (path, true),
+            };
+            *paths.entry(path).or_default() |= writes;
+        }
+        let written = paths
+            .iter()
+            .filter(|(_, writes)| **writes)
+            .map(|(path, _)| path.clone())
+            .collect();
+        span.record(
+            "tool.admission",
+            match paths.values().max() {
+                None => "free",
+                Some(false) => "shared",
+                Some(true) => "exclusive",
+            },
+        );
+        let mut admissions = Vec::with_capacity(paths.len());
+        for (path, writes) in paths {
+            let access = if writes {
+                FileAccess::Write(path)
+            } else {
+                FileAccess::Read(path)
+            };
+            admissions.push(self.admit(access, origin).instrument(span.clone()).await);
+        }
+        span.record(
+            "tool.admission.wait_ns",
+            u64::try_from(nanocode_platform::elapsed(queued_at).as_nanos()).unwrap_or(u64::MAX),
+        );
+        (admissions, written)
+    }
+
+    async fn admit(&self, access: FileAccess, origin: Option<&str>) -> Admission<'_> {
         let (path, exclusive) = match access {
             FileAccess::Read(path) => (path, false),
             FileAccess::Write(path) => (path, true),
@@ -183,7 +234,7 @@ impl AdmissionGate {
                 .get(&path)
                 .is_none_or(|held| held.waiting.is_empty() && held.admits(exclusive));
             if free {
-                Entry::Admitted(state.admit(&path, token, exclusive, &origin))
+                Some(state.admit(&path, token, exclusive, &origin))
             } else {
                 state
                     .paths
@@ -196,12 +247,12 @@ impl AdmissionGate {
                         origin: origin.clone(),
                         admitted: Arc::clone(&admitted),
                     });
-                Entry::Wait
+                None
             }
         });
         match entry {
-            Entry::Admitted(epoch) => admission.epoch = epoch,
-            Entry::Wait => admitted.wait().await,
+            Some(epoch) => admission.epoch = epoch,
+            None => admitted.wait().await,
         }
         admission
     }
@@ -227,20 +278,20 @@ impl AdmissionGate {
                     yielded: true,
                 },
             );
-            let released = state
+            let released: Vec<_> = state
                 .paths
                 .iter_mut()
                 .filter_map(|(path, held)| {
                     held.shared -= held.holders.remove(&key)?;
                     Some(Arc::clone(path))
                 })
-                .collect::<Vec<_>>();
+                .collect();
             released
                 .iter()
                 .flat_map(|path| state.advance(path))
-                .collect::<Vec<_>>()
+                .collect()
         });
-        admitted.iter().for_each(|admitted| admitted.fire());
+        admitted.iter().for_each(|signal| signal.fire());
     }
 
     fn release(&self, path: &Arc<str>, token: u64, origin: &OriginKey, epoch: Option<u64>) {
@@ -256,11 +307,6 @@ impl AdmissionGate {
             }
             state.advance(path)
         });
-        admitted.iter().for_each(|admitted| admitted.fire());
+        admitted.iter().for_each(|signal| signal.fire());
     }
-}
-
-enum Entry {
-    Admitted(Option<u64>),
-    Wait,
 }

@@ -1,13 +1,14 @@
 use crate::{
     Bridge, EDGE_EXTENSION_ID, EDGE_ORIGIN, EXTENSION_ID, Error, ORIGIN,
     bridge::{host_path, live_record, random_prefix, started_path},
-    native::{frame, read_body, standalone_reply, write_body},
+    link::REDIAL,
     steps::Tabs,
 };
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
+    os::unix::net::UnixStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
@@ -19,10 +20,67 @@ use std::{
     time::{Duration, Instant},
 };
 
+pub const MAX_NATIVE: usize = 8 * 1024 * 1024;
+pub const MAX_RESPONSE: usize = 1024 * 1024;
+
 const RESPONSES: usize = 256;
+const OUTGOING: usize = 64;
+const HOST_LINES: usize = 64;
 const RPC_TIMEOUT: Duration = Duration::from_secs(15);
 const MAX_FROM_BROWSER: usize = 64 * 1024 * 1024;
 const ID_PEEK: usize = 256;
+
+fn read_exact_len(reader: &mut impl Read) -> io::Result<usize> {
+    let mut length = [0; 4];
+    reader.read_exact(&mut length)?;
+    Ok(u32::from_ne_bytes(length) as usize)
+}
+
+fn read_bytes(reader: &mut impl Read, size: usize) -> io::Result<Vec<u8>> {
+    let mut body = Vec::new();
+    if reader.take(size as u64).read_to_end(&mut body)? != size {
+        return Err(io::ErrorKind::UnexpectedEof.into());
+    }
+    Ok(body)
+}
+
+pub fn read_body(reader: &mut impl Read) -> io::Result<Vec<u8>> {
+    let size = read_exact_len(reader)?;
+    if size > MAX_NATIVE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "native message exceeds 8 MiB",
+        ));
+    }
+    read_bytes(reader, size)
+}
+
+pub fn write_body(writer: &mut impl Write, body: &[u8]) -> io::Result<()> {
+    writer.write_all(&(body.len() as u32).to_ne_bytes())?;
+    writer.write_all(body)?;
+    writer.flush()
+}
+
+fn frame(value: &Value) -> io::Result<Vec<u8>> {
+    let body = serde_json::to_vec(value)?;
+    if body.len() > MAX_RESPONSE {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "native response exceeds 1 MiB",
+        ));
+    }
+    Ok(body)
+}
+
+pub fn standalone_reply(message: &Value) -> Option<Value> {
+    let id = message.get("id").filter(|id| !id.is_null())?;
+    message["method"].as_str()?;
+    Some(if message["method"] == "ping" {
+        json!({"jsonrpc":"2.0","id":id,"result":{}})
+    } else {
+        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not found"}})
+    })
+}
 
 #[derive(Debug)]
 pub(crate) struct Unanswered(String);
@@ -41,22 +99,17 @@ enum Incoming {
 }
 
 fn read_incoming(reader: &mut impl Read, max: usize) -> io::Result<Incoming> {
-    let mut length = [0; 4];
-    reader.read_exact(&mut length)?;
-    let size = u32::from_ne_bytes(length) as usize;
-    let mut body = Vec::new();
+    let size = read_exact_len(reader)?;
     if size <= max {
-        if reader.take(size as u64).read_to_end(&mut body)? != size {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        return Ok(Incoming::Message(body));
+        return Ok(Incoming::Message(read_bytes(reader, size)?));
     }
-    reader.take(ID_PEEK as u64).read_to_end(&mut body)?;
-    let rest = (size - body.len()) as u64;
+    let mut head = Vec::new();
+    reader.take(ID_PEEK as u64).read_to_end(&mut head)?;
+    let rest = (size - head.len()) as u64;
     if io::copy(&mut reader.take(rest), &mut io::sink())? != rest {
         return Err(io::ErrorKind::UnexpectedEof.into());
     }
-    Ok(Incoming::Oversized { head: body, size })
+    Ok(Incoming::Oversized { head, size })
 }
 
 fn reply_id(head: &[u8], prefix: &str) -> Option<String> {
@@ -95,11 +148,8 @@ fn pump(
             }
         };
         let message = serde_json::from_slice::<Value>(&body);
-        let ours = message.as_ref().is_ok_and(|message| {
-            message["method"].is_null()
-                && message["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with(prefix))
+        let ours = message.as_ref().is_ok_and(|m| {
+            m["method"].is_null() && m["id"].as_str().is_some_and(|id| id.starts_with(prefix))
         });
         if ours {
             if let Ok(message) = message
@@ -113,15 +163,14 @@ fn pump(
             }
         } else if let Some(reply) = message.ok().as_ref().and_then(standalone_reply)
             && frame(&reply)
-                .map_err(drop)
-                .and_then(|body| answer.send(body).map_err(drop))
-                .is_err()
+                .ok()
+                .and_then(|body| answer.send(body).ok())
+                .is_none()
         {
             break;
         }
     }
 }
-const OUTGOING: usize = 64;
 
 pub(crate) struct Extension {
     responses: mpsc::Receiver<Value>,
@@ -140,14 +189,13 @@ impl Extension {
         let (sender, responses) = mpsc::sync_channel(RESPONSES);
         let (output, outgoing) = mpsc::sync_channel::<Vec<u8>>(OUTGOING);
         let connected = Arc::new(AtomicBool::new(true));
-        let prefix = random_prefix(bridge.namespace_name())?;
-        let own_prefix = prefix.clone();
-        let writer_connected = Arc::clone(&connected);
+        let prefix = random_prefix(&bridge.namespace)?;
+        let writer_live = Arc::clone(&connected);
         thread::spawn(move || {
             let mut stdout = io::stdout();
             for body in outgoing {
                 if write_body(&mut stdout, &body).is_err() {
-                    writer_connected.store(false, Ordering::Release);
+                    writer_live.store(false, Ordering::Release);
                     break;
                 }
             }
@@ -170,8 +218,7 @@ impl Extension {
                     .stdout
                     .take()
                     .ok_or("original host has no stdout")?;
-                let forward = output.clone();
-                let live = Arc::clone(&connected);
+                let (forward, live) = (output.clone(), Arc::clone(&connected));
                 thread::spawn(move || {
                     while let Ok(body) = read_body(&mut from_original) {
                         if forward.send(body).is_err() {
@@ -184,8 +231,8 @@ impl Extension {
             }
             None => (None, None),
         };
-        let answer = output.clone();
-        let reader_connected = Arc::clone(&connected);
+        let (own_prefix, answer, reader_live) =
+            (prefix.clone(), output.clone(), Arc::clone(&connected));
         thread::spawn(move || {
             let mut input = io::stdin().lock();
             pump(
@@ -196,7 +243,7 @@ impl Extension {
                 to_original.as_mut().map(|pipe| pipe as &mut dyn Write),
                 &answer,
             );
-            reader_connected.store(false, Ordering::Release);
+            reader_live.store(false, Ordering::Release);
         });
         Ok(Self {
             responses,
@@ -204,8 +251,8 @@ impl Extension {
             connected,
             upstream,
             prefix,
-            owner: bridge.owner_name().to_owned(),
-            alternative: bridge.alternative_text().map(str::to_owned),
+            owner: bridge.owner.clone(),
+            alternative: bridge.alternative.clone(),
             next: 0,
             timeout: RPC_TIMEOUT,
         })
@@ -218,15 +265,14 @@ impl Extension {
     pub(crate) fn rpc(&mut self, method: &str, params: Value) -> Result<Value, Error> {
         self.next += 1;
         let id = format!("{}{}", self.prefix, self.next);
-        let body = frame(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+        let mut body = frame(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
         let deadline = Instant::now() + self.timeout;
-        let mut body = body;
         loop {
             match self.output.try_send(body) {
                 Ok(()) => break,
                 Err(mpsc::TrySendError::Full(returned)) if Instant::now() < deadline => {
                     body = returned;
-                    std::thread::sleep(Duration::from_millis(5));
+                    thread::sleep(Duration::from_millis(5));
                 }
                 Err(mpsc::TrySendError::Full(_)) => {
                     return Err(format!("{method}: the browser is not reading").into());
@@ -249,8 +295,8 @@ impl Extension {
                 Err(mpsc::RecvTimeoutError::Timeout) => {
                     let alternative = self
                         .alternative
-                        .as_ref()
-                        .map_or_else(String::new, |alternative| format!("; or to {alternative}"));
+                        .as_deref()
+                        .map_or_else(String::new, |alt| format!("; or to {alt}"));
                     return Err(Unanswered(format!(
                         "The ChatGPT extension did not answer {}'s {method} request within {} seconds; whether it took effect is unknown. Ask the user to open the ChatGPT extension in that browser, check they are signed in to ChatGPT there and that it may use the browser, then try again{alternative}.",
                         self.owner,
@@ -292,8 +338,7 @@ impl Extension {
     ) -> Result<Value, Error> {
         self.rpc(
             "executeCdp",
-            json!({"session_id":session,"turn_id":turn,
-            "target":{"tabId":tab},"method":method,"commandParams":params}),
+            json!({"session_id":session,"turn_id":turn,"target":{"tabId":tab},"method":method,"commandParams":params}),
         )
     }
 
@@ -359,7 +404,7 @@ impl Bridge {
         let result = self.open(manifest, browser, args);
         let failure = match result {
             Err(ref error) => Some(error.to_string()),
-            Ok(ref connection) if connection.handshake == Handshake::Refused => {
+            Ok(ref conn) if conn.handshake == Handshake::Refused => {
                 Some("the ChatGPT extension did not answer the getInfo handshake".into())
             }
             Ok(_) => None,
@@ -382,7 +427,7 @@ impl Bridge {
         if !self.owns(manifest, &launcher) {
             return Err(format!(
                 "{} no longer owns this native-host registration",
-                self.owner_name()
+                self.owner
             )
             .into());
         }
@@ -402,23 +447,21 @@ impl Bridge {
         };
         let handshake = match expected {
             None => Handshake::Forwards,
-            Some(expected) => {
+            Some(expected)
                 if extension
                     .rpc("getInfo", json!({}))
-                    .is_ok_and(|info| info["metadata"]["extensionId"] == expected)
-                {
-                    Handshake::Controls
-                } else {
-                    Handshake::Refused
-                }
+                    .is_ok_and(|info| info["metadata"]["extensionId"] == expected) =>
+            {
+                Handshake::Controls
             }
+            Some(_) => Handshake::Refused,
         };
         Ok(Connection {
             extension,
             handshake,
             record: record_path,
-            owner: self.owner_name().to_string(),
-            namespace: self.namespace_name().to_string(),
+            owner: self.owner.clone(),
+            namespace: self.namespace.clone(),
         })
     }
 }
@@ -491,5 +534,97 @@ impl Connection {
         while self.extension.connected() {
             thread::sleep(Duration::from_millis(250));
         }
+    }
+
+    pub fn relay(mut self, socket: &Path, idle: Duration, title: &str) {
+        while self.live() {
+            if self.relay_once(socket, idle, title) {
+                thread::sleep(REDIAL);
+            }
+        }
+        self.finish();
+    }
+
+    fn answer(&mut self, tabs: &mut Tabs, line: &str, title: &str) -> Option<Value> {
+        let call = serde_json::from_str::<Value>(line).ok()?;
+        if call["type"] == "turn_ended" {
+            if let (Some(session), Some(turn)) = (call["session"].as_str(), call["turn"].as_str()) {
+                let _ = self.end_turn(tabs, session, turn);
+            }
+            return None;
+        }
+        if call["type"] != "call" {
+            return None;
+        }
+        let step = match call["session"].as_str() {
+            Some(session) => {
+                let turn = call["turn"].as_str();
+                if let Some(title) = call["input"][title].as_str() {
+                    let _ = self.name_session(tabs, session, turn, title);
+                }
+                self.step(tabs, session, turn, &call["input"])
+            }
+            None => Err("invalid browser session".into()),
+        };
+        Some(match step {
+            Ok((summary, result)) => {
+                json!({"type":"result","id":call["id"],"ok":true,"summary":summary,"result":result})
+            }
+            Err(error) => {
+                json!({"type":"result","id":call["id"],"ok":false,"error":error.to_string()})
+            }
+        })
+    }
+
+    fn relay_once(&mut self, socket: &Path, idle: Duration, title: &str) -> bool {
+        let Ok(stream) = UnixStream::connect(socket) else {
+            return true;
+        };
+        let Ok(mut writer) = stream.try_clone() else {
+            return true;
+        };
+        let (tx, rx) = mpsc::sync_channel(HOST_LINES);
+        let reading = thread::spawn(move || {
+            for line in BufReader::new(stream).lines() {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        let retry = 'session: {
+            let Ok(Ok(line)) = rx.recv_timeout(Duration::from_secs(3)) else {
+                break 'session false;
+            };
+            let Ok(first) = serde_json::from_str::<Value>(&line) else {
+                break 'session false;
+            };
+            if first["type"] != "hello" {
+                break 'session true;
+            }
+            let mut tabs = Tabs::default();
+            while self.live() {
+                match rx.recv_timeout(Duration::from_millis(250)) {
+                    Ok(Ok(line)) => {
+                        let Some(answer) = self.answer(&mut tabs, &line, title) else {
+                            continue;
+                        };
+                        if writer.write_all(answer.to_string().as_bytes()).is_err()
+                            || writer.write_all(b"\n").is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Ok(Err(_)) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        let _ = self.end_idle(&mut tabs, idle);
+                    }
+                }
+            }
+            false
+        };
+        let _ = writer.shutdown(std::net::Shutdown::Both);
+        drop(rx);
+        let _ = reading.join();
+        retry
     }
 }

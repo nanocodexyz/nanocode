@@ -1,8 +1,9 @@
-use std::borrow::Cow;
 use std::ops::ControlFlow;
 
 use nanocode_durability_core::{Fact, Input, InputKind, StoredFact, Value, pending_after};
-use nanocode_gatelog::{ClientId, Cursor, Entry, InputClass, Kind, LiveContext, Turn, ValueKind};
+use nanocode_gatelog::{
+    ClientId, Cursor, Entry, InputClass, Key, Kind, LiveContext, Turn, ValueKind,
+};
 use nanocode_sync::AtomMap;
 use serde_json::value::RawValue;
 
@@ -11,8 +12,8 @@ use crate::extract::Extract;
 use crate::facts::inlined;
 use crate::input::{pending_steer_id, prompt_id};
 use crate::open::Walk;
+use crate::sim::{Mutation, mutated};
 use crate::writer::{GateSession, GatesError};
-use nanocode_gatelog::Key;
 
 pub const EVENT_SLOTS: u64 = 1 << 18;
 
@@ -133,14 +134,14 @@ fn turn_start(live: &LiveContext, turn: u64) -> usize {
     let mut cursor = Cursor::default();
     let (mut low, mut high) = (0, live.len());
     while low < high {
-        let middle = low + (high - low) / 2;
+        let mid = low + (high - low) / 2;
         if live
-            .get(middle, &mut cursor)
+            .get(mid, &mut cursor)
             .is_some_and(|held| held.turn < turn)
         {
-            low = middle + 1;
+            low = mid + 1;
         } else {
-            high = middle;
+            high = mid;
         }
     }
     low
@@ -159,22 +160,17 @@ fn opens(entry: &Entry, prompt: &ClientId) -> bool {
 
 impl GateSession {
     pub(crate) fn origin(&mut self) -> Result<Origin, GatesError> {
-        let root = self
-            .writer()?
-            .live()
-            .gates()
-            .get(0)
-            .map_or(0, |gate| gate.seq);
+        let live = self.writer()?.live();
+        let root = live.gates().get(0).map_or(0, |gate| gate.seq);
         if self.origin.is_none_or(|origin| origin.root != root) {
-            self.origin = Some(Origin::of(self.writer()?.live()));
+            self.origin = Some(Origin::of(live));
         }
         Ok(self.origin.unwrap_or_default())
     }
 
     pub(crate) fn anchor(&mut self) -> Result<Entry, GatesError> {
         let base = self.origin()?.base;
-        let writer = self.writer()?;
-        let events = base + (writer.live().len() + writer.pending().len()) as u64;
+        let events = base + self.entries()? as u64;
         Ok(Entry::Value {
             what: ValueKind::Id,
             bytes: format!("{ANCHOR}{events}").into_bytes(),
@@ -195,11 +191,7 @@ impl GateSession {
         let writer = self.writer()?;
         let live = writer.live();
         let prompt = prompt_id(turn);
-        if let Some(at) = writer
-            .pending()
-            .iter()
-            .position(|entry| opens(entry, &prompt))
-        {
+        if let Some(at) = writer.pending().iter().position(|e| opens(e, &prompt)) {
             return Ok(live.len() + at);
         }
         if !live.seen(&prompt) {
@@ -217,8 +209,7 @@ impl GateSession {
     fn start(&mut self, after: u64, turn: Option<&str>) -> Result<usize, GatesError> {
         let origin = self.origin()?;
         let index = origin.index(after);
-        let writer = self.writer()?;
-        let live = writer.live();
+        let live = self.writer()?.live();
         let held = match live.get(index, &mut Cursor::default()) {
             Some(held) => turn_start(live, held.turn),
             None => self.open_start()?,
@@ -252,7 +243,7 @@ impl GateSession {
         {
             return Ok(None);
         }
-        if crate::sim::mutated(crate::sim::Mutation::EventsRenumbered) {
+        if mutated(Mutation::EventsRenumbered) {
             return Ok(Some(self.log.last + origin.entry(index)));
         }
         if index >= origin.copied {
@@ -279,7 +270,7 @@ impl GateSession {
         self.early
             .as_ref()
             .filter(|early| early.last == writer.live().head().last)
-            .filter(|_| !crate::sim::mutated(crate::sim::Mutation::EventsPlacedWritten))
+            .filter(|_| !mutated(Mutation::EventsPlacedWritten))
     }
 
     async fn place_buffered(
@@ -309,7 +300,6 @@ impl GateSession {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn visited_events(
         &mut self,
         after: u64,
@@ -361,8 +351,9 @@ impl GateSession {
         };
         let mut made = Vec::new();
         for index in start..count {
-            let result = self.result_at(index, &mut walk)?;
-            let unread = result.then(|| Ok::<Box<RawValue>, String>(RawValue::NULL.to_owned()));
+            let unread = self
+                .result_at(index, &mut walk)?
+                .then(|| Ok::<Box<RawValue>, String>(RawValue::NULL.to_owned()));
             self.walked(&mut walk, index, false, extract, tools, unread, &mut made)
                 .await?;
             for fact in made.drain(..) {
@@ -384,8 +375,7 @@ impl GateSession {
     fn result_at(&self, index: usize, walk: &mut Walk) -> Result<bool, GatesError> {
         let writer = self.writer()?;
         Ok(match writer.live().get(index, walk.cursor()) {
-            Some(Cow::Borrowed(held)) => matches!(held.entry, Entry::Result { .. }),
-            Some(Cow::Owned(held)) => matches!(held.entry, Entry::Result { .. }),
+            Some(held) => matches!(held.entry, Entry::Result { .. }),
             None => writer
                 .pending()
                 .get(index - writer.live().len())

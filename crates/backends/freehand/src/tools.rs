@@ -12,7 +12,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 pub const HAND_TOOLS: [&str; 1] = [BASH];
-
 const POLL_WINDOW_MS: u64 = 10_000;
 const DESCRIPTION: &str = "Run a shell script in the workspace. Returns its combined stdout and stderr, and an error naming the exit code when that is not 0. The script is killed after timeout seconds when one is given.";
 
@@ -45,93 +44,75 @@ impl Tool for ShellTool {
         )
     }
 
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
+    fn execute<'a, 'b, 'c>(
+        &'a self,
         input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> ToolCallFuture<'async_trait, ToolResult>
+        ctx: ToolContext<'b>,
+    ) -> ToolCallFuture<'c, ToolResult>
     where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
+        'a: 'c,
+        'b: 'c,
+        Self: 'c,
     {
         Box::pin(async move {
-            let arguments: Arguments = input.decode_json()?;
-            let environment =
-                SessionEnvironment::new(context.session_id(), context.root_session_id());
-            Ok(
-                match self
-                    .run(&arguments, environment, context.session_id())
-                    .await
-                {
-                    Ok(output) => ToolOutput::text(output),
-                    Err(error) => ToolOutput::error(error),
-                },
-            )
-        })
-    }
-}
-
-impl ShellTool {
-    async fn run(
-        &self,
-        arguments: &Arguments,
-        environment: SessionEnvironment,
-        caller: &str,
-    ) -> Result<String, String> {
-        let limit_ms = arguments.timeout.map(|secs| secs.saturating_mul(1_000));
-        let window = |elapsed_ms: u64| {
-            limit_ms.map_or(POLL_WINDOW_MS, |limit| {
-                limit.saturating_sub(elapsed_ms).clamp(1, POLL_WINDOW_MS)
-            })
-        };
-        let started = nanocode_platform::now();
-        let request = ExecCommand::new(
-            arguments.command.clone(),
-            Some(self.workspace.to_string_lossy().into_owned()),
-            None,
-            Some(false),
-            false,
-            Some(window(0)),
-            Some(usize::MAX),
-        )
-        .with_output_unit(OutputUnit::Chars)
-        .from_caller(caller)
-        .with_session(environment);
-        let mut result = self.shell.execute(request, &self.workspace).await;
-        let mut output = std::mem::take(&mut result.output);
-        while result.exit_code.is_none()
-            && let Some(session) = result.session_id
-        {
-            let elapsed_ms =
-                u64::try_from(nanocode_platform::elapsed(started).as_millis()).unwrap_or(u64::MAX);
-            if let (Some(limit), Some(secs)) = (limit_ms, arguments.timeout)
-                && elapsed_ms >= limit
-            {
-                self.shell.terminate(session, Some(caller.to_owned())).await;
-                return Err(format!(
-                    "{output}\n\nCommand timed out after {secs} seconds"
-                ));
-            }
-            let session = i32::try_from(session).map_err(|error| error.to_string())?;
-            let poll = WriteStdin::new(
-                session,
-                String::new(),
-                Some(window(elapsed_ms)),
+            let args: Arguments = input.decode_json()?;
+            let caller = ctx.session_id();
+            let env = SessionEnvironment::new(caller, ctx.root_session_id());
+            let limit_ms = args.timeout.map(|s| s.saturating_mul(1_000));
+            let win = |e| {
+                limit_ms.map_or(POLL_WINDOW_MS, |l| {
+                    l.saturating_sub(e).clamp(1, POLL_WINDOW_MS)
+                })
+            };
+            let started = nanocode_platform::now();
+            let cwd = Some(self.workspace.to_string_lossy().into_owned());
+            let req = ExecCommand::new(
+                args.command,
+                cwd,
+                None,
+                Some(false),
+                false,
+                Some(win(0)),
                 Some(usize::MAX),
             )
             .with_output_unit(OutputUnit::Chars)
-            .from_caller(caller);
-            result = self.shell.write_stdin(poll).await;
-            output.push_str(&result.output);
-        }
-        match result.exit_code {
-            Some(0) => Ok(output),
-            Some(code) => Err(format!("{output}\n\nCommand exited with code {code}")),
-            None => Err(result
-                .error
-                .unwrap_or_else(|| "Command failed to execute".to_owned())),
-        }
+            .from_caller(caller)
+            .with_session(env);
+            let mut res = self.shell.execute(req, &self.workspace).await;
+            let mut out = std::mem::take(&mut res.output);
+            while res.exit_code.is_none()
+                && let Some(sid) = res.session_id
+            {
+                let elapsed = u64::try_from(nanocode_platform::elapsed(started).as_millis())
+                    .unwrap_or(u64::MAX);
+                if let (Some(limit), Some(secs)) = (limit_ms, args.timeout)
+                    && elapsed >= limit
+                {
+                    self.shell.terminate(sid, Some(caller.to_owned())).await;
+                    return Ok(ToolOutput::error(format!(
+                        "{out}\n\nCommand timed out after {secs} seconds"
+                    )));
+                }
+                let sid = match i32::try_from(sid) {
+                    Ok(id) => id,
+                    Err(e) => return Ok(ToolOutput::error(e.to_string())),
+                };
+                let poll =
+                    WriteStdin::new(sid, String::new(), Some(win(elapsed)), Some(usize::MAX))
+                        .with_output_unit(OutputUnit::Chars)
+                        .from_caller(caller);
+                res = self.shell.write_stdin(poll).await;
+                out.push_str(&res.output);
+            }
+            Ok(match res.exit_code {
+                Some(0) => ToolOutput::text(out),
+                Some(c) => ToolOutput::error(format!("{out}\n\nCommand exited with code {c}")),
+                None => ToolOutput::error(
+                    res.error
+                        .unwrap_or_else(|| "Command failed to execute".into()),
+                ),
+            })
+        })
     }
 }
 

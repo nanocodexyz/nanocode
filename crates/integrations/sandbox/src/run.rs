@@ -5,13 +5,10 @@ use crate::{
     confine,
     egress::{Allowlist, Egress, Limits, Secret, Tls, tailnet_host},
 };
-use nanocode_executor::JoinHandle;
-use nanocode_executor::process::{Child, Command};
-use nanocode_executor::{UnixStream, net::unix::Pipe};
+use nanocode_executor::{JoinHandle, UnixStream, net::unix::Pipe, process::Command};
 use nanocode_io::{AsyncRead, AsyncReadExt as _, AsyncWrite, AsyncWriteExt as _};
-use nanocode_platform::{Elapsed, timeout};
-use nanocode_sync::Signal;
-use nanocode_sync::future::BoxFuture;
+use nanocode_platform::timeout;
+use nanocode_sync::{Signal, future::BoxFuture};
 use std::{
     collections::VecDeque,
     io,
@@ -19,14 +16,10 @@ use std::{
     net::SocketAddr,
     os::fd::{OwnedFd, RawFd},
     path::{Path, PathBuf},
-    process::{ExitStatus, Stdio},
+    process::Stdio,
     sync::Arc,
     time::Duration,
 };
-
-const PIPE: usize = 64 * 1024;
-const SOCKET_NAME: usize = 16;
-const PROXY_SOCKET: &str = "proxy.sock";
 
 pub enum Confinement {
     Bubblewrap {
@@ -139,9 +132,7 @@ pub struct Reply {
 
 pub trait Host: Send + Sync {
     fn answer(&self, header: Vec<u8>, body: Vec<u8>) -> BoxFuture<'_, io::Result<Reply>>;
-
     fn busy(&self, busy: Busy) -> Vec<u8>;
-
     fn failed(&self, failure: io::Error);
 }
 
@@ -196,16 +187,14 @@ impl Runner {
         compose: impl FnOnce(&Seen<'_>, &mut Command),
     ) -> io::Result<(Ran, Option<Usage>)> {
         let Some(cgroups) = &self.cgroups else {
-            let ran = self.run_in(call, compose, None).await?;
-            return Ok((ran, None));
+            return Ok((self.run_in(call, compose, None).await?, None));
         };
         let name = nanocode_platform::uuid_v4().simple().to_string();
         let group = cgroups.tree.create(&name, &cgroups.limits)?;
         let ran = self.run_in(call, compose, Some(group.procs())).await;
         let usage = group.kill().and_then(|()| group.usage());
         let removed = group.remove(cgroups.settle).await;
-        let ran = ran?;
-        let usage = usage?;
+        let (ran, usage) = (ran?, usage?);
         removed?;
         Ok((ran, Some(usage)))
     }
@@ -222,7 +211,7 @@ impl Runner {
             group: None,
         };
         std::fs::create_dir_all(&cleanup.work)?;
-        let socket = self.sockets.join(format!("{}.sock", &id[..SOCKET_NAME]));
+        let socket = self.sockets.join(format!("{}.sock", &id[..16]));
         let channel = match call.host {
             Some(host) => {
                 let confine::Channel {
@@ -241,7 +230,7 @@ impl Runner {
             hosts: call
                 .hosts
                 .iter()
-                .filter(|host| call.tailnet || !tailnet_host(host))
+                .filter(|h| call.tailnet || !tailnet_host(h))
                 .cloned()
                 .collect(),
             private_hosts: call.private_hosts.to_vec(),
@@ -263,43 +252,45 @@ impl Runner {
                 root,
                 work,
             } => {
-                let mut sandbox = Bubblewrap::new(bwrap, &cleanup.work, work);
+                let mut sb = Bubblewrap::new(bwrap, &cleanup.work, work);
                 for Read { path, name } in reads() {
-                    sandbox.read(path, &root.join(name));
+                    sb.read(path, &root.join(name));
                 }
-                let proxy = root.join(PROXY_SOCKET);
-                sandbox.bind(&socket, &proxy);
-                let program = root.join(call.program.name);
+                let proxy = root.join("proxy.sock");
+                sb.bind(&socket, &proxy);
+                let prog = root.join(call.program.name);
                 let mut child = match (host, procs) {
-                    (None, None) => sandbox.command(program),
-                    (host, procs) => {
-                        sandbox.command_joined(launcher, procs, host.is_some(), program)
-                    }
+                    (None, None) => sb.command(prog),
+                    _ => sb.command_joined(launcher, procs, host.is_some(), prog),
                 };
-                let seen = Seen::Mounted {
-                    root,
-                    work,
-                    proxy,
-                    host,
-                };
-                compose(&seen, &mut child);
+                compose(
+                    &Seen::Mounted {
+                        root,
+                        work,
+                        proxy,
+                        host,
+                    },
+                    &mut child,
+                );
                 child
             }
             Confinement::Landlock { launcher } => {
                 let port = egress.port();
                 let policy = confine::Policy {
-                    read: reads().map(|read| read.path.into()).collect(),
+                    read: reads().map(|r| r.path.into()).collect(),
                     write: cleanup.work.clone(),
                     port,
                 };
                 let mut child =
                     policy.command_joined(launcher, procs, host.is_some(), call.program.path)?;
-                let seen = Seen::InPlace {
-                    work: &cleanup.work,
-                    port,
-                    host,
-                };
-                compose(&seen, &mut child);
+                compose(
+                    &Seen::InPlace {
+                        work: &cleanup.work,
+                        port,
+                        host,
+                    },
+                    &mut child,
+                );
                 child
             }
         };
@@ -320,27 +311,51 @@ impl Runner {
             cleanup.group = child
                 .id()
                 .and_then(|id| i32::try_from(id).ok())
-                .filter(|id| *id != 0);
+                .filter(|&id| id != 0);
         }
-        let stdin: Box<dyn AsyncWrite + Send + Unpin> = match input {
+        let mut stdin: Box<dyn AsyncWrite + Send + Unpin> = match input {
             Some(input) => Box::new(input),
-            None => Box::new(child.stdin.take().ok_or_else(|| missing("no stdin"))?),
+            None => Box::new(
+                child
+                    .stdin
+                    .take()
+                    .ok_or_else(|| io::Error::other("no stdin"))?,
+            ),
         };
         let overflow = Arc::new(Signal::new());
         let output = read_all(child.stdout.take(), self.caps.output, Arc::clone(&overflow));
         let errors = read_tail(child.stderr.take(), self.caps.errors);
         let watch = self.budget.watch(child.id(), call.admitted);
-        let exchanged = exchange(&mut child, stdin, call.input, call.within, &overflow, watch);
+        let exchanged = async {
+            let run = async {
+                let wrote = match call.input {
+                    Some(input) => stdin.write_all(input.as_bytes()).await,
+                    None => Ok(()),
+                };
+                drop(stdin);
+                let exited = timeout(call.within, async {
+                    nanocode_sync::select! {
+                        status = child.wait() => Some(status),
+                        () = overflow.wait() => None,
+                    }
+                })
+                .await;
+                (wrote, exited)
+            };
+            nanocode_sync::select! {
+                ran = run => Ok(ran),
+                stop = watch => Err(stop),
+            }
+        };
         let ran = match channel {
             None => exchanged.await,
             Some((stream, host)) => {
-                let base = call.admitted.map_or(0, Admitted::expected);
-                let mut held = Vec::new();
-                let charge = |bytes| self.budget.charge(&mut held, base, bytes);
-                let serving = serve(stream, host.as_ref(), self.caps, charge);
-                let mut exchanged = std::pin::pin!(exchanged);
-                let mut serving = std::pin::pin!(serving);
-                let mut served = false;
+                let (base, mut held) = (call.admitted.map_or(0, Admitted::expected), Vec::new());
+                let serving = serve(stream, host.as_ref(), self.caps, |b| {
+                    self.budget.charge(&mut held, base, b)
+                });
+                let (mut exchanged, mut serving, mut served) =
+                    (std::pin::pin!(exchanged), std::pin::pin!(serving), false);
                 loop {
                     nanocode_sync::select! {
                         ran = &mut exchanged => break ran,
@@ -370,20 +385,16 @@ impl Runner {
         exited?;
         let (output, errors) = (output.await??, errors.await??);
         drop(cleanup);
-        let Some(output) = output else {
-            return Ok(Ran::Overflowed);
-        };
-        Ok(Ran::Exited {
-            output,
-            errors,
-            denied: egress.denied(),
-            unreachable: egress.unreachable(),
+        Ok(match output {
+            Some(output) => Ran::Exited {
+                output,
+                errors,
+                denied: egress.denied(),
+                unreachable: egress.unreachable(),
+            },
+            None => Ran::Overflowed,
         })
     }
-}
-
-fn missing(what: &'static str) -> io::Error {
-    io::Error::other(what)
 }
 
 struct Cleanup {
@@ -393,8 +404,8 @@ struct Cleanup {
 
 impl Cleanup {
     fn kill(&mut self) {
-        if let Some(group) = self.group.take() {
-            nanocode_platform::unix::signal_group(group, nanocode_sys::libc::SIGKILL).ok();
+        if let Some(g) = self.group.take() {
+            nanocode_platform::unix::signal_group(g, nanocode_sys::libc::SIGKILL).ok();
         }
     }
 }
@@ -412,22 +423,24 @@ async fn serve(
     caps: Caps,
     mut charge: impl FnMut(usize) -> Result<(), Busy>,
 ) -> io::Result<()> {
+    let prefix =
+        |n: usize| Ok::<_, io::Error>(u32::try_from(n).map_err(io::Error::other)?.to_be_bytes());
     while let Some(header) = frame(&mut stream, caps.header).await? {
         let body = frame(&mut stream, caps.body)
             .await?
-            .ok_or_else(|| missing("a frame without its body"))?;
+            .ok_or_else(|| io::Error::other("a frame without its body"))?;
         let Reply { header, parts } = host.answer(header, body).await?;
-        let length: usize = parts.iter().map(|part| part.len()).sum();
-        let (header, parts, length) = match length {
+        let len: usize = parts.iter().map(|p| p.len()).sum();
+        let (header, parts, len) = match len {
             0 => (header, parts, 0),
-            length => match charge(length) {
-                Ok(()) => (header, parts, length),
+            n => match charge(n) {
+                Ok(()) => (header, parts, n),
                 Err(busy) => (host.busy(busy), Vec::new(), 0),
             },
         };
         stream.write_all(&prefix(header.len())?).await?;
         stream.write_all(&header).await?;
-        stream.write_all(&prefix(length)?).await?;
+        stream.write_all(&prefix(len)?).await?;
         for part in &parts {
             stream.write_all(part).await?;
         }
@@ -435,95 +448,52 @@ async fn serve(
     Ok(())
 }
 
-fn prefix(length: usize) -> io::Result<[u8; 4]> {
-    Ok(u32::try_from(length)
-        .map_err(io::Error::other)?
-        .to_be_bytes())
-}
-
 async fn frame(stream: &mut UnixStream, limit: usize) -> io::Result<Option<Vec<u8>>> {
-    let mut length = [0; 4];
-    match stream.read_exact(&mut length).await {
+    let mut len = [0; 4];
+    match stream.read_exact(&mut len).await {
         Ok(_) => {}
-        Err(failure) if failure.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
-        Err(failure) => return Err(failure),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
     }
-    let length = usize::try_from(u32::from_be_bytes(length)).map_err(io::Error::other)?;
-    if length > limit {
-        return Err(io::Error::other(format!("a host frame of {length} bytes")));
+    let len = usize::try_from(u32::from_be_bytes(len)).map_err(io::Error::other)?;
+    if len > limit {
+        return Err(io::Error::other(format!("a host frame of {len} bytes")));
     }
-    let mut part = vec![0; length];
+    let mut part = vec![0; len];
     stream.read_exact(&mut part).await?;
     Ok(Some(part))
 }
 
-type Exchanged = (
-    io::Result<()>,
-    Result<Option<io::Result<ExitStatus>>, Elapsed>,
-);
-
-async fn exchange(
-    child: &mut Child,
-    mut stdin: impl AsyncWrite + Unpin,
-    input: Option<&str>,
-    within: Duration,
-    overflow: &Signal,
-    watch: impl Future<Output = Stopped>,
-) -> Result<Exchanged, Stopped> {
-    let ran = async {
-        let wrote = match input {
-            Some(input) => stdin.write_all(input.as_bytes()).await,
-            None => Ok(()),
-        };
-        drop(stdin);
-        let exited = timeout(within, async {
-            nanocode_sync::select! {
-                status = child.wait() => Some(status),
-                () = overflow.wait() => None,
-            }
-        })
-        .await;
-        (wrote, exited)
-    };
-    nanocode_sync::select! {
-        ran = ran => Ok(ran),
-        stop = watch => Err(stop),
-    }
-}
-
-type Reading<T> = JoinHandle<io::Result<T>>;
-
-fn read_tail<R>(pipe: Option<R>, most: usize) -> Reading<Vec<u8>>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
+fn read_tail<R: AsyncRead + Unpin + Send + 'static>(
+    pipe: Option<R>,
+    most: usize,
+) -> JoinHandle<io::Result<Vec<u8>>> {
     nanocode_platform::spawn_task(async move {
-        let mut pipe = pipe.ok_or_else(|| missing("no pipe"))?;
-        let mut tail = VecDeque::new();
-        let mut chunk = vec![0; PIPE];
+        let mut pipe = pipe.ok_or_else(|| io::Error::other("no pipe"))?;
+        let (mut tail, mut chunk) = (VecDeque::new(), vec![0; 64 * 1024]);
         loop {
-            let read = pipe.read(&mut chunk).await?;
-            if read == 0 {
+            let n = pipe.read(&mut chunk).await?;
+            if n == 0 {
                 break;
             }
-            tail.extend(&chunk[..read]);
-            let excess = tail.len().saturating_sub(most);
-            tail.drain(..excess);
+            tail.extend(&chunk[..n]);
+            tail.drain(..tail.len().saturating_sub(most));
         }
         Ok(tail.into())
     })
 }
 
-fn read_all<R>(pipe: Option<R>, most: usize, overflow: Arc<Signal>) -> Reading<Option<Vec<u8>>>
-where
-    R: AsyncRead + Unpin + Send + 'static,
-{
+fn read_all<R: AsyncRead + Unpin + Send + 'static>(
+    pipe: Option<R>,
+    most: usize,
+    overflow: Arc<Signal>,
+) -> JoinHandle<io::Result<Option<Vec<u8>>>> {
     nanocode_platform::spawn_task(async move {
-        let mut bytes = Vec::new();
-        let mut pipe = pipe.ok_or_else(|| missing("no pipe"))?;
+        let mut pipe = pipe.ok_or_else(|| io::Error::other("no pipe"))?;
         let limit = u64::try_from(most)
             .map_err(io::Error::other)?
             .saturating_add(1);
+        let mut bytes = Vec::new();
         pipe.take(limit).read_to_end(&mut bytes).await?;
         if bytes.len() > most {
             overflow.fire();

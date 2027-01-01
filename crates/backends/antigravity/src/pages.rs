@@ -33,10 +33,7 @@ impl Pages {
             .zip(contents)
             .take_while(|(cached, content)| cached == content)
             .count();
-        assert!(
-            self.items.len() == self.log.len(),
-            "the antigravity page cache holds as many contents as its log"
-        );
+        assert!(self.items.len() == self.log.len());
         if unchanged < self.log.floor() {
             *self = Self::default();
             unchanged = 0;
@@ -61,12 +58,12 @@ impl Pages {
 }
 
 pub(crate) fn encode_whole(mut checkpoint: Map<String, Value>) -> Result<EncodedPayload> {
-    let contents: Vec<Content> = match checkpoint.remove(CONTENTS) {
-        Some(contents) => {
-            serde_json::from_value(contents).map_err(|error| invalid("contents", error))?
-        }
-        None => Vec::new(),
-    };
+    let contents: Vec<Content> = checkpoint
+        .remove(CONTENTS)
+        .map(serde_json::from_value)
+        .transpose()
+        .map_err(|error| invalid("contents", error))?
+        .unwrap_or_default();
     let known = HashSet::new();
     let mut writer = PagedWriter::new(&known);
     let sequence = writer.sequence(&contents)?;
@@ -99,9 +96,10 @@ pub(crate) async fn hydrate(
     let sequence: Sequence =
         serde_json::from_value(pages).map_err(|error| invalid("pages", error))?;
     let references = sequence_references(reader, sequence, read).await?;
-    let loaded = match references.is_empty() {
-        true => Vec::new(),
-        false => reader.take_payloads(references).await?,
+    let loaded = if references.is_empty() {
+        Vec::new()
+    } else {
+        reader.take_payloads(references).await?
     };
     let mut log = SequenceLog::default();
     let mut items = Vec::with_capacity(loaded.len());

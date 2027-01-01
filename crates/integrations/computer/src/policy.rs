@@ -174,10 +174,7 @@ impl Leases {
             .retain(|_, lease| now.duration_since(lease.used) < idle);
         let key = app_key(app);
         if !crate::stream::sim::mutated(crate::stream::sim::Mutation::IgnoreAppLease)
-            && self
-                .held
-                .get(&key)
-                .is_some_and(|lease| lease.session != session)
+            && self.held.get(&key).is_some_and(|l| l.session != session)
         {
             return false;
         }
@@ -194,7 +191,7 @@ impl Leases {
 
     pub fn end(&mut self, session: &str, turn: &str) {
         self.held
-            .retain(|_, lease| lease.session != session || lease.turn != turn);
+            .retain(|_, l| l.session != session || l.turn != turn);
     }
 
     #[must_use]

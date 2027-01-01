@@ -5,7 +5,8 @@ use nanocode_model_wire::anthropic::{self, AnthropicEndpoint, AnthropicRequestOp
 use nanocode_model_wire::google::{self, GoogleEndpoint, GoogleRequestOptions};
 use nanocode_model_wire::openai::{self, OpenAiEndpoint, OpenAiRequestOptions};
 use nanocode_model_wire::types::{
-    CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec, ProviderKind,
+    CacheRetention, PiContent, PiMessage, PiModelResponse, PiToolSpec,
+    ProviderKind::{self, Anthropic, Google, OpenAi},
     default_max_output_tokens,
 };
 use serde::{Deserialize, Serialize};
@@ -46,59 +47,57 @@ fn missing(what: &str, model: &str) -> NanocodeError {
     NanocodeError::InvalidRequest(format!("the freehand harness needs {what} for {model}"))
 }
 
-fn taken(mut body: Value, key: &str) -> Vec<Value> {
-    match body.get_mut(key).map(Value::take) {
-        Some(Value::Array(items)) => items,
-        _ => Vec::new(),
+fn missing_ep(p: ProviderKind, model: &str) -> NanocodeError {
+    missing(
+        match p {
+            Anthropic => "an Anthropic Messages endpoint",
+            OpenAi => "an OpenAI Responses endpoint",
+            Google => "a Google endpoint",
+        },
+        model,
+    )
+}
+
+impl Endpoints {
+    fn sender_for(&self, p: ProviderKind, model: &str) -> Result<&dyn Sender> {
+        let specific = match p {
+            Anthropic => self.anthropic_sender.as_ref(),
+            Google => self.google_sender.as_ref(),
+            OpenAi => None,
+        };
+        specific
+            .or(self.sender.as_ref())
+            .map(Arc::as_ref)
+            .ok_or_else(|| missing("an HTTP sender", model))
     }
 }
 
 fn extended(body: &mut Value, key: &str, items: Vec<Value>) {
-    let Some(object) = body.as_object_mut() else {
+    let Some(obj) = body.as_object_mut() else {
         return;
     };
-    match object.get_mut(key) {
+    match obj.get_mut(key) {
         Some(Value::Array(existing)) => existing.extend(items),
         _ => {
-            object.insert(key.to_owned(), Value::Array(items));
+            obj.insert(key.to_owned(), Value::Array(items));
         }
     }
 }
 
 impl Wire {
-    pub fn choose(model: &str, endpoints: &Endpoints) -> Result<Self> {
-        let native = ProviderKind::for_model(model);
-        let served = match native {
-            ProviderKind::Anthropic => endpoints.anthropic.is_some(),
-            ProviderKind::OpenAi => endpoints.openai.is_some(),
-            ProviderKind::Google => endpoints.google.is_some(),
-        };
-        let protocol = if served || endpoints.openai.is_none() {
-            native
-        } else {
-            ProviderKind::OpenAi
+    pub fn choose(model: &str, eps: &Endpoints) -> Result<Self> {
+        let protocol = match ProviderKind::for_model(model) {
+            Anthropic if eps.anthropic.is_some() => Anthropic,
+            Google if eps.google.is_some() => Google,
+            _ if eps.openai.is_some() => OpenAi,
+            native => native,
         };
         let subscription = match protocol {
-            ProviderKind::Anthropic => endpoints
-                .anthropic
-                .as_ref()
-                .map(|endpoint| endpoint.subscription),
-            ProviderKind::OpenAi => endpoints
-                .openai
-                .as_ref()
-                .map(|endpoint| endpoint.subscription),
-            ProviderKind::Google => endpoints.google.as_ref().map(|_| false),
+            Anthropic => eps.anthropic.as_ref().map(|e| e.subscription),
+            OpenAi => eps.openai.as_ref().map(|e| e.subscription),
+            Google => eps.google.as_ref().map(|_| false),
         }
-        .ok_or_else(|| {
-            missing(
-                match protocol {
-                    ProviderKind::Anthropic => "an Anthropic Messages endpoint",
-                    ProviderKind::OpenAi => "an OpenAI Responses endpoint",
-                    ProviderKind::Google => "a Google endpoint",
-                },
-                model,
-            )
-        })?;
+        .ok_or_else(|| missing_ep(protocol, model))?;
         Ok(Self {
             protocol,
             model: model.to_owned(),
@@ -109,24 +108,24 @@ impl Wire {
     #[must_use]
     pub const fn image_part(&self) -> &'static str {
         match self.protocol {
-            ProviderKind::Anthropic => "an image block",
-            ProviderKind::OpenAi => "an input_image part",
-            ProviderKind::Google => "an inlineData part",
+            Anthropic => "an image block",
+            OpenAi => "an input_image part",
+            Google => "an inlineData part",
         }
     }
 
     const fn items_key(&self) -> &'static str {
         match self.protocol {
-            ProviderKind::Anthropic => "messages",
-            ProviderKind::OpenAi => "input",
-            ProviderKind::Google => "contents",
+            Anthropic => "messages",
+            OpenAi => "input",
+            Google => "contents",
         }
     }
 
     #[must_use]
     pub fn native(&self, messages: &[PiMessage]) -> Vec<Value> {
-        let body = match self.protocol {
-            ProviderKind::Anthropic => anthropic::build_request_uncached(
+        let mut body = match self.protocol {
+            Anthropic => anthropic::build_request_uncached(
                 &self.model,
                 "",
                 messages,
@@ -136,7 +135,7 @@ impl Wire {
                 self.subscription,
                 AnthropicRequestOptions::default(),
             ),
-            ProviderKind::OpenAi => openai::build_request_body(
+            OpenAi => openai::build_request_body(
                 &OpenAiEndpoint {
                     subscription: self.subscription,
                     ..OpenAiEndpoint::default()
@@ -151,7 +150,7 @@ impl Wire {
                 messages,
                 &[],
             ),
-            ProviderKind::Google => google::build_request_body(
+            Google => google::build_request_body(
                 GoogleRequestOptions {
                     model: &self.model,
                     thinking: Thinking::None,
@@ -162,7 +161,10 @@ impl Wire {
                 &[],
             ),
         };
-        taken(body, self.items_key())
+        match body.get_mut(self.items_key()).map(Value::take) {
+            Some(Value::Array(items)) => items,
+            _ => Vec::new(),
+        }
     }
 
     #[must_use]
@@ -173,213 +175,144 @@ impl Wire {
     #[must_use]
     pub fn note(&self, text: &str) -> Value {
         match self.protocol {
-            ProviderKind::Anthropic => json!({
-                "role": "user",
-                "content": [{ "type": "text", "text": text }],
-            }),
-            ProviderKind::OpenAi => json!({
-                "type": "message",
-                "role": "developer",
-                "content": [{ "type": "input_text", "text": text }],
-            }),
-            ProviderKind::Google => json!({ "role": "user", "parts": [{ "text": text }] }),
+            Anthropic => json!({ "role": "user", "content": [{ "type": "text", "text": text }] }),
+            OpenAi => {
+                json!({ "type": "message", "role": "developer", "content": [{ "type": "input_text", "text": text }] })
+            }
+            Google => json!({ "role": "user", "parts": [{ "text": text }] }),
         }
-    }
-
-    fn max_output_tokens(&self, request: &StepRequest<'_>) -> u32 {
-        request
-            .max_output_tokens
-            .unwrap_or_else(|| default_max_output_tokens(&self.model))
     }
 
     pub async fn call(
         &self,
-        endpoints: &Endpoints,
-        request: &StepRequest<'_>,
+        eps: &Endpoints,
+        req: &StepRequest<'_>,
         events: &AgentEventPublisher,
     ) -> Result<PiModelResponse> {
+        let max_tokens = req
+            .max_output_tokens
+            .unwrap_or_else(|| default_max_output_tokens(&self.model));
+        let key = self.items_key();
+        let miss = || missing_ep(self.protocol, &self.model);
+        let http = eps.sender_for(self.protocol, &self.model)?;
         match self.protocol {
-            ProviderKind::Anthropic => self.call_messages(endpoints, request, events).await,
-            ProviderKind::OpenAi => self.call_responses(endpoints, request, events).await,
-            ProviderKind::Google => self.call_gemini(endpoints, request, events).await,
+            Anthropic => {
+                let ep = eps.anthropic.as_ref().ok_or_else(miss)?;
+                let opts = AnthropicRequestOptions {
+                    headless: req.headless,
+                    cache_retention: req.cache_retention,
+                };
+                let mut body = anthropic::build_request_with_options(
+                    &self.model,
+                    req.system_prompt,
+                    &[],
+                    req.tools,
+                    req.thinking,
+                    max_tokens,
+                    ep.subscription,
+                    opts,
+                );
+                let mut msgs = joined(req.items);
+                if let Some(ctrl) = anthropic::cache_control_value(req.cache_retention)
+                    && let Some(c) = msgs
+                        .last_mut()
+                        .filter(|m| is_user(m))
+                        .and_then(|m| m.get_mut("content"))
+                {
+                    let mut bs = blocks(c.take());
+                    if let Some(obj) = bs.last_mut().and_then(Value::as_object_mut) {
+                        obj.insert("cache_control".into(), ctrl);
+                    }
+                    *c = Value::Array(bs);
+                }
+                extended(&mut body, key, msgs);
+                anthropic::run_stream_call(http, ep, &body, req.tools, req.model_call_index, events)
+                    .await
+            }
+            OpenAi => {
+                let ep = eps.openai.as_ref().ok_or_else(miss)?;
+                let opts = OpenAiRequestOptions {
+                    model: &self.model,
+                    session_id: req.session_id,
+                    thinking: req.thinking,
+                    max_output_tokens: req.max_output_tokens,
+                };
+                let mut body = openai::build_request_body_with_retention(
+                    ep,
+                    opts,
+                    req.system_prompt,
+                    &[],
+                    req.tools,
+                    req.cache_retention,
+                );
+                if let Some(obj) = body.as_object_mut() {
+                    obj.remove("text");
+                }
+                extended(&mut body, key, req.items.to_vec());
+                openai::run_stream_call(
+                    http,
+                    ep,
+                    req.session_id,
+                    &body,
+                    req.model_call_index,
+                    events,
+                )
+                .await
+            }
+            Google => {
+                let ep = eps.google.as_ref().ok_or_else(miss)?;
+                let opts = GoogleRequestOptions {
+                    model: &self.model,
+                    thinking: req.thinking,
+                    max_output_tokens: max_tokens,
+                };
+                let mut body = google::build_request_body(opts, req.system_prompt, &[], req.tools);
+                extended(&mut body, key, req.items.to_vec());
+                google::attach_session_id(&mut body, ep, req.session_id);
+                google::run_stream_round_call(
+                    http,
+                    ep,
+                    &self.model,
+                    &body,
+                    req.items.len() + 1,
+                    req.model_call_index,
+                    events,
+                )
+                .await
+            }
         }
     }
+}
 
-    async fn call_messages(
-        &self,
-        endpoints: &Endpoints,
-        request: &StepRequest<'_>,
-        events: &AgentEventPublisher,
-    ) -> Result<PiModelResponse> {
-        let endpoint = endpoints
-            .anthropic
-            .as_ref()
-            .ok_or_else(|| missing("an Anthropic Messages endpoint", &self.model))?;
-        let sender = endpoints
-            .anthropic_sender
-            .as_ref()
-            .or(endpoints.sender.as_ref())
-            .ok_or_else(|| missing("an HTTP sender", &self.model))?;
-        let mut body = anthropic::build_request_with_options(
-            &self.model,
-            request.system_prompt,
-            &[],
-            request.tools,
-            request.thinking,
-            self.max_output_tokens(request),
-            endpoint.subscription,
-            AnthropicRequestOptions {
-                headless: request.headless,
-                cache_retention: request.cache_retention,
-            },
-        );
-        let mut messages = joined(request.items);
-        if let Some(control) = anthropic::cache_control_value(request.cache_retention) {
-            anchor(&mut messages, control);
-        }
-        extended(&mut body, self.items_key(), messages);
-        anthropic::run_stream_call(
-            sender.as_ref(),
-            endpoint,
-            &body,
-            request.tools,
-            request.model_call_index,
-            events,
-        )
-        .await
-    }
-
-    async fn call_responses(
-        &self,
-        endpoints: &Endpoints,
-        request: &StepRequest<'_>,
-        events: &AgentEventPublisher,
-    ) -> Result<PiModelResponse> {
-        let endpoint = endpoints
-            .openai
-            .as_ref()
-            .ok_or_else(|| missing("an OpenAI Responses endpoint", &self.model))?;
-        let sender = endpoints
-            .sender
-            .as_ref()
-            .ok_or_else(|| missing("an HTTP sender", &self.model))?;
-        let mut body = openai::build_request_body_with_retention(
-            endpoint,
-            OpenAiRequestOptions {
-                model: &self.model,
-                session_id: request.session_id,
-                thinking: request.thinking,
-                max_output_tokens: request.max_output_tokens,
-            },
-            request.system_prompt,
-            &[],
-            request.tools,
-            request.cache_retention,
-        );
-        if let Some(object) = body.as_object_mut() {
-            object.remove("text");
-        }
-        extended(&mut body, self.items_key(), request.items.to_vec());
-        openai::run_stream_call(
-            sender.as_ref(),
-            endpoint,
-            request.session_id,
-            &body,
-            request.model_call_index,
-            events,
-        )
-        .await
-    }
-
-    async fn call_gemini(
-        &self,
-        endpoints: &Endpoints,
-        request: &StepRequest<'_>,
-        events: &AgentEventPublisher,
-    ) -> Result<PiModelResponse> {
-        let endpoint = endpoints
-            .google
-            .as_ref()
-            .ok_or_else(|| missing("a Google endpoint", &self.model))?;
-        let sender = endpoints
-            .google_sender
-            .as_ref()
-            .or(endpoints.sender.as_ref())
-            .ok_or_else(|| missing("an HTTP sender", &self.model))?;
-        let mut body = google::build_request_body(
-            GoogleRequestOptions {
-                model: &self.model,
-                thinking: request.thinking,
-                max_output_tokens: self.max_output_tokens(request),
-            },
-            request.system_prompt,
-            &[],
-            request.tools,
-        );
-        extended(&mut body, self.items_key(), request.items.to_vec());
-        google::attach_session_id(&mut body, endpoint, request.session_id);
-        google::run_stream_round_call(
-            sender.as_ref(),
-            endpoint,
-            &self.model,
-            &body,
-            request.items.len() + 1,
-            request.model_call_index,
-            events,
-        )
-        .await
-    }
+fn is_user(item: &Value) -> bool {
+    item.get("role").and_then(Value::as_str) == Some("user")
 }
 
 fn blocks(content: Value) -> Vec<Value> {
     match content {
-        Value::Array(blocks) => blocks,
+        Value::Array(bs) => bs,
         Value::String(text) => vec![json!({ "type": "text", "text": text })],
         other => vec![other],
     }
 }
 
-fn is_tool_result(block: &Value) -> bool {
-    block.get("type").and_then(Value::as_str) == Some("tool_result")
-}
-
 fn joined(items: &[Value]) -> Vec<Value> {
-    let mut messages: Vec<Value> = Vec::with_capacity(items.len());
+    let mut msgs: Vec<Value> = Vec::with_capacity(items.len());
     for item in items {
-        let user = item.get("role").and_then(Value::as_str) == Some("user");
-        let follows = messages
-            .last()
-            .and_then(|last| last.get("role"))
-            .and_then(Value::as_str)
-            == Some("user");
-        if user
-            && follows
-            && let Some(last) = messages.last_mut().and_then(|last| last.get_mut("content"))
+        if is_user(item)
+            && msgs.last().is_some_and(is_user)
+            && let Some(last) = msgs.last_mut().and_then(|m| m.get_mut("content"))
         {
             let mut merged = blocks(last.take());
             merged.extend(blocks(item.get("content").cloned().unwrap_or_default()));
-            let (mut results, rest): (Vec<Value>, Vec<Value>) =
-                merged.into_iter().partition(is_tool_result);
+            let (mut results, rest): (Vec<_>, Vec<_>) = merged
+                .into_iter()
+                .partition(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"));
             results.extend(rest);
             *last = Value::Array(results);
             continue;
         }
-        messages.push(item.clone());
+        msgs.push(item.clone());
     }
-    messages
-}
-
-fn anchor(messages: &mut [Value], control: Value) {
-    let Some(content) = messages
-        .last_mut()
-        .filter(|last| last.get("role").and_then(Value::as_str) == Some("user"))
-        .and_then(|last| last.get_mut("content"))
-    else {
-        return;
-    };
-    let mut anchored = blocks(content.take());
-    if let Some(block) = anchored.last_mut().and_then(Value::as_object_mut) {
-        block.insert("cache_control".to_owned(), control);
-    }
-    *content = Value::Array(anchored);
+    msgs
 }

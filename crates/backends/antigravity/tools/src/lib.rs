@@ -1,17 +1,14 @@
 mod engine;
 mod files;
 mod format;
-mod schedule;
 pub mod sim;
-mod validate;
 
 pub use engine::{Engine, Outcome, RunOutput, WebSearch, WebSearchFuture};
 pub use files::{LocalFiles, MAX_IMAGE_BYTES, MAX_PDF_BYTES};
 pub use format::{
     REMINDER, TRUNCATE_LIMIT, local_timestamp, system_message, timestamp, truncate,
-    truncate_output, with_header,
+    truncate_output, validate, with_header,
 };
-pub use validate::validate;
 
 pub const DECLARATIONS: &str = include_str!("tools.jsonl");
 pub const READ_FILE_CLAUDE: &str = include_str!("read_file.claude.json");

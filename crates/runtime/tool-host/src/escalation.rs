@@ -1,9 +1,9 @@
-use std::{future::Future, pin::Pin, sync::Arc};
+use std::sync::Arc;
 
 use nanocode_types_core::responses::{JsonSchema, ToolDefinition};
 use serde_json::Value;
 
-use crate::{Tool, ToolContext, ToolInput, ToolResult};
+use crate::{Tool, ToolInput, wrap::LayeredTool};
 
 pub const ESCALATION_INPUTS: [&str; 4] = [
     "sandbox_permissions",
@@ -12,17 +12,11 @@ pub const ESCALATION_INPUTS: [&str; 4] = [
     "dangerouslyDisableSandbox",
 ];
 
-pub(crate) struct Unescalated {
-    inner: Arc<dyn Tool>,
-}
-
-impl Unescalated {
-    pub(crate) fn wrap(inner: Arc<dyn Tool>) -> Arc<dyn Tool> {
-        if declares_escalation(&inner.definition()) {
-            Arc::new(Self { inner })
-        } else {
-            inner
-        }
+pub(crate) fn wrap(inner: Arc<dyn Tool>) -> Arc<dyn Tool> {
+    if declares_escalation(&inner.definition()) {
+        LayeredTool::unescalated(inner)
+    } else {
+        inner
     }
 }
 
@@ -41,20 +35,11 @@ fn declares_escalation(definition: &ToolDefinition) -> bool {
         })
 }
 
-fn without_escalation(definition: ToolDefinition) -> ToolDefinition {
+pub(crate) fn without_escalation(mut definition: ToolDefinition) -> ToolDefinition {
     if crate::sim::mutated(crate::sim::Mutation::CatalogKeepsEscalation) {
         return definition;
     }
-    let ToolDefinition::Function {
-        name,
-        description,
-        strict,
-        defer_loading,
-        asynchronous,
-        parameters,
-        output_schema,
-    } = definition
-    else {
+    let ToolDefinition::Function { parameters, .. } = &mut definition else {
         return definition;
     };
     let mut schema = parameters.as_value().clone();
@@ -70,18 +55,11 @@ fn without_escalation(definition: ToolDefinition) -> ToolDefinition {
                 .is_none_or(|field| !ESCALATION_INPUTS.contains(&field))
         });
     }
-    ToolDefinition::Function {
-        name,
-        description,
-        strict,
-        defer_loading,
-        asynchronous,
-        parameters: JsonSchema::from(schema),
-        output_schema,
-    }
+    *parameters = JsonSchema::from(schema);
+    definition
 }
 
-fn strip_input(input: ToolInput) -> ToolInput {
+pub(crate) fn strip_input(input: ToolInput) -> ToolInput {
     if crate::sim::mutated(crate::sim::Mutation::CallKeepsEscalation) {
         return input;
     }
@@ -99,51 +77,4 @@ fn strip_input(input: ToolInput) -> ToolInput {
         return input;
     }
     serde_json::value::to_raw_value(&fields).map_or(input, ToolInput::Function)
-}
-
-impl Tool for Unescalated {
-    fn definition(&self) -> ToolDefinition {
-        without_escalation(self.inner.definition())
-    }
-
-    fn supports_parallel_tool_calls(&self) -> bool {
-        self.inner.supports_parallel_tool_calls()
-    }
-
-    fn running_tasks(&self) -> Vec<nanocode_tools::RunningTask> {
-        self.inner.running_tasks()
-    }
-
-    fn background_tasks(&self) -> Vec<nanocode_tools::RunningTask> {
-        self.inner.background_tasks()
-    }
-
-    fn end_turn<'life0, 'life1, 'life2, 'life3, 'async_trait>(
-        &'life0 self,
-        session_id: &'life1 str,
-        turn_id: &'life2 str,
-        hook_event_name: &'life3 str,
-    ) -> Pin<Box<dyn Future<Output = Result<(), nanocode_tools::ToolError>> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        'life2: 'async_trait,
-        'life3: 'async_trait,
-        Self: 'async_trait,
-    {
-        self.inner.end_turn(session_id, turn_id, hook_event_name)
-    }
-
-    fn execute<'life0, 'life1, 'async_trait>(
-        &'life0 self,
-        input: ToolInput,
-        context: ToolContext<'life1>,
-    ) -> Pin<Box<dyn Future<Output = ToolResult> + Send + 'async_trait>>
-    where
-        'life0: 'async_trait,
-        'life1: 'async_trait,
-        Self: 'async_trait,
-    {
-        self.inner.execute(strip_input(input), context)
-    }
 }

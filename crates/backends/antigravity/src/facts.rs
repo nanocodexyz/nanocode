@@ -3,11 +3,12 @@ use std::{future::Future, pin::Pin, sync::Arc};
 use nanocode_agent_core::{NanocodeError, Result};
 use nanocode_backend_antigravity_client::Content;
 use nanocode_durability::facts::{
-    FactLog, FoldError, Folded, InputKind, OwnedFact, commit_fact, commit_fact_with, fold_facts,
+    FactLog, FoldError, Folded, InputKind, OwnedFact, commit_fact_with, fold_facts,
 };
 use nanocode_sync::{future, mpsc, oneshot};
 
 use crate::fold::{AntigravityDecision, AntigravityFold};
+use crate::sim::{Mutation, mutated};
 
 #[cfg(not(target_family = "wasm"))]
 type Work<'a, R> = Pin<Box<dyn Future<Output = R> + Send + 'a>>;
@@ -76,7 +77,7 @@ impl Owner {
         if let Some(folded) = self.folded.take() {
             return Ok(folded);
         }
-        if crate::sim::mutated(crate::sim::Mutation::AbandonedCommitPoisons) {
+        if mutated(Mutation::AbandonedCommitPoisons) {
             return Err(NanocodeError::InvalidExecutionPolicy(
                 "the antigravity fact log could not be refolded after an abandoned commit".into(),
             ));
@@ -84,43 +85,6 @@ impl Owner {
         fold_facts::<AntigravityFold>(&*self.log)
             .await
             .map_err(store_error)
-    }
-
-    async fn read<R>(&mut self, read: impl FnOnce(&AntigravityFold) -> R) -> Result<R> {
-        let folded = self.taken().await?;
-        let value = read(folded.state());
-        self.folded = Some(folded);
-        Ok(value)
-    }
-
-    async fn commit(&mut self, fact: OwnedFact<AntigravityDecision>) -> Result<u64> {
-        let folded = self.taken().await?;
-        let at = folded.seq();
-        let again = fact.clone();
-        let refused = match commit_fact(&*self.log, folded, fact).await {
-            Ok((folded, seq)) => {
-                self.folded = Some(folded);
-                return Ok(seq);
-            }
-            Err(error) => error,
-        };
-        if !matches!(refused, nanocode_durability::StoreError::NotCommitted(_))
-            || crate::sim::mutated(crate::sim::Mutation::FactsStaleFoldKept)
-        {
-            return Err(store_error(refused));
-        }
-        let folded = fold_facts::<AntigravityFold>(&*self.log)
-            .await
-            .map_err(store_error)?;
-        if folded.seq() == at {
-            self.folded = Some(folded);
-            return Err(store_error(refused));
-        }
-        let (folded, seq) = commit_fact(&*self.log, folded, again)
-            .await
-            .map_err(store_error)?;
-        self.folded = Some(folded);
-        Ok(seq)
     }
 
     async fn commit_with(&mut self, decide: Decide) -> Result<Option<u64>> {
@@ -135,7 +99,7 @@ impl Owner {
             Err(error) => error,
         };
         if !matches!(refused, nanocode_durability::StoreError::NotCommitted(_))
-            || crate::sim::mutated(crate::sim::Mutation::FactsStaleFoldKept)
+            || mutated(Mutation::FactsStaleFoldKept)
         {
             return Err(store_error(refused));
         }
@@ -151,6 +115,13 @@ impl Owner {
             .map_err(store_error)?;
         self.folded = Some(folded);
         Ok(seq)
+    }
+
+    async fn commit(&mut self, fact: OwnedFact<AntigravityDecision>) -> Result<u64> {
+        let seq = self
+            .commit_with(Arc::new(move |_| Ok(Some(fact.clone()))))
+            .await?;
+        Ok(seq.expect("a fact decided before the append commits"))
     }
 
     async fn close(&mut self) -> Result<()> {
@@ -175,14 +146,6 @@ impl Owner {
             .map_err(|error| NanocodeError::InvalidExecutionPolicy(error.to_string()))?;
         self.folded = Some(folded);
         self.log.persist(snapshot).await.map_err(store_error)
-    }
-
-    async fn refresh(&mut self) -> Result<()> {
-        let folded = fold_facts::<AntigravityFold>(&*self.log)
-            .await
-            .map_err(store_error)?;
-        self.folded = Some(folded);
-        Ok(())
     }
 }
 
@@ -213,20 +176,12 @@ impl AntigravityFacts {
     }
 
     pub(crate) fn proves_undispatched(&self) -> bool {
-        self.reconciles_results()
-            && !crate::sim::mutated(crate::sim::Mutation::FactsUndispatchedUnknown)
-    }
-
-    pub(crate) async fn holds(&self, input: InputKind) -> Result<bool> {
-        self.run(move |owner| {
-            Box::pin(async move { owner.log.holds(&input).await.map_err(store_error) })
-        })
-        .await?
+        self.reconciles_results() && !mutated(Mutation::FactsUndispatchedUnknown)
     }
 
     async fn run<R: Send + 'static>(
         &self,
-        work: impl for<'a> FnOnce(&'a mut Owner) -> Work<'a, R> + Send + 'static,
+        work: impl for<'a> FnOnce(&'a mut Owner) -> Work<'a, Result<R>> + Send + 'static,
     ) -> Result<R> {
         let (mut reply, replied) = oneshot::channel();
         let job: Job = Box::new(move |owner| {
@@ -234,13 +189,9 @@ impl AntigravityFacts {
                 if reply.is_closed() {
                     return;
                 }
-                let work = work(owner);
-                let output = {
-                    let abandoned = Box::pin(reply.closed());
-                    match future::select(work, abandoned).await {
-                        future::Either::Left((output, _)) => Some(output),
-                        future::Either::Right(_) => None,
-                    }
+                let output = match future::select(work(owner), Box::pin(reply.closed())).await {
+                    future::Either::Left((output, _)) => Some(output),
+                    future::Either::Right(_) => None,
                 };
                 if let Some(output) = output {
                     drop(reply.send(output));
@@ -248,14 +199,29 @@ impl AntigravityFacts {
             })
         });
         self.jobs.send(job).map_err(|_| stopped())?;
-        replied.await.map_err(|_| stopped())
+        replied.await.map_err(|_| stopped())?
+    }
+
+    pub(crate) async fn holds(&self, input: InputKind) -> Result<bool> {
+        self.run(move |owner| {
+            Box::pin(async move { owner.log.holds(&input).await.map_err(store_error) })
+        })
+        .await
     }
 
     pub(crate) async fn read<R: Send + 'static>(
         &self,
         read: impl FnOnce(&AntigravityFold) -> R + Send + 'static,
     ) -> Result<R> {
-        self.run(move |owner| Box::pin(owner.read(read))).await?
+        self.run(move |owner| {
+            Box::pin(async move {
+                let folded = owner.taken().await?;
+                let value = read(folded.state());
+                owner.folded = Some(folded);
+                Ok(value)
+            })
+        })
+        .await
     }
 
     #[doc(hidden)]
@@ -268,12 +234,17 @@ impl AntigravityFacts {
                 Ok(seq)
             })
         })
-        .await?
+        .await
     }
 
     #[doc(hidden)]
     pub async fn commit(&self, fact: OwnedFact<AntigravityDecision>) -> Result<u64> {
-        self.run(move |owner| Box::pin(owner.commit(fact))).await?
+        self.run(move |owner| Box::pin(owner.commit(fact))).await
+    }
+
+    pub(crate) async fn commit_with(&self, decide: Decide) -> Result<Option<u64>> {
+        self.run(move |owner| Box::pin(owner.commit_with(decide)))
+            .await
     }
 
     pub(crate) async fn seed_fork(&self, contents: &[Content], requests: &[String]) -> Result<()> {
@@ -321,24 +292,29 @@ impl AntigravityFacts {
                 owner.log.seal_initial().await.map_err(store_error)
             })
         })
-        .await?
+        .await
     }
 
     pub(crate) async fn pin(&self) -> Result<()> {
         self.run(|owner| Box::pin(async move { owner.log.pin().await.map_err(store_error) }))
-            .await?
+            .await
     }
 
     pub(crate) async fn refresh(&self) -> Result<()> {
-        self.run(|owner| Box::pin(owner.refresh())).await?
+        self.run(|owner| {
+            Box::pin(async move {
+                owner.folded = Some(
+                    fold_facts::<AntigravityFold>(&*owner.log)
+                        .await
+                        .map_err(store_error)?,
+                );
+                Ok(())
+            })
+        })
+        .await
     }
 
     pub(crate) async fn close(&self) -> Result<()> {
-        self.run(|owner| Box::pin(owner.close())).await?
-    }
-
-    pub(crate) async fn commit_with(&self, decide: Decide) -> Result<Option<u64>> {
-        self.run(move |owner| Box::pin(owner.commit_with(decide)))
-            .await?
+        self.run(|owner| Box::pin(owner.close())).await
     }
 }

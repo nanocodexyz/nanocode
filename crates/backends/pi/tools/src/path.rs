@@ -3,13 +3,12 @@ use std::path::{Component, Path, PathBuf};
 fn normalize_unicode_spaces(text: &str) -> String {
     text.chars()
         .map(|ch| match ch {
-            ' ' | ' '..=' ' | ' ' | ' ' | '　' => ' ',
+            '\u{00A0}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}' => ' ',
             _ => ch,
         })
         .collect()
 }
 
-#[must_use]
 pub fn expand_path(file_path: &str) -> String {
     let normalized = normalize_unicode_spaces(file_path);
     let stripped = normalized.strip_prefix('@').unwrap_or(&normalized);
@@ -27,10 +26,9 @@ pub fn expand_path(file_path: &str) -> String {
 fn home_dir() -> Option<String> {
     #[cfg(not(target_family = "wasm"))]
     {
-        std::env::var("HOME")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .or_else(|| std::env::var("USERPROFILE").ok().filter(|v| !v.is_empty()))
+        ["HOME", "USERPROFILE"]
+            .into_iter()
+            .find_map(|key| std::env::var(key).ok().filter(|v| !v.is_empty()))
     }
     #[cfg(target_family = "wasm")]
     {
@@ -38,29 +36,16 @@ fn home_dir() -> Option<String> {
     }
 }
 
-#[must_use]
 pub fn resolve_to_cwd(file_path: &str, cwd: &Path) -> PathBuf {
-    let expanded = expand_path(file_path);
-    let candidate = Path::new(&expanded);
-    let joined = if candidate.is_absolute() {
-        candidate.to_path_buf()
-    } else {
-        cwd.join(candidate)
-    };
-    normalize_path(&joined)
+    normalize_path(&cwd.join(expand_path(file_path)))
 }
 
-#[must_use]
 pub fn normalize_path(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir => {
-                if !out.pop() {
-                    out.push(component.as_os_str());
-                }
-            }
+            Component::ParentDir if out.pop() => {}
             other => out.push(other.as_os_str()),
         }
     }

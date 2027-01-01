@@ -3,21 +3,20 @@ pub use nanocode_tool_runtime::attachment::{
     RunnerStatus,
 };
 
-use nanocode_sync::{Atom, Signal, Slot};
-use nanocode_sync::{mpsc, oneshot};
+use nanocode_sync::{Atom, Map, OnceCell, Signal, Slot, mpsc, oneshot, watch};
 use std::sync::Arc;
 
-type Startup = nanocode_sync::watch::Receiver<Option<Result<(), AttachmentError>>>;
+type Startup = watch::Receiver<Option<Result<(), AttachmentError>>>;
 
 pub(crate) struct RunnerAgents {
     pool: RunnerPool,
     pending: Slot<Pending>,
     startup: Atom<Vec<Startup>>,
     activated: Signal,
-    code_mode_hosts: Atom<nanocode_sync::Map<String, bool>>,
-    agents: Atom<nanocode_sync::Map<String, Listener>>,
-    folded: Atom<nanocode_sync::Map<String, (crate::WeakAgent, String)>>,
-    initialized: nanocode_sync::OnceCell<Result<(), AttachmentError>>,
+    code_mode_hosts: Atom<Map<String, bool>>,
+    agents: Atom<Map<String, Listener>>,
+    folded: Atom<Map<String, (crate::WeakAgent, String)>>,
+    initialized: OnceCell<Result<(), AttachmentError>>,
 }
 
 const NOTICE_PREFIX: &str = "Runner ";
@@ -43,12 +42,24 @@ struct Listener {
 
 impl Listener {
     fn listens(&self) -> bool {
-        self.agent.is_live()
-            && self
-                .notices
-                .as_ref()
-                .is_none_or(|notices| !notices.is_closed())
+        self.agent.is_live() && self.notices.as_ref().is_none_or(|n| !n.is_closed())
     }
+}
+
+fn remove_key<V: Clone>(atom: &Atom<Map<String, V>>, key: &str) {
+    if atom.read(|m| m.contains_key(key)) {
+        atom.update(|m| {
+            m.remove(key);
+        });
+    }
+}
+
+fn host_configured(hosts: &Map<String, bool>, session_id: &str, parent: Option<&str>) -> bool {
+    hosts
+        .get(session_id)
+        .copied()
+        .or_else(|| parent.and_then(|p| hosts.get(p).copied()))
+        .unwrap_or(false)
 }
 
 impl RunnerAgents {
@@ -60,7 +71,7 @@ impl RunnerAgents {
         let events = pool.subscribe();
         Arc::new(Self {
             pool,
-            initialized: nanocode_sync::OnceCell::new(),
+            initialized: OnceCell::new(),
             pending: Slot::new(Some(Pending {
                 events,
                 runners,
@@ -93,16 +104,16 @@ impl RunnerAgents {
                 agents.notify(event);
             }
         });
-        let mut startup = Vec::new();
-        for runner in runners {
-            startup.push(match self.pool.keep_connected(runner) {
+        let mut startup: Vec<_> = runners
+            .into_iter()
+            .map(|r| match self.pool.keep_connected(r) {
                 Ok(started) => started,
-                Err(error) => nanocode_sync::watch::channel(Some(Err(error))).1,
-            });
-        }
+                Err(error) => watch::channel(Some(Err(error))).1,
+            })
+            .collect();
         for server in servers {
             let pool = self.pool.clone();
-            let (receipt, result) = nanocode_sync::watch::channel(None);
+            let (receipt, result) = watch::channel(None);
             runtime.spawn(async move {
                 let outcome = match pool.listen(server).await {
                     Ok(_) => Ok(()),
@@ -121,7 +132,7 @@ impl RunnerAgents {
 
     pub(crate) async fn initialize(self: &Arc<Self>) -> Result<(), AttachmentError> {
         nanocode_platform::Handle::try_current()
-            .map_err(|error| AttachmentError::Transport(error.to_string().into()))?;
+            .map_err(|e| AttachmentError::Transport(e.to_string().into()))?;
         self.activate();
         self.activated.wait().await;
         self.initialized
@@ -150,33 +161,26 @@ impl RunnerAgents {
 
     fn summary(&self) -> Option<String> {
         let runners = self.pool.list();
-        let ready = |protocol| {
-            runners.iter().filter(move |runner| {
-                runner.status == RunnerStatus::Ready && runner.protocol == protocol
-            })
+        let ready = |p| {
+            runners
+                .iter()
+                .filter(move |r| r.status == RunnerStatus::Ready && r.protocol == p)
         };
-        let mounts = ready(RunnerProtocol::Tools)
-            .map(|runner| {
+        let mounts: Vec<_> = ready(RunnerProtocol::Tools)
+            .map(|r| format!("/{} (mode: {:?}, tools: {})", r.name, r.mode, r.tool_count))
+            .collect();
+        let executors: Vec<_> = ready(RunnerProtocol::CodeMode)
+            .map(|r| {
+                let dir = r
+                    .workspace
+                    .as_ref()
+                    .map_or_else(|| "unadvertised".into(), |p| p.display().to_string());
                 format!(
-                    "/{} (mode: {:?}, tools: {})",
-                    runner.name, runner.mode, runner.tool_count,
+                    "{} (mode: {:?}, directory: {dir}, tools: {})",
+                    r.name, r.mode, r.tool_count
                 )
             })
-            .collect::<Vec<_>>();
-        let executors = ready(RunnerProtocol::CodeMode)
-            .map(|runner| {
-                format!(
-                    "{} (mode: {:?}, directory: {}, tools: {})",
-                    runner.name,
-                    runner.mode,
-                    runner
-                        .workspace
-                        .as_ref()
-                        .map_or_else(|| "unadvertised".into(), |path| path.display().to_string()),
-                    runner.tool_count,
-                )
-            })
-            .collect::<Vec<_>>();
+            .collect();
         if mounts.is_empty() && executors.is_empty() {
             return None;
         }
@@ -203,20 +207,15 @@ impl RunnerAgents {
         let notice = match event {
             RunnerEvent::StatusChanged { info } => match info.status {
                 RunnerStatus::Ready | RunnerStatus::Disconnected | RunnerStatus::Failed(_) => {
-                    match info.protocol {
-                        RunnerProtocol::Tools => format!(
-                            "Runner /{} status: {:?}. {}",
-                            info.name,
-                            info.status,
-                            self.status_summary()
-                        ),
-                        RunnerProtocol::CodeMode => format!(
-                            "Runner hand {} status: {:?}. {}",
-                            info.name,
-                            info.status,
-                            self.status_summary()
-                        ),
-                    }
+                    let target = match info.protocol {
+                        RunnerProtocol::Tools => format!("/{}", info.name),
+                        RunnerProtocol::CodeMode => format!("hand {}", info.name),
+                    };
+                    format!(
+                        "Runner {target} status: {:?}. {}",
+                        info.status,
+                        self.status_summary()
+                    )
                 }
                 RunnerStatus::Connecting => return,
             },
@@ -238,28 +237,21 @@ impl RunnerAgents {
                 });
         }
         if stale {
-            self.agents.update(|agents| {
-                agents.retain(|_, listener| listener.listens());
-            });
+            self.agents
+                .update(|agents| agents.retain(|_, l| l.listens()));
         }
     }
 
     fn notices(&self, session_id: &str) -> Option<mpsc::UnboundedSender<Notice>> {
-        if let Some(notices) = self
-            .agents
-            .read(|agents| agents.get(session_id)?.notices.clone())
-        {
+        if let Some(notices) = self.agents.read(|a| a.get(session_id)?.notices.clone()) {
             return Some(notices);
         }
         let (notices, mut receiver) = mpsc::unbounded_channel::<Notice>();
         let (installed, worker) = self.agents.try_update(|agents| {
-            let listener = agents.get_mut(session_id)?;
+            let l = agents.get_mut(session_id)?;
             Some((
-                listener
-                    .notices
-                    .get_or_insert_with(|| notices.clone())
-                    .clone(),
-                listener.agent.clone(),
+                l.notices.get_or_insert_with(|| notices.clone()).clone(),
+                l.agent.clone(),
             ))
         })?;
         if !installed.same_channel(&notices) {
@@ -291,24 +283,9 @@ impl RunnerAgents {
 
     pub(crate) fn unregister(&self, session_id: &str) {
         self.pool.code_mode_executors().forget(session_id);
-        if self.agents.read(|agents| agents.contains_key(session_id)) {
-            self.agents.update(|agents| {
-                agents.remove(session_id);
-            });
-        }
-        if self.folded.read(|folded| folded.contains_key(session_id)) {
-            self.folded.update(|folded| {
-                folded.remove(session_id);
-            });
-        }
-        if self
-            .code_mode_hosts
-            .read(|hosts| hosts.contains_key(session_id))
-        {
-            self.code_mode_hosts.update(|hosts| {
-                hosts.remove(session_id);
-            });
-        }
+        remove_key(&self.agents, session_id);
+        remove_key(&self.folded, session_id);
+        remove_key(&self.code_mode_hosts, session_id);
     }
 
     pub(crate) fn initial_notice(
@@ -317,14 +294,14 @@ impl RunnerAgents {
         parent_session_id: Option<&str>,
     ) -> Option<String> {
         self.activate();
-        let configured = self.code_mode_hosts.read(|hosts| {
-            hosts
-                .get(session_id)
-                .copied()
-                .or_else(|| parent_session_id.and_then(|parent| hosts.get(parent).copied()))
-                .unwrap_or(false)
-        });
-        if configured { None } else { self.summary() }
+        if self
+            .code_mode_hosts
+            .read(|h| host_configured(h, session_id, parent_session_id))
+        {
+            None
+        } else {
+            self.summary()
+        }
     }
 
     fn status_summary(&self) -> String {
@@ -339,17 +316,14 @@ impl RunnerAgents {
     }
 
     pub(crate) fn code_mode_host(&self, session_id: &str, configured: bool) {
-        if self.code_mode_hosts.read(|hosts| {
-            hosts
-                .get(session_id)
-                .map_or(!configured && hosts.is_empty(), |known| {
-                    *known == configured
-                })
+        if self.code_mode_hosts.read(|h| {
+            h.get(session_id)
+                .map_or(!configured && h.is_empty(), |k| *k == configured)
         }) {
             return;
         }
-        self.code_mode_hosts.update(|hosts| {
-            hosts.insert(session_id.to_owned(), configured);
+        self.code_mode_hosts.update(|h| {
+            h.insert(session_id.to_owned(), configured);
         });
     }
 
@@ -358,24 +332,16 @@ impl RunnerAgents {
         agent: &crate::Agent,
         await_initial: bool,
     ) -> nanocode_agent_core::Result<()> {
+        let sid = agent.session_id();
         let parent = agent.session().lineage.parent_session_id.clone();
-        let configured = |hosts: &nanocode_sync::Map<String, bool>| {
-            hosts
-                .get(agent.session_id())
-                .copied()
-                .or_else(|| {
-                    parent
-                        .as_ref()
-                        .and_then(|parent| hosts.get(parent).copied())
-                })
-                .unwrap_or(false)
-        };
-        if self.code_mode_hosts.read(configured)
+        if self
+            .code_mode_hosts
+            .read(|h| host_configured(h, sid, parent.as_deref()))
             && self
                 .code_mode_hosts
-                .try_update(|hosts| {
-                    configured(hosts).then(|| {
-                        hosts.insert(agent.session_id().to_owned(), true);
+                .try_update(|h| {
+                    host_configured(h, sid, parent.as_deref()).then(|| {
+                        h.insert(sid.to_owned(), true);
                     })
                 })
                 .is_some()
@@ -387,57 +353,51 @@ impl RunnerAgents {
             return Ok(());
         }
         let weak = agent.downgrade();
-        let listens = |agents: &nanocode_sync::Map<String, Listener>| {
-            agents
-                .get(agent.session_id())
-                .is_some_and(Listener::listens)
-        };
+        let listens =
+            |agents: &Map<String, Listener>| agents.get(sid).is_some_and(Listener::listens);
         if self.agents.read(listens) {
             return Ok(());
         }
-        let claimed = self.agents.try_update(|agents| {
-            if listens(agents) {
-                return None;
-            }
-            agents.insert(
-                agent.session_id().to_owned(),
-                Listener {
-                    agent: weak.clone(),
-                    notices: None,
-                },
-            );
-            if agents.len().is_power_of_two() {
-                agents.retain(|_, listener| listener.listens());
-            }
-            Some(())
-        });
-        if claimed.is_none() {
+        if self
+            .agents
+            .try_update(|agents| {
+                if listens(agents) {
+                    return None;
+                }
+                agents.insert(
+                    sid.to_owned(),
+                    Listener {
+                        agent: weak.clone(),
+                        notices: None,
+                    },
+                );
+                if agents.len().is_power_of_two() {
+                    agents.retain(|_, l| l.listens());
+                }
+                Some(())
+            })
+            .is_none()
+        {
             return Ok(());
         }
         let folded = self
             .folded
-            .read(|folded| folded.contains_key(agent.session_id()))
+            .read(|f| f.contains_key(sid))
             .then(|| {
-                self.folded.update(|folded| {
-                    folded
-                        .remove(agent.session_id())
-                        .filter(|(agent, _)| agent.is_live())
-                        .map(|(_, text)| text)
-                })
+                self.folded
+                    .update(|f| f.remove(sid).filter(|(a, _)| a.is_live()).map(|(_, t)| t))
             })
             .flatten();
         let folded_initial = folded.is_some();
         let text = match (folded, self.summary()) {
             (Some(folded), Some(summary)) if folded == summary => None,
             (Some(_), None) => Some(NO_RUNNERS.to_owned()),
-            (None, summary) | (Some(_), summary) => summary,
+            (_, summary) => summary,
         };
-        let Some(text) = text else {
-            return Ok(());
-        };
+        let Some(text) = text else { return Ok(()) };
         let awaited = await_initial && !folded_initial;
         let (completed, result) = oneshot::channel();
-        self.notices(agent.session_id())
+        self.notices(sid)
             .ok_or(crate::NanocodeError::AgentStopped)?
             .send(Notice {
                 text,

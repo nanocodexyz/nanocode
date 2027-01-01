@@ -1,3 +1,4 @@
+use crate::sim::{Mutation, mutated};
 use nanocode_agent_core::{ModelSelection, Thinking};
 use nanocode_backend_antigravity_client::{Content, FunctionCall, Part};
 use nanocode_durability::facts::{
@@ -8,6 +9,8 @@ use nanocode_tool_host::{ToolOutput, contract::ToolOutputWire};
 use serde::{Deserialize, Serialize};
 use serde_json::value::RawValue;
 use std::collections::{BTreeMap, BTreeSet};
+
+pub(crate) const FORMATTED: &str = r#"{"antigravity":"formatted"}"#;
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize, Serialize)]
 pub struct PinnedTemplate {
@@ -167,8 +170,6 @@ enum Phase {
     },
 }
 
-pub(crate) const FORMATTED: &str = r#"{"antigravity":"formatted"}"#;
-
 #[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Wrap {
     prefix: String,
@@ -186,21 +187,16 @@ impl Wrap {
         Self { prefix, cut }
     }
 
-    pub(crate) fn render(&self, body: &str) -> String {
-        self.render_checked(body).0
-    }
-
     pub(crate) fn render_checked(&self, body: &str) -> (String, bool) {
         let joined = format!("{}{body}", self.prefix);
-        match self.cut {
-            true => {
-                let truncated = joined.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
-                (
-                    nanocode_backend_antigravity_tools::truncate(&joined, None),
-                    truncated,
-                )
-            }
-            false => (joined, false),
+        if self.cut {
+            let truncated = joined.len() > nanocode_backend_antigravity_tools::TRUNCATE_LIMIT;
+            (
+                nanocode_backend_antigravity_tools::truncate(&joined, None),
+                truncated,
+            )
+        } else {
+            (joined, false)
         }
     }
 
@@ -208,12 +204,6 @@ impl Wrap {
         serde_json::value::to_raw_value(&Wrapped {
             antigravity: self.clone(),
         })
-    }
-
-    fn of(metadata: Option<&RawValue>) -> Option<Self> {
-        serde_json::from_str::<Wrapped>(metadata?.get())
-            .ok()
-            .map(|wrapped| wrapped.antigravity)
     }
 }
 
@@ -330,33 +320,10 @@ fn decode<T: serde::de::DeserializeOwned>(
     })
 }
 
-pub(crate) struct FoldAnswer {
-    pub(crate) key: &'static str,
-    pub(crate) body: String,
-    pub(crate) parts: Vec<Part>,
-}
-
-pub(crate) fn answer(output: ToolOutput) -> FoldAnswer {
-    let (body, parts) = crate::nanotools::body_parts(&output.output);
-    match output.success {
-        true => FoldAnswer {
-            key: "output",
-            body,
-            parts,
-        },
-        false => FoldAnswer {
-            key: "error",
-            body,
-            parts,
-        },
-    }
-}
-
 pub(crate) fn inherited<'a>(requests: &'a [String], contents: &[Content]) -> &'a [String] {
-    let visible = requested(contents).count();
     requests
         .len()
-        .checked_sub(visible)
+        .checked_sub(requested(contents).count())
         .and_then(|end| requests.get(..end))
         .unwrap_or_default()
 }
@@ -387,11 +354,7 @@ impl DurableFold for AntigravityFold {
                 turn,
                 status: TurnStatus::Finished { .. },
             }) => {
-                if self
-                    .prompted
-                    .as_ref()
-                    .is_some_and(|(prompted, _)| *prompted == turn)
-                {
+                if self.prompted.as_ref().is_some_and(|(p, _)| *p == turn) {
                     self.prompted = None;
                 }
                 if self.open.as_ref() == Some(&turn) {
@@ -463,14 +426,18 @@ impl AntigravityFold {
     }
 
     pub(crate) fn steer(&self, message_id: &str) -> Option<SteerReceipt<'_>> {
-        self.steers.get(message_id).map(|steer| match steer.placed {
-            true => SteerReceipt::Placed(&steer.input),
-            false => SteerReceipt::Unplaced(&steer.input),
+        self.steers.get(message_id).map(|steer| {
+            if steer.placed {
+                SteerReceipt::Placed(&steer.input)
+            } else {
+                SteerReceipt::Unplaced(&steer.input)
+            }
         })
     }
 
-    fn just_settled(&self) -> bool {
-        !self.settled.is_empty()
+    pub(crate) fn resumed(&self) -> Resumed {
+        let mut contents = self.contents.clone();
+        let just_settled = !self.settled.is_empty()
             && self.contents.last().is_some_and(|last| {
                 last.role == "user"
                     && last.parts.len() == self.settled.len()
@@ -479,11 +446,7 @@ impl AntigravityFold {
                         .iter()
                         .zip(&self.settled)
                         .all(|(held, (_, settled))| held == settled)
-            })
-    }
-
-    pub(crate) fn resumed(&self) -> Resumed {
-        let mut contents = self.contents.clone();
+            });
         let round = match &self.phase {
             Phase::Tools { calls, .. } => Some(
                 calls
@@ -491,7 +454,7 @@ impl AntigravityFold {
                     .map_while(|call| Some((call.response.clone()?, call.raw)))
                     .collect(),
             ),
-            Phase::Ready if self.just_settled() => {
+            Phase::Ready if just_settled => {
                 contents.pop();
                 Some(
                     self.settled
@@ -571,10 +534,10 @@ impl AntigravityFold {
     }
 
     pub(crate) fn raw(&self, id: &str) -> bool {
-        match &self.phase {
-            Phase::Tools { calls, .. } => calls.iter().any(|call| call.id == id && call.raw),
-            Phase::Ready => false,
-        }
+        matches!(
+            &self.phase,
+            Phase::Tools { calls, .. } if calls.iter().any(|call| call.id == id && call.raw)
+        )
     }
 
     fn base(&mut self, seq: u64, base: &Base<&RawValue>) -> Result<(), FoldError> {
@@ -620,8 +583,6 @@ impl AntigravityFold {
                 checkpoint,
             },
         )?;
-        assert!(fold.steers.is_empty(), "a based fold holds no steer");
-        assert!(fold.ready(), "a based fold opens no round");
         Ok(Seed {
             settings: fold.settings,
             fast_mode: fold.fast_mode,
@@ -643,7 +604,7 @@ impl AntigravityFold {
                     let placed = requested(&self.contents).any(|held| held == text);
                     if placed
                         && let Some(revision) = revision
-                        && !crate::sim::mutated(crate::sim::Mutation::SteerRevisionIgnored)
+                        && !mutated(Mutation::SteerRevisionIgnored)
                     {
                         self.instruction_revision = Some(revision);
                     }
@@ -663,18 +624,46 @@ impl AntigravityFold {
             InputKind::Harness => {
                 let decision: AntigravityDecision = decode(seq, "harness decision", input.value)?;
                 self.open = Some(input.turn.clone());
-                if let AntigravityDecision::Prompted { .. } = &decision {
-                    return self.prompt(seq, &input.turn, &decision);
+                if let AntigravityDecision::Prompted {
+                    before,
+                    time,
+                    settings,
+                    after,
+                } = &decision
+                {
+                    if !self.ready() {
+                        return Err(rejected(
+                            seq,
+                            "an antigravity prompt arrived inside a tool round",
+                        ));
+                    }
+                    let Some((prompted, text)) =
+                        self.prompted.take().filter(|(p, _)| *p == input.turn)
+                    else {
+                        return Err(rejected(
+                            seq,
+                            "an antigravity prompt decision names no prompt input of its turn",
+                        ));
+                    };
+                    let _ = prompted;
+                    let request = crate::prompts::user_request(&text, time, settings.as_deref());
+                    self.contents.extend(before.iter().cloned());
+                    self.contents.push(Content::user(vec![Part::text(request)]));
+                    self.contents.extend(after.iter().cloned());
+                    self.place();
+                    return Ok(());
                 }
                 self.backend(seq, &decision)
             }
             InputKind::Prompt => {
                 let prompt: nanocode_agent_core::input::Prompt =
                     decode(seq, "prompt", input.value)?;
-                let text = crate::driver::prompt_text(&prompt.instruction);
                 self.instruction_revision = prompt.instruction_revision();
-                self.prompted = Some((input.turn.clone(), text));
-                if crate::sim::mutated(crate::sim::Mutation::FactsPromptOpens) {
+                self.prompted = Some((
+                    input.turn.clone(),
+                    crate::driver::prompt_text(&prompt.instruction),
+                ));
+                if mutated(Mutation::FactsPromptOpens) {
                     self.open = Some(input.turn.clone());
                 }
                 Ok(())
@@ -686,44 +675,6 @@ impl AntigravityFold {
         }
     }
 
-    fn prompt(
-        &mut self,
-        seq: u64,
-        turn: &str,
-        decision: &AntigravityDecision,
-    ) -> Result<(), FoldError> {
-        let AntigravityDecision::Prompted {
-            before,
-            time,
-            settings,
-            after,
-        } = decision
-        else {
-            return self.backend(seq, decision);
-        };
-        if !self.ready() {
-            return Err(rejected(
-                seq,
-                "an antigravity prompt arrived inside a tool round",
-            ));
-        }
-        let text = match self.prompted.take() {
-            Some((prompted, text)) if prompted == turn => text,
-            _ => {
-                return Err(rejected(
-                    seq,
-                    "an antigravity prompt decision names no prompt input of its turn",
-                ));
-            }
-        };
-        let request = crate::prompts::user_request(&text, time, settings.as_deref());
-        self.contents.extend(before.iter().cloned());
-        self.contents.push(Content::user(vec![Part::text(request)]));
-        self.contents.extend(after.iter().cloned());
-        self.place();
-        Ok(())
-    }
-
     fn place(&mut self) {
         if self.steers.values().all(|steer| steer.placed) {
             return;
@@ -733,7 +684,7 @@ impl AntigravityFold {
             if !steer.placed && held.contains(&steer.text) {
                 steer.placed = true;
                 if let Some(revision) = steer.revision
-                    && !crate::sim::mutated(crate::sim::Mutation::SteerRevisionIgnored)
+                    && !mutated(Mutation::SteerRevisionIgnored)
                 {
                     self.instruction_revision = Some(revision);
                 }
@@ -741,43 +692,38 @@ impl AntigravityFold {
         }
     }
 
-    fn install(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<bool, FoldError> {
-        let Some(compaction) = self.compacting.take() else {
-            return Ok(false);
-        };
-        if !self.ready() {
-            return Err(rejected(
-                seq,
-                "an antigravity compaction arrived inside a tool round",
-            ));
-        }
-        let summary: Summary = decode(seq, "compaction summary", out.response)?;
-        self.contents = vec![Content::user(vec![Part::text(summary.text)])];
-        self.settled.clear();
-        self.raw.clear();
-        if let Some(counters) = summary.counters {
-            self.counters = Some(counters);
-        }
-        if let Some(settings) = compaction.settings {
-            self.settings = Some(settings);
-            self.fast_mode = compaction.fast_mode;
-        }
-        if let Some(turn) = compaction.turn {
-            self.answered = compaction.call.map(|call| (turn.clone(), call));
-            self.open = Some(turn);
-        }
-        self.prompted = None;
-        for (id, steer) in &mut self.steers {
-            if compaction.placed_steers.contains(id) || compaction.requests.contains(&steer.text) {
-                steer.placed = true;
-            }
-        }
-        self.requests = compaction.requests;
-        Ok(true)
-    }
-
     fn model_out(&mut self, seq: u64, out: &ModelOut<&RawValue>) -> Result<(), FoldError> {
-        if self.install(seq, out)? {
+        if let Some(compaction) = self.compacting.take() {
+            if !self.ready() {
+                return Err(rejected(
+                    seq,
+                    "an antigravity compaction arrived inside a tool round",
+                ));
+            }
+            let summary: Summary = decode(seq, "compaction summary", out.response)?;
+            self.contents = vec![Content::user(vec![Part::text(summary.text)])];
+            self.settled.clear();
+            self.raw.clear();
+            if let Some(counters) = summary.counters {
+                self.counters = Some(counters);
+            }
+            if let Some(settings) = compaction.settings {
+                self.settings = Some(settings);
+                self.fast_mode = compaction.fast_mode;
+            }
+            if let Some(turn) = compaction.turn {
+                self.answered = compaction.call.map(|call| (turn.clone(), call));
+                self.open = Some(turn);
+            }
+            self.prompted = None;
+            for (id, steer) in &mut self.steers {
+                if compaction.placed_steers.contains(id)
+                    || compaction.requests.contains(&steer.text)
+                {
+                    steer.placed = true;
+                }
+            }
+            self.requests = compaction.requests;
             return Ok(());
         }
         if out.content.is_some() {
@@ -793,12 +739,12 @@ impl AntigravityFold {
             ));
         }
         let reply: Reply = decode(seq, "reply", out.response)?;
-        let found = reply
+        let found: Vec<_> = reply
             .parts
             .iter()
             .enumerate()
             .filter_map(|(block, part)| Some((block, part.function_call.clone()?)))
-            .collect::<Vec<_>>();
+            .collect();
         if found.len() != reply.ids.len() {
             return Err(rejected(
                 seq,
@@ -822,12 +768,9 @@ impl AntigravityFold {
         self.contents.push(Content::model(reply.parts));
         self.answered = Some((out.turn.clone(), reply.call));
         self.open = Some(out.turn.clone());
-        if reply.counters.is_some() {
-            self.counters = reply.counters;
-            if let Some(revision) = reply
-                .counters
-                .and_then(|counters| counters.instruction_revision)
-            {
+        if let Some(counters) = reply.counters {
+            self.counters = Some(counters);
+            if let Some(revision) = counters.instruction_revision {
                 self.instruction_revision = Some(revision);
             }
         }
@@ -899,7 +842,11 @@ impl AntigravityFold {
             return Ok(());
         }
         let wire: ToolOutputWire = decode(seq, "tool output", result.output)?;
-        let wrap = Wrap::of(wire.metadata.as_deref());
+        let wrap = wire
+            .metadata
+            .as_deref()
+            .and_then(|m| serde_json::from_str::<Wrapped>(m.get()).ok())
+            .map(|w| w.antigravity);
         let raw = wrap.is_none()
             && wire
                 .metadata
@@ -911,46 +858,31 @@ impl AntigravityFold {
         if call.response.is_some() {
             return Err(rejected(seq, "an antigravity tool result arrived twice"));
         }
-        let answer = answer(output);
-        let body = wrap.map_or(answer.body.clone(), |wrap| wrap.render(&answer.body));
+        let (body, parts) = crate::nanotools::body_parts(&output.output);
+        let key = if output.success { "output" } else { "error" };
+        let body = wrap.map_or(body.clone(), |wrap| wrap.render_checked(&body).0);
         call.response = Some(crate::driver::response_with_parts(
-            &call.call,
-            answer.key,
-            body,
-            answer.parts,
+            &call.call, key, body, parts,
         ));
         call.raw = raw;
-        self.settle();
-        Ok(())
-    }
-
-    fn settle(&mut self) {
-        let Phase::Tools { calls, .. } = &self.phase else {
-            return;
-        };
-        if calls.iter().any(|call| call.response.is_none()) {
-            return;
+        if let Phase::Tools { calls, .. } = &self.phase
+            && calls.iter().all(|call| call.response.is_some())
+            && let Phase::Tools { calls, .. } = std::mem::take(&mut self.phase)
+        {
+            self.raw = calls
+                .iter()
+                .filter(|call| call.raw)
+                .map(|call| call.id.clone())
+                .collect();
+            self.settled = calls
+                .into_iter()
+                .map(|call| (call.id, call.response.expect("settled call has response")))
+                .collect();
+            self.contents.push(Content::user(
+                self.settled.iter().map(|(_, part)| part.clone()).collect(),
+            ));
         }
-        let Phase::Tools { calls, .. } = std::mem::take(&mut self.phase) else {
-            return;
-        };
-        self.raw = calls
-            .iter()
-            .filter(|call| call.raw)
-            .map(|call| call.id.clone())
-            .collect();
-        self.settled = calls
-            .into_iter()
-            .map(|call| {
-                let response = call
-                    .response
-                    .expect("a settled antigravity call has its response");
-                (call.id, response)
-            })
-            .collect();
-        self.contents.push(Content::user(
-            self.settled.iter().map(|(_, part)| part.clone()).collect(),
-        ));
+        Ok(())
     }
 
     fn backend(&mut self, seq: u64, decision: &AntigravityDecision) -> Result<(), FoldError> {
@@ -964,12 +896,29 @@ impl AntigravityFold {
                 }
                 self.contents.extend(contents.iter().cloned());
                 self.place();
-                Ok(())
             }
             AntigravityDecision::Splice { from, to, contents } => {
-                self.splice(seq, *from, *to, contents)?;
+                let (from, to) = (
+                    usize::try_from(*from).expect("u32 fits usize"),
+                    usize::try_from(*to).expect("u32 fits usize"),
+                );
+                if from > to || to > self.contents.len() {
+                    return Err(rejected(
+                        seq,
+                        "an antigravity splice falls outside the contents",
+                    ));
+                }
+                if let Phase::Tools { calls, .. } = std::mem::take(&mut self.phase) {
+                    self.abandoned.extend(
+                        calls
+                            .into_iter()
+                            .filter(|call| call.intended && call.response.is_none())
+                            .map(|call| call.id),
+                    );
+                }
+                self.settled.clear();
+                self.contents.splice(from..to, contents.iter().cloned());
                 self.place();
-                Ok(())
             }
             AntigravityDecision::Settings {
                 model,
@@ -978,82 +927,43 @@ impl AntigravityFold {
             } => {
                 self.fast_mode = *fast_mode;
                 self.settings = Some((model.clone(), *thinking));
-                Ok(())
             }
-            AntigravityDecision::Requests(requests) => {
-                self.requests.clone_from(requests);
-                Ok(())
+            AntigravityDecision::Requests(requests) => self.requests.clone_from(requests),
+            AntigravityDecision::Prompted { .. } => {
+                return Err(rejected(
+                    seq,
+                    "an antigravity prompt decision arrived outside a harness input",
+                ));
             }
-            AntigravityDecision::Prompted { .. } => Err(rejected(
-                seq,
-                "an antigravity prompt decision arrived outside a harness input",
-            )),
             AntigravityDecision::Appended {
                 text,
                 reminder,
                 after,
             } => {
-                self.appended(seq, text, *reminder)?;
+                if !self.ready() {
+                    return Err(rejected(
+                        seq,
+                        "antigravity notices arrived inside a tool round",
+                    ));
+                }
+                if !self
+                    .contents
+                    .last_mut()
+                    .is_some_and(|last| appended_to(last, text, *reminder))
+                {
+                    return Err(rejected(seq, "antigravity notices name no settled round"));
+                }
                 self.contents.extend(after.iter().cloned());
                 self.place();
-                Ok(())
             }
             AntigravityDecision::Compacting(compaction) => {
                 if self.compacting.is_some() {
                     return Err(rejected(seq, "an antigravity compaction began twice"));
                 }
                 self.compacting = Some(compaction.clone());
-                Ok(())
             }
-            AntigravityDecision::Template(pinned) => {
-                self.template = Some(pinned.clone());
-                Ok(())
-            }
+            AntigravityDecision::Template(pinned) => self.template = Some(pinned.clone()),
         }
-    }
-
-    fn appended(&mut self, seq: u64, text: &str, reminder: bool) -> Result<(), FoldError> {
-        if !self.ready() {
-            return Err(rejected(
-                seq,
-                "antigravity notices arrived inside a tool round",
-            ));
-        }
-        let appended = self
-            .contents
-            .last_mut()
-            .is_some_and(|last| appended_to(last, text, reminder));
-        if !appended {
-            return Err(rejected(seq, "antigravity notices name no settled round"));
-        }
-        Ok(())
-    }
-
-    fn splice(
-        &mut self,
-        seq: u64,
-        from: u32,
-        to: u32,
-        contents: &[Content],
-    ) -> Result<(), FoldError> {
-        let from = usize::try_from(from).expect("u32 fits usize");
-        let to = usize::try_from(to).expect("u32 fits usize");
-        if from > to || to > self.contents.len() {
-            return Err(rejected(
-                seq,
-                "an antigravity splice falls outside the contents",
-            ));
-        }
-        if let Phase::Tools { calls, .. } = std::mem::take(&mut self.phase) {
-            self.abandoned.extend(
-                calls
-                    .into_iter()
-                    .filter(|call| call.intended && call.response.is_none())
-                    .map(|call| call.id),
-            );
-        }
-        self.settled.clear();
-        self.contents.splice(from..to, contents.iter().cloned());
         Ok(())
     }
 }

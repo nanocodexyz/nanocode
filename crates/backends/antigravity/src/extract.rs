@@ -1,8 +1,7 @@
+use crate::fold::AntigravityDecision;
 use nanocode_backend_antigravity_client::Part;
 use nanocode_gatelog::{Block, Status};
 use nanocode_gates::{Decided, Extract, Extracted, Intended, Summarized, Used};
-
-use crate::fold::AntigravityDecision;
 use nanocode_tool_host::{
     ToolOutput,
     contract::{ToolOutputBody, ToolOutputWire},
@@ -60,18 +59,16 @@ struct Written<'a> {
     output_tokens: Option<u64>,
 }
 
-fn raw(bytes: &[u8]) -> Result<&RawValue, String> {
-    std::str::from_utf8(bytes)
-        .map_err(|error| error.to_string())
-        .and_then(|text| serde_json::from_str::<&RawValue>(text).map_err(|error| error.to_string()))
-}
-
-fn wire(output: ToolOutputBody, success: bool) -> Result<Box<RawValue>, String> {
+fn wire(
+    output: ToolOutputBody,
+    success: bool,
+    metadata: Option<Box<RawValue>>,
+) -> Result<Box<RawValue>, String> {
     serde_json::value::to_raw_value(&ToolOutputWire {
         output,
         success,
         structured_result: None,
-        metadata: None,
+        metadata,
         process_trace: None,
     })
     .map_err(|error| error.to_string())
@@ -83,17 +80,17 @@ const fn status(success: bool) -> Status {
 
 impl Extract for AntigravityExtract {
     fn text(&self, block: &Block) -> Option<String> {
-        let Block::Native(bytes) = block else {
-            return match block {
-                Block::Text(text) => Some(text.clone()),
-                _ => None,
-            };
-        };
-        let part: Part = serde_json::from_slice(bytes).ok()?;
-        if part.thought.unwrap_or(false) {
-            return None;
+        match block {
+            Block::Text(text) => Some(text.clone()),
+            Block::Native(bytes) => {
+                let part: Part = serde_json::from_slice(bytes).ok()?;
+                (!part.thought.unwrap_or(false))
+                    .then_some(part.text)
+                    .flatten()
+                    .filter(|text| !text.is_empty())
+            }
+            _ => None,
         }
-        part.text.filter(|text| !text.is_empty())
     }
 
     fn blocks(&self, response: &RawValue) -> Result<Extracted, String> {
@@ -113,21 +110,23 @@ impl Extract for AntigravityExtract {
             let bytes = part.get().as_bytes().to_vec();
             let decoded: Part = serde_json::from_str(part.get())
                 .map_err(|error| format!("an antigravity part does not decode: {error}"))?;
-            let Some(call) = decoded.function_call else {
-                blocks.push(Block::Native(bytes));
-                continue;
-            };
-            let id = ids
-                .next()
-                .ok_or("an antigravity reply names fewer call ids than it has calls")?;
-            blocks.push(match self.tool(&call.name) {
-                Some(tool) => Block::ToolUse {
-                    id: id.clone(),
-                    tool,
-                    input: bytes,
-                },
+            let block = match decoded.function_call {
+                Some(call) => {
+                    let id = ids
+                        .next()
+                        .ok_or("an antigravity reply names fewer call ids than it has calls")?;
+                    match self.tool(&call.name) {
+                        Some(tool) => Block::ToolUse {
+                            id: id.clone(),
+                            tool,
+                            input: bytes,
+                        },
+                        None => Block::Native(bytes),
+                    }
+                }
                 None => Block::Native(bytes),
-            });
+            };
+            blocks.push(block);
         }
         Ok(Extracted {
             blocks,
@@ -145,7 +144,14 @@ impl Extract for AntigravityExtract {
         let parts = parts
             .iter()
             .map(|block| match block {
-                Block::Native(bytes) | Block::ToolUse { input: bytes, .. } => raw(bytes),
+                Block::Native(bytes) | Block::ToolUse { input: bytes, .. } => {
+                    std::str::from_utf8(bytes)
+                        .map_err(|error| error.to_string())
+                        .and_then(|text| {
+                            serde_json::from_str::<&RawValue>(text)
+                                .map_err(|error| error.to_string())
+                        })
+                }
                 _ => Err("an antigravity reply holds only parts".to_owned()),
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -188,17 +194,17 @@ impl Extract for AntigravityExtract {
         else {
             return None;
         };
-        let part: Part = serde_json::from_slice(bytes).ok()?;
-        let call = part.function_call?;
+        let call = serde_json::from_slice::<Part>(bytes).ok()?.function_call?;
         let envelope: Envelope<'_> = serde_json::from_slice(envelope).ok()?;
         let earlier = blocks
             .get(1..block)?
             .iter()
-            .filter(|earlier| {
-                let (Block::Native(bytes) | Block::ToolUse { input: bytes, .. }) = earlier else {
-                    return false;
-                };
-                serde_json::from_slice::<Part>(bytes).is_ok_and(|part| part.function_call.is_some())
+            .filter(|earlier| match earlier {
+                Block::Native(bytes) | Block::ToolUse { input: bytes, .. } => {
+                    serde_json::from_slice::<Part>(bytes)
+                        .is_ok_and(|part| part.function_call.is_some())
+                }
+                _ => false,
             })
             .count();
         Some(Used {
@@ -220,8 +226,8 @@ impl Extract for AntigravityExtract {
             return None;
         };
         let held = status(read.success);
-        let again = self.contained(held, text.as_bytes()).ok()?;
-        (again.get() == output.get()).then(|| (held, text.into_bytes()))
+        (self.contained(held, text.as_bytes()).ok()?.get() == output.get())
+            .then(|| (held, text.into_bytes()))
     }
 
     fn contained(&self, status: Status, bytes: &[u8]) -> Result<Box<RawValue>, String> {
@@ -229,28 +235,26 @@ impl Extract for AntigravityExtract {
         wire(
             ToolOutputBody::Text(text.to_owned()),
             status != Status::Error,
+            None,
         )
     }
 
     fn recovered(&self, output: &ToolOutput) -> Option<Box<RawValue>> {
-        serde_json::value::to_raw_value(&ToolOutputWire {
-            output: output.output.clone(),
-            success: output.success,
-            structured_result: None,
-            metadata: output.metadata.clone(),
-            process_trace: None,
-        })
+        wire(
+            output.output.clone(),
+            output.success,
+            output.metadata.clone(),
+        )
         .ok()
     }
 
     fn failed(&self, text: &str) -> Result<Box<RawValue>, String> {
-        wire(ToolOutputBody::Text(text.to_owned()), false)
+        wire(ToolOutputBody::Text(text.to_owned()), false, None)
     }
 
     fn decided(&self, decision: &RawValue) -> Decided {
         match serde_json::from_str::<AntigravityDecision>(decision.get()) {
             Ok(AntigravityDecision::Compacting(_)) => Decided::Compaction,
-            Ok(AntigravityDecision::Template(_)) => Decided::Template,
             _ => Decided::Template,
         }
     }
@@ -260,7 +264,7 @@ impl Extract for AntigravityExtract {
     }
 
     fn summary(&self, bytes: &[u8]) -> Result<Summarized, String> {
-        let (decision, response): (Box<RawValue>, Box<RawValue>) =
+        let (decision, response) =
             serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
         Ok(Summarized { decision, response })
     }

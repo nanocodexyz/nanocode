@@ -1,15 +1,18 @@
 use std::path::Path;
 
 use nanocode_tui::{
+    composer::EditorMode,
     picker::{Picker, PickerItem},
     terminal::{Notifications, TerminalSession},
     theme::Theme,
     transcript::NoticeLevel,
 };
 
-use crate::app::{App, Overlay, PickerPurpose, TurnState};
-use crate::commands::COMMANDS;
-use crate::host::Result;
+use crate::{
+    app::{App, Overlay, PickerPurpose, TurnState},
+    commands::COMMANDS,
+    host::Result,
+};
 
 pub const INTERRUPTED_TURN: &str = "Interrupted turn · /resume to continue";
 
@@ -62,39 +65,32 @@ pub enum Field {
 }
 
 impl Field {
-    const ALL: [Self; 6] = [
-        Self::Model,
-        Self::Context,
-        Self::Tokens,
-        Self::Cost,
-        Self::Session,
-        Self::Workspace,
+    const INFO: [(Self, &'static str, &'static str); 6] = [
+        (
+            Self::Model,
+            "model",
+            "the harness, model, thinking level and speed tier",
+        ),
+        (
+            Self::Context,
+            "context",
+            "input tokens of the latest model call",
+        ),
+        (
+            Self::Tokens,
+            "tokens",
+            "input, output and cached tokens this session",
+        ),
+        (Self::Cost, "cost", "what this session's turns cost"),
+        (Self::Session, "session", "the end of the session id"),
+        (Self::Workspace, "workspace", "the workspace path"),
     ];
 
-    const fn name(self) -> &'static str {
-        match self {
-            Self::Model => "model",
-            Self::Context => "context",
-            Self::Tokens => "tokens",
-            Self::Cost => "cost",
-            Self::Session => "session",
-            Self::Workspace => "workspace",
-        }
-    }
-
-    const fn about(self) -> &'static str {
-        match self {
-            Self::Model => "the harness, model, thinking level and speed tier",
-            Self::Context => "input tokens of the latest model call",
-            Self::Tokens => "input, output and cached tokens this session",
-            Self::Cost => "what this session's turns cost",
-            Self::Session => "the end of the session id",
-            Self::Workspace => "the workspace path",
-        }
-    }
-
-    fn parse(text: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|field| field.name() == text)
+    fn name(self) -> &'static str {
+        Self::INFO
+            .iter()
+            .find(|(f, _, _)| *f == self)
+            .map_or("", |(_, n, _)| n)
     }
 }
 
@@ -114,8 +110,8 @@ impl StatusLine {
     fn toggle(&mut self, field: Field) -> bool {
         let shown = self.shown(field);
         if shown {
-            self.left.retain(|listed| *listed != field);
-            self.right.retain(|listed| *listed != field);
+            self.left.retain(|&f| f != field);
+            self.right.retain(|&f| f != field);
         } else {
             self.left.push(field);
         }
@@ -147,8 +143,9 @@ pub async fn style(home: &Path) -> Result<Style> {
     let (read, path) =
         nanocode_platform::spawn_blocking(move || (std::fs::read(&path), path)).await?;
     match read {
-        Ok(bytes) => Ok(serde_json::from_slice(&bytes)
-            .map_err(|error| format!("{}: {error}", path.display()))?),
+        Ok(bytes) => {
+            Ok(serde_json::from_slice(&bytes).map_err(|e| format!("{}: {e}", path.display()))?)
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Style::default()),
         Err(error) => Err(format!("{}: {error}", path.display()).into()),
     }
@@ -202,7 +199,7 @@ pub async fn last_session(host: &crate::host::Host) -> LastSession {
         Ok(turns)
             if turns
                 .iter()
-                .any(|turn| turn.status == nanocode::durability::TurnStatus::Pending) =>
+                .any(|t| t.status == nanocode::durability::TurnStatus::Pending) =>
         {
             LastSession::Interrupted
         }
@@ -211,25 +208,36 @@ pub async fn last_session(host: &crate::host::Host) -> LastSession {
     }
 }
 
+fn parse_toggle(cmd: &str, arg: &str) -> std::result::Result<Option<bool>, String> {
+    match arg {
+        "" => Ok(None),
+        "on" => Ok(Some(true)),
+        "off" => Ok(Some(false)),
+        other => Err(format!("unknown {cmd} argument {other:?}; use on or off")),
+    }
+}
+
 impl App {
     pub(crate) fn show_last_session(&mut self, last: LastSession) {
         match last {
             LastSession::Interrupted => self.trace(INTERRUPTED_TURN),
-            LastSession::Unreadable(error) => self.notice(
-                NoticeLevel::Warning,
-                format!("could not read the last session's turns: {error}"),
-            ),
+            LastSession::Unreadable(error) => {
+                self.notice(
+                    NoticeLevel::Warning,
+                    format!("could not read the last session's turns: {error}"),
+                );
+            }
             LastSession::NotChecked | LastSession::Settled => {}
         }
     }
 
     pub(crate) fn open_help(&mut self) {
         let extra = self.host.config.clients.panel_command();
-        let listed = COMMANDS
+        let listed: Vec<_> = COMMANDS
             .iter()
-            .map(|(command, usage, about)| (*command, *usage, *about))
-            .chain(extra.map(|(command, about)| (command, "", about)))
-            .collect::<Vec<_>>();
+            .copied()
+            .chain(extra.map(|(cmd, about)| (cmd, "", about)))
+            .collect();
         let mut items =
             vec![PickerItem::choice("keyboard shortcuts").detail("F1 · every key binding")];
         let mut entries = vec![Some(HelpEntry::Keys)];
@@ -237,9 +245,10 @@ impl App {
             items.push(PickerItem::header(name));
             entries.push(None);
             for (command, usage, about) in listed.iter().filter(|row| section(row.0) == name) {
-                let detail = match usage.is_empty() {
-                    true => (*about).to_owned(),
-                    false => format!("{usage} · {about}"),
+                let detail = if usage.is_empty() {
+                    (*about).to_owned()
+                } else {
+                    format!("{usage} · {about}")
                 };
                 items.push(PickerItem::choice(*command).detail(detail));
                 entries.push(Some(HelpEntry::Command(command, usage.is_empty())));
@@ -262,10 +271,12 @@ impl App {
     pub(crate) fn open_login(&mut self) {
         let items = PROVIDERS
             .iter()
-            .map(|(name, about)| PickerItem::choice(*name).detail(*about))
+            .map(|(n, a)| PickerItem::choice(*n).detail(*a))
             .collect();
-        let picker = Picker::new("Sign in", items).footer("enter signs in · esc cancel");
-        self.overlay = Some(Overlay::Picker(PickerPurpose::Login, picker));
+        self.overlay = Some(Overlay::Picker(
+            PickerPurpose::Login,
+            Picker::new("Sign in", items).footer("enter signs in · esc cancel"),
+        ));
     }
 
     pub(crate) fn login_picked(&mut self, index: usize) {
@@ -275,24 +286,20 @@ impl App {
     }
 
     pub(crate) fn mcp_servers(&mut self) {
-        let path = self.home.join(crate::mcp_config::FILE);
-        let names = self
-            .host
-            .config
-            .clients
-            .mcp_server_names()
-            .collect::<Vec<_>>();
-        let report = match names.is_empty() {
-            true => format!(
+        let path = self.home.join(crate::MCP_CONFIG_FILE);
+        let names: Vec<_> = self.host.config.clients.mcp_server_names().collect();
+        let report = if names.is_empty() {
+            format!(
                 "no MCP servers; add them under mcpServers in {} and restart",
                 path.display()
-            ),
-            false => format!(
+            )
+        } else {
+            format!(
                 "{} MCP server(s) from {}: {}",
                 names.len(),
                 path.display(),
                 names.join(", ")
-            ),
+            )
         };
         self.notice(NoticeLevel::Info, report);
     }
@@ -344,7 +351,7 @@ impl App {
                 let listed = self
                     .attachments
                     .iter()
-                    .map(|path| path.display().to_string())
+                    .map(|p| p.display().to_string())
                     .collect::<Vec<_>>()
                     .join("\n");
                 self.notice(
@@ -363,8 +370,8 @@ impl App {
     }
 
     pub(crate) fn switch_tier(&mut self, tier: nanocode::ServiceTier) {
-        let capabilities = self.model.capabilities(nanocode::ModelTransport::Native);
-        if !capabilities.service_tiers().any(|offered| offered == tier) {
+        let cap = self.model.capabilities(nanocode::ModelTransport::Native);
+        if !cap.service_tiers().any(|offered| offered == tier) {
             self.notice(
                 NoticeLevel::Error,
                 format!(
@@ -406,25 +413,25 @@ impl App {
         };
         let title = self
             .title()
-            .map_or_else(String::new, |title| format!("title {title}\n"));
+            .map_or_else(String::new, |t| format!("title {t}\n"));
         let route = self
             .host
             .config
             .gateway
             .as_ref()
-            .map_or_else(String::new, |gateway| {
-                format!("\nroute {}", gateway.describe())
-            });
-        let report = format!(
-            "session {session} ({store})\n{title}model {} · {} harness · thinking {} · tier {}\nworkspace {}\ntools {}{route}",
-            self.route.label(&self.model),
-            crate::app::family_label(&self.model.family()),
-            self.thinking,
-            self.tier.as_str(),
-            self.host.config.workspace.display(),
-            self.runner_status(),
+            .map_or_else(String::new, |g| format!("\nroute {}", g.describe()));
+        self.notice(
+            NoticeLevel::Info,
+            format!(
+                "session {session} ({store})\n{title}model {} · {} harness · thinking {} · tier {}\nworkspace {}\ntools {}{route}",
+                self.route.label(&self.model),
+                crate::app::family_label(&self.model.family()),
+                self.thinking,
+                self.tier.as_str(),
+                self.host.config.workspace.display(),
+                self.runner_status(),
+            ),
         );
-        self.notice(NoticeLevel::Info, report);
     }
 
     pub(crate) fn version(&mut self) {
@@ -435,21 +442,17 @@ impl App {
     }
 
     pub(crate) fn vim_command(&mut self, argument: &str) {
-        use nanocode_tui::composer::EditorMode;
-        let mode = match argument {
-            "" => match self.composer.editor_mode() {
+        let wanted = match parse_toggle("/vim", argument) {
+            Ok(w) => w,
+            Err(error) => return self.notice(NoticeLevel::Error, error),
+        };
+        let mode = match wanted {
+            Some(true) => EditorMode::Vim,
+            Some(false) => EditorMode::Emacs,
+            None => match self.composer.editor_mode() {
                 EditorMode::Emacs => EditorMode::Vim,
                 EditorMode::Vim => EditorMode::Emacs,
             },
-            "on" => EditorMode::Vim,
-            "off" => EditorMode::Emacs,
-            other => {
-                self.notice(
-                    NoticeLevel::Error,
-                    format!("unknown /vim argument {other:?}; use on or off"),
-                );
-                return;
-            }
         };
         self.composer.set_editor_mode(mode);
         self.flash(match mode {
@@ -459,42 +462,34 @@ impl App {
     }
 
     pub(crate) fn sound(&mut self, argument: &str) {
-        let wanted = match argument {
-            "" => None,
-            "on" => Some(true),
-            "off" => Some(false),
-            other => {
-                self.notice(
-                    NoticeLevel::Error,
-                    format!("unknown /sound argument {other:?}; use on or off"),
-                );
-                return;
-            }
-        };
-        self.slash.terminal = Some(TerminalRequest::Sound(wanted));
+        match parse_toggle("/sound", argument) {
+            Ok(wanted) => self.slash.terminal = Some(TerminalRequest::Sound(wanted)),
+            Err(error) => self.notice(NoticeLevel::Error, error),
+        }
     }
 
     pub(crate) fn statusline(&mut self, argument: &str) {
         if argument.is_empty() {
-            let items = Field::ALL
-                .into_iter()
-                .map(|field| {
-                    PickerItem::choice(field.name())
-                        .detail(field.about())
-                        .badge(if self.slash.statusline.shown(field) {
+            let items = Field::INFO
+                .iter()
+                .map(|&(field, name, about)| {
+                    PickerItem::choice(name).detail(about).badge(
+                        if self.slash.statusline.shown(field) {
                             "on"
                         } else {
                             "off"
-                        })
+                        },
+                    )
                 })
                 .collect();
-            let picker =
-                Picker::new("Status line", items).footer("enter toggles the field · esc close");
-            self.overlay = Some(Overlay::Picker(PickerPurpose::StatusLine, picker));
+            self.overlay = Some(Overlay::Picker(
+                PickerPurpose::StatusLine,
+                Picker::new("Status line", items).footer("enter toggles the field · esc close"),
+            ));
             return;
         }
-        match Field::parse(argument) {
-            Some(field) => self.toggle_field(field),
+        match Field::INFO.iter().find(|(_, name, _)| *name == argument) {
+            Some(&(field, _, _)) => self.toggle_field(field),
             None => self.notice(
                 NoticeLevel::Error,
                 format!(
@@ -505,8 +500,8 @@ impl App {
     }
 
     pub(crate) fn statusline_picked(&mut self, index: usize) {
-        if let Some(field) = Field::ALL.get(index) {
-            self.toggle_field(*field);
+        if let Some(&(field, _, _)) = Field::INFO.get(index) {
+            self.toggle_field(field);
         }
     }
 
@@ -522,17 +517,12 @@ impl App {
     pub(crate) fn terminal_request(&mut self, terminal: &mut TerminalSession) {
         match self.slash.terminal.take() {
             Some(TerminalRequest::Stats) => {
-                let stats = terminal.stats();
+                let s = terminal.stats();
                 self.notice(
                     NoticeLevel::Info,
                     format!(
                         "terminal · {} bytes written · {} frames drawn · {} skipped · {} full repaints · {} resizes · {} stream events\nfor token usage, use /usage",
-                        stats.bytes,
-                        stats.frames,
-                        stats.skipped,
-                        stats.full_repaints,
-                        self.slash.resizes,
-                        self.slash.stream_events,
+                        s.bytes, s.frames, s.skipped, s.full_repaints, self.slash.resizes, self.slash.stream_events,
                     ),
                 );
             }

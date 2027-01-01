@@ -1,14 +1,15 @@
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::Arc;
 
 use nanocode_durability_core::{
-    BlockRef, Decision, EffectResult, Fact, Input, InputKind, Intent, IntentTarget, Marker, ModelOut,
+    BlockRef, Decision, EffectResult, Fact, FactHistory, FactToolOutcome, FactTranscriptItem,
+    FactTurn, FactTurnStatus, Input, InputKind, Intent, IntentTarget, Marker, ModelOut,
     Outcome as FactOutcome, OwnedFact, StoreError, TurnStatus, pending_after,
 };
 use nanocode_gatelog::{
-    Block, ChunkKey, ChunkRow, ChunkSink, ClientId, Content, Cursor, Entry, GateStore, Hash,
-    InputClass, Key, Kind, LiveContext, Outcome, Session, Status, Turn, ValueKind, chunk_body,
-    into_chunk_body,
+    Block, ChunkKey, ChunkRow, ClientId, Content, Cursor, Entry, GateStore, Hash, InputClass, Key,
+    Kind, LiveContext, Outcome, Session, Status, Turn, ValueKind, chunk_body, into_chunk_body,
 };
 use nanocode_sync::AtomMap;
 use nanocode_tool_host::effects::Recovered;
@@ -20,13 +21,14 @@ use crate::effects::Tools;
 use crate::extract::{Decided, Extract, Summarized, used};
 use crate::facts::FactState;
 use crate::input::unframed;
+use crate::sim::{Mutation, mutated};
 use crate::turns::{TurnCursor, TurnFact};
 use crate::waypoints::{Ungated, Waypoint, Waypoints};
-use crate::writer::{GateSession, GatesError};
+use crate::writer::{ChunkVec, GateSession, GatesError};
 
 const MILLIS_BYTES: usize = std::mem::size_of::<u64>();
-
 const INTERRUPTED: &str = "the turn was interrupted";
+const PENDING: &str = "pending";
 
 pub const UNKNOWN_OUTCOME: &str = "Tool execution interrupted by a host crash; outcome unknown. Do not assume it did not run or automatically repeat it.";
 
@@ -45,6 +47,59 @@ pub enum Recovery {
     Unknown,
 }
 
+pub(crate) fn model_out<V>(turn: String, response: V) -> Fact<V, Box<RawValue>> {
+    Fact::ModelOut(ModelOut {
+        turn,
+        response,
+        content: None,
+        duration_ns: None,
+        attempt: None,
+        time_to_first_event_ns: None,
+        time_to_first_output_ns: None,
+        replayed: false,
+    })
+}
+
+#[cfg(not(target_family = "wasm"))]
+fn try_parallel_map<T: Send, U: Send>(
+    items: Vec<T>,
+    work: impl Fn(T) -> U + Sync,
+) -> Result<Vec<U>, Vec<T>> {
+    if items.len() < 16 {
+        return Err(items);
+    }
+    let workers = std::thread::available_parallelism()
+        .map(std::num::NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(8)
+        .min(items.len());
+    if workers <= 1 {
+        return Err(items);
+    }
+    let total = items.len();
+    let mut buckets: Vec<Vec<T>> = (0..workers)
+        .map(|_| Vec::with_capacity(total.div_ceil(workers)))
+        .collect();
+    for (pos, item) in items.into_iter().enumerate() {
+        buckets[pos % workers].push(item);
+    }
+    let mut out = Vec::with_capacity(total);
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = buckets
+            .into_iter()
+            .filter(|bucket| !bucket.is_empty())
+            .map(|bucket| {
+                let work = &work;
+                scope.spawn(move || bucket.into_iter().map(work).collect::<Vec<_>>())
+            })
+            .collect();
+        for handle in handles {
+            out.extend(handle.join().expect("gate worker panicked"));
+        }
+    });
+    Ok(out)
+}
+
 impl GateSession {
     pub fn unresolved(&self) -> Result<Vec<Unresolved>, GatesError> {
         let writer = self.writer()?;
@@ -53,11 +108,11 @@ impl GateSession {
         };
         Ok(unresolved
             .iter()
-            .filter_map(|(call, block)| {
-                writer.recovery_key(*call, *block).map(|key| Unresolved {
+            .filter_map(|&(call, block)| {
+                writer.recovery_key(call, block).map(|key| Unresolved {
                     seq: *seq,
-                    call: *call,
-                    block: *block,
+                    call,
+                    block,
                     key,
                 })
             })
@@ -72,22 +127,6 @@ impl GateSession {
         };
         self.result(open.call, open.block, status, &bytes)?;
         Ok(false)
-    }
-}
-
-struct Bodies {
-    rows: Vec<(ChunkKey, Vec<u8>)>,
-}
-
-impl ChunkSink for Bodies {
-    fn chunk(&mut self, key: ChunkKey, body: &[u8]) -> Result<(), StoreError> {
-        self.rows.push((key, body.to_vec()));
-        Ok(())
-    }
-
-    fn chunk_owned(&mut self, key: ChunkKey, body: Vec<u8>) -> Result<(), StoreError> {
-        self.rows.push((key, body));
-        Ok(())
     }
 }
 
@@ -157,23 +196,24 @@ impl Walk {
         out.push(fact);
     }
 
+    fn apply_settlement(&mut self, value: &RawValue, extract: &dyn Extract) {
+        if let Some(id) = extract.settled_call(value)
+            && let Some(at) = self.state.uses.get(&id).copied()
+        {
+            self.ungated.remove(&at);
+            self.state.resulted.insert(at);
+        }
+        if extract.clears_round(value) {
+            self.ungated.clear();
+            self.state.clear_latest_round();
+        }
+    }
+
     pub(crate) fn summarize(&mut self, out: &mut Vec<OwnedFact<Box<RawValue>>>) {
         if let Some(summary) = self.summarized.take() {
             let turn = self.state.turn.clone();
             self.push(out, Fact::Decision(Decision::Backend(summary.decision)));
-            self.push(
-                out,
-                Fact::ModelOut(ModelOut {
-                    turn,
-                    response: summary.response,
-                    content: None,
-                    duration_ns: None,
-                    attempt: None,
-                    time_to_first_event_ns: None,
-                    time_to_first_output_ns: None,
-                    replayed: false,
-                }),
-            );
+            self.push(out, model_out(turn, summary.response));
         }
     }
 
@@ -198,13 +238,9 @@ fn gated_at(live: &LiveContext, index: usize, ahead: &mut Cursor) -> bool {
         "only a model output is gated"
     );
     let gates = live.gates();
-    let from = gates.partition_point(output.at.seq);
     let mut next = index + 1;
-    for gate in gates.iter().skip(from) {
-        while let Some(later) = live
-            .get(next, ahead)
-            .filter(|later| later.at.seq <= gate.seq)
-        {
+    for gate in gates.iter().skip(gates.partition_point(output.at.seq)) {
+        while let Some(later) = live.get(next, ahead).filter(|l| l.at.seq <= gate.seq) {
             if matches!(later.entry, Entry::Output { .. }) {
                 return false;
             }
@@ -217,16 +253,12 @@ fn gated_at(live: &LiveContext, index: usize, ahead: &mut Cursor) -> bool {
     false
 }
 
-fn starts(
-    input: &nanocode_durability_core::Input<Box<RawValue>>,
-    started: Option<&str>,
-    ran: bool,
-) -> bool {
+fn starts(input: &Input<Box<RawValue>>, started: Option<&str>, ran: bool) -> bool {
     match input.kind {
         InputKind::Prompt => true,
         InputKind::Harness => {
             !ran && started.is_some_and(|started| started != input.turn)
-                && !crate::sim::mutated(crate::sim::Mutation::CloseByPrompt)
+                && !mutated(Mutation::CloseByPrompt)
         }
         _ => false,
     }
@@ -271,19 +303,17 @@ impl GateSession {
 
     async fn plain_chunks_inner(&self, hashes: &[Hash]) -> Result<Vec<ChunkRow>, GatesError> {
         let writer = self.writer()?;
-        let live = writer.live();
-        let pending = writer.pending_chunks();
+        let (live, pending) = (writer.live(), writer.pending_chunks());
         let mut out = Vec::with_capacity(hashes.len());
         let mut keys = Vec::new();
         for hash in hashes {
             if let Some(row) = pending.iter().find(|row| row.hash == *hash) {
                 out.push(row.clone());
             } else if let Some((row, compressed)) = self.recent_chunk(hash) {
-                let body = if compressed.is_none() {
-                    row.body.clone()
-                } else {
-                    chunk_body(row, *compressed)
-                        .map_err(|error| GatesError::Facts(error.to_string()))?
+                let body = match compressed {
+                    None => row.body.clone(),
+                    Some(_) => chunk_body(row, *compressed)
+                        .map_err(|error| GatesError::Facts(error.to_string()))?,
                 };
                 out.push(ChunkRow {
                     hash: row.hash,
@@ -298,10 +328,10 @@ impl GateSession {
             }
         }
         if !keys.is_empty() {
-            let mut bodies = Bodies { rows: Vec::new() };
+            let mut bodies = ChunkVec(Vec::new());
             self.chunks(&keys, &mut bodies).await?;
             let live = self.live()?;
-            for (key, body) in bodies.rows {
+            for (key, body) in bodies.0 {
                 let row = ChunkRow {
                     hash: key.hash,
                     body,
@@ -318,13 +348,19 @@ impl GateSession {
     }
 
     fn inline_bytes<'a>(&'a self, content: &'a Content) -> Result<Option<&'a [u8]>, GatesError> {
-        let live = self.live()?;
-        match live.resolve(content) {
-            std::borrow::Cow::Borrowed(Content::Inline(bytes)) => Ok(Some(bytes.as_slice())),
-            std::borrow::Cow::Borrowed(Content::Chunks { chunks, .. }) if chunks.len() == 1 => {
+        match self.live()?.resolve(content) {
+            Cow::Borrowed(Content::Inline(bytes)) => Ok(Some(bytes.as_slice())),
+            Cow::Borrowed(Content::Chunks { chunks, .. }) if chunks.len() == 1 => {
                 Ok(self.decoded_chunks.get(&chunks[0].hash).map(Vec::as_slice))
             }
             _ => Ok(None),
+        }
+    }
+
+    async fn read_content<'a>(&'a self, content: &'a Content) -> Result<Cow<'a, [u8]>, GatesError> {
+        match self.inline_bytes(content)? {
+            Some(bytes) => Ok(Cow::Borrowed(bytes)),
+            None => Ok(Cow::Owned(self.bytes(content).await?)),
         }
     }
 
@@ -337,23 +373,20 @@ impl GateSession {
     }
 
     async fn bytes_inner(&self, content: &Content) -> Result<Vec<u8>, GatesError> {
-        let live = self.live()?;
-        match &*live.resolve(content) {
+        match &*self.live()?.resolve(content) {
             Content::Inline(bytes) => Ok(bytes.clone()),
             Content::Chunks { chunks, .. } => {
-                if chunks.len() == 1
-                    && let Some(body) = self.decoded_chunks.get(&chunks[0].hash)
-                {
-                    return Ok(body.clone());
-                }
                 if !self.decoded_chunks.is_empty()
                     && chunks
                         .iter()
                         .all(|chunk| self.decoded_chunks.contains_key(&chunk.hash))
                 {
+                    if chunks.len() == 1 {
+                        return Ok(self.decoded_chunks[&chunks[0].hash].clone());
+                    }
                     let total = chunks
                         .iter()
-                        .map(|chunk| self.decoded_chunks[&chunk.hash].len())
+                        .map(|c| self.decoded_chunks[&c.hash].len())
                         .sum();
                     let mut bytes = Vec::with_capacity(total);
                     for chunk in chunks {
@@ -389,7 +422,7 @@ impl GateSession {
                     .await
                     .map_err(|failure| GatesError::Facts(failure.to_string()))?;
                 let bytes = blob.bytes().to_vec();
-                if !crate::sim::mutated(crate::sim::Mutation::ViewUnverified)
+                if !mutated(Mutation::ViewUnverified)
                     && (bytes.len() as u64 != *len || WorkspaceDigest::of(&bytes) != digest)
                 {
                     return Err(GatesError::Facts(
@@ -429,7 +462,7 @@ impl GateSession {
         self.reconcile_settled(extract).await?;
         let unresolved = self.unresolved()?;
         let replayable = if unresolved.is_empty() {
-            std::collections::HashSet::new()
+            HashSet::new()
         } else {
             self.replayable().await?
         };
@@ -446,11 +479,11 @@ impl GateSession {
                 self.recovered(open, unknown)?;
                 continue;
             };
-            let recovery = if crate::sim::mutated(crate::sim::Mutation::RecoverSkipped) {
+            let recovery = if mutated(Mutation::RecoverSkipped) {
                 unknown
             } else if crate::cells::CELL_TOOLS.contains(&tool.as_str())
                 && replayable.contains(&id)
-                && !crate::sim::mutated(crate::sim::Mutation::CellsUnreplayed)
+                && !mutated(Mutation::CellsUnreplayed)
             {
                 Recovery::NotDispatched
             } else if tools.effect(&tool).needs_row() {
@@ -472,9 +505,7 @@ impl GateSession {
                 Recovery::Recovered {
                     status: Status::Unknown,
                     ..
-                } if crate::sim::mutated(crate::sim::Mutation::RedispatchOnResume) => {
-                    Recovery::NotDispatched
-                }
+                } if mutated(Mutation::RedispatchOnResume) => Recovery::NotDispatched,
                 recovery => recovery,
             };
             if self.recovered(open, recovery)? {
@@ -497,8 +528,6 @@ impl GateSession {
             .map(|(facts, _)| Some(facts))
     }
 
-    /// Hands each turn fact the first entries live entries name to each, one at a time, so a
-    /// fold over them holds one decoded input rather than all of them.
     pub(crate) async fn turn_facts(
         &self,
         entries: usize,
@@ -510,9 +539,6 @@ impl GateSession {
             .await
     }
 
-    /// Hands each turn fact live entries from..to name to each, walking on from cursor, which ends
-    /// where the walk stopped: so a walk that resumes at to from that cursor names what one walk
-    /// from 0 would.
     pub(crate) async fn turn_facts_between(
         &self,
         cursor: &mut TurnCursor,
@@ -521,27 +547,27 @@ impl GateSession {
         extract: &dyn Extract,
         each: &mut (dyn FnMut(TurnFact<'_>) -> Result<(), GatesError> + Send),
     ) -> Result<(), GatesError> {
-        let writer = self.writer()?;
-        let held = writer.live().len();
+        let live = self.writer()?.live();
+        let held = live.len();
         if to > held || from > to {
             return Err(GatesError::Facts(format!(
                 "a turn walk over live entries {from}..{to} passes the {held} the live context holds"
             )));
         }
-        let origin = crate::events::Origin::of(writer.live());
+        let origin = crate::events::Origin::of(live);
         if from == 0 {
-            for (index, live) in writer.live().iter().take(to).enumerate() {
-                self.turn_fact(cursor, origin.entry(index), &live.entry, extract, each)
+            for (index, entry) in live.iter().take(to).enumerate() {
+                self.turn_fact(cursor, origin.entry(index), &entry.entry, extract, each)
                     .await?;
             }
             return Ok(());
         }
         let mut at = Cursor::default();
         for index in from..to {
-            let live = writer.live().get(index, &mut at).ok_or_else(|| {
+            let entry = live.get(index, &mut at).ok_or_else(|| {
                 GatesError::Facts(format!("the live context holds no entry {index}"))
             })?;
-            self.turn_fact(cursor, origin.entry(index), &live.entry, extract, each)
+            self.turn_fact(cursor, origin.entry(index), &entry.entry, extract, each)
                 .await?;
         }
         Ok(())
@@ -556,74 +582,53 @@ impl GateSession {
         extract: &'a dyn Extract,
         each: &'a mut (dyn FnMut(TurnFact<'_>) -> Result<(), GatesError> + Send),
     ) -> crate::GateFuture<'a, Result<(), GatesError>> {
-        Box::pin(self.turn_fact_inner(cursor, at, entry, extract, each))
-    }
-
-    async fn turn_fact_inner(
-        &self,
-        cursor: &mut TurnCursor,
-        at: u64,
-        entry: &Entry,
-        extract: &dyn Extract,
-        each: &mut (dyn FnMut(TurnFact<'_>) -> Result<(), GatesError> + Send),
-    ) -> Result<(), GatesError> {
-        if cursor.summarized
-            && !matches!(
-                entry,
-                Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
-            )
-            && !client(entry)
-        {
-            return Ok(());
-        }
-        match entry {
-            Entry::Input { class, content, .. } => {
-                let bytes = match self.inline_bytes(content)? {
-                    Some(bytes) => Cow::Borrowed(bytes),
-                    None => Cow::Owned(self.bytes(content).await?),
-                };
-                let (mut input, _) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
-                input.first.get_or_insert(at * crate::EVENT_SLOTS);
-                cursor.turn.clone_from(&input.turn);
-                if input.kind == InputKind::Prompt {
-                    cursor.started = Some(input.turn.clone());
-                }
-                each(TurnFact::Fact(&crate::facts::inlined(Fact::Input(input))))?;
-            }
-            Entry::Summary(content) => {
-                let bytes = match self.inline_bytes(content)? {
-                    Some(bytes) => Cow::Borrowed(bytes),
-                    None => Cow::Owned(self.bytes(content).await?),
-                };
-                extract.summary(&bytes).map_err(GatesError::Facts)?;
-                cursor.summarized = true;
-            }
-            Entry::Close(outcome) => {
-                let closing = cursor
-                    .started
-                    .take()
-                    .unwrap_or_else(|| std::mem::take(&mut cursor.turn));
-                each(TurnFact::Fact(&crate::facts::inlined(closed(
-                    closing, *outcome, 0, None,
-                ))))?;
-                cursor.turn.clear();
-            }
-            Entry::Seen(_) => cursor.summarized = false,
-            Entry::Output { blocks, .. }
-                if !crate::sim::mutated(crate::sim::Mutation::TurnOutputSkipped) =>
+        Box::pin(async move {
+            if cursor.summarized
+                && !matches!(
+                    entry,
+                    Entry::Seen(_) | Entry::Value { .. } | Entry::Close(_)
+                )
+                && !client(entry)
             {
-                each(TurnFact::Output {
-                    turn: &cursor.turn,
-                    blocks,
-                })?;
+                return Ok(());
             }
-            Entry::Output { .. }
-            | Entry::Result { .. }
-            | Entry::Template(_)
-            | Entry::Value { .. }
-            | Entry::Tools(_) => {}
-        }
-        Ok(())
+            match entry {
+                Entry::Input { class, content, .. } => {
+                    let bytes = self.read_content(content).await?;
+                    let (mut input, _) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
+                    input.first.get_or_insert(at * crate::EVENT_SLOTS);
+                    cursor.turn.clone_from(&input.turn);
+                    if input.kind == InputKind::Prompt {
+                        cursor.started = Some(input.turn.clone());
+                    }
+                    each(TurnFact::Fact(&crate::facts::inlined(Fact::Input(input))))?;
+                }
+                Entry::Summary(content) => {
+                    let bytes = self.read_content(content).await?;
+                    extract.summary(&bytes).map_err(GatesError::Facts)?;
+                    cursor.summarized = true;
+                }
+                Entry::Close(outcome) => {
+                    let closing = cursor
+                        .started
+                        .take()
+                        .unwrap_or_else(|| std::mem::take(&mut cursor.turn));
+                    each(TurnFact::Fact(&crate::facts::inlined(closed(
+                        closing, *outcome, 0, None,
+                    ))))?;
+                    cursor.turn.clear();
+                }
+                Entry::Seen(_) => cursor.summarized = false,
+                Entry::Output { blocks, .. } if !mutated(Mutation::TurnOutputSkipped) => {
+                    each(TurnFact::Output {
+                        turn: &cursor.turn,
+                        blocks,
+                    })?;
+                }
+                _ => {}
+            }
+            Ok(())
+        })
     }
 
     pub(crate) async fn rebuild(
@@ -648,8 +653,9 @@ impl GateSession {
         extract: &dyn Extract,
         tools: &dyn Tools,
     ) -> Result<Vec<OwnedFact<Box<RawValue>>>, GatesError> {
-        let (facts, _, _) = self.rebuild_entries(base, entries, extract, tools).await?;
-        Ok(facts)
+        self.rebuild_entries(base, entries, extract, tools)
+            .await
+            .map(|(facts, _, _)| facts)
     }
 
     pub(crate) async fn walked_from(
@@ -686,12 +692,9 @@ impl GateSession {
     ) -> Result<Vec<Hash>, GatesError> {
         let missing_keys = {
             let writer = self.writer()?;
-            let live = writer.live();
+            let (live, pending_chunks) = (writer.live(), writer.pending_chunks());
             let held = live.len();
-            let pending_chunks = writer.pending_chunks();
-            let mut missing = Vec::new();
-            let mut seen = std::collections::HashSet::new();
-            let mut scan = Cursor::default();
+            let (mut missing, mut seen, mut scan) = (Vec::new(), HashSet::new(), Cursor::default());
             for index in from..to {
                 let held_entry;
                 let entry = match live.get(index, &mut scan) {
@@ -725,9 +728,9 @@ impl GateSession {
             missing
         };
         if !missing_keys.is_empty() {
-            let mut bodies = Bodies { rows: Vec::new() };
+            let mut bodies = ChunkVec(Vec::new());
             self.chunks(&missing_keys, &mut bodies).await?;
-            let decoded = decompress_chunks(bodies.rows, self.live()?)?;
+            let decoded = decompress_chunks(bodies.0, self.live()?)?;
             let hashes = decoded.keys().copied().collect();
             self.decoded_chunks.extend(decoded);
             return Ok(hashes);
@@ -744,21 +747,21 @@ impl GateSession {
     ) -> Result<(Vec<OwnedFact<Box<RawValue>>>, FactState, Waypoints), GatesError> {
         let writer = self.writer()?;
         let held = writer.live().len();
-        let pending_close = (held..count)
+        let last_close = (held..count)
             .rev()
-            .find(|&index| matches!(writer.pending()[index - held], Entry::Close(_)));
-        let last_close = pending_close.or_else(|| match writer.live().last_close() {
-            Some((index, _)) if index < count => Some(index),
-            Some(_) => writer
-                .live()
-                .iter()
-                .take(count)
-                .enumerate()
-                .filter(|(_, live)| matches!(live.entry, Entry::Close(_)))
-                .map(|(index, _)| index)
-                .last(),
-            None => None,
-        });
+            .find(|&index| matches!(writer.pending()[index - held], Entry::Close(_)))
+            .or_else(|| match writer.live().last_close() {
+                Some((index, _)) if index < count => Some(index),
+                Some(_) => writer
+                    .live()
+                    .iter()
+                    .take(count)
+                    .enumerate()
+                    .filter(|(_, live)| matches!(live.entry, Entry::Close(_)))
+                    .map(|(index, _)| index)
+                    .last(),
+                None => None,
+            });
         self.decoded(0, count).await?;
         let mut predecoded_outputs: Vec<Option<Result<Box<RawValue>, String>>> = Vec::new();
         #[cfg(not(target_family = "wasm"))]
@@ -771,112 +774,64 @@ impl GateSession {
             let live = writer.live();
             let mut work: Vec<PredecodeWork<'_>> = Vec::new();
             let mut scan = Cursor::default();
+            let decoded = &self.decoded_chunks;
             for index in 0..count {
                 match live.get(index, &mut scan) {
-                    Some(Cow::Borrowed(found)) => match &found.entry {
-                        Entry::Output { blocks, .. } => {
-                            work.push(PredecodeWork::Output(
-                                index,
-                                Cow::Borrowed(blocks.as_slice()),
-                            ));
-                        }
-                        Entry::Result {
-                            status, content, ..
-                        } if !matches!(content, Content::Workspace { .. }) => {
-                            if let Cow::Borrowed(Content::Chunks { chunks, .. }) =
-                                live.resolve(content)
-                                && chunks.len() == 1
-                                && let Some(body) = self.decoded_chunks.get(&chunks[0].hash)
-                            {
-                                work.push(PredecodeWork::Result(index, *status, body.as_slice()));
-                            }
-                        }
-                        _ => {}
-                    },
                     Some(Cow::Owned(found)) => match found.entry {
                         Entry::Output { blocks, .. } => {
                             work.push(PredecodeWork::Output(index, Cow::Owned(blocks)));
                         }
                         Entry::Result {
                             status, content, ..
-                        } if !matches!(content, Content::Workspace { .. }) => {
-                            if let Content::Chunks { chunks, .. } = &*live.resolve(&content)
+                        } => {
+                            if !matches!(content, Content::Workspace { .. })
+                                && let Content::Chunks { chunks, .. } = &*live.resolve(&content)
                                 && chunks.len() == 1
-                                && let Some(body) = self.decoded_chunks.get(&chunks[0].hash)
+                                && let Some(body) = decoded.get(&chunks[0].hash)
                             {
                                 work.push(PredecodeWork::Result(index, status, body.as_slice()));
                             }
                         }
                         _ => {}
                     },
-                    None => match &writer.pending()[index - held] {
-                        Entry::Output { blocks, .. } => {
-                            work.push(PredecodeWork::Output(
-                                index,
-                                Cow::Borrowed(blocks.as_slice()),
-                            ));
-                        }
-                        Entry::Result {
-                            status, content, ..
-                        } if !matches!(content, Content::Workspace { .. }) => {
-                            if let Cow::Borrowed(Content::Chunks { chunks, .. }) =
-                                live.resolve(content)
-                                && chunks.len() == 1
-                                && let Some(body) = self.decoded_chunks.get(&chunks[0].hash)
-                            {
-                                work.push(PredecodeWork::Result(index, *status, body.as_slice()));
+                    other => {
+                        let entry = match other {
+                            Some(Cow::Borrowed(found)) => &found.entry,
+                            _ => &writer.pending()[index - held],
+                        };
+                        match entry {
+                            Entry::Output { blocks, .. } => {
+                                work.push(PredecodeWork::Output(index, Cow::Borrowed(blocks)));
                             }
+                            Entry::Result {
+                                status, content, ..
+                            } => {
+                                if !matches!(content, Content::Workspace { .. })
+                                    && let Content::Chunks { chunks, .. } = &*live.resolve(content)
+                                    && chunks.len() == 1
+                                    && let Some(body) = decoded.get(&chunks[0].hash)
+                                {
+                                    work.push(PredecodeWork::Result(
+                                        index,
+                                        *status,
+                                        body.as_slice(),
+                                    ));
+                                }
+                            }
+                            _ => {}
                         }
-                        _ => {}
-                    },
+                    }
                 }
             }
-            if work.len() >= 16 {
-                let workers = std::thread::available_parallelism()
-                    .map(std::num::NonZeroUsize::get)
-                    .unwrap_or(1)
-                    .min(8)
-                    .min(work.len());
-                if workers > 1 {
-                    let mut buckets: Vec<Vec<PredecodeWork<'_>>> = (0..workers)
-                        .map(|_| Vec::with_capacity(work.len().div_ceil(workers)))
-                        .collect();
-                    for (pos, item) in work.into_iter().enumerate() {
-                        buckets[pos % workers].push(item);
-                    }
-                    let mut parts: Vec<Vec<(usize, Result<Box<RawValue>, String>)>> =
-                        Vec::with_capacity(workers);
-                    std::thread::scope(|scope| {
-                        let mut handles = Vec::with_capacity(workers);
-                        for bucket in buckets {
-                            if bucket.is_empty() {
-                                continue;
-                            }
-                            handles.push(scope.spawn(move || {
-                                let mut local = Vec::with_capacity(bucket.len());
-                                for item in bucket {
-                                    match item {
-                                        PredecodeWork::Output(index, blocks) => {
-                                            local.push((index, extract.response(&blocks)));
-                                        }
-                                        PredecodeWork::Result(index, status, bytes) => {
-                                            local.push((index, extract.output(status, bytes)));
-                                        }
-                                    }
-                                }
-                                local
-                            }));
-                        }
-                        for handle in handles {
-                            parts.push(handle.join().expect("result output worker panicked"));
-                        }
-                    });
-                    predecoded_outputs.resize_with(count, || None);
-                    for part in parts {
-                        for (index, output) in part {
-                            predecoded_outputs[index] = Some(output);
-                        }
-                    }
+            if let Ok(done) = try_parallel_map(work, |item| match item {
+                PredecodeWork::Output(index, blocks) => (index, extract.response(&blocks)),
+                PredecodeWork::Result(index, status, bytes) => {
+                    (index, extract.output(status, bytes))
+                }
+            }) {
+                predecoded_outputs.resize_with(count, || None);
+                for (index, output) in done {
+                    predecoded_outputs[index] = Some(output);
                 }
             }
         }
@@ -957,14 +912,13 @@ impl GateSession {
             }
             None => (false, &writer.pending()[index - held]),
         };
-        let keep_context_notice =
-            matches!(
-                entry,
-                Entry::Value {
-                    what: ValueKind::ContextNotice,
-                    ..
-                }
-            ) && !crate::sim::mutated(crate::sim::Mutation::CompactionContextNoticeDropped);
+        let keep_context_notice = matches!(
+            entry,
+            Entry::Value {
+                what: ValueKind::ContextNotice,
+                ..
+            }
+        ) && !mutated(Mutation::CompactionContextNoticeDropped);
         if walk.summarized.is_some()
             && !keep_context_notice
             && !matches!(
@@ -985,15 +939,10 @@ impl GateSession {
         }
         match entry {
             Entry::Input { class, content, .. } => {
-                let bytes = match self.inline_bytes(content)? {
-                    Some(bytes) => Cow::Borrowed(bytes),
-                    None => Cow::Owned(self.bytes(content).await?),
-                };
+                let bytes = self.read_content(content).await?;
                 let (input, keyed) = unframed(*class, &bytes).map_err(GatesError::Facts)?;
                 walk.state.turn.clone_from(&input.turn);
-                if !keyed {
-                    walk.state.unkeyed += 1;
-                }
+                walk.state.unkeyed += u64::from(!keyed);
                 if starts(&input, walk.started.as_deref(), walk.ran) {
                     walk.started = Some(input.turn.clone());
                     walk.ran = input.kind != InputKind::Prompt;
@@ -1001,44 +950,19 @@ impl GateSession {
                     walk.ran |= input.kind == InputKind::Harness;
                 }
                 if input.kind == InputKind::Harness {
-                    if let Some(id) = extract.settled_call(&input.value)
-                        && let Some(at) = walk.state.uses.get(&id).copied()
-                    {
-                        walk.ungated.remove(&at);
-                        walk.state.resulted.insert(at);
-                    }
-                    if extract.clears_round(&input.value) {
-                        walk.ungated.clear();
-                        walk.state.clear_latest_round();
-                    }
+                    walk.apply_settlement(&input.value, extract);
                 }
                 walk.push(out, Fact::Input(input));
             }
             Entry::Output { call, blocks } => {
                 walk.ran = true;
                 let call = *call;
-                // Any earlier round's ungated tool calls have already settled once a new model
-                // output arrives; never inject their stale Intent into a later round.
                 walk.ungated.retain(|(old_call, _), _| *old_call == call);
-                let response = match predecoded_output {
-                    Some(response) => response,
-                    None => extract.response(blocks),
-                }
-                .map_err(GatesError::Facts)?;
-                walk.push(
-                    out,
-                    Fact::ModelOut(ModelOut {
-                        turn: walk.state.turn.clone(),
-                        response,
-                        content: None,
-                        duration_ns: None,
-                        attempt: None,
-                        time_to_first_event_ns: None,
-                        time_to_first_output_ns: None,
-                        replayed: false,
-                    }),
-                );
-                let model_out = if crate::sim::mutated(crate::sim::Mutation::RebuildUnbased) {
+                let response = predecoded_output
+                    .unwrap_or_else(|| extract.response(blocks))
+                    .map_err(GatesError::Facts)?;
+                walk.push(out, model_out(walk.state.turn.clone(), response));
+                let model_out = if mutated(Mutation::RebuildUnbased) {
                     walk.made
                 } else {
                     walk.seq()
@@ -1086,10 +1010,7 @@ impl GateSession {
                 let output = match predecoded_output {
                     Some(output) => output,
                     None => {
-                        let bytes = match self.inline_bytes(content)? {
-                            Some(bytes) => Cow::Borrowed(bytes),
-                            None => Cow::Owned(self.bytes(content).await?),
-                        };
+                        let bytes = self.read_content(content).await?;
                         match content {
                             Content::Workspace { .. } => extract.contained(status, &bytes),
                             _ => extract.output(status, &bytes),
@@ -1115,22 +1036,12 @@ impl GateSession {
             }
             Entry::Template(digest) => {
                 let digest = *digest;
-                let body = self.template_body(&digest).await?;
-                let decision = json(&body)?;
+                let decision = json(&self.template_body(&digest).await?)?;
                 if extract.decided(&decision) == Decided::Template {
                     walk.state.template = Some(digest);
                     walk.state.route = None;
                 }
-                if let Some(id) = extract.settled_call(&decision)
-                    && let Some(at) = walk.state.uses.get(&id).copied()
-                {
-                    walk.ungated.remove(&at);
-                    walk.state.resulted.insert(at);
-                }
-                if extract.clears_round(&decision) {
-                    walk.ungated.clear();
-                    walk.state.clear_latest_round();
-                }
+                walk.apply_settlement(&decision, extract);
                 walk.push(out, Fact::Decision(Decision::Backend(decision)));
             }
             Entry::Value { what, bytes } => {
@@ -1148,15 +1059,13 @@ impl GateSession {
                             }),
                         );
                     }
-                    ValueKind::Id => {
-                        walk.push(
-                            out,
-                            Fact::Decision(Decision::Id {
-                                id: String::from_utf8(bytes)
-                                    .map_err(|error| GatesError::Facts(error.to_string()))?,
-                            }),
-                        );
-                    }
+                    ValueKind::Id => walk.push(
+                        out,
+                        Fact::Decision(Decision::Id {
+                            id: String::from_utf8(bytes)
+                                .map_err(|error| GatesError::Facts(error.to_string()))?,
+                        }),
+                    ),
                     ValueKind::Route => {
                         walk.state.route = Some(bytes.clone());
                         walk.push(
@@ -1194,16 +1103,12 @@ impl GateSession {
                             ))
                         })?;
                         walk.pending_cost =
-                            (!crate::sim::mutated(crate::sim::Mutation::TurnCostUnread))
-                                .then(|| f64::from_le_bytes(bytes));
+                            (!mutated(Mutation::TurnCostUnread)).then(|| f64::from_le_bytes(bytes));
                     }
                 }
             }
             Entry::Summary(content) => {
-                let bytes = match self.inline_bytes(content)? {
-                    Some(bytes) => Cow::Borrowed(bytes),
-                    None => Cow::Owned(self.bytes(content).await?),
-                };
+                let bytes = self.read_content(content).await?;
                 walk.summarized = Some(extract.summary(&bytes).map_err(GatesError::Facts)?);
             }
             Entry::Close(outcome) => {
@@ -1224,24 +1129,6 @@ impl GateSession {
     }
 }
 
-const PENDING: &str = "pending";
-
-fn status_name(outcome: Outcome) -> &'static str {
-    match outcome {
-        Outcome::Completed => "completed",
-        Outcome::Failed | Outcome::Interrupted => "failed",
-        Outcome::Cancelled => "cancelled",
-    }
-}
-
-const fn outcome_name(status: Status) -> &'static str {
-    match status {
-        Status::Ok => "completed",
-        Status::Error => "failed",
-        Status::Unknown | Status::NotRun => "unknown",
-    }
-}
-
 fn text_of(value: &serde_json::Value, bytes: &[u8]) -> String {
     nanocode_durability_core::prompt_text(value)
         .unwrap_or_else(|| String::from_utf8_lossy(bytes).into_owned())
@@ -1250,7 +1137,7 @@ fn text_of(value: &serde_json::Value, bytes: &[u8]) -> String {
 fn pending_steer(input: &Input<Box<RawValue>>) -> bool {
     matches!(input.kind, InputKind::Steer { .. })
         && pending_after(&input.metadata).is_some()
-        && !crate::sim::mutated(crate::sim::Mutation::HistoryPendingSteersShown)
+        && !mutated(Mutation::HistoryPendingSteersShown)
 }
 
 pub(crate) async fn steer_read(
@@ -1313,11 +1200,8 @@ impl SteerRead {
     }
 
     pub(crate) fn finish(self, seen: bool) -> Option<bool> {
-        let open = self.open && !crate::sim::mutated(crate::sim::Mutation::SteerOpenUnread);
-        if self.held || (open && !seen) {
-            return None;
-        }
-        Some(seen)
+        let open = self.open && !mutated(Mutation::SteerOpenUnread);
+        (!(self.held || (open && !seen))).then_some(seen)
     }
 }
 
@@ -1325,72 +1209,26 @@ fn decompress_chunks(
     rows: Vec<(ChunkKey, Vec<u8>)>,
     live: &LiveContext,
 ) -> Result<HashMap<Hash, Vec<u8>>, GatesError> {
+    let items: Vec<(Hash, Vec<u8>, Option<u64>)> = rows
+        .into_iter()
+        .map(|(key, body)| (key.hash, body, live.compressed(key.seq)))
+        .collect();
+    let decode_one = |(hash, body, compressed): (Hash, Vec<u8>, Option<u64>)| {
+        into_chunk_body(ChunkRow { hash, body }, compressed)
+            .map(|decoded| (hash, decoded))
+            .map_err(|error| GatesError::Facts(error.to_string()))
+    };
     #[cfg(not(target_family = "wasm"))]
-    if rows.len() >= 16 {
-        let workers = std::thread::available_parallelism()
-            .map(std::num::NonZeroUsize::get)
-            .unwrap_or(1)
-            .min(8)
-            .min(rows.len());
-        if workers > 1 {
-            let total = rows.len();
-            let chunk_size = total.div_ceil(workers);
-            let mut buckets: Vec<Vec<(Hash, Vec<u8>, Option<u64>)>> = (0..workers)
-                .map(|_| Vec::with_capacity(chunk_size))
-                .collect();
-            for (index, (key, body)) in rows.into_iter().enumerate() {
-                buckets[index % workers].push((key.hash, body, live.compressed(key.seq)));
-            }
-            let mut results: Vec<Result<Vec<(Hash, Vec<u8>)>, GatesError>> =
-                Vec::with_capacity(workers);
-            std::thread::scope(|scope| {
-                let mut handles = Vec::with_capacity(workers);
-                for bucket in buckets {
-                    if bucket.is_empty() {
-                        continue;
-                    }
-                    handles.push(scope.spawn(move || {
-                        let mut local = Vec::with_capacity(bucket.len());
-                        for (hash, body, compressed) in bucket {
-                            let row = ChunkRow { hash, body };
-                            let decoded = into_chunk_body(row, compressed)
-                                .map_err(|error| GatesError::Facts(error.to_string()))?;
-                            local.push((hash, decoded));
-                        }
-                        Ok::<_, GatesError>(local)
-                    }));
-                }
-                for handle in handles {
-                    results.push(handle.join().expect("chunk decoder worker panicked"));
-                }
-            });
-            let mut plain = HashMap::with_capacity(total);
-            for part in results {
-                for (hash, body) in part? {
-                    plain.insert(hash, body);
-                }
-            }
-            return Ok(plain);
-        }
-    }
-    let mut plain: HashMap<Hash, Vec<u8>> = HashMap::with_capacity(rows.len());
-    for (key, body) in rows {
-        let row = ChunkRow {
-            hash: key.hash,
-            body,
-        };
-        let body = into_chunk_body(row, live.compressed(key.seq))
-            .map_err(|error| GatesError::Facts(error.to_string()))?;
-        plain.insert(key.hash, body);
-    }
-    Ok(plain)
+    let items = match try_parallel_map(items, decode_one) {
+        Ok(parts) => return parts.into_iter().collect(),
+        Err(items) => items,
+    };
+    items.into_iter().map(decode_one).collect()
 }
 
-fn spliced_item(value: serde_json::Value) -> Option<nanocode_durability_core::FactTranscriptItem> {
-    use nanocode_durability_core::{FactToolOutcome, FactTranscriptItem};
-    let mut map = match value {
-        serde_json::Value::Object(map) => map,
-        _ => return None,
+fn spliced_item(value: serde_json::Value) -> Option<FactTranscriptItem> {
+    let serde_json::Value::Object(mut map) = value else {
+        return None;
     };
     let take_str =
         |map: &mut serde_json::Map<String, serde_json::Value>, key: &str| match map.remove(key) {
@@ -1410,18 +1248,15 @@ fn spliced_item(value: serde_json::Value) -> Option<nanocode_durability_core::Fa
                 _ => None,
             },
         }),
-        "tool_result" => {
-            let outcome = match map.get("outcome").and_then(serde_json::Value::as_str) {
+        "tool_result" => Some(FactTranscriptItem::ToolResult {
+            call_id: take_str(&mut map, "call_id"),
+            output: take_str(&mut map, "output"),
+            outcome: match map.get("outcome").and_then(serde_json::Value::as_str) {
                 Some("failed") => FactToolOutcome::Failed,
                 Some("unknown") => FactToolOutcome::Unknown,
                 _ => FactToolOutcome::Completed,
-            };
-            Some(FactTranscriptItem::ToolResult {
-                call_id: take_str(&mut map, "call_id"),
-                output: take_str(&mut map, "output"),
-                outcome,
-            })
-        }
+            },
+        }),
         _ => None,
     }
 }
@@ -1431,51 +1266,31 @@ pub(crate) struct Preloaded {
     pub(crate) decoded_chunks: HashMap<Hash, Vec<u8>>,
 }
 
-pub(crate) async fn history_typed(
-    store: std::sync::Arc<dyn GateStore>,
+async fn load_plain_chunks(
+    store: &dyn GateStore,
     session: &Session,
-    policy: crate::Policy,
-    extract: &dyn Extract,
-) -> Result<
-    (
-        Option<nanocode_durability_core::FactHistory>,
-        Option<Preloaded>,
-    ),
-    GatesError,
-> {
-    use nanocode_durability_core::{
-        FactHistory, FactToolOutcome, FactTranscriptItem, FactTurn, FactTurnStatus,
-    };
-    let Some(mut opened) =
-        GateSession::open_if_present(std::sync::Arc::clone(&store), session.clone(), policy)
-            .await?
-    else {
-        return Ok((None, None));
-    };
-    opened.tool_uses(extract).await?;
-    let prefetched = std::mem::take(&mut opened.prefetched_chunks);
-    let known: std::collections::HashSet<ChunkKey> =
-        prefetched.iter().map(|(known, _)| *known).collect();
-    let keys: Vec<_> = opened
-        .live()?
-        .chunk_keys()
-        .filter(|key| !known.contains(key))
-        .collect();
-    let mut bodies = Bodies { rows: prefetched };
+    live: &LiveContext,
+    prefetched: Vec<(ChunkKey, Vec<u8>)>,
+) -> Result<HashMap<Hash, Vec<u8>>, GatesError> {
+    let known: HashSet<ChunkKey> = prefetched.iter().map(|(k, _)| *k).collect();
+    let keys: Vec<_> = live.chunk_keys().filter(|k| !known.contains(k)).collect();
+    let mut bodies = ChunkVec(prefetched);
     if !keys.is_empty() {
         store.chunks(session, &keys, &mut bodies).await?;
     }
-    let plain = decompress_chunks(bodies.rows, opened.live()?)?;
-    let live = opened.live()?;
-    fn resolve_bytes<'a>(
-        live: &'a LiveContext,
-        plain: &'a HashMap<Hash, Vec<u8>>,
-        content: &'a Content,
-    ) -> Result<Cow<'a, [u8]>, GatesError> {
-        match live.resolve(content) {
-            Cow::Borrowed(Content::Inline(bytes)) => Ok(Cow::Borrowed(bytes.as_slice())),
-            Cow::Owned(Content::Inline(bytes)) => Ok(Cow::Owned(bytes)),
-            resolved => match &*resolved {
+    decompress_chunks(bodies.0, live)
+}
+
+fn resolve_plain_bytes<'a>(
+    live: &'a LiveContext,
+    plain: &'a HashMap<Hash, Vec<u8>>,
+    content: &'a Content,
+) -> Result<Cow<'a, [u8]>, GatesError> {
+    match live.resolve(content) {
+        Cow::Borrowed(Content::Inline(bytes)) => Ok(Cow::Borrowed(bytes.as_slice())),
+        Cow::Owned(Content::Inline(bytes)) => Ok(Cow::Owned(bytes)),
+        resolved => {
+            match &*resolved {
                 Content::Chunks { chunks, .. } => {
                     if chunks.len() == 1 {
                         let body = plain.get(&chunks[0].hash).ok_or_else(|| {
@@ -1496,75 +1311,240 @@ pub(crate) async fn history_typed(
                 Content::Same { .. } => Err(GatesError::Facts(
                     "a repeated content names no inline content".to_owned(),
                 )),
-            },
+            }
         }
     }
+}
+
+fn lossy_cow(raw: Cow<'_, [u8]>) -> String {
+    match raw {
+        Cow::Borrowed(slice) => String::from_utf8_lossy(slice).into_owned(),
+        Cow::Owned(vec) => match String::from_utf8(vec) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        },
+    }
+}
+
+enum HistoryOut {
+    Typed {
+        transcript: Vec<FactTranscriptItem>,
+        turns: Vec<FactTurn>,
+        prompted: Option<usize>,
+    },
+    Json {
+        transcript: Vec<serde_json::Value>,
+        turns: Vec<serde_json::Value>,
+        prompted: Option<usize>,
+    },
+}
+
+impl HistoryOut {
+    fn push_item(&mut self, item: FactTranscriptItem) {
+        match self {
+            Self::Typed { transcript, .. } => transcript.push(item),
+            Self::Json { transcript, .. } => transcript.push(match item {
+                FactTranscriptItem::User(text) => serde_json::json!({"kind": "user", "text": text}),
+                FactTranscriptItem::Assistant(text) => {
+                    serde_json::json!({"kind": "assistant", "text": text})
+                }
+                FactTranscriptItem::Reasoning(text) => {
+                    serde_json::json!({"kind": "reasoning", "text": text})
+                }
+                FactTranscriptItem::Tool {
+                    call_id,
+                    name,
+                    arguments,
+                    ..
+                } => serde_json::json!({
+                    "kind": "tool", "call_id": call_id, "name": name, "arguments": arguments,
+                }),
+                FactTranscriptItem::ToolResult {
+                    call_id,
+                    output,
+                    outcome,
+                } => serde_json::json!({
+                    "kind": "tool_result",
+                    "call_id": call_id,
+                    "output": output,
+                    "outcome": match outcome {
+                        FactToolOutcome::Completed => "completed",
+                        FactToolOutcome::Failed => "failed",
+                        FactToolOutcome::Unknown => "unknown",
+                    },
+                }),
+            }),
+        }
+    }
+
+    fn user(&mut self, text: String) {
+        self.push_item(FactTranscriptItem::User(text));
+    }
+
+    fn assistant(&mut self, text: String) {
+        self.push_item(FactTranscriptItem::Assistant(text));
+    }
+
+    fn reasoning(&mut self, text: String) {
+        self.push_item(FactTranscriptItem::Reasoning(text));
+    }
+
+    fn tool(&mut self, call_id: String, name: String, arguments: String) {
+        self.push_item(FactTranscriptItem::Tool {
+            call_id,
+            name,
+            arguments,
+            parent_call_id: None,
+        });
+    }
+
+    fn tool_result(&mut self, call_id: String, output: String, status: Status) {
+        let outcome = match status {
+            Status::Ok => FactToolOutcome::Completed,
+            Status::Error => FactToolOutcome::Failed,
+            Status::Unknown | Status::NotRun => FactToolOutcome::Unknown,
+        };
+        self.push_item(FactTranscriptItem::ToolResult {
+            call_id,
+            output,
+            outcome,
+        });
+    }
+
+    fn prompt(
+        &mut self,
+        id: String,
+        preview: Option<String>,
+        text: String,
+        input: serde_json::Value,
+    ) {
+        match self {
+            Self::Typed {
+                turns,
+                transcript,
+                prompted,
+            } => {
+                turns.push(FactTurn {
+                    id,
+                    preview,
+                    status: FactTurnStatus::Pending,
+                    input,
+                });
+                *prompted = Some(transcript.len());
+            }
+            Self::Json {
+                turns,
+                transcript,
+                prompted,
+            } => {
+                turns.push(serde_json::json!({"id": id, "preview": preview, "status": PENDING, "input": input}));
+                *prompted = Some(transcript.len());
+            }
+        }
+        self.user(text);
+    }
+
+    fn splice(&mut self, items: Vec<serde_json::Value>) {
+        match self {
+            Self::Typed {
+                transcript,
+                prompted,
+                ..
+            } => {
+                let spliced: Vec<_> = items.into_iter().filter_map(spliced_item).collect();
+                if prompted.filter(|at| at + 1 == transcript.len()).is_some_and(|at| {
+                    matches!(&transcript[at], FactTranscriptItem::User(p)
+                        if spliced.iter().any(|i| matches!(i, FactTranscriptItem::User(t) if t == p)))
+                }) {
+                    transcript.pop();
+                }
+                transcript.extend(spliced);
+            }
+            Self::Json {
+                transcript,
+                prompted,
+                ..
+            } => {
+                if prompted
+                    .filter(|at| at + 1 == transcript.len())
+                    .is_some_and(|at| {
+                        items
+                            .iter()
+                            .any(|i| i["kind"] == "user" && i["text"] == transcript[at]["text"])
+                    })
+                {
+                    transcript.pop();
+                }
+                transcript.extend(items);
+            }
+        }
+    }
+
+    fn close_turn(&mut self, outcome: Outcome) {
+        match self {
+            Self::Typed { turns, .. } => {
+                if let Some(turn) = turns
+                    .iter_mut()
+                    .rev()
+                    .find(|t| t.status == FactTurnStatus::Pending)
+                {
+                    turn.status = match outcome {
+                        Outcome::Completed => FactTurnStatus::Completed,
+                        Outcome::Failed | Outcome::Interrupted => FactTurnStatus::Failed,
+                        Outcome::Cancelled => FactTurnStatus::Cancelled,
+                    };
+                }
+            }
+            Self::Json { turns, .. } => {
+                if let Some(turn) = turns.iter_mut().rev().find(|t| t["status"] == PENDING) {
+                    turn["status"] = match outcome {
+                        Outcome::Completed => "completed",
+                        Outcome::Failed | Outcome::Interrupted => "failed",
+                        Outcome::Cancelled => "cancelled",
+                    }
+                    .into();
+                }
+            }
+        }
+    }
+}
+
+fn walk_history(
+    live: &LiveContext,
+    plain: &HashMap<Hash, Vec<u8>>,
+    extract: &dyn Extract,
+    sink: &mut HistoryOut,
+) -> Result<(), GatesError> {
     let mut predecoded_results: Vec<Option<String>> = Vec::new();
     #[cfg(not(target_family = "wasm"))]
     if !plain.is_empty() && live.len() >= 32 {
-        let mut work: Vec<(usize, &[u8])> = Vec::new();
-        for (index, entry) in live.iter().enumerate() {
-            if let Entry::Result { content, .. } = &entry.entry
-                && let Cow::Borrowed(Content::Chunks { chunks, .. }) = live.resolve(content)
-                && chunks.len() == 1
-                && let Some(body) = plain.get(&chunks[0].hash)
-            {
-                work.push((index, body.as_slice()));
-            }
-        }
-        if work.len() >= 16 {
-            let workers = std::thread::available_parallelism()
-                .map(std::num::NonZeroUsize::get)
-                .unwrap_or(1)
-                .min(8)
-                .min(work.len());
-            if workers > 1 {
-                let mut buckets: Vec<Vec<(usize, &[u8])>> = (0..workers)
-                    .map(|_| Vec::with_capacity(work.len().div_ceil(workers)))
-                    .collect();
-                for (pos, item) in work.into_iter().enumerate() {
-                    buckets[pos % workers].push(item);
-                }
-                let mut parts: Vec<Vec<(usize, String)>> = Vec::with_capacity(workers);
-                std::thread::scope(|scope| {
-                    let mut handles = Vec::with_capacity(workers);
-                    for bucket in buckets {
-                        if bucket.is_empty() {
-                            continue;
-                        }
-                        handles.push(scope.spawn(move || {
-                            let mut local = Vec::with_capacity(bucket.len());
-                            for (index, slice) in bucket {
-                                let text = match std::str::from_utf8(slice) {
-                                    Ok(s) => s.to_owned(),
-                                    Err(_) => String::from_utf8_lossy(slice).into_owned(),
-                                };
-                                local.push((index, text));
-                            }
-                            local
-                        }));
+        let work: Vec<(usize, &[u8])> = live
+            .iter()
+            .enumerate()
+            .filter_map(|(index, entry)| match &entry.entry {
+                Entry::Result { content, .. } => match live.resolve(content) {
+                    Cow::Borrowed(Content::Chunks { chunks, .. }) if chunks.len() == 1 => {
+                        plain.get(&chunks[0].hash).map(|b| (index, b.as_slice()))
                     }
-                    for handle in handles {
-                        parts.push(handle.join().expect("history utf8 worker panicked"));
-                    }
-                });
-                predecoded_results.resize_with(live.len(), || None);
-                for part in parts {
-                    for (index, text) in part {
-                        predecoded_results[index] = Some(text);
-                    }
-                }
+                    _ => None,
+                },
+                _ => None,
+            })
+            .collect();
+        if let Ok(done) = try_parallel_map(work, |(index, slice)| {
+            (index, String::from_utf8_lossy(slice).into_owned())
+        }) {
+            predecoded_results.resize_with(live.len(), || None);
+            for (index, text) in done {
+                predecoded_results[index] = Some(text);
             }
         }
     }
-    let mut transcript = Vec::with_capacity(live.len());
-    let mut prompted: Option<usize> = None;
-    let mut turns: Vec<FactTurn> = Vec::new();
     let mut call_ids: HashMap<(u64, u64), String> = HashMap::new();
     for (entry_index, entry) in live.iter().enumerate() {
         match &entry.entry {
             Entry::Input { class, content, .. } => {
-                let raw = resolve_bytes(live, &plain, content)?;
+                let raw = resolve_plain_bytes(live, plain, content)?;
                 let (input, _) = unframed(*class, &raw).map_err(GatesError::Facts)?;
                 if pending_steer(&input) {
                     continue;
@@ -1574,41 +1554,17 @@ pub(crate) async fn history_typed(
                 match input.kind {
                     InputKind::Prompt => {
                         let text = text_of(&value, input.value.get().as_bytes());
-                        turns.push(FactTurn {
-                            id: input.turn,
-                            preview: nanocode_durability_core::preview_text(&text),
-                            status: FactTurnStatus::Pending,
-                            input: value,
-                        });
-                        prompted = Some(transcript.len());
-                        transcript.push(FactTranscriptItem::User(text));
+                        let preview = nanocode_durability_core::preview_text(&text);
+                        sink.prompt(input.turn, preview, text, value);
                     }
                     InputKind::Steer { .. }
                     | InputKind::Edit { .. }
                     | InputKind::AgentMessage(_) => {
-                        let text = text_of(&value, input.value.get().as_bytes());
-                        transcript.push(FactTranscriptItem::User(text));
+                        sink.user(text_of(&value, input.value.get().as_bytes()));
                     }
                     InputKind::Harness => {
-                        let raw =
-                            serde_json::value::RawValue::from_string(input.value.get().to_owned())
-                                .ok();
-                        if let Some(decision) = &raw {
-                            let spliced: Vec<_> = extract
-                                .spliced(decision)
-                                .into_iter()
-                                .filter_map(spliced_item)
-                                .collect();
-                            let held = prompted
-                                .filter(|at| at + 1 == transcript.len())
-                                .is_some_and(|at| {
-                                    matches!(&transcript[at], FactTranscriptItem::User(prompt_text)
-                                        if spliced.iter().any(|item| matches!(item, FactTranscriptItem::User(t) if t == prompt_text)))
-                                });
-                            if held {
-                                transcript.pop();
-                            }
-                            transcript.extend(spliced);
+                        if let Ok(decision) = RawValue::from_string(input.value.get().to_owned()) {
+                            sink.splice(extract.spliced(&decision));
                         }
                     }
                 }
@@ -1617,12 +1573,12 @@ pub(crate) async fn history_typed(
                 for (at, block) in blocks.iter().enumerate() {
                     match block {
                         Block::Text(text) => {
-                            if !crate::sim::mutated(crate::sim::Mutation::HistoryRepliesDropped) {
-                                transcript.push(FactTranscriptItem::Assistant(text.clone()));
+                            if !mutated(Mutation::HistoryRepliesDropped) {
+                                sink.assistant(text.clone());
                             }
                         }
                         Block::Thinking { text, .. } if !text.is_empty() => {
-                            transcript.push(FactTranscriptItem::Reasoning(text.clone()));
+                            sink.reasoning(text.clone());
                         }
                         Block::ToolUse { id, input, .. } => {
                             let name = extract
@@ -1630,26 +1586,24 @@ pub(crate) async fn history_typed(
                                 .map(|intended| intended.tool)
                                 .unwrap_or_default();
                             call_ids.insert((*call, at as u64), id.clone());
-                            transcript.push(FactTranscriptItem::Tool {
-                                call_id: id.clone(),
+                            sink.tool(
+                                id.clone(),
                                 name,
-                                arguments: String::from_utf8_lossy(input).into_owned(),
-                                parent_call_id: None,
-                            });
+                                String::from_utf8_lossy(input).into_owned(),
+                            );
                         }
                         Block::Native(bytes) => {
                             if let Some(native) = extract.native(blocks, at) {
                                 call_ids.insert((*call, at as u64), native.id.clone());
-                                transcript.push(FactTranscriptItem::Tool {
-                                    call_id: native.id,
-                                    name: native.tool,
-                                    arguments: String::from_utf8_lossy(bytes).into_owned(),
-                                    parent_call_id: None,
-                                });
+                                sink.tool(
+                                    native.id,
+                                    native.tool,
+                                    String::from_utf8_lossy(bytes).into_owned(),
+                                );
                             } else if let Some(text) = extract.text(block)
-                                && !crate::sim::mutated(crate::sim::Mutation::HistoryRepliesDropped)
+                                && !mutated(Mutation::HistoryRepliesDropped)
                             {
-                                transcript.push(FactTranscriptItem::Assistant(text));
+                                sink.assistant(text);
                             }
                         }
                         Block::Thinking { .. } | Block::Redacted(_) | Block::Retrieve(_) => {}
@@ -1672,43 +1626,12 @@ pub(crate) async fn history_typed(
                     .and_then(Option::take)
                 {
                     Some(text) => text,
-                    None => {
-                        let raw = resolve_bytes(live, &plain, content)?;
-                        match raw {
-                            Cow::Borrowed(slice) => match std::str::from_utf8(slice) {
-                                Ok(s) => s.to_owned(),
-                                Err(_) => String::from_utf8_lossy(slice).into_owned(),
-                            },
-                            Cow::Owned(vec) => match String::from_utf8(vec) {
-                                Ok(s) => s,
-                                Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
-                            },
-                        }
-                    }
+                    None => lossy_cow(resolve_plain_bytes(live, plain, content)?),
                 };
-                let outcome = match *status {
-                    Status::Ok => FactToolOutcome::Completed,
-                    Status::Error => FactToolOutcome::Failed,
-                    Status::Unknown | Status::NotRun => FactToolOutcome::Unknown,
-                };
-                transcript.push(FactTranscriptItem::ToolResult {
-                    call_id,
-                    output,
-                    outcome,
-                });
+                sink.tool_result(call_id, output, *status);
             }
             Entry::Close(outcome) => {
-                if let Some(turn) = turns
-                    .iter_mut()
-                    .rev()
-                    .find(|turn| turn.status == FactTurnStatus::Pending)
-                {
-                    turn.status = match *outcome {
-                        Outcome::Completed => FactTurnStatus::Completed,
-                        Outcome::Failed | Outcome::Interrupted => FactTurnStatus::Failed,
-                        Outcome::Cancelled => FactTurnStatus::Cancelled,
-                    };
-                }
+                sink.close_turn(*outcome);
                 call_ids.clear();
             }
             Entry::Template(_)
@@ -1718,7 +1641,36 @@ pub(crate) async fn history_typed(
             | Entry::Tools(_) => {}
         }
     }
+    Ok(())
+}
+
+pub(crate) async fn history_typed(
+    store: Arc<dyn GateStore>,
+    session: &Session,
+    policy: crate::Policy,
+    extract: &dyn Extract,
+) -> Result<(Option<FactHistory>, Option<Preloaded>), GatesError> {
+    let Some(mut opened) =
+        GateSession::open_if_present(Arc::clone(&store), session.clone(), policy).await?
+    else {
+        return Ok((None, None));
+    };
+    opened.tool_uses(extract).await?;
+    let prefetched = std::mem::take(&mut opened.prefetched_chunks);
+    let plain = load_plain_chunks(&*store, session, opened.live()?, prefetched).await?;
+    let mut sink = HistoryOut::Typed {
+        transcript: Vec::with_capacity(opened.live()?.len()),
+        turns: Vec::new(),
+        prompted: None,
+    };
+    walk_history(opened.live()?, &plain, extract, &mut sink)?;
     opened.decoded_chunks = plain;
+    let HistoryOut::Typed {
+        transcript, turns, ..
+    } = sink
+    else {
+        unreachable!()
+    };
     Ok((
         Some(FactHistory { transcript, turns }),
         opened.into_preloaded(),
@@ -1750,186 +1702,25 @@ pub(crate) async fn history(
     };
     if let Some(names) = extract
         .tools()
-        .filter(|_| !crate::sim::mutated(crate::sim::Mutation::ToolTableDropped))
+        .filter(|_| !mutated(Mutation::ToolTableDropped))
     {
         live.retable(names, |id, tool, input| extract.unlisted(id, tool, input))?;
     }
-    let known: std::collections::HashSet<ChunkKey> =
-        prefetched.iter().map(|(known, _)| *known).collect();
-    let keys: Vec<_> = live
-        .chunk_keys()
-        .filter(|key| !known.contains(key))
-        .collect();
-    let mut bodies = Bodies { rows: prefetched };
-    if !keys.is_empty() {
-        store.chunks(session, &keys, &mut bodies).await?;
-    }
-    let plain = decompress_chunks(bodies.rows, &live)?;
-    let bytes =
-        |content: &Content| -> Result<Vec<u8>, GatesError> {
-            match &*live.resolve(content) {
-                Content::Inline(bytes) => Ok(bytes.clone()),
-                Content::Chunks { chunks, .. } => {
-                    let mut bytes = Vec::new();
-                    for chunk in chunks {
-                        bytes.extend_from_slice(plain.get(&chunk.hash).ok_or_else(|| {
-                            GatesError::Facts("a chunk row is missing".to_owned())
-                        })?);
-                    }
-                    Ok(bytes)
-                }
-                Content::Workspace { path, .. } => Ok(path.clone().into_bytes()),
-                Content::Same { .. } => Err(GatesError::Facts(
-                    "a repeated content names no inline content".to_owned(),
-                )),
-            }
-        };
-    let mut transcript = Vec::new();
-    let mut prompted: Option<usize> = None;
-    let mut turns: Vec<serde_json::Value> = Vec::new();
-    let mut outputs: HashMap<u64, Vec<Block>> = HashMap::new();
-    for entry in live.iter() {
-        match &entry.entry {
-            Entry::Input { class, content, .. } => {
-                let raw = bytes(content)?;
-                let (input, _) = unframed(*class, &raw).map_err(GatesError::Facts)?;
-                if pending_steer(&input) {
-                    continue;
-                }
-                let value: serde_json::Value = serde_json::from_str(input.value.get())
-                    .map_err(|error| GatesError::Facts(error.to_string()))?;
-                match input.kind {
-                    InputKind::Prompt => {
-                        let text = text_of(&value, input.value.get().as_bytes());
-                        turns.push(serde_json::json!({
-                            "id": input.turn,
-                            "preview": nanocode_durability_core::preview_text(&text),
-                            "status": PENDING,
-                            "input": value,
-                        }));
-                        prompted = Some(transcript.len());
-                        transcript.push(serde_json::json!({"kind": "user", "text": text}));
-                    }
-                    InputKind::Steer { .. }
-                    | InputKind::Edit { .. }
-                    | InputKind::AgentMessage(_) => {
-                        let text = text_of(&value, input.value.get().as_bytes());
-                        transcript.push(serde_json::json!({"kind": "user", "text": text}));
-                    }
-                    InputKind::Harness => {
-                        let raw =
-                            serde_json::value::RawValue::from_string(input.value.get().to_owned())
-                                .ok();
-                        if let Some(decision) = &raw {
-                            let spliced = extract.spliced(decision);
-                            let held = prompted
-                                .filter(|at| at + 1 == transcript.len())
-                                .is_some_and(|at| {
-                                    spliced.iter().any(|item| {
-                                        item["kind"] == "user"
-                                            && item["text"] == transcript[at]["text"]
-                                    })
-                                });
-                            if held {
-                                transcript.pop();
-                            }
-                            transcript.extend(spliced);
-                        }
-                    }
-                }
-            }
-            Entry::Output { call, blocks } => {
-                for (at, block) in blocks.iter().enumerate() {
-                    match block {
-                        Block::Text(text) => {
-                            if !crate::sim::mutated(crate::sim::Mutation::HistoryRepliesDropped) {
-                                transcript
-                                    .push(serde_json::json!({"kind": "assistant", "text": text}));
-                            }
-                        }
-                        Block::Thinking { text, .. } if !text.is_empty() => {
-                            transcript.push(serde_json::json!({"kind": "reasoning", "text": text}));
-                        }
-                        Block::ToolUse { id, input, .. } => {
-                            let name = extract
-                                .intended(blocks, at)
-                                .map(|intended| intended.tool)
-                                .unwrap_or_default();
-                            transcript.push(serde_json::json!({
-                                "kind": "tool",
-                                "call_id": id,
-                                "name": name,
-                                "arguments": String::from_utf8_lossy(input),
-                            }));
-                        }
-                        Block::Native(bytes) => {
-                            if let Some(native) = extract.native(blocks, at) {
-                                transcript.push(serde_json::json!({
-                                    "kind": "tool",
-                                    "call_id": native.id,
-                                    "name": native.tool,
-                                    "arguments": String::from_utf8_lossy(bytes),
-                                }));
-                            } else if let Some(text) = extract.text(block)
-                                && !crate::sim::mutated(crate::sim::Mutation::HistoryRepliesDropped)
-                            {
-                                transcript.push(serde_json::json!({
-                                    "kind": "assistant",
-                                    "text": text,
-                                }));
-                            }
-                        }
-                        Block::Thinking { .. } | Block::Redacted(_) | Block::Retrieve(_) => {}
-                    }
-                }
-                outputs.insert(*call, blocks.clone());
-            }
-            Entry::Result {
-                call,
-                block,
-                status,
-                content,
-            } => {
-                let call_id = outputs
-                    .get(call)
-                    .and_then(|blocks| {
-                        let at = usize::try_from(*block).ok()?;
-                        match blocks.get(at)? {
-                            Block::ToolUse { id, .. } => Some(id.clone()),
-                            Block::Native(_) => extract.native(blocks, at).map(|native| native.id),
-                            _ => None,
-                        }
-                    })
-                    .ok_or_else(|| {
-                        GatesError::Facts(format!(
-                            "a result names call {call} block {block} without a tool use"
-                        ))
-                    })?;
-                transcript.push(serde_json::json!({
-                    "kind": "tool_result",
-                    "call_id": call_id,
-                    "output": String::from_utf8_lossy(&bytes(content)?),
-                    "outcome": outcome_name(*status),
-                }));
-            }
-            Entry::Close(outcome) => {
-                if let Some(turn) = turns
-                    .iter_mut()
-                    .rev()
-                    .find(|turn| turn["status"] == PENDING)
-                {
-                    turn["status"] = status_name(*outcome).into();
-                }
-                outputs.clear();
-            }
-            Entry::Template(_)
-            | Entry::Value { .. }
-            | Entry::Summary(_)
-            | Entry::Seen(_)
-            | Entry::Tools(_) => {}
-        }
-    }
-    Ok(Some(
-        serde_json::json!({"turns": turns, "transcript": transcript}),
-    ))
+    let plain = load_plain_chunks(store, session, &live, prefetched).await?;
+    let mut sink = HistoryOut::Json {
+        transcript: Vec::new(),
+        turns: Vec::new(),
+        prompted: None,
+    };
+    walk_history(&live, &plain, extract, &mut sink)?;
+    let HistoryOut::Json {
+        transcript, turns, ..
+    } = sink
+    else {
+        unreachable!()
+    };
+    Ok(Some(serde_json::json!({
+        "turns": turns,
+        "transcript": transcript,
+    })))
 }

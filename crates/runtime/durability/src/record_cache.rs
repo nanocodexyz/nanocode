@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
 use nanocode_durability_core::{
-    BriefFilter, BriefState, Committed, KnownSummary, ListedState, MemoryBudgeted, OwnedCommit,
-    OwnedState, OwnerId, OwnerToken, StagedWrites, StateCommit, StateStore, StoreError,
-    StoreFuture, StoreHandles, StoreRecord, StoreUpdate, StoredState, SummaryFilter,
+    BriefFilter, BriefState, ChildScopes, Colocation, Committed, FactLogs, KnownSummary,
+    ListedState, MemoryBudgeted, OwnedCommit, OwnedState, OwnerId, OwnerToken, Settle,
+    StagedWrites, StateCommit, StateStore, StateSummary, StoreError, StoreFuture, StoreHandles,
+    StoreRecord, StoreUpdate, StoredState, SummaryFilter,
 };
-use nanocode_sync::{Atom, Budget, Evict, Reservation};
+use nanocode_sync::{Atom, Budget, Evict, Map, Reservation, Vector};
 
 type Key = (Arc<str>, Arc<str>);
-
 type Cached = (Arc<str>, u64, Option<Arc<Reservation>>);
+type Fut<'a, T> = StoreFuture<'a, Result<T, StoreError>>;
 
 const STALE_ORDER_PER_VALUE: usize = 1;
 
@@ -17,12 +18,16 @@ const STALE_ORDER_PER_VALUE: usize = 1;
 struct Records {
     used: usize,
     inserted: u64,
-    values: nanocode_sync::Map<Key, Cached>,
-    order: nanocode_sync::Vector<(Key, u64)>,
+    values: Map<Key, Cached>,
+    order: Vector<(Key, u64)>,
 }
 
 fn size_of(key: &Key, value: &str) -> usize {
     key.0.len() + key.1.len() + value.len()
+}
+
+fn is_live(values: &Map<Key, Cached>, key: &Key, at: u64) -> bool {
+    values.get(key).is_some_and(|(_, ins, _)| *ins == at)
 }
 
 impl Records {
@@ -45,10 +50,7 @@ impl Records {
             let Some((oldest, at)) = self.order.pop_front() else {
                 break;
             };
-            if self
-                .values
-                .get(&oldest)
-                .is_some_and(|(_, inserted, _)| *inserted == at)
+            if is_live(&self.values, &oldest, at)
                 && let Some((evicted, _, _)) = self.values.remove(&oldest)
             {
                 self.used -= size_of(&oldest, &evicted);
@@ -67,11 +69,7 @@ impl Records {
         self.values.insert(key, (value, self.inserted, reserved));
         if self.order.len() > self.values.len() * (1 + STALE_ORDER_PER_VALUE) {
             let values = &self.values;
-            self.order.retain(|(key, at)| {
-                values
-                    .get(key)
-                    .is_some_and(|(_, inserted, _)| inserted == at)
-            });
+            self.order.retain(|(k, at)| is_live(values, k, *at));
         }
         assert!(
             self.order.len() >= self.values.len(),
@@ -135,24 +133,23 @@ impl RecordCache {
             return Some(None);
         }
         let bytes = size_of(key, value) as u64;
-        let reserved = self.memory.try_reserve(bytes)?;
+        let r = self.memory.try_reserve(bytes)?;
         assert!(
-            reserved.bytes() == bytes,
+            r.bytes() == bytes,
             "a cached record reserves exactly its bytes"
         );
-        Some(Some(Arc::new(reserved)))
+        Some(Some(Arc::new(r)))
     }
 
     #[must_use]
     pub fn get(&self, state_id: &str, keys: &[String]) -> Vec<Option<Arc<str>>> {
         let state: Arc<str> = Arc::from(state_id);
-        self.records.read(|records| {
+        self.records.read(|r| {
             keys.iter()
-                .map(|key| {
-                    records
-                        .values
-                        .get(&(Arc::clone(&state), Arc::from(key.as_str())))
-                        .map(|(value, _, _)| Arc::clone(value))
+                .map(|k| {
+                    r.values
+                        .get(&(Arc::clone(&state), Arc::from(k.as_str())))
+                        .map(|(v, _, _)| Arc::clone(v))
                 })
                 .collect()
         })
@@ -162,42 +159,37 @@ impl RecordCache {
         if records.is_empty() {
             return;
         }
-        let state: Arc<str> = Arc::from(state_id);
-        let records = records
-            .into_iter()
-            .map(|(key, value)| ((Arc::clone(&state), Arc::<str>::from(key)), value))
-            .collect::<Vec<_>>();
-        let budget = self.budget;
         if self.memory.is_pressed() {
             self.records.set(Records::default());
         }
-        let records = records
+        let state: Arc<str> = Arc::from(state_id);
+        let budget = self.budget;
+        let records: Vec<_> = records
             .into_iter()
-            .map(|(key, value)| {
-                let reserved = self.reserved(&key, &value);
-                (key, value, reserved)
+            .map(|(k, v)| {
+                let key = (Arc::clone(&state), Arc::<str>::from(k));
+                let reserved = self.reserved(&key, &v);
+                (key, v, reserved)
             })
-            .collect::<Vec<_>>();
+            .collect();
         self.records.update(|cached| {
             for (key, value, reserved) in &records {
                 match reserved {
-                    _ if value.is_empty() => cached.forget(key),
-                    Some(reserved) => {
-                        cached.insert(budget, key.clone(), Arc::clone(value), reserved.clone());
+                    Some(res) if !value.is_empty() => {
+                        cached.insert(budget, key.clone(), Arc::clone(value), res.clone());
                     }
-                    None => cached.forget(key),
+                    _ => cached.forget(key),
                 }
             }
         });
     }
 
     pub fn put_whole(&self, state_id: &str, records: Vec<(String, Arc<str>)>) -> bool {
-        let wanted = records
+        let wanted: usize = records
             .iter()
-            .map(|(key, value)| state_id.len() + key.len() + value.len())
-            .sum::<usize>();
-        let used = self.records.read(|records| records.used);
-        if used.saturating_add(wanted) > self.budget {
+            .map(|(k, v)| state_id.len() + k.len() + v.len())
+            .sum();
+        if self.records.read(|r| r.used).saturating_add(wanted) > self.budget {
             self.records.set(Records::default());
             return false;
         }
@@ -215,12 +207,19 @@ impl RecordCache {
             base: Box::new(store),
         }
     }
+
+    fn wrap_dyn(&self, base: Box<dyn StateStore>) -> Box<dyn StateStore> {
+        Box::new(CachedStore {
+            cache: self.clone(),
+            base,
+        })
+    }
 }
 
 fn written(records: &[StoreRecord]) -> Vec<(String, Arc<str>)> {
     records
         .iter()
-        .map(|record| (record.key.clone(), record.value.clone().into_arc()))
+        .map(|r| (r.key.clone(), r.value.clone().into_arc()))
         .collect()
 }
 
@@ -230,52 +229,42 @@ pub struct CachedStore<S: ?Sized> {
 }
 
 impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
-    fn read_record<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        key: &'a str,
-    ) -> StoreFuture<'a, Result<Option<String>, StoreError>> {
-        Box::pin(async move {
-            Ok(self
-                .read_records(state_id, std::slice::from_ref(&key.to_owned()))
-                .await?
-                .pop()
-                .flatten())
-        })
+    fn read_record<'a>(&'a mut self, id: &'a str, key: &'a str) -> Fut<'a, Option<String>> {
+        let key = key.to_owned();
+        Box::pin(async move { Ok(self.read_records(id, &[key]).await?.pop().flatten()) })
     }
 
     fn read_records<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         keys: &'a [String],
-    ) -> StoreFuture<'a, Result<Vec<Option<String>>, StoreError>> {
+    ) -> Fut<'a, Vec<Option<String>>> {
         Box::pin(async move {
             Ok(self
-                .read_shared_records(state_id, keys)
+                .read_shared_records(id, keys)
                 .await?
                 .into_iter()
-                .map(|value| value.map(|value| value.to_string()))
+                .map(|v| v.map(|v| v.to_string()))
                 .collect())
         })
     }
 
     fn read_shared_records<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         keys: &'a [String],
-    ) -> StoreFuture<'a, Result<Vec<Option<Arc<str>>>, StoreError>> {
+    ) -> Fut<'a, Vec<Option<Arc<str>>>> {
         Box::pin(async move {
-            let cached = self.cache.get(state_id, keys);
-            let missing = keys
+            let cached = self.cache.get(id, keys);
+            let missing: Vec<_> = keys
                 .iter()
                 .zip(&cached)
-                .filter(|(_, value)| value.is_none())
-                .map(|(key, _)| key.clone())
-                .collect::<Vec<_>>();
+                .filter_map(|(k, v)| v.is_none().then(|| k.clone()))
+                .collect();
             if missing.is_empty() {
                 return Ok(cached);
             }
-            let read = self.base.read_shared_records(state_id, &missing).await?;
+            let read = self.base.read_shared_records(id, &missing).await?;
             if read.len() != missing.len() {
                 return Err(StoreError::Backend(format!(
                     "store answered {} of {} record reads",
@@ -286,44 +275,30 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
             let found = missing
                 .iter()
                 .zip(&read)
-                .filter_map(|(key, value)| {
-                    value.as_ref().map(|value| (key.clone(), Arc::clone(value)))
-                })
-                .collect::<Vec<_>>();
-            self.cache.put(state_id, found);
+                .filter_map(|(k, v)| v.as_ref().map(|v| (k.clone(), Arc::clone(v))))
+                .collect();
+            self.cache.put(id, found);
             let mut read = read.into_iter();
             Ok(cached
                 .into_iter()
-                .map(|value| value.or_else(|| read.next().flatten()))
+                .map(|v| v.or_else(|| read.next().flatten()))
                 .collect())
         })
     }
 
-    fn peek<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<StoredState, StoreError>> {
-        self.base.peek(state_id)
+    fn peek<'a>(&'a mut self, id: &'a str) -> Fut<'a, StoredState> {
+        self.base.peek(id)
     }
 
-    fn list_states<'a>(
-        &'a mut self,
-        limit: usize,
-    ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
+    fn list_states<'a>(&'a mut self, limit: usize) -> Fut<'a, Vec<String>> {
         self.base.list_states(limit)
     }
 
-    fn list_records<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<Vec<String>, StoreError>> {
-        self.base.list_records(state_id)
+    fn list_records<'a>(&'a mut self, id: &'a str) -> Fut<'a, Vec<String>> {
+        self.base.list_records(id)
     }
 
-    fn list_summaries<'a>(
-        &'a mut self,
-        limit: usize,
-    ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
+    fn list_summaries<'a>(&'a mut self, limit: usize) -> Fut<'a, Option<Vec<ListedState>>> {
         self.base.list_summaries(limit)
     }
 
@@ -332,7 +307,7 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
         scope: String,
         limit: usize,
         keep: SummaryFilter,
-    ) -> StoreFuture<'a, Result<Option<Vec<ListedState>>, StoreError>> {
+    ) -> Fut<'a, Option<Vec<ListedState>>> {
         self.base.newest_summaries(scope, limit, keep)
     }
 
@@ -341,75 +316,61 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
         scope: Option<String>,
         limit: usize,
         keep: BriefFilter,
-    ) -> StoreFuture<'a, Result<Option<Vec<BriefState>>, StoreError>> {
+    ) -> Fut<'a, Option<Vec<BriefState>>> {
         self.base.list_briefs(scope, limit, keep)
     }
 
-    fn remember_summaries<'a>(
-        &'a mut self,
-        summaries: Vec<KnownSummary>,
-    ) -> StoreFuture<'a, Result<(), StoreError>> {
+    fn remember_summaries<'a>(&'a mut self, summaries: Vec<KnownSummary>) -> Fut<'a, ()> {
         self.base.remember_summaries(summaries)
     }
 
-    fn read_summary<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<Option<crate::StateSummary>, StoreError>> {
-        self.base.read_summary(state_id)
+    fn read_summary<'a>(&'a mut self, id: &'a str) -> Fut<'a, Option<StateSummary>> {
+        self.base.read_summary(id)
     }
 
-    fn owner<'a>(
-        &'a mut self,
-        state_id: &'a str,
-    ) -> StoreFuture<'a, Result<Option<OwnerToken>, StoreError>> {
-        self.base.owner(state_id)
+    fn owner<'a>(&'a mut self, id: &'a str) -> Fut<'a, Option<OwnerToken>> {
+        self.base.owner(id)
     }
 
-    fn acquire<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        owner_id: OwnerId,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        self.base.acquire(state_id, owner_id)
+    fn acquire<'a>(&'a mut self, id: &'a str, owner: OwnerId) -> Fut<'a, OwnedState> {
+        self.base.acquire(id, owner)
     }
 
     fn acquire_many(
         &mut self,
-        acquisitions: Vec<(String, OwnerId)>,
+        acqs: Vec<(String, OwnerId)>,
     ) -> StoreFuture<'_, Vec<Result<OwnedState, StoreError>>> {
-        self.base.acquire_many(acquisitions)
+        self.base.acquire_many(acqs)
     }
 
     fn acquire_with<'a>(
         &'a mut self,
-        state_id: &'a str,
-        owner_id: OwnerId,
-        update: StoreUpdate,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        self.base.acquire_with(state_id, owner_id, update)
+        id: &'a str,
+        owner: OwnerId,
+        u: StoreUpdate,
+    ) -> Fut<'a, OwnedState> {
+        self.base.acquire_with(id, owner, u)
     }
 
     fn acquire_with_settle<'a>(
         &'a mut self,
-        state_id: &'a str,
-        owner_id: OwnerId,
-        update: StoreUpdate,
-        settle: nanocode_durability_core::Settle,
-    ) -> StoreFuture<'a, Result<OwnedState, StoreError>> {
-        self.base
-            .acquire_with_settle(state_id, owner_id, update, settle)
+        id: &'a str,
+        owner: OwnerId,
+        u: StoreUpdate,
+        settle: Settle,
+    ) -> Fut<'a, OwnedState> {
+        self.base.acquire_with_settle(id, owner, u, settle)
     }
 
-    fn colocation(&self) -> Option<std::sync::Arc<dyn crate::Colocation>> {
+    fn colocation(&self) -> Option<Arc<dyn Colocation>> {
         self.base.colocation()
     }
 
-    fn child_scopes(&self) -> Option<std::sync::Arc<dyn crate::ChildScopes>> {
+    fn child_scopes(&self) -> Option<Arc<dyn ChildScopes>> {
         self.base.child_scopes()
     }
 
-    fn facts(&self) -> Option<std::sync::Arc<dyn crate::FactLogs>> {
+    fn facts(&self) -> Option<Arc<dyn FactLogs>> {
         self.base.facts()
     }
 
@@ -435,31 +396,31 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
 
     fn acquire_with_companion<'a>(
         &'a mut self,
-        state_id: &'a str,
-        owner_id: OwnerId,
-        update: StoreUpdate,
-        companion_id: &'a str,
-        companion_owner: OwnerId,
-    ) -> StoreFuture<'a, Result<(OwnedState, OwnedState), StoreError>> {
+        id: &'a str,
+        owner: OwnerId,
+        u: StoreUpdate,
+        companion: &'a str,
+        c_owner: OwnerId,
+    ) -> Fut<'a, (OwnedState, OwnedState)> {
         self.base
-            .acquire_with_companion(state_id, owner_id, update, companion_id, companion_owner)
+            .acquire_with_companion(id, owner, u, companion, c_owner)
     }
 
     fn replace<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner: &'a OwnerToken,
-        expected_revision: u64,
+        expected: u64,
         payload: &'a str,
         records: &'a [StoreRecord],
-    ) -> StoreFuture<'a, Result<u64, StoreError>> {
+    ) -> Fut<'a, u64> {
         Box::pin(async move {
-            let revision = self
+            let rev = self
                 .base
-                .replace(state_id, owner, expected_revision, payload, records)
+                .replace(id, owner, expected, payload, records)
                 .await?;
-            self.cache.put(state_id, written(records));
-            Ok(revision)
+            self.cache.put(id, written(records));
+            Ok(rev)
         })
     }
 
@@ -469,41 +430,30 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
 
     fn replace_to<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner: &'a OwnerToken,
-        expected_revision: u64,
+        expected: u64,
         revision: u64,
         payload: &'a str,
         records: &'a [StoreRecord],
-    ) -> StoreFuture<'a, Result<Option<u64>, StoreError>> {
+    ) -> Fut<'a, Option<u64>> {
         Box::pin(async move {
-            let replaced = self
+            let res = self
                 .base
-                .replace_to(
-                    state_id,
-                    owner,
-                    expected_revision,
-                    revision,
-                    payload,
-                    records,
-                )
+                .replace_to(id, owner, expected, revision, payload, records)
                 .await?;
-            if replaced.is_some() {
-                self.cache.put(state_id, written(records));
+            if res.is_some() {
+                self.cache.put(id, written(records));
             }
-            Ok(replaced)
+            Ok(res)
         })
     }
 
-    fn put_records<'a>(
-        &'a mut self,
-        state_id: &'a str,
-        records: &'a [StoreRecord],
-    ) -> StoreFuture<'a, Result<bool, StoreError>> {
+    fn put_records<'a>(&'a mut self, id: &'a str, records: &'a [StoreRecord]) -> Fut<'a, bool> {
         Box::pin(async move {
-            let stored = self.base.put_records(state_id, records).await?;
+            let stored = self.base.put_records(id, records).await?;
             if stored {
-                self.cache.put(state_id, written(records));
+                self.cache.put(id, written(records));
             }
             Ok(stored)
         })
@@ -511,18 +461,15 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
 
     fn commit<'a>(
         &'a mut self,
-        state_id: &'a str,
+        id: &'a str,
         owner: &'a OwnerToken,
-        expected_revision: u64,
+        expected: u64,
         commit: StateCommit<'a>,
-    ) -> StoreFuture<'a, Result<Committed, StoreError>> {
+    ) -> Fut<'a, Committed> {
         Box::pin(async move {
             let records = commit.records;
-            let committed = self
-                .base
-                .commit(state_id, owner, expected_revision, commit)
-                .await?;
-            self.cache.put(state_id, written(records));
+            let committed = self.base.commit(id, owner, expected, commit).await?;
+            self.cache.put(id, written(records));
             Ok(committed)
         })
     }
@@ -532,31 +479,28 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
         commits: Vec<OwnedCommit>,
     ) -> StoreFuture<'_, Vec<Result<Committed, StoreError>>> {
         Box::pin(async move {
-            let records = commits
+            let records: Vec<_> = commits
                 .iter()
-                .map(|commit| (commit.state_id.clone(), written(&commit.records)))
-                .collect::<Vec<_>>();
+                .map(|c| (c.state_id.clone(), written(&c.records)))
+                .collect();
             let results = self.base.commit_many(commits).await;
-            for ((state_id, records), result) in records.into_iter().zip(&results) {
-                if result.is_ok() {
-                    self.cache.put(&state_id, records);
+            for ((id, recs), res) in records.into_iter().zip(&results) {
+                if res.is_ok() {
+                    self.cache.put(&id, recs);
                 }
             }
             results
         })
     }
 
-    fn flush(&mut self) -> StoreFuture<'_, Result<(), StoreError>> {
+    fn flush(&mut self) -> Fut<'_, ()> {
         self.base.flush()
     }
 
     fn concurrent_handle(&self) -> Option<Box<dyn StateStore>> {
-        self.base.concurrent_handle().map(|base| {
-            Box::new(CachedStore {
-                cache: self.cache.clone(),
-                base,
-            }) as Box<dyn StateStore>
-        })
+        self.base
+            .concurrent_handle()
+            .map(|b| self.cache.wrap_dyn(b))
     }
 
     fn group_writers(&self) -> usize {
@@ -564,12 +508,7 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
     }
 
     fn pipeline_handle(&self) -> Option<Box<dyn StateStore>> {
-        self.base.pipeline_handle().map(|base| {
-            Box::new(CachedStore {
-                cache: self.cache.clone(),
-                base,
-            }) as Box<dyn StateStore>
-        })
+        self.base.pipeline_handle().map(|b| self.cache.wrap_dyn(b))
     }
 
     fn memory_budgeted(&self) -> Option<Arc<dyn MemoryBudgeted>> {
@@ -577,25 +516,16 @@ impl<S: StateStore + ?Sized + 'static> StateStore for CachedStore<S> {
     }
 
     fn handles(&self) -> Option<Arc<dyn StoreHandles>> {
-        self.base.handles().map(|base| {
-            Arc::new(CachedHandles {
-                cache: self.cache.clone(),
-                base,
-            }) as Arc<dyn StoreHandles>
-        })
+        self.base
+            .handles()
+            .map(|b| Arc::new(CachedHandles(self.cache.clone(), b)) as Arc<dyn StoreHandles>)
     }
 }
 
-struct CachedHandles {
-    cache: RecordCache,
-    base: Arc<dyn StoreHandles>,
-}
+struct CachedHandles(RecordCache, Arc<dyn StoreHandles>);
 
 impl StoreHandles for CachedHandles {
     fn handle(&self) -> Box<dyn StateStore> {
-        Box::new(CachedStore {
-            cache: self.cache.clone(),
-            base: self.base.handle(),
-        })
+        self.0.wrap_dyn(self.1.handle())
     }
 }

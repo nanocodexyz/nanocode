@@ -1,9 +1,86 @@
 use std::collections::BTreeMap;
 use std::path::{Component, Path, PathBuf};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
 const MAX_PREVIEW_CHARS: usize = 72;
+
+const TUI_KNOWN: &[&str] = &[
+    "exec",
+    "code_mode",
+    "js",
+    "wait",
+    "exec_command",
+    "Bash",
+    "shell",
+    "run_command",
+    "write_stdin",
+    "TaskOutput",
+    "TaskStop",
+    "apply_patch",
+    "Edit",
+    "MultiEdit",
+    "Write",
+    "Read",
+    "view_image",
+    "Glob",
+    "Grep",
+    "WebSearch",
+    "web_search",
+    "WebFetch",
+    "spawn_agent",
+    "send_agent_message",
+    "wait_agent",
+    "list_agents",
+    "close_agent",
+    "interrupt_agent",
+    "submit_result",
+    "runners",
+    "update_plan",
+    "TodoWrite",
+];
+
+const SIMPLE_TOOLS: &[(&str, &str, &str, &[&str], bool)] = &[
+    ("list_agents", "list agents", "List agents", &[], false),
+    (
+        "TaskOutput",
+        "task output",
+        "Read task output",
+        &["task_id"],
+        false,
+    ),
+    ("TaskStop", "stop task", "Stop task", &["task_id"], false),
+    (
+        "TaskCreate",
+        "create task",
+        "Create task",
+        &["subject"],
+        false,
+    ),
+    (
+        "TaskUpdate",
+        "update task",
+        "Update task",
+        &["taskId", "subject"],
+        false,
+    ),
+    ("TaskList", "list tasks", "List tasks", &[], false),
+    ("TaskGet", "get task", "Get task", &["taskId"], false),
+    (
+        "manage_task",
+        "task",
+        "Manage task",
+        &["Action", "TaskId"],
+        true,
+    ),
+    (
+        "runners",
+        "runner",
+        "Runner",
+        &["action", "name", "url", "address"],
+        true,
+    ),
+];
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum ToolInputBody {
@@ -212,8 +289,7 @@ pub fn parse_patch_hunks(patch: &str) -> Vec<PatchHunk> {
     if e > s && lines.get(e - 1) == Some(&"*** End Patch") {
         e -= 1;
     }
-    let body = &lines[s..e];
-    let (mut hunks, mut i) = (Vec::new(), 0);
+    let (body, mut hunks, mut i) = (&lines[s..e], Vec::new(), 0);
     while i < body.len() && body[i] != "*** End Patch" {
         if let Some(p) = body[i].strip_prefix("*** Add File: ") {
             i += 1;
@@ -248,9 +324,7 @@ pub fn parse_patch_hunks(patch: &str) -> Vec<PatchHunk> {
                 });
             let mut chunks = Vec::new();
             while i < body.len() && !is_hunk_hdr(body[i]) {
-                if body[i].starts_with("@@") {
-                    i += 1;
-                }
+                i += usize::from(body[i].starts_with("@@"));
                 let mut c = PatchChunk::default();
                 while i < body.len() && !is_hunk_hdr(body[i]) && !body[i].starts_with("@@") {
                     let l = body[i];
@@ -259,16 +333,15 @@ pub fn parse_patch_hunks(patch: &str) -> Vec<PatchHunk> {
                         c.is_end_of_file = true;
                         break;
                     }
-                    if let Some(r) = l.strip_prefix(' ') {
-                        c.old_lines.push(r.into());
-                        c.new_lines.push(r.into());
-                    } else if let Some(r) = l.strip_prefix('-') {
+                    if let Some(r) = l.strip_prefix('-') {
                         c.old_lines.push(r.into());
                     } else if let Some(r) = l.strip_prefix('+') {
                         c.new_lines.push(r.into());
-                    } else if l.is_empty() {
-                        c.old_lines.push(String::new());
-                        c.new_lines.push(String::new());
+                    } else if let Some(r) =
+                        l.strip_prefix(' ').or_else(|| l.is_empty().then_some(""))
+                    {
+                        c.old_lines.push(r.into());
+                        c.new_lines.push(r.into());
                     }
                 }
                 if !c.old_lines.is_empty() || !c.new_lines.is_empty() {
@@ -289,47 +362,41 @@ pub fn parse_patch_hunks(patch: &str) -> Vec<PatchHunk> {
 
 fn is_hunk_hdr(l: &str) -> bool {
     l == "*** End Patch"
-        || l.starts_with("*** Add File: ")
-        || l.starts_with("*** Delete File: ")
-        || l.starts_with("*** Update File: ")
+        || ["*** Add File: ", "*** Delete File: ", "*** Update File: "]
+            .iter()
+            .any(|p| l.starts_with(p))
 }
 
 fn parse_shell_text(text: &str) -> (&str, Option<i64>, Option<i64>) {
     let (header, output) = text.split_once("Output:\n").unwrap_or(("", text));
-    let (mut code, mut sid) = (None, None);
-    for line in header.lines() {
-        if let Some(c) = line
-            .strip_prefix("Process exited with code ")
-            .and_then(|v| v.trim().parse().ok())
-        {
-            code = Some(c);
-        }
-        if let Some(id) = line
-            .strip_prefix("Process running with session ID ")
-            .and_then(|v| v.trim().parse().ok())
-        {
-            sid = Some(id);
-        }
-    }
-    (output, code, sid)
+    let parse_pref = |p: &str| {
+        header
+            .lines()
+            .rev()
+            .find_map(|l| l.strip_prefix(p)?.trim().parse().ok())
+    };
+    (
+        output,
+        parse_pref("Process exited with code "),
+        parse_pref("Process running with session ID "),
+    )
 }
 
 fn strip_code_header(text: &str, acp: bool) -> &str {
-    let Some(rest) = text
+    fn drop_line<'a>(s: &str, buf: &'a str) -> &'a str {
+        buf.strip_prefix(s)
+            .and_then(|r| r.split_once('\n'))
+            .map_or(buf, |(_, r)| r)
+    }
+    let Some((_, rest)) = text
         .split_once('\n')
         .filter(|(s, r)| s.starts_with("Script ") && r.starts_with("Wall time"))
-        .map(|(_, r)| r)
     else {
         return text;
     };
-    let rest = rest
-        .strip_prefix("Wall time")
-        .and_then(|r| r.split_once('\n'))
-        .map_or(rest, |(_, r)| r);
+    let rest = drop_line("Wall time", rest);
     let rest = if acp {
-        rest.strip_prefix("Original token count")
-            .and_then(|r| r.split_once('\n'))
-            .map_or(rest, |(_, r)| r)
+        drop_line("Original token count", rest)
     } else {
         rest
     };
@@ -349,15 +416,15 @@ pub fn parse_tool_outcome(name: &str, raw: &str, structured: &Value, acp: bool) 
         "exec_command" | "write_stdin" => {
             out.formatted = true;
             if let Some(s) = structured.get("output").and_then(Value::as_str) {
-                (out.text, out.exit_code, out.session_id) = (
-                    s.into(),
-                    structured["exit_code"].as_i64(),
-                    structured["session_id"].as_i64(),
-                );
+                out.text = s.into();
+                out.exit_code = structured["exit_code"].as_i64();
+                out.session_id = structured["session_id"].as_i64();
             } else {
                 let (body, code, sid) = parse_shell_text(raw);
-                (out.exit_code, out.session_id, out.text, out.raw_preserved) =
-                    (code, sid, body.into(), body.len() == raw.len());
+                out.exit_code = code;
+                out.session_id = sid;
+                out.raw_preserved = body.len() == raw.len();
+                out.text = body.into();
             }
             if let Some(sid) = out.session_id {
                 out.details.push(format!("session {sid}"));
@@ -379,7 +446,8 @@ pub fn parse_tool_outcome(name: &str, raw: &str, structured: &Value, acp: bool) 
             };
             out.yielded_cell_id = yielded_cell(raw).filter(|id| !id.is_empty());
             let s = strip_code_header(raw, acp);
-            (out.raw_preserved, out.text) = (s.len() == raw.len(), s.into());
+            out.raw_preserved = s.len() == raw.len();
+            out.text = s.into();
             return out;
         }
         "Bash" if acp && parse_claude_bash(raw, structured, &mut out) => return out,
@@ -400,8 +468,23 @@ pub fn parse_tool_outcome(name: &str, raw: &str, structured: &Value, acp: bool) 
         return out;
     }
     let s = strip_code_header(raw, acp);
-    (out.raw_preserved, out.text) = (s.len() == raw.len(), s.into());
+    out.raw_preserved = s.len() == raw.len();
+    out.text = s.into();
     out
+}
+
+fn join_streams(m: &Map<String, Value>) -> String {
+    ["stdout", "stderr", "output"]
+        .into_iter()
+        .filter_map(|k| m.get(k).and_then(Value::as_str))
+        .filter(|p| !p.is_empty())
+        .map(str::trim_end)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn map_flag(m: &Map<String, Value>, k: &str) -> bool {
+    m.get(k).and_then(Value::as_bool) == Some(true)
 }
 
 fn parse_claude_bash(raw: &str, structured: &Value, out: &mut ToolOutcomeView) -> bool {
@@ -410,20 +493,13 @@ fn parse_claude_bash(raw: &str, structured: &Value, out: &mut ToolOutcomeView) -
         return true;
     }
     if let Some(m) = structured.as_object()
-        && (m.contains_key("stdout")
-            || m.contains_key("stderr")
-            || m.contains_key("exit_code")
-            || m.contains_key("background"))
+        && ["stdout", "stderr", "exit_code", "background"]
+            .iter()
+            .any(|k| m.contains_key(*k))
     {
         out.exit_code = m.get("exit_code").and_then(Value::as_i64);
-        out.background = m.get("background").and_then(Value::as_bool) == Some(true);
-        let joined = ["stdout", "stderr", "output"]
-            .into_iter()
-            .filter_map(|k| m.get(k).and_then(Value::as_str))
-            .filter(|p| !p.is_empty())
-            .map(str::trim_end)
-            .collect::<Vec<_>>()
-            .join("\n");
+        out.background = map_flag(m, "background");
+        let joined = join_streams(m);
         out.text = if !joined.is_empty() {
             joined
         } else if raw.trim() == "(Bash completed with no output)" {
@@ -435,13 +511,16 @@ fn parse_claude_bash(raw: &str, structured: &Value, out: &mut ToolOutcomeView) -
         return true;
     }
     if raw.trim() == "(Bash completed with no output)" {
-        (out.exit_code, out.formatted) = (Some(0), true);
+        out.exit_code = Some(0);
+        out.formatted = true;
         return true;
     }
     if let Some(rest) = raw.strip_prefix("Exit code ") {
         let (first, tail) = rest.split_once('\n').unwrap_or((rest, ""));
         if let Ok(code) = first.trim().parse::<i64>() {
-            (out.exit_code, out.text, out.formatted) = (Some(code), tail.into(), true);
+            out.exit_code = Some(code);
+            out.text = tail.into();
+            out.formatted = true;
             return true;
         }
     }
@@ -450,35 +529,35 @@ fn parse_claude_bash(raw: &str, structured: &Value, out: &mut ToolOutcomeView) -
 
 fn parse_claude_json(raw: &str, out: &mut ToolOutcomeView) -> bool {
     let trimmed = raw.trim();
-    if !trimmed.starts_with('{') {
-        return false;
-    }
-    let Ok(Value::Object(m)) = serde_json::from_str::<Value>(trimmed) else {
+    let Some(Value::Object(m)) = trimmed
+        .starts_with('{')
+        .then(|| serde_json::from_str::<Value>(trimmed).ok())
+        .flatten()
+    else {
         return false;
     };
-    if !m.contains_key("stdout") && !m.contains_key("stderr") && !m.contains_key("background") {
+    if !["stdout", "stderr", "background"]
+        .iter()
+        .any(|k| m.contains_key(*k))
+    {
         return false;
     }
-    out.text = ["stdout", "stderr", "output"]
-        .into_iter()
-        .filter_map(|k| m.get(k).and_then(Value::as_str))
-        .filter(|p| !p.is_empty())
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
+    out.text = join_streams(&m);
     out.exit_code = m.get("exit_code").and_then(Value::as_i64);
-    if m.get("background").and_then(Value::as_bool) == Some(true) {
+    if map_flag(&m, "background") {
         out.details.push(format!(
             "background task {}",
             m.get("task_id").and_then(Value::as_str).unwrap_or_default()
         ));
         out.background = true;
     }
-    if m.get("interrupted").and_then(Value::as_bool) == Some(true) {
-        out.details.push("interrupted".into());
-    }
-    if m.get("truncated").and_then(Value::as_bool) == Some(true) {
-        out.details.push("output truncated".into());
+    for (k, label) in [
+        ("interrupted", "interrupted"),
+        ("truncated", "output truncated"),
+    ] {
+        if map_flag(&m, k) {
+            out.details.push(label.into());
+        }
     }
     true
 }
@@ -531,7 +610,9 @@ fn parse_ag_cmd(raw: &str, out: &mut ToolOutcomeView) -> bool {
         return true;
     }
     if body.starts_with("Command is still running") || body.starts_with("Command started") {
-        (out.background, out.text, out.formatted) = (true, body.into(), true);
+        out.background = true;
+        out.text = body.into();
+        out.formatted = true;
         return true;
     }
     false
@@ -554,15 +635,12 @@ fn lines_patch(action: &str, path: &str, old: &str, new: &str) -> String {
     if action == "Update File" {
         p.push_str("@@\n");
     }
-    for l in old.lines() {
-        p.push('-');
-        p.push_str(l);
-        p.push('\n');
-    }
-    for l in new.lines() {
-        p.push('+');
-        p.push_str(l);
-        p.push('\n');
+    for (sigil, text) in [('-', old), ('+', new)] {
+        for l in text.lines() {
+            p.push(sigil);
+            p.push_str(l);
+            p.push('\n');
+        }
     }
     p
 }
@@ -612,24 +690,23 @@ pub fn describe_tool_in(
     };
     let f = |k| str_field(args, k);
     let ff = |ks: &[&str]| any_str(args, ks);
-    if !acp && !is_tui_known(name) {
+    let flag = |k: &str| args[k].as_bool() == Some(true);
+    if !acp && !name.starts_with("mcp__") && !TUI_KNOWN.contains(&name) {
         s.title = compact(args);
         return s;
     }
     match name {
         "exec" | "code_mode" | "js" => {
             s.input = extract_code(args);
-            (s.name, s.input_body, s.language, s.acp_title) = (
-                "code".into(),
-                ToolInputBody::Code,
-                "js".into(),
-                script_title(&s.input),
-            );
+            s.name = "code".into();
+            s.input_body = ToolInputBody::Code;
+            s.language = "js".into();
+            s.acp_title = script_title(&s.input);
         }
         "wait" => {
             let (id, term) = (
                 cell_id_argument(args).unwrap_or_default(),
-                args["terminate"].as_bool() == Some(true),
+                flag("terminate"),
             );
             s.name = "code".into();
             s.title = format!("cell {id} · {}", if term { "terminate" } else { "wait" });
@@ -645,130 +722,115 @@ pub fn describe_tool_in(
             .into();
         }
         "exec_command" | "Bash" | "bash" | "shell" | "run_command" => {
-            let cmd = if name == "exec_command" {
-                if acp {
-                    ff(&["cmd", "command"])
-                } else {
-                    f("cmd")
-                }
-            } else if acp {
-                ff(&["command", "CommandLine", "cmd"])
-            } else {
-                ff(&["command", "cmd"])
-            }
-            .unwrap_or_default();
+            let keys: &[&str] = match (name == "exec_command", acp) {
+                (true, true) => &["cmd", "command"],
+                (true, false) => &["cmd"],
+                (false, true) => &["command", "CommandLine", "cmd"],
+                (false, false) => &["command", "cmd"],
+            };
+            let cmd = ff(keys).unwrap_or_default();
             let (first, more) = first_line(&cmd);
-            (s.name, s.title, s.category, s.is_command) =
-                ("run".into(), first, ToolCategory::Execute, true);
+            s.name = "run".into();
+            s.title = first;
+            s.category = ToolCategory::Execute;
+            s.is_command = true;
             s.acp_title = if cmd.trim().is_empty() {
                 "Run command".into()
             } else {
                 cmd.trim().into()
             };
             if more {
-                (s.input, s.input_body, s.language) = (cmd, ToolInputBody::Code, "bash".into());
+                s.input = cmd;
+                s.input_body = ToolInputBody::Code;
+                s.language = "bash".into();
             }
-            if name == "exec_command" && args["tty"].as_bool() == Some(true) {
+            if name == "exec_command" && flag("tty") {
                 s.details.push("tty".into());
             }
-            if name != "exec_command" && args["run_in_background"].as_bool() == Some(true) {
+            if name != "exec_command" && flag("run_in_background") {
                 s.details.push("background".into());
             }
         }
         "write_stdin" => {
-            let (sid, chars) = (
-                args.get("session_id")
-                    .map(Value::to_string)
-                    .unwrap_or_default(),
-                f("chars").unwrap_or_default(),
-            );
-            (s.title, s.category) = (format!("session {sid}"), ToolCategory::Execute);
+            let sid = args
+                .get("session_id")
+                .map(Value::to_string)
+                .unwrap_or_default();
+            let chars = f("chars").unwrap_or_default();
+            s.title = format!("session {sid}");
+            s.category = ToolCategory::Execute;
             if chars.is_empty() {
-                (s.name, s.acp_title) =
-                    ("poll".into(), format!("Wait for command (session {sid})"));
+                s.name = "poll".into();
+                s.acp_title = format!("Wait for command (session {sid})");
             } else {
-                (s.name, s.input, s.acp_title) = (
-                    "stdin".into(),
-                    visible_input(&chars),
-                    format!("Send input to session {sid}"),
-                );
+                s.name = "stdin".into();
+                s.input = visible_input(&chars);
+                s.acp_title = format!("Send input to session {sid}");
             }
         }
         "apply_patch" => {
             s.input = patch_text(args);
             s.files = patch_files(&s.input);
-            (s.name, s.title, s.input_body, s.is_edit) = (
-                "patch".into(),
-                s.files.join(", "),
-                ToolInputBody::Diff,
-                true,
-            );
+            s.name = "patch".into();
+            s.title = s.files.join(", ");
+            s.input_body = ToolInputBody::Diff;
+            s.is_edit = true;
             (s.acp_title, s.category) = patch_summary(cwd, &parse_patch_hunks(&s.input), &s.files);
         }
         "Edit" | "edit_file" | "MultiEdit" | "edit" | "NotebookEdit" | "Write" | "write"
         | "write_file" => {
             let path = if matches!(name, "Write" | "write" | "write_file") {
                 let (p, c) = extract_write_target(args);
-                (s.name, s.input, s.acp_title) = (
-                    "write".into(),
-                    lines_patch("Add File", &p, "", &c),
-                    file_verb(
-                        if args["Append"].as_bool() == Some(true) {
-                            "Append to"
-                        } else {
-                            "Write"
-                        },
-                        cwd,
-                        &p,
-                        "file",
-                    ),
+                s.name = "write".into();
+                s.input = lines_patch("Add File", &p, "", &c);
+                s.acp_title = file_verb(
+                    if flag("Append") { "Append to" } else { "Write" },
+                    cwd,
+                    &p,
+                    "file",
                 );
                 p
-            } else if name == "MultiEdit" {
-                let p = f("file_path").unwrap_or_default();
-                s.input = args["edits"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .map(|e| {
-                        lines_patch(
-                            "Update File",
-                            &p,
-                            e["old_string"].as_str().unwrap_or_default(),
-                            e["new_string"].as_str().unwrap_or_default(),
-                        )
-                    })
-                    .collect();
-                (s.name, s.acp_title) = ("edit".into(), file_verb("Edit", cwd, &p, "file"));
-                p
             } else {
-                let (p, edits) = extract_edit_pairs(args);
+                let (p, edits) = if name == "MultiEdit" {
+                    let p = f("file_path").unwrap_or_default();
+                    let list = args["edits"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|e| {
+                            (
+                                e["old_string"].as_str().unwrap_or_default().to_owned(),
+                                e["new_string"].as_str().unwrap_or_default().to_owned(),
+                            )
+                        })
+                        .collect();
+                    (p, list)
+                } else {
+                    if flag("replace_all") {
+                        s.details.push("all occurrences".into());
+                    }
+                    extract_edit_pairs(args)
+                };
+                s.name = "edit".into();
                 s.input = edits
                     .iter()
                     .map(|(o, n)| lines_patch("Update File", &p, o, n))
                     .collect();
-                if args["replace_all"].as_bool() == Some(true) {
-                    s.details.push("all occurrences".into());
-                }
-                (s.name, s.acp_title) = ("edit".into(), file_verb("Edit", cwd, &p, "file"));
+                s.acp_title = file_verb("Edit", cwd, &p, "file");
                 p
             };
-            (s.input_body, s.category, s.is_edit, s.files, s.title) = (
-                ToolInputBody::Diff,
-                ToolCategory::Edit,
-                true,
-                vec![path.clone()],
-                path,
-            );
+            s.input_body = ToolInputBody::Diff;
+            s.category = ToolCategory::Edit;
+            s.is_edit = true;
+            s.files = vec![path.clone()];
+            s.title = path;
         }
         "Read" | "read" | "read_file" | "view_file" | "view_image" => {
             let img = name == "view_image";
-            let path = if img {
-                f("path")
-            } else if acp {
-                ff(&["file_path", "Path", "path", "AbsolutePath"])
-            } else {
-                f("file_path")
+            let path = match (img, acp) {
+                (true, _) => f("path"),
+                (false, true) => ff(&["file_path", "Path", "path", "AbsolutePath"]),
+                (false, false) => f("file_path"),
             }
             .unwrap_or_default();
             let (n, v, fb) = if img {
@@ -776,13 +838,11 @@ pub fn describe_tool_in(
             } else {
                 ("read", "Read", "file")
             };
-            (s.name, s.title, s.files, s.output_preview, s.category) = (
-                n.into(),
-                path.clone(),
-                vec![path.clone()],
-                false,
-                ToolCategory::Read,
-            );
+            s.name = n.into();
+            s.title = path.clone();
+            s.files = vec![path.clone()];
+            s.output_preview = false;
+            s.category = ToolCategory::Read;
             let (range, pages) = if img {
                 (String::new(), String::new())
             } else {
@@ -811,15 +871,11 @@ pub fn describe_tool_in(
         }
         "Glob" | "Grep" | "find_by_name" | "grep_search" => {
             let glob = matches!(name, "Glob" | "find_by_name");
-            let (pat, path) = (
-                ff(&["pattern", "Pattern", "Query"]).unwrap_or_default(),
-                ff(&["path", "SearchDirectory", "SearchPath"]),
-            );
-            (s.name, s.output_preview, s.category) = (
-                if glob { "glob" } else { "grep" }.into(),
-                false,
-                ToolCategory::Search,
-            );
+            let pat = ff(&["pattern", "Pattern", "Query"]).unwrap_or_default();
+            let path = ff(&["path", "SearchDirectory", "SearchPath"]);
+            s.name = if glob { "glob" } else { "grep" }.into();
+            s.output_preview = false;
+            s.category = ToolCategory::Search;
             s.title = path
                 .as_ref()
                 .map_or_else(|| pat.clone(), |p| format!("{pat} in {p}"));
@@ -847,23 +903,27 @@ pub fn describe_tool_in(
         }
         "WebSearch" | "web_search" | "search_web" => {
             let q = ff(&["query", "Query"]).unwrap_or_default();
-            (s.name, s.title, s.output_preview, s.category) =
-                ("search".into(), q.clone(), false, ToolCategory::Search);
+            s.name = "search".into();
+            s.output_preview = false;
+            s.category = ToolCategory::Search;
             s.acp_title = if q.is_empty() {
                 "Search web".into()
             } else {
                 format!("Search web: {}", bt_inline(&q, MAX_PREVIEW_CHARS))
             };
+            s.title = q;
         }
         "WebFetch" => {
             let u = f("url").unwrap_or_default();
-            (s.name, s.title, s.output_preview, s.category) =
-                ("fetch".into(), u.clone(), false, ToolCategory::Fetch);
+            s.name = "fetch".into();
+            s.output_preview = false;
+            s.category = ToolCategory::Fetch;
             s.acp_title = if u.is_empty() {
                 "Fetch URL".into()
             } else {
                 format!("Fetch {u}")
             };
+            s.title = u;
         }
         "spawn_agent" | "Agent" => {
             let role = if acp {
@@ -872,12 +932,10 @@ pub fn describe_tool_in(
                 f("role")
             }
             .unwrap_or_default();
-            (s.name, s.title, s.input, s.acp_title) = (
-                "spawn agent".into(),
-                role.clone(),
-                ff(&["task", "prompt"]).unwrap_or_default(),
-                prefixed("Spawn agent", &role),
-            );
+            s.name = "spawn agent".into();
+            s.input = ff(&["task", "prompt"]).unwrap_or_default();
+            s.acp_title = prefixed("Spawn agent", &role);
+            s.title = role;
             s.details = ["model", "thinking", "harness"]
                 .into_iter()
                 .filter_map(f)
@@ -893,7 +951,8 @@ pub fn describe_tool_in(
                     )
                 })
                 .unwrap_or_default();
-            (s.name, s.input) = ("message agent".into(), f("message").unwrap_or_default());
+            s.name = "message agent".into();
+            s.input = f("message").unwrap_or_default();
             s.details = ["purpose", "priority"].into_iter().filter_map(f).collect();
             s.acp_title = format!(
                 "Message {}",
@@ -926,16 +985,15 @@ pub fn describe_tool_in(
             } else {
                 "Interrupt"
             };
-            (s.name, s.acp_title) = (
-                format!("{} agent", v.to_ascii_lowercase()),
-                format!(
-                    "{v} {}",
-                    agent_label(id_str(&args["agent_id"]).as_deref(), roles)
-                ),
+            s.name = format!("{} agent", v.to_ascii_lowercase());
+            s.acp_title = format!(
+                "{v} {}",
+                agent_label(id_str(&args["agent_id"]).as_deref(), roles)
             );
         }
         "submit_result" => {
-            (s.name, s.acp_title) = ("submit result".into(), "Submit result".into());
+            s.name = "submit result".into();
+            s.acp_title = "Submit result".into();
             s.input = match &args["output"] {
                 Value::String(t) => t.clone(),
                 Value::Null => String::new(),
@@ -945,13 +1003,12 @@ pub fn describe_tool_in(
         "update_plan" | "TodoWrite" => {
             s.category = ToolCategory::Think;
             if name == "update_plan" {
-                (s.name, s.title, s.input) = (
-                    "plan".into(),
-                    f("explanation").unwrap_or_default(),
-                    steps(&args["plan"], "step"),
-                );
+                s.name = "plan".into();
+                s.title = f("explanation").unwrap_or_default();
+                s.input = steps(&args["plan"], "step");
             } else {
-                (s.name, s.input) = ("todos".into(), steps(&args["todos"], "content"));
+                s.name = "todos".into();
+                s.input = steps(&args["todos"], "content");
             }
             s.acp_title = prefixed("Update plan", &first_line(&s.title).0);
         }
@@ -965,12 +1022,10 @@ pub fn describe_tool_in(
                 format!("{}: {}", srv.replace('_', " "), tool.replace('_', " "))
             };
             if let Some(code) = f("code") {
-                (s.title, s.input, s.input_body, s.language) = (
-                    f("title").unwrap_or_default(),
-                    code,
-                    ToolInputBody::Code,
-                    "js".into(),
-                );
+                s.title = f("title").unwrap_or_default();
+                s.input = code;
+                s.input_body = ToolInputBody::Code;
+                s.language = "js".into();
             } else {
                 s.title = compact(args);
             }
@@ -984,91 +1039,27 @@ pub fn describe_tool_in(
     s
 }
 
-fn is_tui_known(name: &str) -> bool {
-    name.starts_with("mcp__")
-        || matches!(
-            name,
-            "exec"
-                | "code_mode"
-                | "js"
-                | "wait"
-                | "exec_command"
-                | "Bash"
-                | "shell"
-                | "run_command"
-                | "write_stdin"
-                | "TaskOutput"
-                | "TaskStop"
-                | "apply_patch"
-                | "Edit"
-                | "MultiEdit"
-                | "Write"
-                | "Read"
-                | "view_image"
-                | "Glob"
-                | "Grep"
-                | "WebSearch"
-                | "web_search"
-                | "WebFetch"
-                | "spawn_agent"
-                | "send_agent_message"
-                | "wait_agent"
-                | "list_agents"
-                | "close_agent"
-                | "interrupt_agent"
-                | "submit_result"
-                | "runners"
-                | "update_plan"
-                | "TodoWrite"
-        )
-}
-
 fn describe_simple(name: &str, args: &Value, s: &mut ToolSummary) {
-    let (tui, verb, tgt) = match name {
-        "list_agents" => ("list agents", "List agents", String::new()),
-        "TaskOutput" => (
-            "task output",
-            "Read task output",
-            str_field(args, "task_id").unwrap_or_default(),
-        ),
-        "TaskStop" => (
-            "stop task",
-            "Stop task",
-            str_field(args, "task_id").unwrap_or_default(),
-        ),
-        "TaskCreate" => (
-            "create task",
-            "Create task",
-            str_field(args, "subject").unwrap_or_default(),
-        ),
-        "TaskUpdate" => (
-            "update task",
-            "Update task",
-            any_str(args, &["taskId", "subject"]).unwrap_or_default(),
-        ),
-        "TaskList" => ("list tasks", "List tasks", String::new()),
-        "TaskGet" => (
-            "get task",
-            "Get task",
-            str_field(args, "taskId").unwrap_or_default(),
-        ),
-        "manage_task" => (
-            "task",
-            "Manage task",
-            join_fields(args, &["Action", "TaskId"]),
-        ),
-        "schedule" => (
-            "schedule",
-            "Schedule",
-            str_field(args, "CronExpression")
+    if let Some(&(_, tui, verb, keys, join)) = SIMPLE_TOOLS.iter().find(|r| r.0 == name) {
+        let tgt = if join {
+            join_fields(args, keys)
+        } else {
+            any_str(args, keys).unwrap_or_default()
+        };
+        s.name = tui.into();
+        s.acp_title = prefixed(verb, &tgt);
+        s.title = tgt;
+        return;
+    }
+    match name {
+        "schedule" => {
+            let tgt = str_field(args, "CronExpression")
                 .or_else(|| args["DurationSeconds"].as_i64().map(|n| format!("{n}s")))
-                .unwrap_or_default(),
-        ),
-        "runners" => (
-            "runner",
-            "Runner",
-            join_fields(args, &["action", "name", "url", "address"]),
-        ),
+                .unwrap_or_default();
+            s.name = "schedule".into();
+            s.acp_title = prefixed("Schedule", &tgt);
+            s.title = tgt;
+        }
         "ask_question" => {
             let q = args["questions"]
                 .as_array()
@@ -1076,16 +1067,13 @@ fn describe_simple(name: &str, args: &Value, s: &mut ToolSummary) {
                 .and_then(|q| q["question"].as_str())
                 .unwrap_or_default()
                 .to_owned();
-            (s.name, s.acp_title, s.title) = (
-                "ask".into(),
-                if q.is_empty() {
-                    "Ask question".into()
-                } else {
-                    prefixed("Ask", &first_line(&q).0)
-                },
-                q,
-            );
-            return;
+            s.name = "ask".into();
+            s.acp_title = if q.is_empty() {
+                "Ask question".into()
+            } else {
+                prefixed("Ask", &first_line(&q).0)
+            };
+            s.title = q;
         }
         _ => {
             s.title = compact(args);
@@ -1097,10 +1085,8 @@ fn describe_simple(name: &str, args: &Value, s: &mut ToolSummary) {
                 )
                 .unwrap_or_default(),
             );
-            return;
         }
-    };
-    (s.name, s.acp_title, s.title) = (tui.into(), prefixed(verb, &tgt), tgt);
+    }
 }
 
 fn read_range(
@@ -1194,16 +1180,17 @@ fn patch_summary(
     hunks: &[PatchHunk],
     files: &[String],
 ) -> (String, ToolCategory) {
-    let (mut parts, mut del, mut mov) = (Vec::new(), !hunks.is_empty(), !hunks.is_empty());
-    for h in hunks {
-        match h {
+    let (mut del, mut mov) = (!hunks.is_empty(), !hunks.is_empty());
+    let parts: Vec<String> = hunks
+        .iter()
+        .map(|h| match h {
             PatchHunk::Add { path, .. } => {
                 (del, mov) = (false, false);
-                parts.push(format!("Create {}", disp_opt(cwd, path)));
+                format!("Create {}", disp_opt(cwd, path))
             }
             PatchHunk::Delete { path } => {
                 mov = false;
-                parts.push(format!("Delete {}", disp_opt(cwd, path)));
+                format!("Delete {}", disp_opt(cwd, path))
             }
             PatchHunk::Update {
                 path,
@@ -1211,11 +1198,7 @@ fn patch_summary(
                 ..
             } => {
                 del = false;
-                parts.push(format!(
-                    "Move {} to {}",
-                    disp_opt(cwd, path),
-                    disp_opt(cwd, d)
-                ));
+                format!("Move {} to {}", disp_opt(cwd, path), disp_opt(cwd, d))
             }
             PatchHunk::Update {
                 path,
@@ -1223,10 +1206,10 @@ fn patch_summary(
                 ..
             } => {
                 (del, mov) = (false, false);
-                parts.push(format!("Edit {}", disp_opt(cwd, path)));
+                format!("Edit {}", disp_opt(cwd, path))
             }
-        }
-    }
+        })
+        .collect();
     let title = if parts.is_empty() {
         if files.is_empty() {
             "Edit files".into()
@@ -1245,16 +1228,14 @@ fn patch_summary(
     } else {
         format!("{}, +{} more", parts[..2].join(", "), parts.len() - 2)
     };
-    (
-        title,
-        if del {
-            ToolCategory::Delete
-        } else if mov {
-            ToolCategory::Move
-        } else {
-            ToolCategory::Edit
-        },
-    )
+    let cat = if del {
+        ToolCategory::Delete
+    } else if mov {
+        ToolCategory::Move
+    } else {
+        ToolCategory::Edit
+    };
+    (title, cat)
 }
 
 fn prefixed(verb: &str, target: &str) -> String {

@@ -1,10 +1,9 @@
-use std::{any::Any, collections::HashSet, fmt, future::Future, pin::Pin, sync::Arc};
-
-use nanocode_sync::Swap;
+use std::{any::Any, borrow::Cow, collections::HashSet, fmt, future::Future, pin::Pin, sync::Arc};
 
 use nanocode_agent_core::{
     HarnessFamily, ServiceTier, SessionCheckpoint, Thinking, session::TranscriptItem,
 };
+use nanocode_sync::Swap;
 use serde_json::Value;
 
 use crate::{EncodedPayload, Error, PayloadReader, Result, SessionRecord};
@@ -18,11 +17,7 @@ type Render = fn(&(dyn Any + Send + Sync)) -> Result<Value>;
 
 pub type SeedFact = crate::facts::OwnedFact<Box<serde_json::value::RawValue>>;
 
-/// A format's own typed form of a hydrated checkpoint, which can render
-/// the checkpoint's JSON form on demand.
 pub trait RenderCheckpoint: Any + Send + Sync {
-    /// The checkpoint's whole JSON form, as `CheckpointFormat::hydrate`
-    /// returns it.
     fn render(&self) -> Result<Value>;
 }
 
@@ -51,7 +46,6 @@ impl Hydrated {
         }
     }
 
-    /// A typed checkpoint that renders its JSON form only when asked.
     pub fn rendering<T: RenderCheckpoint>(value: T) -> Self {
         Self {
             value: Arc::new(value),
@@ -70,18 +64,20 @@ impl Hydrated {
         self.value.downcast_ref::<T>()
     }
 
-    fn render(&self) -> Option<Result<Value>> {
-        self.render.map(|render| render(&*self.value))
-    }
-
-    fn is(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.value, &other.value)
+    fn render(&self) -> Result<Value> {
+        let render = self
+            .render
+            .ok_or_else(|| Error::InvalidState("a typed checkpoint has no JSON form".to_owned()))?;
+        render(&*self.value)
     }
 }
 
-/// A loaded checkpoint: its JSON form, or a format's typed form with just
-/// the JSON head (every field but the conversation), whose whole JSON form
-/// is rendered only on demand.
+impl fmt::Debug for Hydrated {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Hydrated")
+    }
+}
+
 #[derive(Clone, Debug)]
 pub enum Checkpoint {
     Value(Value),
@@ -95,25 +91,22 @@ impl From<Value> for Checkpoint {
 }
 
 impl Checkpoint {
-    /// A typed checkpoint; `hydrated` must come from `Hydrated::rendering`.
     #[must_use]
     pub const fn typed(head: Value, hydrated: Hydrated) -> Self {
         Self::Typed { head, hydrated }
     }
 
-    /// The JSON fields beside the conversation (model, thinking, workspace
-    /// and the rest); for a JSON checkpoint the whole checkpoint.
     #[must_use]
     pub const fn head(&self) -> &Value {
         match self {
-            Self::Value(value) | Self::Typed { head: value, .. } => value,
+            Self::Value(v) | Self::Typed { head: v, .. } => v,
         }
     }
 
     #[must_use]
     pub const fn as_value(&self) -> Option<&Value> {
         match self {
-            Self::Value(value) => Some(value),
+            Self::Value(v) => Some(v),
             Self::Typed { .. } => None,
         }
     }
@@ -134,42 +127,24 @@ impl Checkpoint {
         }
     }
 
-    /// Whether this checkpoint's typed form is `hydrated`.
     #[must_use]
     pub fn holds(&self, hydrated: &Hydrated) -> bool {
-        self.hydrated().is_some_and(|held| held.is(hydrated))
+        self.hydrated()
+            .is_some_and(|h| Arc::ptr_eq(&h.value, &hydrated.value))
     }
 
-    /// The whole JSON form, rendered when the checkpoint is typed.
-    pub fn value(&self) -> Result<std::borrow::Cow<'_, Value>> {
+    pub fn value(&self) -> Result<Cow<'_, Value>> {
         match self {
-            Self::Value(value) => Ok(std::borrow::Cow::Borrowed(value)),
-            Self::Typed { .. } => self.render().map(std::borrow::Cow::Owned),
+            Self::Value(v) => Ok(Cow::Borrowed(v)),
+            Self::Typed { hydrated, .. } => hydrated.render().map(Cow::Owned),
         }
     }
 
     pub fn into_value(self) -> Result<Value> {
         match self {
-            Self::Value(value) => Ok(value),
-            Self::Typed { .. } => self.render(),
+            Self::Value(v) => Ok(v),
+            Self::Typed { hydrated, .. } => hydrated.render(),
         }
-    }
-
-    fn render(&self) -> Result<Value> {
-        match self {
-            Self::Value(value) => Ok(value.clone()),
-            Self::Typed { hydrated, .. } => hydrated.render().unwrap_or_else(|| {
-                Err(Error::InvalidState(
-                    "a typed checkpoint has no JSON form".to_owned(),
-                ))
-            }),
-        }
-    }
-}
-
-impl fmt::Debug for Hydrated {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Hydrated")
     }
 }
 
@@ -301,9 +276,6 @@ pub trait CheckpointFormat: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    /// A stored continuation hydrated as the family's own execution reads
-    /// it before running the operation; `None` when the family reads none
-    /// ahead (`SessionStore::continuation_ahead`).
     fn hydrate_cursor<'a>(
         &'a self,
         _reader: PayloadReader<'a>,
@@ -343,8 +315,6 @@ pub trait CheckpointFormat: Send + Sync {
         Ok(None)
     }
 
-    /// `thinking` read from a typed checkpoint without rendering its JSON
-    /// form; `None` when the format reads only the JSON form.
     fn unfinished_facts<'a>(
         &'a self,
         _reader: PayloadReader<'a>,
@@ -371,8 +341,6 @@ pub trait CheckpointFormat: Send + Sync {
         None
     }
 
-    /// `transcript` read from a typed checkpoint without rendering its
-    /// JSON form; `None` when the format reads only the JSON form.
     fn transcript_typed(
         &self,
         _hydrated: &Hydrated,
@@ -391,7 +359,7 @@ impl Formats {
         self.0.rcu(|formats| {
             formats
                 .iter()
-                .filter(|known| known.family() != family)
+                .filter(|f| f.family() != family)
                 .cloned()
                 .chain(std::iter::once(Arc::clone(&format)))
                 .collect::<Vec<_>>()
@@ -403,7 +371,7 @@ impl Formats {
         self.0
             .load()
             .iter()
-            .find(|format| format.family() == family)
+            .find(|f| f.family() == family)
             .cloned()
             .ok_or_else(|| Error::UnsupportedFamily(family.to_string()))
     }
@@ -412,7 +380,7 @@ impl Formats {
         self.0
             .load()
             .iter()
-            .find(|format| format.owns(checkpoint))
+            .find(|f| f.owns(checkpoint))
             .cloned()
             .ok_or_else(|| {
                 Error::InvalidState("no registered checkpoint format owns this checkpoint".into())
@@ -421,8 +389,9 @@ impl Formats {
 }
 
 impl fmt::Debug for Formats {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let families: Vec<_> = self.0.load().iter().map(|format| format.family()).collect();
-        formatter.debug_list().entries(families).finish()
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list()
+            .entries(self.0.load().iter().map(|f| f.family()))
+            .finish()
     }
 }

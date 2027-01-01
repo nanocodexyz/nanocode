@@ -1,6 +1,7 @@
 use crate::driver::payload_model;
-use crate::fold::AntigravityDecision;
+use crate::fold::{AntigravityDecision, AntigravityFold, Counters, Reply, Seed};
 use crate::harness::FAMILY;
+use crate::record::{input_fact, model_out_fact};
 use nanocode_agent_core::{
     HarnessFamily, ServiceTier, SessionCheckpoint, Thinking,
     backend::TranscriptBuilder,
@@ -8,41 +9,23 @@ use nanocode_agent_core::{
     session::{ToolOutcome, TranscriptItem},
 };
 use nanocode_backend_antigravity_client::Content;
-use nanocode_durability::facts::{Fact, ModelOut};
+use nanocode_durability::facts::{BlockRef, EffectResult, Fact, InputKind, Intent, IntentTarget};
 use nanocode_durability::{
     AdmittedTurn, CheckpointFormat, EncodedPayload, Error, FormatFuture, PayloadReader, Result,
-    SeedFact, SessionRecord,
+    SeedFact, SessionRecord, UnfinishedFacts, UnfinishedSteer, UnfinishedTurn,
 };
-use serde_json::Value;
+use serde_json::{Value, value::RawValue};
 use std::collections::HashSet;
 
 pub const FORMAT: &str = "antigravity.v1";
 
 const MODEL_CALL: &str = "model_call";
-
 const REQUEST_OPEN: &str = "<USER_REQUEST>\n";
 const REQUEST_CLOSE: &str = "\n</USER_REQUEST>";
 const SYSTEM: &str = "<SYSTEM_MESSAGE>";
 const SUMMARY: &str = "<CONTEXT_SUMMARY>";
-const UNKNOWN: &str = "outcome is unknown";
-const INTERRUPTED: &str = "outcome unknown";
 
 pub struct AntigravityCheckpointFormat;
-
-pub(crate) fn user_text(text: &str) -> Option<String> {
-    if text.contains(SYSTEM) || text.starts_with(SUMMARY) {
-        return None;
-    }
-    let Some(request) = text.strip_prefix(REQUEST_OPEN) else {
-        return Some(text.to_owned());
-    };
-    Some(
-        request
-            .split_once(REQUEST_CLOSE)
-            .map_or(request, |(request, _)| request)
-            .to_owned(),
-    )
-}
 
 pub(crate) fn requested_text(text: &str) -> Option<String> {
     let request = text.strip_prefix(REQUEST_OPEN)?;
@@ -52,6 +35,13 @@ pub(crate) fn requested_text(text: &str) -> Option<String> {
             .map_or(request, |(request, _)| request)
             .to_owned(),
     )
+}
+
+pub(crate) fn user_text(text: &str) -> Option<String> {
+    if text.contains(SYSTEM) || text.starts_with(SUMMARY) {
+        return None;
+    }
+    Some(requested_text(text).unwrap_or_else(|| text.to_owned()))
 }
 
 fn result(response: &Value) -> (String, ToolOutcome) {
@@ -67,27 +57,18 @@ fn result(response: &Value) -> (String, ToolOutcome) {
             )
         });
     let outcome = match key {
-        "error" if body.contains(UNKNOWN) || body.contains(INTERRUPTED) => ToolOutcome::Unknown,
+        "error" if body.contains("outcome is unknown") || body.contains("outcome unknown") => {
+            ToolOutcome::Unknown
+        }
         "error" => ToolOutcome::Failed,
         _ => ToolOutcome::Completed,
     };
     (body, outcome)
 }
 
-fn contents(checkpoint: &Value) -> Vec<Content> {
-    checkpoint
-        .get("contents")
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default()
-        .iter()
-        .filter_map(|content| serde_json::from_value::<Content>(content.clone()).ok())
-        .collect()
-}
-
 pub(crate) fn transcript_items(contents: &[Content]) -> Vec<TranscriptItem> {
     let mut items = Vec::new();
-    let mut open: Vec<String> = Vec::new();
+    let mut open = Vec::<String>::new();
     for (index, content) in contents.iter().enumerate() {
         let mut answered = 0;
         for (position, part) in content.parts.iter().enumerate() {
@@ -120,10 +101,9 @@ pub(crate) fn transcript_items(contents: &[Content]) -> Vec<TranscriptItem> {
                 }
             }
         }
-        if content.role == "user" && answered > 0 {
-            open.clear();
-        }
-        if content.role == "model" && content.calls().next().is_none() {
+        if (content.role == "user" && answered > 0)
+            || (content.role == "model" && content.calls().next().is_none())
+        {
             open.clear();
         }
     }
@@ -133,27 +113,60 @@ pub(crate) fn transcript_items(contents: &[Content]) -> Vec<TranscriptItem> {
 pub(crate) fn prompt_messages(contents: &[Content]) -> Vec<PromptMessage> {
     let mut builder = TranscriptBuilder::default();
     for content in contents {
-        for part in content.parts.iter() {
-            if part.is_thought() {
-                continue;
-            }
+        for part in content.parts.iter().filter(|part| !part.is_thought()) {
             if let Some(call) = &part.function_call {
                 builder.tool_call(&call.name, &call.args.to_string());
             } else if let Some(response) = &part.function_response {
                 builder.tool_result(&response.name, &result(&response.response).0);
             } else if let Some(text) = &part.text {
-                match content.role.as_str() {
-                    "model" => builder.assistant(text),
-                    _ => {
-                        if let Some(text) = user_text(text) {
-                            builder.user(&text);
-                        }
-                    }
+                if content.role == "model" {
+                    builder.assistant(text);
+                } else if let Some(text) = user_text(text) {
+                    builder.user(&text);
                 }
             }
         }
     }
     builder.finish()
+}
+
+fn decided(turn: &str, decision: AntigravityDecision) -> Result<SeedFact> {
+    let fact = crate::record::decided_by(true, turn, decision)
+        .map_err(|error| Error::InvalidState(format!("an antigravity seed fact: {error}")))?;
+    fact.try_map(
+        |value| Ok(value.clone()),
+        |decision| serde_json::value::to_raw_value(decision).map_err(Error::InvalidPayload),
+    )
+}
+
+fn based(checkpoint: &Value, label: &str) -> Result<Seed> {
+    let raw = serde_json::value::to_raw_value(checkpoint).map_err(Error::InvalidPayload)?;
+    AntigravityFold::seeded(&raw)
+        .map_err(|error| Error::InvalidState(format!("an antigravity checkpoint {label}: {error}")))
+}
+
+fn steered(turn: &str, steer: &UnfinishedSteer) -> Result<SeedFact> {
+    Ok(input_fact(
+        turn,
+        InputKind::Steer {
+            message_id: steer.message_id.clone(),
+        },
+        serde_json::value::to_raw_value(&steer.input).map_err(Error::InvalidPayload)?,
+        serde_json::value::to_raw_value(&Value::Null).map_err(Error::InvalidPayload)?,
+    ))
+}
+
+fn counter_reply(turn: &str, counters: Counters) -> Result<SeedFact> {
+    let reply = Reply {
+        call: 0,
+        parts: Vec::new(),
+        ids: Vec::new(),
+        counters: Some(counters),
+    };
+    Ok(model_out_fact(
+        turn,
+        serde_json::value::to_raw_value(&reply).map_err(Error::InvalidPayload)?,
+    ))
 }
 
 impl CheckpointFormat for AntigravityCheckpointFormat {
@@ -172,8 +185,9 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
         stored: Value,
     ) -> FormatFuture<'a, Result<Value>> {
         Box::pin(async move {
-            let mut read = HashSet::new();
-            Ok(crate::pages::hydrate(reader, stored, &mut read).await?.0)
+            Ok(crate::pages::hydrate(reader, stored, &mut HashSet::new())
+                .await?
+                .0)
         })
     }
 
@@ -247,22 +261,31 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
     }
 
     fn transcript(&self, checkpoint: &Value, _turns: &[AdmittedTurn<'_>]) -> Vec<TranscriptItem> {
-        transcript_items(&contents(checkpoint))
+        let contents: Vec<Content> = checkpoint
+            .get("contents")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .filter_map(|content| serde_json::from_value(content.clone()).ok())
+            .collect();
+        transcript_items(&contents)
     }
 
     fn unfinished_facts<'a>(
         &'a self,
         reader: PayloadReader<'a>,
         checkpoint: Option<&'a Value>,
-        unfinished: &'a nanocode_durability::UnfinishedTurn,
-    ) -> FormatFuture<'a, Result<Option<nanocode_durability::UnfinishedFacts>>> {
+        unfinished: &'a UnfinishedTurn,
+    ) -> FormatFuture<'a, Result<Option<UnfinishedFacts>>> {
         Box::pin(async move {
             let Some(continuation) = unfinished.continuation.clone() else {
-                let mut turn = Vec::new();
-                for steer in &unfinished.steers {
-                    turn.push(steered(&unfinished.turn, steer)?);
-                }
-                return Ok(Some(nanocode_durability::UnfinishedFacts {
+                let turn = unfinished
+                    .steers
+                    .iter()
+                    .map(|steer| steered(&unfinished.turn, steer))
+                    .collect::<Result<_>>()?;
+                return Ok(Some(UnfinishedFacts {
                     settled: Vec::new(),
                     turn,
                 }));
@@ -286,98 +309,47 @@ impl CheckpointFormat for AntigravityCheckpointFormat {
         checkpoint: &Value,
         _prompted: &[SeedFact],
     ) -> Result<Option<Vec<SeedFact>>> {
-        let checkpoint =
-            serde_json::value::to_raw_value(checkpoint).map_err(Error::InvalidPayload)?;
-        let seed = crate::fold::AntigravityFold::seeded(&checkpoint).map_err(|error| {
-            Error::InvalidState(format!("an antigravity checkpoint seeds no facts: {error}"))
-        })?;
-        let decided = |decision| decided(turn, decision);
+        let seed = based(checkpoint, "seeds no facts")?;
         let mut facts = Vec::new();
         if let Some((model, thinking)) = seed.settings {
-            facts.push(decided(AntigravityDecision::Settings {
-                model,
-                thinking,
-                fast_mode: seed.fast_mode,
-            })?);
+            facts.push(decided(
+                turn,
+                AntigravityDecision::Settings {
+                    model,
+                    thinking,
+                    fast_mode: seed.fast_mode,
+                },
+            )?);
         }
-        let counted = seed.counters.and_then(counted);
+        let counted = seed.counters.and_then(|mut c| {
+            c.executions = c.executions.checked_sub(1)?;
+            Some(c)
+        });
         if let Some(counters) = counted {
-            let reply = crate::fold::Reply {
-                call: 0,
-                parts: Vec::new(),
-                ids: Vec::new(),
-                counters: Some(counters),
-            };
-            facts.push(Fact::ModelOut(ModelOut {
-                turn: turn.to_owned(),
-                response: serde_json::value::to_raw_value(&reply).map_err(Error::InvalidPayload)?,
-                content: None,
-                duration_ns: None,
-                attempt: None,
-                time_to_first_event_ns: None,
-                time_to_first_output_ns: None,
-                replayed: false,
-            }));
+            facts.push(counter_reply(turn, counters)?);
         }
         if !seed.requests.is_empty() {
-            facts.push(decided(AntigravityDecision::Requests(seed.requests))?);
+            facts.push(decided(turn, AntigravityDecision::Requests(seed.requests))?);
         }
         if !seed.contents.is_empty() || counted.is_some() {
-            facts.push(decided(AntigravityDecision::Splice {
-                from: 0,
-                to: u32::from(counted.is_some()),
-                contents: seed.contents,
-            })?);
+            facts.push(decided(
+                turn,
+                AntigravityDecision::Splice {
+                    from: 0,
+                    to: u32::from(counted.is_some()),
+                    contents: seed.contents,
+                },
+            )?);
         }
-        assert!(
-            facts.len() <= 4,
-            "an antigravity seed holds settings, counters, requests and contents"
-        );
         Ok(Some(facts))
     }
-}
-
-fn decided(turn: &str, decision: AntigravityDecision) -> Result<SeedFact> {
-    let fact = crate::record::decided_by(true, turn, decision)
-        .map_err(|error| Error::InvalidState(format!("an antigravity seed fact: {error}")))?;
-    fact.try_map(
-        |value| Ok(value.clone()),
-        |decision| serde_json::value::to_raw_value(decision).map_err(Error::InvalidPayload),
-    )
-}
-
-fn based(checkpoint: &Value) -> Result<crate::fold::Seed> {
-    let checkpoint = serde_json::value::to_raw_value(checkpoint).map_err(Error::InvalidPayload)?;
-    crate::fold::AntigravityFold::seeded(&checkpoint).map_err(|error| {
-        Error::InvalidState(format!(
-            "an antigravity checkpoint holds no contents: {error}"
-        ))
-    })
-}
-
-fn steered(turn: &str, steer: &nanocode_durability::UnfinishedSteer) -> Result<SeedFact> {
-    use nanocode_durability::facts::{Input, InputKind};
-    let raw = |value: &Value| serde_json::value::to_raw_value(value).map_err(Error::InvalidPayload);
-    Ok(Fact::Input(Input {
-        turn: turn.to_owned(),
-        kind: InputKind::Steer {
-            message_id: steer.message_id.clone(),
-        },
-        value: raw(&steer.input)?,
-        metadata: raw(&Value::Null)?,
-        hand: None,
-        first: None,
-        session_id: None,
-        item_id: None,
-    }))
 }
 
 fn unfinished_facts(
     checkpoint: Option<&Value>,
     snapshot: &Value,
-    unfinished: &nanocode_durability::UnfinishedTurn,
-) -> Result<nanocode_durability::UnfinishedFacts> {
-    use nanocode_durability::facts::EffectResult;
+    unfinished: &UnfinishedTurn,
+) -> Result<UnfinishedFacts> {
     let invalid =
         |what: &str| Error::InvalidState(format!("an antigravity unfinished turn: {what}"));
     let turn = &unfinished.turn;
@@ -392,18 +364,16 @@ fn unfinished_facts(
     }
     let progress: crate::driver::Progress =
         serde_json::from_value(snapshot["progress"].clone()).map_err(Error::InvalidPayload)?;
-    let steers = unfinished.steers.iter().filter(|steer| {
-        !progress
-            .steers
-            .iter()
-            .any(|(index, _)| *index == steer.index)
-    });
+    let steers = unfinished
+        .steers
+        .iter()
+        .filter(|steer| !progress.steers.iter().any(|(i, _)| *i == steer.index));
     let settled = checkpoint
-        .map(based)
+        .map(|c| based(c, "holds no contents"))
         .transpose()?
         .map(|seed| seed.contents)
         .unwrap_or_default();
-    let inflight = based(snapshot)?;
+    let inflight = based(snapshot, "holds no contents")?;
     let contents = &inflight.contents;
     if contents.len() <= settled.len() || !contents.starts_with(&settled) {
         return Err(invalid("its continuation does not extend its checkpoint"));
@@ -423,27 +393,41 @@ fn unfinished_facts(
     let mut facts = vec![decided(turn, prompted)?];
     let Some(reply) = reply else {
         let settled = match inflight.counters {
-            Some(counters) => resumed(turn, counters, settled.len())?,
+            Some(counters) => {
+                let at = u32::try_from(settled.len())
+                    .map_err(|error| Error::InvalidState(error.to_string()))?;
+                vec![
+                    counter_reply(turn, counters)?,
+                    decided(
+                        turn,
+                        AntigravityDecision::Splice {
+                            from: at,
+                            to: at + 1,
+                            contents: Vec::new(),
+                        },
+                    )?,
+                ]
+            }
             None => Vec::new(),
         };
         for steer in steers {
             facts.push(steered(turn, steer)?);
         }
-        return Ok(nanocode_durability::UnfinishedFacts {
+        return Ok(UnfinishedFacts {
             settled,
             turn: facts,
         });
     };
     let counters = inflight
         .counters
-        .map(|counters| crate::fold::Counters {
+        .map(|counters| Counters {
             usage: progress.usage,
             instruction_revision: progress.instruction_revision,
             ..counters
         })
         .ok_or_else(|| invalid("it holds no counters"))?;
     let ids = crate::record::call_ids(turn, counters.calls.saturating_sub(1), &reply.parts);
-    let mut response = serde_json::to_value(crate::fold::Reply {
+    let mut response = serde_json::to_value(Reply {
         call: progress.calls,
         parts: reply.parts.to_vec(),
         ids: ids.clone(),
@@ -452,22 +436,16 @@ fn unfinished_facts(
     .map_err(Error::InvalidPayload)?;
     response["output_tokens"] = progress.usage.output.into();
     let model_out = unfinished.first + facts.len() as u64;
-    facts.push(Fact::ModelOut(ModelOut {
-        turn: turn.clone(),
-        response: serde_json::value::to_raw_value(&response).map_err(Error::InvalidPayload)?,
-        content: None,
-        duration_ns: None,
-        attempt: None,
-        time_to_first_event_ns: None,
-        time_to_first_output_ns: None,
-        replayed: false,
-    }));
+    facts.push(model_out_fact(
+        turn,
+        serde_json::value::to_raw_value(&response).map_err(Error::InvalidPayload)?,
+    ));
     let moved = serde_json::value::to_raw_value(&nanocode_tool_host::contract::ToolOutputWire {
         output: nanocode_tool_host::contract::ToolOutputBody::Text(crate::turn::MOVED.to_owned()),
         success: false,
         structured_result: None,
         metadata: Some(
-            serde_json::value::RawValue::from_string(crate::fold::FORMATTED.to_owned())
+            RawValue::from_string(crate::fold::FORMATTED.to_owned())
                 .map_err(Error::InvalidPayload)?,
         ),
         process_trace: None,
@@ -480,75 +458,35 @@ fn unfinished_facts(
         .filter_map(|(block, part)| Some((block, part.function_call.as_ref()?.name.clone())));
     for (id, (block, tool)) in ids.into_iter().zip(calls) {
         if nanocode_gates::cells::replayed(&tool) {
-            facts.push(Fact::Intent(nanocode_durability::facts::Intent {
+            facts.push(Fact::Intent(Intent {
                 turn: Some(turn.clone()),
                 call_id: id,
                 tool,
-                target: nanocode_durability::facts::IntentTarget::ToolUse(
-                    nanocode_durability::facts::BlockRef {
-                        model_out,
-                        block: u32::try_from(block)
-                            .map_err(|_| invalid("its reply holds more parts than u32 counts"))?,
-                    },
-                ),
+                target: IntentTarget::ToolUse(BlockRef {
+                    model_out,
+                    block: u32::try_from(block)
+                        .map_err(|_| invalid("its reply holds more parts than u32 counts"))?,
+                }),
                 cell: false,
             }));
-            continue;
+        } else {
+            facts.push(Fact::EffectResult(EffectResult {
+                call_id: id,
+                output: moved.clone(),
+                duration_ns: None,
+                status: None,
+                tool: None,
+                structured_result: None,
+            }));
         }
-        facts.push(Fact::EffectResult(EffectResult {
-            call_id: id,
-            output: moved.clone(),
-            duration_ns: None,
-            status: None,
-            tool: None,
-            structured_result: None,
-        }));
     }
     for steer in steers {
         facts.push(steered(turn, steer)?);
     }
-    Ok(nanocode_durability::UnfinishedFacts {
+    Ok(UnfinishedFacts {
         settled: Vec::new(),
         turn: facts,
     })
-}
-
-fn counted(mut counters: crate::fold::Counters) -> Option<crate::fold::Counters> {
-    if counters.executions == 0 {
-        return None;
-    }
-    counters.executions -= 1;
-    Some(counters)
-}
-
-fn resumed(turn: &str, counters: crate::fold::Counters, held: usize) -> Result<Vec<SeedFact>> {
-    let reply = crate::fold::Reply {
-        call: 0,
-        parts: Vec::new(),
-        ids: Vec::new(),
-        counters: Some(counters),
-    };
-    let at = u32::try_from(held).map_err(|error| Error::InvalidState(error.to_string()))?;
-    Ok(vec![
-        Fact::ModelOut(ModelOut {
-            turn: turn.to_owned(),
-            response: serde_json::value::to_raw_value(&reply).map_err(Error::InvalidPayload)?,
-            content: None,
-            duration_ns: None,
-            attempt: None,
-            time_to_first_event_ns: None,
-            time_to_first_output_ns: None,
-            replayed: false,
-        }),
-        decided(
-            turn,
-            AntigravityDecision::Splice {
-                from: at,
-                to: at + 1,
-                contents: Vec::new(),
-            },
-        )?,
-    ])
 }
 
 impl AntigravityCheckpointFormat {
@@ -562,9 +500,8 @@ impl AntigravityCheckpointFormat {
             if !owned {
                 return Ok(None);
             }
-            let mut read = HashSet::new();
             Ok(Some(
-                crate::pages::hydrate(reader, continuation, &mut read)
+                crate::pages::hydrate(reader, continuation, &mut HashSet::new())
                     .await?
                     .0,
             ))

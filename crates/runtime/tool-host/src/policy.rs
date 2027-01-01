@@ -1,7 +1,9 @@
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use nanocode_code_mode::CodeModeToolObservation;
 use nanocode_tools::{ToolDefinition, ToolOutputContent};
+
+use crate::embedded::HostFuture;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FileAccess {
@@ -34,16 +36,15 @@ impl WorkspaceToolRouting {
 
     #[must_use]
     pub fn from_wire(value: &str) -> Option<Self> {
-        [
-            Self::ProcessStart,
-            Self::ProcessInput,
-            Self::Path,
-            Self::Patch,
-            Self::Shell,
-            Self::File,
-        ]
-        .into_iter()
-        .find(|routing| routing.as_str() == value)
+        match value {
+            "process_start" => Some(Self::ProcessStart),
+            "process_input" => Some(Self::ProcessInput),
+            "path" => Some(Self::Path),
+            "patch" => Some(Self::Patch),
+            "shell" => Some(Self::Shell),
+            "file" => Some(Self::File),
+            _ => None,
+        }
     }
 }
 
@@ -51,57 +52,39 @@ pub trait CodeModeToolPolicy: Send + Sync {
     fn direct_host_tool(&self, _name: &str) -> bool {
         false
     }
-
     fn hidden_host_tool(&self, _name: &str) -> bool {
         false
     }
-
     fn workspace_routing(&self, _name: &str) -> Option<WorkspaceToolRouting> {
         None
     }
-
     fn file_access(&self, _name: &str, _input: &serde_json::Value) -> Vec<FileAccess> {
         Vec::new()
     }
-
     fn append_observation_content(
         &self,
         _calls: &[CodeModeToolObservation<'_>],
         _content: &mut Vec<ToolOutputContent>,
     ) {
     }
-
     fn session_notices(&self, _session_id: &str) -> Vec<String> {
         Vec::new()
     }
-
-    fn session_notice<'a>(&'a self, _session_id: &'a str) -> crate::embedded::HostFuture<'a, ()> {
+    fn session_notice<'a>(&'a self, _session_id: &'a str) -> HostFuture<'a, ()> {
         Box::pin(std::future::pending())
     }
-
     fn session_busy(&self, _session_id: &str) -> bool {
         false
     }
-
-    fn close_session<'a>(&'a self, _session_id: &'a str) -> crate::embedded::HostFuture<'a, ()> {
+    fn close_session<'a>(&'a self, _session_id: &'a str) -> HostFuture<'a, ()> {
         Box::pin(std::future::ready(()))
     }
-
-    fn running_output<'a>(
-        &'a self,
-        _call_id: &'a str,
-    ) -> crate::embedded::HostFuture<'a, Option<String>> {
+    fn running_output<'a>(&'a self, _call_id: &'a str) -> HostFuture<'a, Option<String>> {
         Box::pin(std::future::ready(None))
     }
-
-    fn returns_within(
-        &self,
-        _name: &str,
-        _input: &serde_json::Value,
-    ) -> Option<std::time::Duration> {
+    fn returns_within(&self, _name: &str, _input: &serde_json::Value) -> Option<Duration> {
         None
     }
-
     fn code_mode_definition(&self, _definition: &ToolDefinition) -> Option<ToolDefinition> {
         None
     }
@@ -150,13 +133,11 @@ pub fn append_nested_files(
             continue;
         };
         for item in items {
-            let ToolOutputContent::InputFile { file_data, .. } = item else {
-                continue;
-            };
-            let shown = content.iter().any(|shown| {
-                matches!(shown, ToolOutputContent::InputFile { file_data: shown, .. } if shown == file_data)
-            });
-            if !shown {
+            if let ToolOutputContent::InputFile { file_data, .. } = item
+                && !content.iter().any(|shown| {
+                    matches!(shown, ToolOutputContent::InputFile { file_data: shown, .. } if shown == file_data)
+                })
+            {
                 content.push(item.clone());
             }
         }

@@ -11,6 +11,7 @@ use std::{
     env, fs,
     io::Write,
     process::{Command, Stdio},
+    sync::Mutex,
     thread,
     time::Duration,
 };
@@ -41,14 +42,13 @@ pub(crate) fn apps() -> Vec<App> {
         .filter_map(|(pid, path)| {
             let bundle = app_bundle(&path)?;
             let (id, name, background) = ax::bundle_info(bundle);
-            let windows = shown.contains(&pid);
             Some(App {
                 name,
                 id,
                 path: bundle.to_owned(),
                 pid: i64::from(pid),
                 background,
-                windows,
+                windows: shown.contains(&pid),
             })
         })
         .collect()
@@ -78,12 +78,9 @@ pub(crate) fn catalog() -> Vec<App> {
 }
 
 pub(crate) fn running_app(pid: i64) -> Result<App, String> {
-    apps()
-        .into_iter()
-        .find(|app| app.pid == pid)
-        .ok_or_else(|| {
-            format!("No running app has pid {pid}, so nothing ran; it may have quit. List apps with list_apps.")
-        })
+    apps().into_iter().find(|a| a.pid == pid).ok_or_else(|| {
+        format!("No running app has pid {pid}, so nothing ran; it may have quit. List apps with list_apps.")
+    })
 }
 
 pub(crate) fn launch_app(wanted: &str) -> Result<App, String> {
@@ -91,16 +88,14 @@ pub(crate) fn launch_app(wanted: &str) -> Result<App, String> {
     if trimmed.is_empty() {
         return Err("launch_app needs bundle_id, launch_path or name, so nothing ran.".into());
     }
-    let find_existing = |list: &[App]| {
-        list.iter()
-            .find(|app| {
-                app.id.eq_ignore_ascii_case(trimmed)
-                    || app.path.eq_ignore_ascii_case(trimmed)
-                    || app.name.eq_ignore_ascii_case(trimmed)
-            })
-            .cloned()
+    let find = || {
+        apps().into_iter().find(|a| {
+            a.id.eq_ignore_ascii_case(trimmed)
+                || a.path.eq_ignore_ascii_case(trimmed)
+                || a.name.eq_ignore_ascii_case(trimmed)
+        })
     };
-    if let Some(app) = find_existing(&apps()) {
+    if let Some(app) = find() {
         return Ok(app);
     }
     let mut cmd = Command::new("/usr/bin/open");
@@ -116,38 +111,23 @@ pub(crate) fn launch_app(wanted: &str) -> Result<App, String> {
     }
     let status = cmd
         .status()
-        .map_err(|error| format!("could not launch {trimmed}: {error}"))?;
+        .map_err(|e| format!("could not launch {trimmed}: {e}"))?;
     if !status.success() {
         return Err(format!("open could not launch {trimmed} ({status})"));
     }
     for _ in 0..40 {
-        if let Some(app) = find_existing(&apps()) {
+        if let Some(app) = find() {
             return Ok(app);
         }
         thread::sleep(Duration::from_millis(50));
     }
-    Err(format!("{trimmed} did not appear in running apps after launch"))
+    Err(format!(
+        "{trimmed} did not appear in running apps after launch"
+    ))
 }
 
 pub(crate) fn list_windows(wanted_pid: Option<i64>) -> Vec<WindowInfo> {
     ax::list_windows_cg(wanted_pid)
-}
-
-pub(crate) const fn modifier_flags(modifiers: Modifiers) -> u64 {
-    let mut flags = 0;
-    if modifiers.command {
-        flags |= mac::COMMAND;
-    }
-    if modifiers.control {
-        flags |= mac::CONTROL;
-    }
-    if modifiers.alt {
-        flags |= mac::OPTION;
-    }
-    if modifiers.shift {
-        flags |= mac::SHIFT;
-    }
-    flags
 }
 
 pub(crate) fn click_at_frame(
@@ -159,14 +139,13 @@ pub(crate) fn click_at_frame(
     modifiers: Modifiers,
     duration: Option<Duration>,
 ) -> String {
-    let flags = modifier_flags(modifiers);
     ax::click_with(
         pid as i32,
         Some(cached.window_id),
         (cached.frame.0 + at.0, cached.frame.1 + at.1),
         button,
         count,
-        flags,
+        mac::flags(modifiers),
         duration,
     );
     "Clicked.".into()
@@ -195,7 +174,7 @@ pub(crate) fn scroll_at_frame(
     pixels: f64,
 ) -> String {
     let amount = pixels.round().max(1.0) as i32;
-    let (horizontal, vertical) = match direction {
+    let (h, v) = match direction {
         Direction::Up => (0, amount),
         Direction::Down => (0, -amount),
         Direction::Left => (amount, 0),
@@ -205,8 +184,8 @@ pub(crate) fn scroll_at_frame(
         pid as i32,
         Some(cached.window_id),
         (cached.frame.0 + at.0, cached.frame.1 + at.1),
-        horizontal,
-        vertical,
+        h,
+        v,
     );
     "Scrolled.".into()
 }
@@ -217,8 +196,7 @@ pub(crate) fn press_key(
     duration: Option<Duration>,
 ) -> Result<String, String> {
     let (code, flags) = mac::code(chord)?;
-    let hold = duration.unwrap_or(Duration::ZERO);
-    ax::press_key_for(pid as i32, code, flags, hold);
+    ax::press_key_for(pid as i32, code, flags, duration.unwrap_or(Duration::ZERO));
     Ok("Pressed key.".into())
 }
 
@@ -241,43 +219,38 @@ pub(crate) fn type_keys(pid: i64, text: &str) -> String {
 }
 
 pub(crate) fn clipboard_read() -> Result<String, String> {
-    let output = Command::new("/usr/bin/pbpaste")
+    let out = Command::new("/usr/bin/pbpaste")
         .output()
-        .map_err(|error| format!("pbpaste failed: {error}"))?;
-    if !output.status.success() {
-        return Err(format!("pbpaste failed ({})", output.status));
+        .map_err(|e| format!("pbpaste failed: {e}"))?;
+    if !out.status.success() {
+        return Err(format!("pbpaste failed ({})", out.status));
     }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
 pub(crate) fn clipboard_write_text(text: &str) -> Result<(), String> {
     let mut child = Command::new("/usr/bin/pbcopy")
         .stdin(Stdio::piped())
         .spawn()
-        .map_err(|error| format!("pbcopy failed: {error}"))?;
+        .map_err(|e| format!("pbcopy failed: {e}"))?;
     if let Some(mut stdin) = child.stdin.take() {
         stdin
             .write_all(text.as_bytes())
-            .map_err(|error| format!("pbcopy write failed: {error}"))?;
+            .map_err(|e| format!("pbcopy write failed: {e}"))?;
     }
     let status = child
         .wait()
-        .map_err(|error| format!("pbcopy wait failed: {error}"))?;
+        .map_err(|e| format!("pbcopy wait failed: {e}"))?;
     if !status.success() {
         return Err(format!("pbcopy failed ({status})"));
     }
     Ok(())
 }
 
-static PENDING_CLIP_RESTORE: std::sync::Mutex<Option<thread::JoinHandle<()>>> =
-    std::sync::Mutex::new(None);
+static PENDING_CLIP_RESTORE: Mutex<Option<thread::JoinHandle<()>>> = Mutex::new(None);
 
 pub(crate) fn flush_pending_clipboard_restore() {
-    let handle = PENDING_CLIP_RESTORE
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take());
-    if let Some(handle) = handle {
+    if let Some(handle) = PENDING_CLIP_RESTORE.lock().ok().and_then(|mut s| s.take()) {
         let _ = handle.join();
     }
 }
@@ -286,16 +259,15 @@ pub(crate) fn paste(pid: i64, text: &str) -> Result<String, String> {
     let saved = clipboard_read().ok();
     clipboard_write_text(text)?;
     thread::sleep(Duration::from_millis(12));
-    let chord = Chord::parse("cmd+v")?;
-    let pressed = press_key(pid, &chord, None);
+    let pressed = press_key(pid, &Chord::parse("cmd+v")?, None);
     let guard = crate::session::ClipboardGuard::new(saved, text);
     if let Ok(handle) = thread::Builder::new()
         .name("nanocode-clip-restore".into())
         .spawn(move || {
             thread::sleep(Duration::from_millis(180));
             let current = clipboard_read().ok();
-            if let Some(previous) = guard.restore_value(current.as_deref()) {
-                let _ = clipboard_write_text(previous);
+            if let Some(prev) = guard.restore_value(current.as_deref()) {
+                let _ = clipboard_write_text(prev);
             }
         })
         && let Ok(mut slot) = PENDING_CLIP_RESTORE.lock()
@@ -331,8 +303,7 @@ pub(crate) fn capture_ax_nodes(pid: i64) -> Vec<(crate::ax_diff::AxNode, Element
         let actions = el.actions();
         let frame = el.frame();
         if depth < 6 {
-            let children = el.elements("AXChildren", 64);
-            for child in children.into_iter().rev() {
+            for child in el.elements("AXChildren", 64).into_iter().rev() {
                 stack.push((child, depth + 1));
             }
         }
@@ -354,25 +325,26 @@ pub(crate) fn capture_ax_nodes(pid: i64) -> Vec<(crate::ax_diff::AxNode, Element
     out
 }
 
-pub(crate) fn set_value_by_index(pid: i64, index: usize, value: &str) -> Result<String, String> {
-    let nodes = capture_ax_nodes(pid);
-    let (_, el) = nodes
+fn ax_node_at(pid: i64, index: usize) -> Result<(crate::ax_diff::AxNode, Element), String> {
+    capture_ax_nodes(pid)
         .into_iter()
         .nth(index)
-        .ok_or_else(|| format!("AX element_index {index} out of range, so nothing ran."))?;
-    el.set_string_attribute("AXValue", value)
-        .map_err(|err| format!("AX set_value failed (AXError {err})"))?;
+        .ok_or_else(|| format!("AX element_index {index} out of range, so nothing ran."))
+}
+
+pub(crate) fn set_value_by_index(pid: i64, index: usize, value: &str) -> Result<String, String> {
+    ax_node_at(pid, index)?
+        .1
+        .set_string_attribute("AXValue", value)
+        .map_err(|e| format!("AX set_value failed (AXError {e})"))?;
     Ok(format!("Set value on element {index}."))
 }
 
 pub(crate) fn select_text_by_index(pid: i64, index: usize, text: &str) -> Result<String, String> {
-    let nodes = capture_ax_nodes(pid);
-    let (_, el) = nodes
-        .into_iter()
-        .nth(index)
-        .ok_or_else(|| format!("AX element_index {index} out of range, so nothing ran."))?;
-    el.set_string_attribute("AXSelectedText", text)
-        .map_err(|err| format!("AX select_text failed (AXError {err})"))?;
+    ax_node_at(pid, index)?
+        .1
+        .set_string_attribute("AXSelectedText", text)
+        .map_err(|e| format!("AX select_text failed (AXError {e})"))?;
     Ok(format!("Selected text on element {index}."))
 }
 
@@ -381,25 +353,19 @@ pub(crate) fn perform_secondary_action_by_index(
     index: usize,
     action: &str,
 ) -> Result<String, String> {
-    let nodes = capture_ax_nodes(pid);
-    let (node, el) = nodes
-        .into_iter()
-        .nth(index)
-        .ok_or_else(|| format!("AX element_index {index} out of range, so nothing ran."))?;
+    let (node, el) = ax_node_at(pid, index)?;
     let wanted = action.trim();
     let resolved = node
         .actions
         .iter()
-        .find(|candidate| {
-            candidate.eq_ignore_ascii_case(wanted)
-                || candidate
-                    .strip_prefix("AX")
-                    .is_some_and(|short| short.eq_ignore_ascii_case(wanted))
+        .find(|c| {
+            c.eq_ignore_ascii_case(wanted)
+                || c.strip_prefix("AX")
+                    .is_some_and(|s| s.eq_ignore_ascii_case(wanted))
         })
-        .map(String::as_str)
-        .unwrap_or(wanted);
+        .map_or(wanted, String::as_str);
     el.perform_action(resolved)
-        .map_err(|err| format!("AX perform_action({resolved}) failed (AXError {err})"))?;
+        .map_err(|e| format!("AX perform_action({resolved}) failed (AXError {e})"))?;
     Ok(format!("Performed {resolved} on element {index}."))
 }
 
@@ -412,11 +378,7 @@ pub(crate) fn click_ax_element(
     modifiers: Modifiers,
     duration: Option<Duration>,
 ) -> Result<(String, Option<(f64, f64)>), String> {
-    let nodes = capture_ax_nodes(pid);
-    let (node, el) = nodes
-        .into_iter()
-        .nth(index)
-        .ok_or_else(|| format!("AX element_index {index} out of range, so nothing ran."))?;
+    let (node, el) = ax_node_at(pid, index)?;
     let center = node.frame.map(|(x, y, w, h)| {
         (
             (x - cached.frame.0 + w / 2.0).max(0.0),
@@ -425,10 +387,7 @@ pub(crate) fn click_ax_element(
     });
     if button == Button::Left
         && count == 1
-        && !modifiers.command
-        && !modifiers.control
-        && !modifiers.alt
-        && !modifiers.shift
+        && modifiers == Modifiers::default()
         && duration.is_none()
         && node.actions.iter().any(|a| a == "AXPress")
         && el.perform_action("AXPress").is_ok()
@@ -438,8 +397,10 @@ pub(crate) fn click_ax_element(
     let at = center.ok_or_else(|| {
         format!("AX element_index {index} has no frame on screen, so nothing ran.")
     })?;
-    let msg = click_at_frame(pid, cached, at, button, count, modifiers, duration);
-    Ok((msg, Some(at)))
+    Ok((
+        click_at_frame(pid, cached, at, button, count, modifiers, duration),
+        Some(at),
+    ))
 }
 
 fn app_bundle(path: &str) -> Option<&str> {
