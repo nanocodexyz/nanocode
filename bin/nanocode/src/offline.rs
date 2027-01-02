@@ -112,12 +112,26 @@ const QWEN_FILES: [ModelFile; 4] = [
     },
 ];
 
-const INKLING_FILES: [ModelFile; 1] = [ModelFile {
-    rel_path: INKLING_GGUF,
-    url: "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/0bdc580634ceac4c4d921f452777bf44228de9af/Inkling-2-Mini-IQ4_NL.gguf",
-    size: 17_627_940_768,
-    sha256: "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
-}];
+const INKLING_FILES: [ModelFile; 3] = [
+    ModelFile {
+        rel_path: "draft/config.json",
+        url: "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/config.json",
+        size: 1_311,
+        sha256: "d094e435eb939e01fca6297f637c5af35e3da4b552f8e1ab0a181cd278a1cefa",
+    },
+    ModelFile {
+        rel_path: "draft/model.safetensors",
+        url: "https://huggingface.co/incoai/Inkling-2-Mini-DFlash2/resolve/4f9088ea66c21f2b99ed657d1941c306b03e84d2/model.safetensors",
+        size: 989_975_616,
+        sha256: "217980ab00d116693fa5946df7bbfd967caf5fac1f529afd541fbd470ddb54ee",
+    },
+    ModelFile {
+        rel_path: INKLING_GGUF,
+        url: "https://huggingface.co/ggml-org/Inkling-2-Mini-GGUF/resolve/0bdc580634ceac4c4d921f452777bf44228de9af/Inkling-2-Mini-IQ4_NL.gguf",
+        size: 17_627_940_768,
+        sha256: "cbdf3fa9dc50a4124977980f37da4f1fa764b0cfe800d275cd43d26ce2a81af4",
+    },
+];
 
 #[derive(Clone, Copy, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
