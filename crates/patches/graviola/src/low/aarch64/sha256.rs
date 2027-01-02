@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use core::arch::aarch64::*;
 
 use crate::low::aarch64::cpu;
@@ -67,9 +64,7 @@ fn sha256(state: &mut [u32; 8], blocks: &[u8]) {
         let state0_prev = state0;
         let state1_prev = state1;
 
-        // prefetch next block
         // SAFETY: prefetches don't constitute an access and are not
-        // archtecturally visible.
         unsafe { cpu::prefetch_ro(block.as_ptr().add(64)) };
 
         // SAFETY: `block` is 64 bytes long and readable, via `chunks_exact`

@@ -1,10 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-//
-// References:
-// - https://iacr.org/archive/fse2009/56650054/56650054.pdf (or)
-// - https://www.intel.com/content/dam/doc/white-paper/advanced-encryption-standard-new-instructions-set-paper.pdf
-
 use core::arch::x86_64::*;
 
 use crate::low;
@@ -15,9 +8,6 @@ pub(crate) enum AesKey {
 }
 
 impl AesKey {
-    /// Creates an AesKey.
-    ///
-    /// `key` must be 16 or 32 bytes in length (AES-192 not supported).
     pub(crate) fn new(key: &[u8]) -> Self {
         match key.len() {
             16 => Self::Aes128(AesKey128::new(key.try_into().unwrap())),
@@ -98,7 +88,7 @@ impl Drop for AesKey {
 
 impl low::generic::zeroise::Zeroable for AesKey {}
 
-#[expect(clippy::large_enum_variant)] // 200 bytes is a bad heuristic for large enums
+#[expect(clippy::large_enum_variant)]
 pub(crate) enum RoundKeys512 {
     Aes128([__m512i; 11]),
     Aes256([__m512i; 15]),
@@ -164,15 +154,11 @@ impl AesKey256 {
 
 macro_rules! expand_128 {
     ($rcon:literal, $t1:ident, $out:expr) => {
-        // with [X3, _, X1,  _] = t1
-        // t2 := [RotWord (SubWord (X3)) XOR RCON, SubWord (X3),
-        //        RotWord (SubWord (X1)) XOR RCON, SubWord (X1)]
         let t2 = _mm_aeskeygenassist_si128($t1, $rcon);
 
-        // select just high dqword, distribute to other dqwords
         let t2 = _mm_shuffle_epi32(t2, 0b11_11_11_11);
 
-        let t3 = _mm_slli_si128($t1, 0x4); // nb. 4 bytes shift
+        let t3 = _mm_slli_si128($t1, 0x4);
         $t1 = _mm_xor_si128($t1, t3);
 
         let t3 = _mm_slli_si128(t3, 0x4);
@@ -210,7 +196,7 @@ macro_rules! expand_256 {
         let t2 = _mm_aeskeygenassist_si128($t3, $rcon);
         let t2 = _mm_shuffle_epi32(t2, 0b11_11_11_11);
 
-        let t3 = _mm_slli_si128($t1, 0x4); // nb. 4 bytes shift
+        let t3 = _mm_slli_si128($t1, 0x4);
         $t1 = _mm_xor_si128($t1, t3);
 
         let t3 = _mm_slli_si128(t3, 0x4);
@@ -225,7 +211,7 @@ macro_rules! expand_256 {
     };
     (Even, $t1:ident, $t3:ident, $out:expr) => {
         let t4 = _mm_aeskeygenassist_si128($t1, 0);
-        let t2 = _mm_shuffle_epi32(t4, 0b10_10_10_10); // choose SubWord(X3) term
+        let t2 = _mm_shuffle_epi32(t4, 0b10_10_10_10);
 
         let t4 = _mm_slli_si128($t3, 0x4);
         $t3 = _mm_xor_si128($t3, t4);
@@ -253,8 +239,6 @@ fn aes256_expand(key: &[u8; 32], out: &mut [__m128i; 15]) {
     out[0] = t1;
     out[1] = t3;
 
-    // nb. 'odd' rounds in units of Nk have an rcon term (equivalent
-    // to all rounds of 128-bit key expansion), 'even' rounds do not
     expand_256!(Odd, 0x01, t1, t3, out[2]);
     expand_256!(Even, t1, t3, out[3]);
     expand_256!(Odd, 0x02, t1, t3, out[4]);

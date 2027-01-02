@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 asn1_struct! {
     RSAPublicKey ::= SEQUENCE {
         modulus           INTEGER,
@@ -26,13 +23,11 @@ asn1_enum! {
     Version ::= INTEGER { two_prime(0), multi(1) }
 }
 
-// PKCS#8 v2, RFC5958
 asn1_struct! {
     OneAsymmetricKey ::= SEQUENCE {
         version                   Pkcs8Version,
         privateKeyAlgorithm       AlgorithmIdentifier REF,
         privateKey                OCTET STRING,
-        // no attributes accepted
         publicKey [1]             BIT STRING
     }
 }

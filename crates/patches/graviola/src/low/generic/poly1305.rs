@@ -1,24 +1,14 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-// Originally from cifra, but later adopting the 32x32
-// multiplication layout from poly1305-donna.
-
 use super::blockwise::Blockwise;
 
 pub(crate) struct Poly1305 {
-    /// Current accumulator
     h: [u32; 5],
 
-    /// Block multiplier
     r: [u32; 5],
 
-    /// r[1..5] times 5
     r5: [u32; 4],
 
-    /// Final XOR offset
     s: [u32; 4],
 
-    /// Unprocessed input
     bw: Blockwise<16>,
 }
 
@@ -70,13 +60,11 @@ impl Poly1305 {
 
         full_reduce(&mut self.h);
 
-        // redistribute into 4 words
         self.h[0] |= self.h[1] << 26;
         self.h[1] = (self.h[1] >> 6) | (self.h[2] << 20);
         self.h[2] = (self.h[2] >> 12) | (self.h[3] << 14);
         self.h[3] = (self.h[3] >> 18) | (self.h[4] << 8);
 
-        // add s with carry
         fn add32(a: u32, b: u32) -> u64 {
             (a as u64) + (b as u64)
         }
@@ -173,7 +161,6 @@ fn mul(h: &mut [u32; 5], r: &[u32; 5], s: &[u32; 4]) {
         + mul32(h[3], r[1])
         + mul32(h[4], r[0]);
 
-    // partial reduction
     let carry = d0 >> 26;
     h[0] = (d0 & 0x3ff_ffff) as u32;
     let d1 = d1 + carry;
@@ -250,7 +237,6 @@ fn maybe_sub_130_5(h: &mut [u32; 5]) {
     h[4] = (h[4] & negative_mask) | (g4 & positive_mask);
 }
 
-/// Produce 0xffffffff if x == y, zero
 fn equal_mask(x: u32, y: u32) -> u32 {
     let diff = x ^ y;
     let diff_is_zero = !diff & diff.wrapping_sub(1);

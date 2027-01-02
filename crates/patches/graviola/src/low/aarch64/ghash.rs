@@ -1,10 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-//! Basic implementation using vmull_p64.
-//!
-//! Based on the implementation in low/x86_64/ghash.rs
-
 use core::arch::aarch64::*;
 use core::mem;
 
@@ -66,9 +59,6 @@ impl<'a> Ghash<'a> {
         }
     }
 
-    /// Input `bytes` to the computation.
-    ///
-    /// `bytes` is zero-padded, if required.
     pub(crate) fn add(&mut self, bytes: &[u8]) {
         let mut by8_blocks = bytes.chunks_exact(128);
 
@@ -273,8 +263,6 @@ fn xor_halves(h: uint64x2_t) -> uint64x2_t {
 
 #[target_feature(enable = "neon")]
 fn gf128_big_endian(h: uint64x2_t) -> uint64x2_t {
-    // takes a raw hash subkey, and arranges that it can
-    // be used in big endian ordering.
     let t = vreinterpretq_s32_u64(h);
     let (a, c, d) = (
         vgetq_lane_s32::<3>(t),
@@ -291,8 +279,6 @@ fn gf128_big_endian(h: uint64x2_t) -> uint64x2_t {
     let t = vandq_u64(GF128_POLY_CARRY_MASK, t);
     veorq_u64(h, t)
 }
-
-// the intrinsics exist, but have the wrong types :(
 
 #[inline]
 #[target_feature(enable = "neon,aes")]
@@ -334,13 +320,10 @@ fn to_u128(u: uint64x2_t) -> u128 {
 
 #[inline]
 #[target_feature(enable = "neon")]
-// Make a copy of `u` with the bytes reversed, and cast to `uint64x2_t`.
 pub(crate) fn to_uint64x2_be(u: uint8x16_t) -> uint64x2_t {
-    // Reverse the order of the bytes in each of the two 64-bit lanes in `u`.
     let u = vrev64q_u8(u);
     let u = vreinterpretq_u64_u8(u);
 
-    // Swap the locations of the two 64-bit lanes to finish reversing the bytes.
     vextq_u64(u, u, 1)
 }
 

@@ -1,33 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Conversion of ML-KEM polynomial coefficients to Montgomery form
-// Input a[256] (signed 16-bit words); output a[256] (signed 16-bit words)
-//
-// This converts each element of the 256-element array of 16-bit signed
-// integers modulo 3329 into Montgomery form, giving a signed result
-// satisfying (output[i] == 2^16 * input[i]) (mod 3329), without full
-// modular reduction but with |output[i]| < 3329 guaranteed.
-//
-// extern void mlkem_tomont(int16_t a[static 256]);
-//
-// Standard x86 ABI: RDI = a
-// ----------------------------------------------------------------------------
-
-/// Conversion of ML-KEM polynomial coefficients to Montgomery form
-///
-/// Input a[256] (signed 16-bit words); output a[256] (signed 16-bit words)
-///
-/// This converts each element of the 256-element array of 16-bit signed
-/// integers modulo 3329 into Montgomery form, giving a signed result
-/// satisfying (output[i] == 2^16 * input[i]) (mod 3329), without full
-/// modular reduction but with |output[i]| < 3329 guaranteed.
 pub(crate) fn mlkem_tomont(a: &mut [i16; 256]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
@@ -142,7 +115,6 @@ pub(crate) fn mlkem_tomont(a: &mut [i16; 256]) {
         Q!("    vmovdqa         " "[480 + rdi], ymm10"),
 
         inout("rdi") a.as_mut_ptr() => _,
-        // clobbers
         out("rax") _,
         out("zmm0") _,
         out("zmm1") _,

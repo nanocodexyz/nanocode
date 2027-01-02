@@ -1,23 +1,11 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use core::arch::aarch64::*;
 use core::mem;
 
-/// Viewing table as rows of 8 words width, copy the 8 words at
-/// table[idx - 1] into z.  If `idx` is zero or larger than `height`,
-/// `z` is set to zero (ie, the affine point at infinity).
-///
-/// This is useful to select an affine p256 point from a table of
-/// precomputed points.
 pub(crate) fn bignum_aff_point_select_p256(z: &mut [u64; 8], table: &[u64], index: u8) {
     // SAFETY: crate requires `neon` cpu feature
     unsafe { _select_aff_p256(z, table, index) }
 }
 
-/// Viewing table as rows of 12 words width, copy the 12 words at
-/// table[idx - 1] into z.  If `idx` is zero or larger than `height`,
-/// `z` is set to zero (ie, a jacobian point at infinity).
 pub(crate) fn bignum_jac_point_select_p256(z: &mut [u64; 12], table: &[u64], index: u8) {
     // SAFETY: crate requires `neon` cpu feature
     unsafe { _select_jac_p256(z, table, index) }

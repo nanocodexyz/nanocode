@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 pub use rsa_priv::KeySize;
 
 use crate::Error;
@@ -13,19 +10,10 @@ use crate::low::zeroise;
 use crate::mid::rng::SystemRandom;
 use crate::mid::{rsa_priv, rsa_pub};
 
-/// An RSA verification public key.
-///
-/// Keys supported by this library have public moduli between
-/// 2048- and 8192-bits.
 #[derive(Debug)]
 pub struct VerifyingKey(rsa_pub::RsaPublicKey);
 
 impl VerifyingKey {
-    /// Decodes an RSA public verification key from PKCS#1 DER format.
-    ///
-    /// This format is defined in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#appendix-A.1.1)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn from_pkcs1_der(bytes: &[u8]) -> Result<Self, Error> {
         let _entry = Entry::new_public();
         let decoded = pkix::RSAPublicKey::from_bytes(bytes).map_err(Error::Asn1Error)?;
@@ -46,14 +34,6 @@ impl VerifyingKey {
         Ok(Self(pub_key))
     }
 
-    /// Encodes this RSA verification key in SubjectPublicKeyInfo DER format.
-    ///
-    /// The `SubjectPublicKeyInfo.algorithm` identifier is `rsaEncryption`.
-    ///
-    /// `output` is the output buffer, and the encoding is written to the start
-    /// of this buffer.  An error is returned if the encoding is larger than
-    /// the supplied buffer.  Otherwise, on success, the range containing the
-    /// encoding is returned.
     pub fn to_spki_der<'a>(&self, output: &'a mut [u8]) -> Result<&'a [u8], Error> {
         let _entry = Entry::new_public();
 
@@ -74,12 +54,6 @@ impl VerifyingKey {
         Ok(&output[..len])
     }
 
-    /// Encodes this RSA verification key to PKCS#1 DER format.
-    ///
-    /// `output` is the output buffer, and the encoding is written to the start
-    /// of this buffer.  An error is returned if the encoding is larger than
-    /// the supplied buffer.  Otherwise, on success, the range containing the
-    /// encoding is returned.
     pub fn to_pkcs1_der<'a>(&self, output: &'a mut [u8]) -> Result<&'a [u8], Error> {
         let _entry = Entry::new_public();
 
@@ -97,36 +71,18 @@ impl VerifyingKey {
         Ok(&output[..used])
     }
 
-    /// Verifies `signature`, using RSASSA-PKCS1-v1_5 with SHA-256.
-    ///
-    /// `message` is the (unhashed) signed message.  It is hashed
-    /// using SHA-256 by this function.
-    ///
-    /// [`Error::BadSignature`] is returned if the signature is invalid.
     pub fn verify_pkcs1_sha256(&self, signature: &[u8], message: &[u8]) -> Result<(), Error> {
         let _entry = Entry::new_public();
         let hash = hash::Sha256::hash(message);
         self._verify_pkcs1(signature, pkcs1::DIGESTINFO_SHA256, hash.as_ref())
     }
 
-    /// Verifies `signature`, using RSASSA-PKCS1-v1_5 with SHA-384.
-    ///
-    /// `message` is the (unhashed) signed message.  It is hashed
-    /// using SHA-384 by this function.
-    ///
-    /// [`Error::BadSignature`] is returned if the signature is invalid.
     pub fn verify_pkcs1_sha384(&self, signature: &[u8], message: &[u8]) -> Result<(), Error> {
         let _entry = Entry::new_public();
         let hash = hash::Sha384::hash(message);
         self._verify_pkcs1(signature, pkcs1::DIGESTINFO_SHA384, hash.as_ref())
     }
 
-    /// Verifies `signature`, using RSASSA-PKCS1-v1_5 with SHA-512.
-    ///
-    /// `message` is the (unhashed) signed message.  It is hashed
-    /// using SHA-512 by this function.
-    ///
-    /// [`Error::BadSignature`] is returned if the signature is invalid.
     pub fn verify_pkcs1_sha512(&self, signature: &[u8], message: &[u8]) -> Result<(), Error> {
         let _entry = Entry::new_public();
         let hash = hash::Sha512::hash(message);
@@ -155,55 +111,16 @@ impl VerifyingKey {
         }
     }
 
-    /// Verifies `signature`, using RSASSA-PSS with SHA-256.
-    ///
-    /// `saltLength` is fixed as 32 bytes; this is the most common
-    /// option when used with SHA-256.
-    ///
-    /// `message` is the (unhashed) signed message.  It is hashed
-    /// using SHA-256 by this function.
-    ///
-    /// [`Error::BadSignature`] is returned if the signature is invalid.
-    ///
-    /// RSASSA-PSS is described in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#section-8.1)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn verify_pss_sha256(&self, signature: &[u8], message: &[u8]) -> Result<(), Error> {
         let _entry = Entry::new_public();
         self._verify_pss::<hash::Sha256>(signature, message)
     }
 
-    /// Verifies `signature`, using RSASSA-PSS with SHA-384.
-    ///
-    /// `saltLength` is fixed as 48 bytes; this is the most common
-    /// option when used with SHA-384.
-    ///
-    /// `message` is the (unhashed) signed message.  It is hashed
-    /// using SHA-384 by this function.
-    ///
-    /// [`Error::BadSignature`] is returned if the signature is invalid.
-    ///
-    /// RSASSA-PSS is described in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#section-8.1)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn verify_pss_sha384(&self, signature: &[u8], message: &[u8]) -> Result<(), Error> {
         let _entry = Entry::new_public();
         self._verify_pss::<hash::Sha384>(signature, message)
     }
 
-    /// Verifies `signature`, using RSASSA-PSS with SHA-512.
-    ///
-    /// `saltLength` is fixed as 64 bytes; this is the most common
-    /// option when used with SHA-512.
-    ///
-    /// `message` is the (unhashed) signed message.  It is hashed
-    /// using SHA-512 by this function.
-    ///
-    /// [`Error::BadSignature`] is returned if the signature is invalid.
-    ///
-    /// RSASSA-PSS is described in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#section-8.1)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn verify_pss_sha512(&self, signature: &[u8], message: &[u8]) -> Result<(), Error> {
         let _entry = Entry::new_public();
         self._verify_pss::<hash::Sha512>(signature, message)
@@ -225,52 +142,15 @@ impl VerifyingKey {
     }
 }
 
-/// An RSA signing private key.
-///
-/// Keys supported by this library have public moduli between
-/// 2048- and 8192-bits.  Only two-prime RSA keys are supported.
-///
-/// You can generate a new key using [`SigningKey::generate()`], and then
-/// serialize it using [`SigningKey::to_pkcs1_der()`] or [`SigningKey::to_pkcs8_der()`].
-///
-/// ```
-/// use graviola::signing::rsa::{KeySize, SigningKey};
-/// use tempfile::TempDir;
-/// let key = SigningKey::generate(KeySize::Rsa2048)?;
-/// let mut buffer = [0u8; 2048];
-/// let buffer = key.to_pkcs8_der(&mut buffer)?;
-/// let tmp_dir = TempDir::new()?;
-/// std::fs::write(tmp_dir.path().join("key.der"), buffer)?;
-/// # Ok::<(), Box<dyn std::error::Error>>(())
-/// ```
-///
-/// You can decode an existing key using [`SigningKey::from_pkcs1_der()`]
-/// or [`SigningKey::from_pkcs8_der()`], depending on the format you have it in.
 pub struct SigningKey(rsa_priv::RsaPrivateKey);
 
 impl SigningKey {
-    /// Generates a new RSA signing key.
-    ///
-    /// `size` is the desired key size.  This library supports a selection of common key sizes.
-    ///
-    /// Key generation is a slow process, especially for larger key sizes.  As an indication,
-    /// an 2048-bit key takes about 30 milliseconds, while an 8192-bit key may take 15 seconds or more.
-    /// The time required is non-deterministic, and does not have an upper bound.
-    ///
-    /// # Warning
-    /// Unlike other private key operations in Graviola, RSA key generation is not side-channel safe.
-    /// Avoid generating keys in untrusted multi-tenant or physical environments.
     pub fn generate(size: KeySize) -> Result<Self, Error> {
         let _entry = Entry::new_secret();
         rsa_priv::RsaPrivateKey::generate(size, &mut SystemRandom, &mut SystemRandom)
             .map(SigningKey)
     }
 
-    /// Decodes an RSA signing key from PKCS#1 DER format.
-    ///
-    /// This format is defined in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#appendix-A.1.2)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn from_pkcs1_der(bytes: &[u8]) -> Result<Self, Error> {
         let _entry = Entry::new_secret();
         let decoded = pkix::RSAPrivateKey::from_bytes(bytes).map_err(Error::Asn1Error)?;
@@ -301,12 +181,6 @@ impl SigningKey {
         Ok(Self(priv_key))
     }
 
-    /// Encodes an RSA signing key to PKCS#1 DER format.
-    ///
-    /// `output` is the output buffer, and the encoding is written to the start
-    /// of this buffer.  An error is returned if the encoding is larger than
-    /// the supplied buffer.  Otherwise, on success, the range containing the
-    /// encoding is returned.
     pub fn to_pkcs1_der<'a>(&self, output: &'a mut [u8]) -> Result<&'a [u8], Error> {
         let _entry = Entry::new_secret();
 
@@ -330,15 +204,8 @@ impl SigningKey {
         output.get(..used).ok_or(Error::WrongLength)
     }
 
-    // this is an over-estimate
     const MAX_PKCS1_BUFFER_LEN: usize = rsa_priv::RsaComponentsBuffer::LEN + 128;
 
-    /// Encodes an RSA signing key to PKCS#8 DER format.
-    ///
-    /// `output` is the output buffer, and the encoding is written to the start
-    /// of this buffer.  An error is returned if the encoding is larger than
-    /// the supplied buffer.  Otherwise, on success, the range containing the
-    /// encoding is returned.
     pub fn to_pkcs8_der<'a>(&self, output: &'a mut [u8]) -> Result<&'a [u8], Error> {
         let _entry = Entry::new_secret();
 
@@ -357,13 +224,6 @@ impl SigningKey {
         rc
     }
 
-    /// Decodes an RSA signing key from PKCS#8 DER format.
-    ///
-    /// This format is defined in
-    /// [RFC5208](https://datatracker.ietf.org/doc/html/rfc5208#section-5)
-    /// (and earlier standards, including the original PKCS#8 standard).
-    ///
-    /// `privateKeyAlgorithm` inside this encoding must be `rsaEncryption`.
     pub fn from_pkcs8_der(bytes: &[u8]) -> Result<Self, Error> {
         let _entry = Entry::new_secret();
         pkcs8::Key::decode(
@@ -374,27 +234,16 @@ impl SigningKey {
         .and_then(|k| Self::from_pkcs1_der(k.private_key()))
     }
 
-    /// Returns the matching public key.
     pub fn public_key(&self) -> VerifyingKey {
         let _entry = Entry::new_public();
         VerifyingKey(self.0.public_key())
     }
 
-    /// Returns the public modulus length, in bytes.
     pub fn modulus_len_bytes(&self) -> usize {
         let _entry = Entry::new_public();
         self.0.public_key().modulus_len_bytes()
     }
 
-    /// Signs `message`, using RSASSA-PKCS1-v1_5 with SHA-256.
-    ///
-    /// The signature is written to the front of `signature`, is
-    /// precisely [`Self::modulus_len_bytes()`] in length, and
-    /// then the written-to slice is returned.
-    ///
-    /// RSASSA-PKCS1-v1_5 is described in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#section-8.2)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn sign_pkcs1_sha256<'a>(
         &self,
         signature: &'a mut [u8],
@@ -405,15 +254,6 @@ impl SigningKey {
         self._sign_pkcs1(signature, pkcs1::DIGESTINFO_SHA256, hash.as_ref())
     }
 
-    /// Signs `message`, using RSASSA-PKCS1-v1_5 with SHA-384.
-    ///
-    /// The signature is written to the front of `signature`, is
-    /// precisely [`Self::modulus_len_bytes()`] in length, and
-    /// then the written-to slice is returned.
-    ///
-    /// RSASSA-PKCS1-v1_5 is described in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#section-8.2)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn sign_pkcs1_sha384<'a>(
         &self,
         signature: &'a mut [u8],
@@ -424,15 +264,6 @@ impl SigningKey {
         self._sign_pkcs1(signature, pkcs1::DIGESTINFO_SHA384, hash.as_ref())
     }
 
-    /// Signs `message`, using RSASSA-PKCS1-v1_5 with SHA-512.
-    ///
-    /// The signature is written to the front of `signature`, is
-    /// precisely [`Self::modulus_len_bytes()`] in length, and
-    /// then the written-to slice is returned.
-    ///
-    /// RSASSA-PKCS1-v1_5 is described in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#section-8.2)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn sign_pkcs1_sha512<'a>(
         &self,
         signature: &'a mut [u8],
@@ -443,18 +274,6 @@ impl SigningKey {
         self._sign_pkcs1(signature, pkcs1::DIGESTINFO_SHA512, hash.as_ref())
     }
 
-    /// Signs `message`, using RSASSA-PSS with SHA-256.
-    ///
-    /// `saltLength` is fixed as 32 bytes; this is the most common
-    /// option when used with SHA-256.
-    ///
-    /// The signature is written to the front of `signature`, is
-    /// precisely [`Self::modulus_len_bytes()`] in length, and
-    /// then the written-to slice is returned.
-    ///
-    /// RSASSA-PSS is described in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#section-8.1)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn sign_pss_sha256<'a>(
         &self,
         signature: &'a mut [u8],
@@ -464,18 +283,6 @@ impl SigningKey {
         self._sign_pss::<hash::Sha256>(signature, message)
     }
 
-    /// Signs `message`, using RSASSA-PSS with SHA-384.
-    ///
-    /// `saltLength` is fixed as 48 bytes; this is the most common
-    /// option when used with SHA-384.
-    ///
-    /// The signature is written to the front of `signature`, is
-    /// precisely [`Self::modulus_len_bytes()`] in length, and
-    /// then the written-to slice is returned.
-    ///
-    /// RSASSA-PSS is described in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#section-8.1)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn sign_pss_sha384<'a>(
         &self,
         signature: &'a mut [u8],
@@ -485,18 +292,6 @@ impl SigningKey {
         self._sign_pss::<hash::Sha384>(signature, message)
     }
 
-    /// Signs `message`, using RSASSA-PSS with SHA-512.
-    ///
-    /// `saltLength` is fixed as 64 bytes; this is the most common
-    /// option when used with SHA-512.
-    ///
-    /// The signature is written to the front of `signature`, is
-    /// precisely [`Self::modulus_len_bytes()`] in length, and
-    /// then the written-to slice is returned.
-    ///
-    /// RSASSA-PSS is described in
-    /// [RFC8017](https://datatracker.ietf.org/doc/html/rfc8017#section-8.1)
-    /// (and earlier standards, including the original PKCS#1 standard).
     pub fn sign_pss_sha512<'a>(
         &self,
         signature: &'a mut [u8],

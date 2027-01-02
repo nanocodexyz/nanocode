@@ -1,25 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Negated modular inverse, z := (-1/x) mod 2^{64k}
-// Input x[k]; output z[k]
-//
-//    extern void bignum_negmodinv(uint64_t k, uint64_t *z, const uint64_t *x);
-//
-// Assuming x is odd (otherwise nothing makes sense) the result satisfies
-//
-//       x * z + 1 == 0 (mod 2^{64 * k})
-//
-// but is not necessarily reduced mod x.
-//
-// Standard x86-64 ABI: RDI = k, RSI = z, RDX = x
-// Microsoft x64 ABI:   RCX = k, RDX = z, R8 = x
-// ----------------------------------------------------------------------------
 
 macro_rules! k {
     () => {
@@ -31,7 +11,6 @@ macro_rules! z {
         "rsi"
     };
 }
-// Moved from initial location to free rdx
 macro_rules! x {
     () => {
         "rcx"
@@ -90,15 +69,6 @@ macro_rules! ishort {
     };
 }
 
-/// Negated modular inverse, z := (-1/x) mod 2^{64k}
-///
-/// Input x[k]; output z[k]
-///
-/// Assuming x is odd (otherwise nothing makes sense) the result satisfies
-///
-/// x * z + 1 == 0 (mod 2^{64 * k})
-///
-/// but is not necessarily reduced mod x.
 pub(crate) fn bignum_negmodinv(z: &mut [u64], x: &[u64]) {
     debug_assert!(z.len() == x.len());
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
@@ -119,16 +89,10 @@ unsafe extern "sysv64" fn bignum_negmodinv_assembly(_: usize, _: *mut u64, _: *c
         Cfi!(".cfi_adjust_cfa_offset 8"),
         Cfi!(".cfi_rel_offset r12, 0"),
 
-        // If k = 0 do nothing (actually we could have avoiding the pushes and pops)
-
         Q!("    test            " k!() ", " k!()),
         Q!("    jz              " Label!("Lbignum_negmodinv_end", 2, After)),
 
-        // Move the x pointer into its permanent home (rdx is needed for muls)
-
         Q!("    mov             " x!() ", rdx"),
-
-        // Compute word-level negated modular inverse w for x[0].
 
         Q!("    mov             " a!() ", [" x!() "]"),
 
@@ -161,13 +125,9 @@ unsafe extern "sysv64" fn bignum_negmodinv_assembly(_: usize, _: *mut u64, _: *c
         Q!("    add             " a!() ", " d!()),
         Q!("    imul            " w!() ", " a!()),
 
-        // Write that as lowest word of the output, then if k = 1 we're finished
-
         Q!("    mov             " "[" z!() "], " w!()),
         Q!("    cmp             " k!() ", 1"),
         Q!("    jz              " Label!("Lbignum_negmodinv_end", 2, After)),
-
-        // Otherwise compute and write the other digits (1..k-1) of w * x + 1
 
         Q!("    mov             " a!() ", [" x!() "]"),
         Q!("    xor             " h!() ", " h!()),
@@ -185,17 +145,6 @@ unsafe extern "sysv64" fn bignum_negmodinv_assembly(_: usize, _: *mut u64, _: *c
         Q!("    inc             " i!()),
         Q!("    cmp             " i!() ", " k!()),
         Q!("    jc              " Label!("Lbignum_negmodinv_initloop", 3, Before)),
-
-        // For simpler indexing, z := z + 8 and k := k - 1 per outer iteration
-        // Then we can use the same index for x and for z and effective size k.
-        //
-        // But we also offset k by 1 so the "real" size is k + 1; after doing
-        // the special zeroth bit we count with t through k more digits, so
-        // getting k + 1 total as required.
-        //
-        // This lets us avoid some special cases inside the loop at the cost
-        // of needing the additional "finale" tail for the final iteration
-        // since we do one outer loop iteration too few.
 
         Q!("    sub             " k!() ", 2"),
         Q!("    jz              " Label!("Lbignum_negmodinv_finale", 4, After)),

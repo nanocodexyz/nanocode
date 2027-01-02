@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 #[derive(Clone)]
 pub(crate) struct Blockwise<const N: usize> {
     buffer: [u8; N],
@@ -67,7 +64,6 @@ impl<const N: usize> Blockwise<N> {
         let required = 1 + length_bits.len();
 
         if required > space {
-            // two block case (not especially optimised)
             self.add_leading(&[0x80]);
             self.add_leading(&[0u8; N]);
 

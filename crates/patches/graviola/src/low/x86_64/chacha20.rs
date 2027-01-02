@@ -1,7 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-// AVX2 by-8 implementation inspired by YuriMyakotin/ChaCha20-SIMD
-
 use core::arch::x86_64::*;
 
 pub(crate) struct ChaCha20 {
@@ -36,7 +32,6 @@ impl ChaCha20 {
 
 macro_rules! rotate_left {
     ($reg:expr, 8) => {
-        // this is a byte shuffle leftwards, except little-endian
         _mm256_shuffle_epi8(
             $reg,
             _mm256_set_epi8(
@@ -46,7 +41,6 @@ macro_rules! rotate_left {
         )
     };
     ($reg:expr, 16) => {
-        // this is a two-byte shuffle leftwards, except little-endian
         _mm256_shuffle_epi8(
             $reg,
             _mm256_set_epi8(
@@ -80,7 +74,6 @@ fn format_key(key: &[u8; 32], nonce: &[u8; 16]) -> ChaCha20 {
     }
 }
 
-/// Computes 8 blocks.  Does _NOT_ handle ragged output.
 #[target_feature(enable = "avx2")]
 fn core_8x(t07: __m256i, z8f: &mut __m256i, xor_out_512: &mut [u8]) {
     let t8f = *z8f;
@@ -215,13 +208,11 @@ fn core_8x(t07: __m256i, z8f: &mut __m256i, xor_out_512: &mut [u8]) {
         zcf_zcf[i] = _mm256_add_epi32(zcf_zcf[i], save_zcf);
     }
 
-    // reapply counter adjustments as save_zcf did not include them
     zcf_zcf[0] = _mm256_add_epi32(zcf_zcf[0], _mm256_set_epi32(0, 0, 0, 0, 0, 0, 0, 4));
     zcf_zcf[1] = _mm256_add_epi32(zcf_zcf[1], _mm256_set_epi32(0, 0, 0, 1, 0, 0, 0, 5));
     zcf_zcf[2] = _mm256_add_epi32(zcf_zcf[2], _mm256_set_epi32(0, 0, 0, 2, 0, 0, 0, 6));
     zcf_zcf[3] = _mm256_add_epi32(zcf_zcf[3], _mm256_set_epi32(0, 0, 0, 3, 0, 0, 0, 7));
 
-    // our eight output keystream blocks
     let a0 = _mm256_permute2x128_si256(z03_z03[0], z47_z47[0], 0b0011_0001);
     let a1 = _mm256_permute2x128_si256(z8b_z8b[0], zcf_zcf[0], 0b0011_0001);
     let b0 = _mm256_permute2x128_si256(z03_z03[1], z47_z47[1], 0b0011_0001);
@@ -245,8 +236,6 @@ fn core_8x(t07: __m256i, z8f: &mut __m256i, xor_out_512: &mut [u8]) {
     let ptr: *mut __m256i = xor_out_512.as_mut_ptr().cast();
 
     // SAFETY: `xor_out_512` is 512 bytes due to chunking in caller. Observe that
-    // `ptr` is unaligned which is allowed as we only use it here with unaligned
-    // stores/loads.
     unsafe {
         _mm256_storeu_si256(
             ptr.add(0),
@@ -322,8 +311,6 @@ fn core_8x(t07: __m256i, z8f: &mut __m256i, xor_out_512: &mut [u8]) {
     }
 }
 
-/// Computes 2 blocks, but also handles ragged output (ie, xor_out may
-/// be 0..64 bytes).
 #[target_feature(enable = "avx2")]
 fn core_2x(t07: __m256i, z8f: &mut __m256i, xor_out: &mut [u8]) {
     let t8f = *z8f;
@@ -335,7 +322,6 @@ fn core_2x(t07: __m256i, z8f: &mut __m256i, xor_out: &mut [u8]) {
     let mut z8b_z8b = _mm256_broadcastsi128_si256(_mm256_extracti128_si256(t8f, 1));
     let mut zcf_zcf = _mm256_broadcastsi128_si256(_mm256_extracti128_si256(t8f, 0));
 
-    // we will calculate two blocks, so increment the counter of the second block
     zcf_zcf = _mm256_add_epi32(zcf_zcf, _mm256_set_epi32(0, 0, 0, 0, 0, 0, 0, 1));
     let save_z03 = z03_z03;
     let save_z47 = z47_z47;
@@ -416,7 +402,6 @@ fn core_2x(t07: __m256i, z8f: &mut __m256i, xor_out: &mut [u8]) {
             _mm256_storeu_si256(ptr.add(0), _mm256_xor_si256(a0, ia0));
         }
     } else {
-        // slow path
         let mut ks = [0u8; 128];
 
         // SAFETY: `ks` is 128 bytes and writable.

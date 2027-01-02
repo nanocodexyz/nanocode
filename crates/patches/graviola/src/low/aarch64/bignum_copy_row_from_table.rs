@@ -1,23 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Given table: uint64_t[height*width], copy table[idx*width...(idx+1)*width-1]
-// into z[0..width-1].
-// This function is constant-time with respect to the value of `idx`. This is
-// achieved by reading the whole table and using the bit-masking to get the
-// `idx`-th row.
-//
-//    extern void bignum_copy_row_from_table
-//     (uint64_t *z, const uint64_t *table, uint64_t height, uint64_t width,
-//      uint64_t idx);
-//
-// Standard ARM ABI: X0 = z, X1 = table, X2 = height, X3 = width, X4 = idx
-// ----------------------------------------------------------------------------
 
 macro_rules! z {
     () => {
@@ -61,12 +43,6 @@ macro_rules! j {
     };
 }
 
-/// Given table: uint64_t[height*width], copy table[idx*width...(idx+1)*width-1]
-///
-/// into z[0..width-1].
-/// This function is constant-time with respect to the value of `idx`. This is
-/// achieved by reading the whole table and using the bit-masking to get the
-/// `idx`-th row.
 pub(crate) fn bignum_copy_row_from_table(
     z: &mut [u64],
     table: &[u64],
@@ -125,7 +101,6 @@ pub(crate) fn bignum_copy_row_from_table(
         inout("x2") height => _,
         inout("x3") width => _,
         inout("x4") index => _,
-        // clobbers
         out("x10") _,
         out("x11") _,
         out("x5") _,

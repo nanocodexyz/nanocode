@@ -1,36 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Multiply z := x * y
-// Inputs x[32], y[32]; output z[64]; temporary buffer t[>=96]
-//
-//    extern void bignum_kmul_32_64(uint64_t z[static 64],
-//                                  const uint64_t x[static 32],
-//                                  const uint64_t y[static 32],
-//                                  uint64_t t[static 96]);
-//
-// This is a Karatsuba-style function multiplying half-sized results
-// internally and using temporary buffer t for intermediate results. The size
-// of 96 is an overstatement for compatibility with the ARM version; it
-// actually only uses 65 elements of t (64 + 1 for a stashed sign).
-//
-// Standard x86-64 ABI: RDI = z, RSI = x, RDX = y, RCX = t
-// Microsoft x64 ABI:   RCX = z, RDX = x, R8 = y, R9 = t
-// -----------------------------------------------------------------------------
-
-/// Multiply z := x * y
-///
-/// Inputs x[32], y[32]; output z[64]; temporary buffer t[>=96]
-///
-/// This is a Karatsuba-style function multiplying half-sized results
-/// internally and using temporary buffer t for intermediate results. The size
-/// of 96 is an overstatement for compatibility with the ARM version; it
-/// actually only uses 65 elements of t (64 + 1 for a stashed sign).
 pub(crate) fn bignum_kmul_32_64(z: &mut [u64], x: &[u64], y: &[u64], t: &mut [u64; 96]) {
     debug_assert!(z.len() == 64);
     debug_assert!(x.len() == 32);

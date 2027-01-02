@@ -1,38 +1,11 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Point addition on NIST curve P-256 in Montgomery-Jacobian coordinates
-//
-//    extern void p256_montjadd(uint64_t p3[static 12], const uint64_t p1[static 12],
-//                              const uint64_t p2[static 12]);
-//
-// Does p3 := p1 + p2 where all points are regarded as Jacobian triples with
-// each coordinate in the Montgomery domain, i.e. x' = (2^256 * x) mod p_256.
-// A Jacobian triple (x',y',z') represents affine point (x/z^2,y/z^3).
-//
-// Standard x86-64 ABI: RDI = p3, RSI = p1, RDX = p2
-// Microsoft x64 ABI:   RCX = p3, RDX = p1, R8 = p2
-// ----------------------------------------------------------------------------
-
-// Size of individual field elements
 
 macro_rules! NUMSIZE {
     () => {
         "32"
     };
 }
-
-// Pointer-offset pairs for inputs and outputs
-// These assume rdi = p3, rsi = p1 and rbp = p2,
-// which needs to be set up explicitly before use.
-// The first two hold initially, and the second is
-// set up by copying the initial rdx input to rbp.
-// Thereafter, no code macro modifies any of them.
 
 macro_rules! x_1 {
     () => {
@@ -57,9 +30,6 @@ macro_rules! x_3 {
 }
 macro_rules! y_3 { () => { Q!("rdi + " NUMSIZE!()) } }
 macro_rules! z_3 { () => { Q!("rdi + (2 * " NUMSIZE!() ")") } }
-
-// Pointer-offset pairs for temporaries, with some aliasing
-// NSPACE is the total stack needed for these temporaries
 
 macro_rules! z1sq { () => { Q!("rsp + (" NUMSIZE!() "* 0)") } }
 macro_rules! ww { () => { Q!("rsp + (" NUMSIZE!() "* 0)") } }
@@ -86,8 +56,6 @@ macro_rules! resz { () => { Q!("rsp + (" NUMSIZE!() "* 5)") } }
 macro_rules! y1a { () => { Q!("rsp + (" NUMSIZE!() "* 6)") } }
 
 macro_rules! NSPACE { () => { Q!(NUMSIZE!() "* 7") } }
-
-// Corresponds exactly to bignum_montmul_p256
 
 macro_rules! montmul_p256 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -207,9 +175,6 @@ macro_rules! montmul_p256 {
     )}
 }
 
-// Corresponds exactly to bignum_montsqr_p256 except for
-// register tweaks to avoid modifying rbp.
-
 macro_rules! montsqr_p256 {
     ($P0:expr, $P1:expr) => { Q!(
         "mov rdx, [" $P1 "];\n"
@@ -315,10 +280,6 @@ macro_rules! montsqr_p256 {
     )}
 }
 
-// Almost-Montgomery variant which we use when an input to other muls
-// with the other argument fully reduced (which is always safe).
-// Again, the basic squaring code is tweaked to avoid modifying rbp.
-
 macro_rules! amontsqr_p256 {
     ($P0:expr, $P1:expr) => { Q!(
         "mov rdx, [" $P1 "];\n"
@@ -422,8 +383,6 @@ macro_rules! amontsqr_p256 {
     )}
 }
 
-// Corresponds exactly to bignum_sub_p256
-
 macro_rules! sub_p256 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
         "mov rax, [" $P1 "];\n"
@@ -449,8 +408,6 @@ macro_rules! sub_p256 {
         "mov [" $P0 "+ 0x18], r9"
     )}
 }
-
-// Additional macros to help with final multiplexing
 
 macro_rules! load4 {
     ($r0:expr, $r1:expr, $r2:expr, $r3:expr, $P:expr) => { Q!(
@@ -496,12 +453,6 @@ macro_rules! muxload4 {
     )}
 }
 
-/// Point addition on NIST curve P-256 in Montgomery-Jacobian coordinates
-///
-///
-/// Does p3 := p1 + p2 where all points are regarded as Jacobian triples with
-/// each coordinate in the Montgomery domain, i.e. x' = (2^256 * x) mod p_256.
-/// A Jacobian triple (x',y',z') represents affine point (x/z^2,y/z^3).
 pub(crate) fn p256_montjadd(p3: &mut [u64; 12], p1: &[u64; 12], p2: &[u64; 12]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe { p256_montjadd_assembly(p3.as_mut_ptr(), p1.as_ptr(), p2.as_ptr()) };
@@ -513,9 +464,6 @@ unsafe extern "sysv64" fn p256_montjadd_assembly(_: *mut u64, _: *const u64, _: 
         Cfi!(".cfi_startproc"),
 
         Q!("    endbr64         " ),
-
-        // Save registers and make room on stack for temporary variables
-        // Put the input y in rbp where it lasts as long as it's needed.
 
         Q!("    push            " "rbx"),
         Cfi!(".cfi_adjust_cfa_offset 8"),
@@ -540,9 +488,6 @@ unsafe extern "sysv64" fn p256_montjadd_assembly(_: *mut u64, _: *const u64, _: 
         Cfi!(".cfi_adjust_cfa_offset " NSPACE!()),
 
         Q!("    mov             " "rbp, rdx"),
-
-        // Main code, just a sequence of basic field operations
-        // 12 * multiply + 4 * square + 7 * subtract
 
         amontsqr_p256!(z1sq!(), z_1!()),
         amontsqr_p256!(z2sq!(), z_2!()),
@@ -580,12 +525,6 @@ unsafe extern "sysv64" fn p256_montjadd_assembly(_: *mut u64, _: *const u64, _: 
 
         sub_p256!(resy!(), t2!(), t1!()),
 
-        // Load in the z coordinates of the inputs to check for P1 = 0 and P2 = 0
-        // The condition codes get set by a comparison (P2 != 0) - (P1 != 0)
-        // So "NBE" <=> ~(CF \/ ZF) <=> P1 = 0 /\ ~(P2 = 0)
-        // and "B"  <=> CF          <=> ~(P1 = 0) /\ P2 = 0
-        // and "Z"  <=> ZF          <=> (P1 = 0 <=> P2 = 0)
-
         load4!("r8", "r9", "r10", "r11", z_1!()),
 
         Q!("    mov             " "rax, r8"),
@@ -608,8 +547,6 @@ unsafe extern "sysv64" fn p256_montjadd_assembly(_: *mut u64, _: *const u64, _: 
 
         Q!("    cmp             " "rbx, rax"),
 
-        // Multiplex the outputs accordingly, re-using the z's in registers
-
         Q!("    cmovb           " "r12, r8"),
         Q!("    cmovb           " "r13, r9"),
         Q!("    cmovb           " "r14, r10"),
@@ -620,13 +557,9 @@ unsafe extern "sysv64" fn p256_montjadd_assembly(_: *mut u64, _: *const u64, _: 
         muxload4!("rax", "rbx", "rcx", "rdx", resx!(), x_1!(), x_2!()),
         muxload4!("r8", "r9", "r10", "r11", resy!(), y_1!(), y_2!()),
 
-        // Finally store back the multiplexed values
-
         store4!(x_3!(), "rax", "rbx", "rcx", "rdx"),
         store4!(y_3!(), "r8", "r9", "r10", "r11"),
         store4!(z_3!(), "r12", "r13", "r14", "r15"),
-
-        // Restore stack and registers
 
         Q!("    add             " "rsp, " NSPACE!()),
         Cfi!(".cfi_adjust_cfa_offset -(" NSPACE!() ")"),

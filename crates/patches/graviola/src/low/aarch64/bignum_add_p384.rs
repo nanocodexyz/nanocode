@@ -1,19 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Add modulo p_384, z := (x + y) mod p_384, assuming x and y reduced
-// Inputs x[6], y[6]; output z[6]
-//
-//    extern void bignum_add_p384(uint64_t z[static 6], const uint64_t x[static 6],
-//                                const uint64_t y[static 6]);
-//
-// Standard ARM ABI: X0 = z, X1 = x, X2 = y
-// ----------------------------------------------------------------------------
 
 macro_rules! z {
     () => {
@@ -71,15 +57,10 @@ macro_rules! d5 {
     };
 }
 
-/// Add modulo p_384, z := (x + y) mod p_384, assuming x and y reduced
-///
-/// Inputs x[6], y[6]; output z[6]
 pub(crate) fn bignum_add_p384(z: &mut [u64; 6], x: &[u64; 6], y: &[u64; 6]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
-
-        // First just add the numbers as c + [d5; d4; d3; d2; d1; d0]
 
         Q!("    ldp             " d0!() ", " d1!() ", [" x!() "]"),
         Q!("    ldp             " l!() ", " c!() ", [" y!() "]"),
@@ -95,8 +76,6 @@ pub(crate) fn bignum_add_p384(z: &mut [u64; 6], x: &[u64; 6], y: &[u64; 6]) {
         Q!("    adcs            " d5!() ", " d5!() ", " c!()),
         Q!("    adc             " c!() ", xzr, xzr"),
 
-        // Now compare [d5; d4; d3; d2; d1; d0] with p_384
-
         Q!("    mov             " l!() ", #0x00000000ffffffff"),
         Q!("    subs            " "xzr, " d0!() ", " l!()),
         Q!("    mov             " l!() ", #0xffffffff00000000"),
@@ -107,13 +86,8 @@ pub(crate) fn bignum_add_p384(z: &mut [u64; 6], x: &[u64; 6], y: &[u64; 6]) {
         Q!("    adcs            " "xzr, " d4!() ", xzr"),
         Q!("    adcs            " "xzr, " d5!() ", xzr"),
 
-        // Now CF is set (because of inversion) if (x + y) % 2^384 >= p_384
-        // Thus we want to correct if either this is set or the original carry c was
-
         Q!("    adcs            " c!() ", " c!() ", xzr"),
         Q!("    csetm           " c!() ", ne"),
-
-        // Now correct by subtracting masked p_384
 
         Q!("    mov             " l!() ", #0x00000000ffffffff"),
         Q!("    and             " l!() ", " l!() ", " c!()),
@@ -127,8 +101,6 @@ pub(crate) fn bignum_add_p384(z: &mut [u64; 6], x: &[u64; 6], y: &[u64; 6]) {
         Q!("    sbcs            " d4!() ", " d4!() ", " c!()),
         Q!("    sbc             " d5!() ", " d5!() ", " c!()),
 
-        // Store the result
-
         Q!("    stp             " d0!() ", " d1!() ", [" z!() "]"),
         Q!("    stp             " d2!() ", " d3!() ", [" z!() ", #16]"),
         Q!("    stp             " d4!() ", " d5!() ", [" z!() ", #32]"),
@@ -136,7 +108,6 @@ pub(crate) fn bignum_add_p384(z: &mut [u64; 6], x: &[u64; 6], y: &[u64; 6]) {
         inout("x0") z.as_mut_ptr() => _,
         inout("x1") x.as_ptr() => _,
         inout("x2") y.as_ptr() => _,
-        // clobbers
         out("x10") _,
         out("x3") _,
         out("x4") _,

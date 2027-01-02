@@ -1,42 +1,11 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Double scalar multiplication for edwards25519, fresh and base point
-// Input scalar[4], point[8], bscalar[4]; output res[8]
-//
-// extern void edwards25519_scalarmuldouble
-//   (uint64_t res[static 8],const uint64_t scalar[static 4],
-//    const uint64_t point[static 8],const uint64_t bscalar[static 4]);
-//
-// Given scalar = n, point = P and bscalar = m, returns in res
-// the point (X,Y) = n * P + m * B where B = (...,4/5) is
-// the standard basepoint for the edwards25519 (Ed25519) curve.
-//
-// Both 256-bit coordinates of the input point P are implicitly
-// reduced modulo 2^255-19 if they are not already in reduced form,
-// but the conventional usage is that they *are* already reduced.
-// The scalars can be arbitrary 256-bit numbers but may also be
-// considered as implicitly reduced modulo the group order.
-//
-// Standard x86-64 ABI: RDI = res, RSI = scalar, RDX = point, RCX = bscalar
-// Microsoft x64 ABI:   RCX = res, RDX = scalar, R8 = point, R9 = bscalar
-// ----------------------------------------------------------------------------
-
-// Size of individual field elements
 
 macro_rules! NUMSIZE {
     () => {
         "32"
     };
 }
-
-// Pointer-offset pairs for result and temporaries on stack with some aliasing.
-// Both "resx" and "resy" assume the "res" pointer has been preloaded into rbp.
 
 macro_rules! resx { () => { Q!("rbp + (0 * " NUMSIZE!() ")") } }
 macro_rules! resy { () => { Q!("rbp + (1 * " NUMSIZE!() ")") } }
@@ -51,18 +20,12 @@ macro_rules! acc { () => { Q!("rsp + (9 * " NUMSIZE!() ")") } }
 
 macro_rules! tab { () => { Q!("rsp + (13 * " NUMSIZE!() ")") } }
 
-// Additional variables kept on the stack
-
 macro_rules! bf { () => { Q!("QWORD PTR [rsp + 45 * " NUMSIZE!() "]") } }
 macro_rules! cf { () => { Q!("QWORD PTR [rsp + 45 * " NUMSIZE!() "+ 8]") } }
 macro_rules! i { () => { Q!("QWORD PTR [rsp + 45 * " NUMSIZE!() "+ 16]") } }
 macro_rules! res { () => { Q!("QWORD PTR [rsp + 45 * " NUMSIZE!() "+ 24]") } }
 
-// Total size to reserve on the stack (excluding local subroutines)
-
 macro_rules! NSPACE { () => { Q!("46 * " NUMSIZE!()) } }
-
-// Syntactic variants to make x86_att forms easier to generate
 
 macro_rules! SCALAR { () => { Q!("(0 * " NUMSIZE!() ")") } }
 macro_rules! BSCALAR { () => { Q!("(1 * " NUMSIZE!() ")") } }
@@ -70,8 +33,6 @@ macro_rules! TABENT { () => { Q!("(2 * " NUMSIZE!() ")") } }
 macro_rules! BTABENT { () => { Q!("(6 * " NUMSIZE!() ")") } }
 macro_rules! ACC { () => { Q!("(9 * " NUMSIZE!() ")") } }
 macro_rules! TAB { () => { Q!("(13 * " NUMSIZE!() ")") } }
-
-// Sub-references used in local subroutines with local stack
 
 macro_rules! x_0 {
     () => {
@@ -106,9 +67,6 @@ macro_rules! t2 { () => { Q!("rsp + (2 * " NUMSIZE!() ")") } }
 macro_rules! t3 { () => { Q!("rsp + (3 * " NUMSIZE!() ")") } }
 macro_rules! t4 { () => { Q!("rsp + (4 * " NUMSIZE!() ")") } }
 macro_rules! t5 { () => { Q!("rsp + (5 * " NUMSIZE!() ")") } }
-
-// Macro wrapping up the basic field multiplication, only trivially
-// different from a pure function call to bignum_mul_p25519.
 
 macro_rules! mul_p25519 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -206,9 +164,6 @@ macro_rules! mul_p25519 {
     )}
 }
 
-// A version of multiplication that only guarantees output < 2 * p_25519.
-// This basically skips the +1 and final correction in quotient estimation.
-
 macro_rules! mul_4 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
         "xor ecx, ecx;\n"
@@ -296,10 +251,6 @@ macro_rules! mul_4 {
     )}
 }
 
-// Squaring just giving a result < 2 * p_25519, which is done by
-// basically skipping the +1 in the quotient estimate and the final
-// optional correction.
-
 macro_rules! sqr_4 {
     ($P0:expr, $P1:expr) => { Q!(
         "mov rdx, [" $P1 "];\n"
@@ -373,8 +324,6 @@ macro_rules! sqr_4 {
     )}
 }
 
-// Modular subtraction with double modulus 2 * p_25519 = 2^256 - 38
-
 macro_rules! sub_twice4 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
         "mov r8, [" $P1 "];\n"
@@ -398,12 +347,6 @@ macro_rules! sub_twice4 {
         "mov [" $P0 "+ 24], rax"
     )}
 }
-
-// Modular addition and doubling with double modulus 2 * p_25519 = 2^256 - 38.
-// This only ensures that the result fits in 4 digits, not that it is reduced
-// even w.r.t. double modulus. The result is always correct modulo provided
-// the sum of the inputs is < 2^256 + 2^256 - 38, so in particular provided
-// at least one of them is reduced double modulo.
 
 macro_rules! add_twice4 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -453,8 +396,6 @@ macro_rules! double_twice4 {
     )}
 }
 
-// Load the constant k_25519 = 2 * d_25519 using immediate operations
-
 macro_rules! load_k25519 {
     ($P0:expr) => { Q!(
         "mov rax, 0xebd69b9426b2f159;\n"
@@ -468,19 +409,6 @@ macro_rules! load_k25519 {
     )}
 }
 
-/// Double scalar multiplication for edwards25519, fresh and base point
-///
-/// Input scalar[4], point[8], bscalar[4]; output res[8]
-///
-/// Given scalar = n, point = P and bscalar = m, returns in res
-/// the point (X,Y) = n * P + m * B where B = (...,4/5) is
-/// the standard basepoint for the edwards25519 (Ed25519) curve.
-///
-/// Both 256-bit coordinates of the input point P are implicitly
-/// reduced modulo 2^255-19 if they are not already in reduced form,
-/// but the conventional usage is that they *are* already reduced.
-/// The scalars can be arbitrary 256-bit numbers but may also be
-/// considered as implicitly reduced modulo the group order.
 pub(crate) fn edwards25519_scalarmuldouble(
     res: &mut [u64; 8],
     scalar: &[u64; 4],
@@ -510,11 +438,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
 
         Q!("    endbr64         " ),
 
-        // In this case the Windows form literally makes a subroutine call.
-        // This avoids hassle arising from keeping code and data together.
-
-        // Save registers, make room for temps, preserve input arguments.
-
         Q!("    push            " "rbx"),
         Cfi!(".cfi_adjust_cfa_offset 8"),
         Cfi!(".cfi_rel_offset rbx, 0"),
@@ -536,25 +459,7 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    sub             " "rsp, " NSPACE!()),
         Cfi!(".cfi_adjust_cfa_offset " NSPACE!()),
 
-        // Move the output pointer to a stable place
-
         Q!("    mov             " res!() ", rdi"),
-
-        // Copy scalars while recoding all 4-bit nybbles except the top
-        // one (bits 252..255) into signed 4-bit digits. This is essentially
-        // done just by adding the recoding constant 0x0888..888, after
-        // which all digits except the first have an implicit bias of -8,
-        // so 0 -> -8, 1 -> -7, ... 7 -> -1, 8 -> 0, 9 -> 1, ... 15 -> 7.
-        // (We could literally create 2s complement signed nybbles by
-        // XORing with the same constant 0x0888..888 afterwards, but it
-        // doesn't seem to make the end usage any simpler.)
-        //
-        // In order to ensure that the unrecoded top nybble (bits 252..255)
-        // does not become > 8 as a result of carries lower down from the
-        // recoding, we first (conceptually) subtract the group order iff
-        // the top digit of the scalar is > 2^63. In the implementation the
-        // reduction and recoding are combined by optionally using the
-        // modified recoding constant 0x0888...888 + (2^256 - group_order).
 
         Q!("    mov             " "r8, [rcx]"),
         Q!("    mov             " "r9, [rcx + 8]"),
@@ -603,12 +508,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    mov             " "[rsp + " SCALAR!() "+ 8], r9"),
         Q!("    mov             " "[rsp + " SCALAR!() "+ 16], r10"),
         Q!("    mov             " "[rsp + " SCALAR!() "+ 24], r11"),
-
-        // Create table of multiples 1..8 of the general input point at "tab".
-        // Reduce the input coordinates x and y modulo 2^256 - 38 first, for the
-        // sake of definiteness; this is the reduction that will be maintained.
-        // We could slightly optimize the additions because we know the input
-        // point is affine (so Z = 1), but it doesn't seem worth the complication.
 
         Q!("    mov             " "eax, 38"),
         Q!("    mov             " "r8, [rdx]"),
@@ -664,65 +563,43 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    lea             " "rbp, [rsp + " TAB!() "+ 32]"),
         mul_4!(x_0!(), x_1!(), x_2!()),
 
-        // Multiple 2
-
         Q!("    lea             " "rdi, [rsp + " TAB!() "+ 1 * 128]"),
         Q!("    lea             " "rsi, [rsp + " TAB!() "]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_epdouble", 2, After)),
-
-        // Multiple 3
 
         Q!("    lea             " "rdi, [rsp + " TAB!() "+ 2 * 128]"),
         Q!("    lea             " "rsi, [rsp + " TAB!() "]"),
         Q!("    lea             " "rbp, [rsp + " TAB!() "+ 1 * 128]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_epadd", 3, After)),
 
-        // Multiple 4
-
         Q!("    lea             " "rdi, [rsp + " TAB!() "+ 3 * 128]"),
         Q!("    lea             " "rsi, [rsp + " TAB!() "+ 1 * 128]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_epdouble", 2, After)),
-
-        // Multiple 5
 
         Q!("    lea             " "rdi, [rsp + " TAB!() "+ 4 * 128]"),
         Q!("    lea             " "rsi, [rsp + " TAB!() "]"),
         Q!("    lea             " "rbp, [rsp + " TAB!() "+ 3 * 128]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_epadd", 3, After)),
 
-        // Multiple 6
-
         Q!("    lea             " "rdi, [rsp + " TAB!() "+ 5 * 128]"),
         Q!("    lea             " "rsi, [rsp + " TAB!() "+ 2 * 128]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_epdouble", 2, After)),
-
-        // Multiple 7
 
         Q!("    lea             " "rdi, [rsp + " TAB!() "+ 6 * 128]"),
         Q!("    lea             " "rsi, [rsp + " TAB!() "]"),
         Q!("    lea             " "rbp, [rsp + " TAB!() "+ 5 * 128]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_epadd", 3, After)),
 
-        // Multiple 8
-
         Q!("    lea             " "rdi, [rsp + " TAB!() "+ 7 * 128]"),
         Q!("    lea             " "rsi, [rsp + " TAB!() "+ 3 * 128]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_epdouble", 2, After)),
 
-        // Handle the initialization, starting the loop counter at i = 252
-        // and initializing acc to the sum of the table entries for the
-        // top nybbles of the scalars (the ones with no implicit -8 bias).
-
         Q!("    mov             " "rax, 252"),
         Q!("    mov             " i!() ", rax"),
-
-        // Index for btable entry...
 
         Q!("    mov             " "rax, [rsp + " BSCALAR!() "+ 24]"),
         Q!("    shr             " "rax, 60"),
         Q!("    mov             " bf!() ", rax"),
-
-        // ...and constant-time indexing based on that index
 
         Q!("    mov             " "eax, 1"),
         Q!("    xor             " "ebx, ebx"),
@@ -967,14 +844,9 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    mov             " "[rsp + " BTABENT!() "+ 80], r14"),
         Q!("    mov             " "[rsp + " BTABENT!() "+ 88], r15"),
 
-        // Index for table entry...
-
         Q!("    mov             " "rax, [rsp + " SCALAR!() "+ 24]"),
         Q!("    shr             " "rax, 60"),
         Q!("    mov             " bf!() ", rax"),
-
-        // ...and constant-time indexing based on that index.
-        // Do the Y and Z fields first, to save on registers...
 
         Q!("    mov             " "eax, 1"),
         Q!("    xor             " "ebx, ebx"),
@@ -1147,8 +1019,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    mov             " "[rsp + " TABENT!() "+ 80], r10"),
         Q!("    mov             " "[rsp + " TABENT!() "+ 88], r11"),
 
-        // ...followed by the X and W fields
-
         Q!("    lea             " "rbp, [rsp + " TAB!() "]"),
 
         Q!("    xor             " "eax, eax"),
@@ -1320,15 +1190,10 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    mov             " "[rsp + " TABENT!() "+ 112], r10"),
         Q!("    mov             " "[rsp + " TABENT!() "+ 120], r11"),
 
-        // Add those elements to initialize the accumulator for bit position 252
-
         Q!("    lea             " "rdi, [rsp + " ACC!() "]"),
         Q!("    lea             " "rsi, [rsp + " TABENT!() "]"),
         Q!("    lea             " "rbp, [rsp + " BTABENT!() "]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_pepadd", 4, After)),
-
-        // Main loop with acc = [scalar/2^i] * point + [bscalar/2^i] * basepoint
-        // Start with i = 252 for bits 248..251 and go down four at a time to 3..0
 
         Q!(Label!("Ledwards25519_scalarmuldouble_loop", 5) ":"),
 
@@ -1336,13 +1201,9 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    sub             " "rax, 4"),
         Q!("    mov             " i!() ", rax"),
 
-        // Double to acc' = 2 * acc
-
         Q!("    lea             " "rdi, [rsp + " ACC!() "]"),
         Q!("    lea             " "rsi, [rsp + " ACC!() "]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_pdouble", 6, After)),
-
-        // Get btable entry, first getting the adjusted bitfield...
 
         Q!("    mov             " "rax, " i!()),
         Q!("    mov             " "rcx, rax"),
@@ -1357,8 +1218,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    sub             " "rax, rcx"),
         Q!("    mov             " cf!() ", rcx"),
         Q!("    mov             " bf!() ", rax"),
-
-        // ... then doing constant-time lookup with the appropriate index...
 
         Q!("    mov             " "eax, 1"),
         Q!("    xor             " "ebx, ebx"),
@@ -1590,20 +1449,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    mov             " "rsi, [rbp + 88]"),
         Q!("    cmovz           " "r15, rsi"),
 
-        // ... then optionally negating before storing. The table entry
-        // is in precomputed form and we currently have
-        //
-        //      [rdx;rcx;rbx;rax] = y - x
-        //      [r11;r10;r9;r8] = x + y
-        //      [r15;r14;r13;r12] = 2 * d * x * y
-        //
-        // Negation for Edwards curves is -(x,y) = (-x,y), which in this modified
-        // form amounts to swapping the first two fields and negating the third.
-        // The negation does not always fully reduce even mod 2^256-38 in the zero
-        // case, instead giving -0 = 2^256-38. But that is fine since the result is
-        // always fed to a multiplication inside the "pepadd" function below that
-        // handles any 256-bit input.
-
         Q!("    mov             " "rdi, " cf!()),
         Q!("    test            " "rdi, rdi"),
 
@@ -1645,8 +1490,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    mov             " "[rsp + " BTABENT!() "+ 80], r14"),
         Q!("    mov             " "[rsp + " BTABENT!() "+ 88], r15"),
 
-        // Get table entry, first getting the adjusted bitfield...
-
         Q!("    mov             " "rax, " i!()),
         Q!("    mov             " "rcx, rax"),
         Q!("    shr             " "rax, 6"),
@@ -1660,10 +1503,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    sub             " "rax, rcx"),
         Q!("    mov             " cf!() ", rcx"),
         Q!("    mov             " bf!() ", rax"),
-
-        // ...and constant-time indexing based on that index
-        // Do the Y and Z fields first, to save on registers
-        // and store them back (they don't need any modification)
 
         Q!("    mov             " "eax, 1"),
         Q!("    xor             " "ebx, ebx"),
@@ -1836,8 +1675,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    mov             " "[rsp + " TABENT!() "+ 80], r10"),
         Q!("    mov             " "[rsp + " TABENT!() "+ 88], r11"),
 
-        // Now do the X and W fields...
-
         Q!("    lea             " "rbp, [rsp + " TAB!() "]"),
 
         Q!("    xor             " "eax, eax"),
@@ -2000,19 +1837,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    mov             " "rsi, [rbp + 120]"),
         Q!("    cmovz           " "r11, rsi"),
 
-        // ... then optionally negate before storing the X and W fields. This
-        // time the table entry is extended-projective, and is here:
-        //
-        //      [rdx;rcx;rbx;rax] = X
-        //      [tabent+32] = Y
-        //      [tabent+64] = Z
-        //      [r11;r10;r9;r8] = W
-        //
-        // This time we just need to negate the X and the W fields.
-        // The crude way negation is done can result in values of X or W
-        // (when initially zero before negation) being exactly equal to
-        // 2^256-38, but the "pepadd" function handles that correctly.
-
         Q!("    mov             " "rdi, " cf!()),
 
         Q!("    xor             " "rax, rdi"),
@@ -2047,55 +1871,34 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    mov             " "[rsp + " TABENT!() "+ 112], r10"),
         Q!("    mov             " "[rsp + " TABENT!() "+ 120], r11"),
 
-        // Double to acc' = 4 * acc
-
         Q!("    lea             " "rdi, [rsp + " ACC!() "]"),
         Q!("    lea             " "rsi, [rsp + " ACC!() "]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_pdouble", 6, After)),
-
-        // Add tabent := tabent + btabent
 
         Q!("    lea             " "rdi, [rsp + " TABENT!() "]"),
         Q!("    lea             " "rsi, [rsp + " TABENT!() "]"),
         Q!("    lea             " "rbp, [rsp + " BTABENT!() "]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_pepadd", 4, After)),
 
-        // Double to acc' = 8 * acc
-
         Q!("    lea             " "rdi, [rsp + " ACC!() "]"),
         Q!("    lea             " "rsi, [rsp + " ACC!() "]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_pdouble", 6, After)),
 
-        // Double to acc' = 16 * acc
-
         Q!("    lea             " "rdi, [rsp + " ACC!() "]"),
         Q!("    lea             " "rsi, [rsp + " ACC!() "]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_epdouble", 2, After)),
-
-        // Add table entry, acc := acc + tabent
 
         Q!("    lea             " "rdi, [rsp + " ACC!() "]"),
         Q!("    lea             " "rsi, [rsp + " ACC!() "]"),
         Q!("    lea             " "rbp, [rsp + " TABENT!() "]"),
         Q!("    call            " Label!("Ledwards25519_scalarmuldouble_epadd", 3, After)),
 
-        // Loop down
-
         Q!("    mov             " "rax, " i!()),
         Q!("    test            " "rax, rax"),
         Q!("    jnz             " Label!("Ledwards25519_scalarmuldouble_loop", 5, Before)),
 
-        // Prepare to call the modular inverse function to get tab = 1/z
-
         Q!("    lea             " "rdi, [rsp + " TAB!() "]"),
         Q!("    lea             " "rsi, [rsp + " ACC!() "+ 64]"),
-
-        // Inline copy of bignum_inv_p25519, identical except for stripping out
-        // the prologue and epilogue saving and restoring registers and making
-        // and reclaiming room on the stack. For more details and explanations see
-        // "x86/curve25519/bignum_inv_p25519.S". Note that the stack it uses for
-        // its own temporaries is 208 bytes, so it has no effect on variables
-        // that are needed in the rest of our computation here: res, tab and acc.
 
         Q!("    mov             " "[rsp + 0xc0], rdi"),
         Q!("    xor             " "eax, eax"),
@@ -3443,8 +3246,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    mov             " "[rdi + 0x10], r14"),
         Q!("    mov             " "[rdi + 0x18], r15"),
 
-        // Store result
-
         Q!("    mov             " "rdi, " res!()),
         Q!("    lea             " "rsi, [rsp + " ACC!() "]"),
         Q!("    lea             " "rbp, [rsp + " TAB!() "]"),
@@ -3456,8 +3257,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    lea             " "rbp, [rsp + " TAB!() "]"),
         mul_p25519!(x_0!(), x_1!(), x_2!()),
         Cfi!(".cfi_remember_state"),
-
-        // Restore stack and registers
 
         Q!("    add             " "rsp, " NSPACE!()),
         Cfi!(".cfi_adjust_cfa_offset -(" NSPACE!() ")"),
@@ -3483,12 +3282,6 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
         Q!("    ret             " ),
         Cfi!(".cfi_restore_state"),
         Cfi!(".cfi_def_cfa_offset 1536"),
-
-        // ****************************************************************************
-        // Localized versions of subroutines.
-        // These are close to the standalone functions "edwards25519_epdouble" etc.,
-        // but are only maintaining reduction modulo 2^256 - 38, not 2^255 - 19.
-        // ****************************************************************************
 
         Q!(Label!("Ledwards25519_scalarmuldouble_epdouble", 2) ":"),
 
@@ -3586,120 +3379,15 @@ unsafe extern "sysv64" fn edwards25519_scalarmuldouble_assembly(
     )
 }
 
-// ****************************************************************************
-// The precomputed data (all read-only). This is currently part of the same
-// text section, which gives position-independent code with simple PC-relative
-// addressing. However it could be put in a separate section via something like
-//
-// .section .rodata
-// ****************************************************************************
+#[repr(C, align(8))]
+struct Aligned<const N: usize>([u8; N]);
 
-// Precomputed table of multiples of generator for edwards25519
-// all in precomputed extended-projective (y-x,x+y,2*d*x*y) triples.
-
-static Ledwards25519_scalarmuldouble_table: [u64; 96] = [
-    // 1 * G
-    0x9d103905d740913e,
-    0xfd399f05d140beb3,
-    0xa5c18434688f8a09,
-    0x44fd2f9298f81267,
-    0x2fbc93c6f58c3b85,
-    0xcf932dc6fb8c0e19,
-    0x270b4898643d42c2,
-    0x07cf9d3a33d4ba65,
-    0xabc91205877aaa68,
-    0x26d9e823ccaac49e,
-    0x5a1b7dcbdd43598c,
-    0x6f117b689f0c65a8,
-    // 2 * G
-    0x8a99a56042b4d5a8,
-    0x8f2b810c4e60acf6,
-    0xe09e236bb16e37aa,
-    0x6bb595a669c92555,
-    0x9224e7fc933c71d7,
-    0x9f469d967a0ff5b5,
-    0x5aa69a65e1d60702,
-    0x590c063fa87d2e2e,
-    0x43faa8b3a59b7a5f,
-    0x36c16bdd5d9acf78,
-    0x500fa0840b3d6a31,
-    0x701af5b13ea50b73,
-    // 3 * G
-    0x56611fe8a4fcd265,
-    0x3bd353fde5c1ba7d,
-    0x8131f31a214bd6bd,
-    0x2ab91587555bda62,
-    0xaf25b0a84cee9730,
-    0x025a8430e8864b8a,
-    0xc11b50029f016732,
-    0x7a164e1b9a80f8f4,
-    0x14ae933f0dd0d889,
-    0x589423221c35da62,
-    0xd170e5458cf2db4c,
-    0x5a2826af12b9b4c6,
-    // 4 * G
-    0x95fe050a056818bf,
-    0x327e89715660faa9,
-    0xc3e8e3cd06a05073,
-    0x27933f4c7445a49a,
-    0x287351b98efc099f,
-    0x6765c6f47dfd2538,
-    0xca348d3dfb0a9265,
-    0x680e910321e58727,
-    0x5a13fbe9c476ff09,
-    0x6e9e39457b5cc172,
-    0x5ddbdcf9102b4494,
-    0x7f9d0cbf63553e2b,
-    // 5 * G
-    0x7f9182c3a447d6ba,
-    0xd50014d14b2729b7,
-    0xe33cf11cb864a087,
-    0x154a7e73eb1b55f3,
-    0xa212bc4408a5bb33,
-    0x8d5048c3c75eed02,
-    0xdd1beb0c5abfec44,
-    0x2945ccf146e206eb,
-    0xbcbbdbf1812a8285,
-    0x270e0807d0bdd1fc,
-    0xb41b670b1bbda72d,
-    0x43aabe696b3bb69a,
-    // 6 * G
-    0x499806b67b7d8ca4,
-    0x575be28427d22739,
-    0xbb085ce7204553b9,
-    0x38b64c41ae417884,
-    0x3a0ceeeb77157131,
-    0x9b27158900c8af88,
-    0x8065b668da59a736,
-    0x51e57bb6a2cc38bd,
-    0x85ac326702ea4b71,
-    0xbe70e00341a1bb01,
-    0x53e4a24b083bc144,
-    0x10b8e91a9f0d61e3,
-    // 7 * G
-    0xba6f2c9aaa3221b1,
-    0x6ca021533bba23a7,
-    0x9dea764f92192c3a,
-    0x1d6edd5d2e5317e0,
-    0x6b1a5cd0944ea3bf,
-    0x7470353ab39dc0d2,
-    0x71b2528228542e49,
-    0x461bea69283c927e,
-    0xf1836dc801b8b3a2,
-    0xb3035f47053ea49a,
-    0x529c41ba5877adf3,
-    0x7a9fbb1c6a0f90a7,
-    // 8 * G
-    0xe2a75dedf39234d9,
-    0x963d7680e1b558f9,
-    0x2c2741ac6e3c23fb,
-    0x3a9024a1320e01c3,
-    0x59b7596604dd3e8f,
-    0x6cb30377e288702c,
-    0xb1339c665ed9c323,
-    0x0915e76061bce52f,
-    0xe7c1f5d9c9a2911a,
-    0xb8a371788bcca7d7,
-    0x636412190eb62a32,
-    0x26907c5c2ecc4e95,
-];
+#[cfg(target_endian = "little")]
+static Ledwards25519_scalarmuldouble_table: [u64; 96] = {
+    // SAFETY: edwards25519_scalarmuldouble_table.bin holds 96 little-endian u64s (768 bytes) with 8-byte alignment.
+    unsafe {
+        core::mem::transmute::<Aligned<768>, [u64; 96]>(Aligned(*include_bytes!(
+            "../edwards25519_scalarmuldouble_table.bin"
+        )))
+    }
+};

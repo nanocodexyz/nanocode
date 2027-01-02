@@ -1,36 +1,11 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Multiply-add modulo the order of the curve25519/edwards25519 basepoint
-// Inputs x[4], y[4], c[4]; output z[4]
-//
-//    extern void bignum_madd_n25519_alt(uint64_t z[static 4],
-//                                       const uint64_t x[static 4],
-//                                       const uint64_t y[static 4],
-//                                       const uint64_t c[static 4]);
-//
-// Performs z := (x * y + c) mod n_25519, where the modulus is
-// n_25519 = 2^252 + 27742317777372353535851937790883648493, the
-// order of the curve25519/edwards25519 basepoint. The result z
-// and the inputs x, y and c are all 4 digits (256 bits).
-//
-// Standard ARM ABI: X0 = z, X1 = x, X2 = y, X3 = c
-// ----------------------------------------------------------------------------
-
-// Backup of the input pointer so we can modify x0
 
 macro_rules! z {
     () => {
         "x19"
     };
 }
-
-// Temporaries for reduction phase
 
 macro_rules! q {
     () => {
@@ -63,8 +38,6 @@ macro_rules! t2 {
     };
 }
 
-// Loading large constants
-
 macro_rules! movbig {
     ($nn:expr, $n3:expr, $n2:expr, $n1:expr, $n0:expr) => { Q!(
         "movz " $nn ", " $n0 ";\n"
@@ -73,11 +46,6 @@ macro_rules! movbig {
         "movk " $nn ", " $n3 ", lsl #48"
     )}
 }
-
-// Single round of modular reduction mod_n25519, mapping
-// [m4;m3;m2;m1;m0] = m to [m3;m2;m1;m0] = m mod n_25519,
-// *assuming* the input m < 2^64 * n_25519. This is very
-// close to the loop body of the bignum_mod_n25519 function.
 
 macro_rules! reduce {
     ($m4:expr, $m3:expr, $m2:expr, $m1:expr, $m0:expr) => { Q!(
@@ -106,10 +74,6 @@ macro_rules! reduce {
     )}
 }
 
-// Special case of "reduce" with m4 = 0. As well as not using m4,
-// the quotient selection is slightly simpler, just floor(m/2^252)
-// versus min (floor(m/2^252)) (2^63-1).
-
 macro_rules! reduce0 {
     ($m3:expr, $m2:expr, $m1:expr, $m0:expr) => { Q!(
         "lsr " q!() ", " $m3 ", #60;\n"
@@ -134,14 +98,6 @@ macro_rules! reduce0 {
     )}
 }
 
-/// Multiply-add modulo the order of the curve25519/edwards25519 basepoint
-///
-/// Inputs x[4], y[4], c[4]; output z[4]
-///
-/// Performs z := (x * y + c) mod n_25519, where the modulus is
-/// n_25519 = 2^252 + 27742317777372353535851937790883648493, the
-/// order of the curve25519/edwards25519 basepoint. The result z
-/// and the inputs x, y and c are all 4 digits (256 bits).
 pub(crate) fn bignum_madd_n25519(z: &mut [u64; 4], x: &[u64; 4], y: &[u64; 4], c: &[u64; 4]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
@@ -149,14 +105,7 @@ pub(crate) fn bignum_madd_n25519(z: &mut [u64; 4], x: &[u64; 4], y: &[u64; 4], c
 
         Q!("    stp             " "x19, x20, [sp, #-16] !"),
 
-        // Back up the result pointer so we can overwrite x0 in intermediate steps
-
         Q!("    mov             " z!() ", x0"),
-
-        // First compute [x15;x14;x13;x12;x11;x10;x9;x8] = x * y + c. This
-        // is a basic schoolbook multiplier similar to the start of
-        // bignum_mul_p25519_alt except for different registers, but it
-        // also adds in the c term after the first row accumulation.
 
         Q!("    ldp             " "x13, x14, [x1]"),
         Q!("    ldp             " "x7, x0, [x2]"),
@@ -233,8 +182,6 @@ pub(crate) fn bignum_madd_n25519(z: &mut [u64; 4], x: &[u64; 4], y: &[u64; 4], c
         Q!("    adcs            " "x14, x14, x16"),
         Q!("    adc             " "x15, x15, xzr"),
 
-        // Now do the modular reduction and write back
-
         movbig!(n0!(), "#0x5812", "#0x631a", "#0x5cf5", "#0xd3ed"),
         movbig!(n1!(), "#0x14de", "#0xf9de", "#0xa2f7", "#0x9cd6"),
 
@@ -247,14 +194,11 @@ pub(crate) fn bignum_madd_n25519(z: &mut [u64; 4], x: &[u64; 4], y: &[u64; 4], c
         Q!("    stp             " "x8, x9, [" z!() "]"),
         Q!("    stp             " "x10, x11, [" z!() ", #16]"),
 
-        // Restore registers and return
-
         Q!("    ldp             " "x19, x20, [sp], #16"),
         inout("x0") z.as_mut_ptr() => _,
         inout("x1") x.as_ptr() => _,
         inout("x2") y.as_ptr() => _,
         inout("x3") c.as_ptr() => _,
-        // clobbers
         out("x10") _,
         out("x11") _,
         out("x12") _,

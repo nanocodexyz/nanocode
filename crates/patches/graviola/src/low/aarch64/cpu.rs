@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 pub(crate) fn enter_cpu_state() -> u32 {
     dit::maybe_enable()
 }
@@ -50,7 +47,6 @@ unsafe fn zero_neon_registers() {
             "       eor v30.16b, v30.16b, v30.16b",
             "       eor v31.16b, v31.16b, v31.16b",
 
-            // clobbers
             out("v0") _,
             out("v1") _,
             out("v2") _,
@@ -87,24 +83,17 @@ unsafe fn zero_neon_registers() {
     }
 }
 
-/// Effectively memset(ptr, 0, len), but not visible to optimiser
-///
-/// # Safety:
-/// There must be `len` writable bytes at `ptr`; with no alignment
-/// requirement.
 pub(in crate::low) fn zero_bytes(ptr: *mut u8, len: usize) {
     // SAFETY: inline assembly.
     unsafe {
         core::arch::asm!(
             "       eor {zero}.16b, {zero}.16b, {zero}.16b",
-            // by-16 loop
             "   2:  cmp {len}, #16",
             "       blt 3f",
             "       st1 {{{zero}.16b}}, [{ptr}]",
             "       add {ptr}, {ptr}, #16",
             "       sub {len}, {len}, #16",
             "       b 2b",
-            // by-1 loop
             "   3:  subs {len}, {len}, #1",
             "       blt 4f",
             "       strb wzr, [{ptr}], #1",
@@ -114,20 +103,11 @@ pub(in crate::low) fn zero_bytes(ptr: *mut u8, len: usize) {
             ptr = inout(reg) ptr => _,
             len = inout(reg) len => _,
 
-            // clobbers
             zero = out(vreg) _,
         )
     }
 }
 
-/// Effectively memcmp(a, b, len), but guaranteed to visit every element
-/// of a and b.
-///
-/// The return value does not follow memcmp semantics: it is zero if
-/// `a == b`, otherwise it is non-zero.
-///
-/// # Safety
-/// The caller must ensure that there are `len` bytes readable at `a` and `b`,
 pub(in crate::low) unsafe fn ct_compare_bytes(a: *const u8, b: *const u8, len: usize) -> u8 {
     // SAFETY: inline assembly.
     unsafe {
@@ -155,7 +135,6 @@ pub(in crate::low) unsafe fn ct_compare_bytes(a: *const u8, b: *const u8, len: u
     }
 }
 
-/// This macro interdicts is_aarch64_feature_detected to allow testability.
 macro_rules! have_cpu_feature {
     ("neon") => {
         crate::low::aarch64::cpu::test_toggle(
@@ -189,9 +168,6 @@ macro_rules! have_cpu_feature {
     };
 }
 
-/// Token type reflecting the check for the SHA3 CPU feature
-///
-/// A value of this type is proof that the CPU dynamic feature check has happened.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HaveSha3(());
 
@@ -280,7 +256,6 @@ pub(crate) fn test_toggle(_id: &str, detected: bool) -> bool {
     detected
 }
 
-/// Read-only prefetch hint.
 pub(in crate::low) fn prefetch_ro<T>(ptr: *const T) {
     // SAFETY: inline assembly
     unsafe {
@@ -292,7 +267,6 @@ pub(in crate::low) fn prefetch_ro<T>(ptr: *const T) {
     }
 }
 
-/// Read-write prefetch hint.
 pub(in crate::low) fn prefetch_rw<T>(ptr: *const T) {
     // SAFETY: inline assembly
     unsafe {

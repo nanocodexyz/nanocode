@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use crate::error::Error;
 use crate::low;
 
@@ -24,13 +21,10 @@ impl RsaPublicKey {
             return Err(Error::OutOfRange);
         }
 
-        // determine M^2 mod n
         let montifier = n.montifier();
 
-        // and its inverse such that n * n0 == -1 (mod 2^64)
         let n0 = n.mont_neg_inverse();
 
-        // and just M
         let one = n.fixed_one().mont_mul(&montifier, &n, n0);
 
         Ok(Self {
@@ -46,23 +40,19 @@ impl RsaPublicKey {
         self.n.len_bytes()
     }
 
-    /// m = c ** e mod n
     pub(crate) fn public_op(&self, mut c: RsaPosInt) -> Result<RsaPosInt, Error> {
         if !c.less_than(&self.n) {
             return Err(Error::OutOfRange);
         }
         c.expand(&self.n);
 
-        // bring c into montgomery domain, c_mont = c * M^2 * M^-1 mod n
         let c_mont = c.to_montgomery(&self.montifier, &self.n);
 
-        // accumulator is 1 * 1 in montgomery domain, ie, just M
         let mut accum = self.one.clone();
 
         let mut first = true;
         for bit in (0..self.e.ilog2() + 1).rev() {
             let tmp = if first {
-                // avoid pointless squaring of multiplicative identity
                 first = false;
                 accum
             } else {
@@ -77,7 +67,6 @@ impl RsaPublicKey {
             }
         }
 
-        // drop accumulator out of montgomery domain
         Ok(accum.from_montgomery(&self.n))
     }
 }

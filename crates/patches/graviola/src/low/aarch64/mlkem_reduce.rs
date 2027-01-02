@@ -1,40 +1,10 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Canonical reduction of polynomial coefficients for ML-KEM
-// Input a[256] (signed 16-bit words); output a[256] (signed 16-bit words)
-//
-// This reduces each element of the 256-element array of 16-bit signed
-// integers modulo 3329 with the result being 0 <= r < 3329, in-place.
-// This is intended for use when that array represents polynomial
-// coefficients for ML-KEM, but that is not relevant to its operation.
-//
-// extern void mlkem_reduce(int16_t a[static 256]);
-//
-// Standard ARM ABI: X0 = a
-// ----------------------------------------------------------------------------
-
-/// Canonical reduction of polynomial coefficients for ML-KEM
-///
-/// Input a[256] (signed 16-bit words); output a[256] (signed 16-bit words)
-///
-/// This reduces each element of the 256-element array of 16-bit signed
-/// integers modulo 3329 with the result being 0 <= r < 3329, in-place.
-/// This is intended for use when that array represents polynomial
-/// coefficients for ML-KEM, but that is not relevant to its operation.
 pub(crate) fn mlkem_reduce(a: &mut [i16; 256]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
-
-        // This matches the code in the mlkem-native repository
-        // https://github.com/pq-code-package/mlkem-native/blob/main/mlkem/native/aarch64/src/poly_reduce_asm.S
 
         Q!("    mov             " "w2, #0xd01"),
         Q!("    dup             " "v3.8h, w2"),
@@ -111,7 +81,6 @@ pub(crate) fn mlkem_reduce(a: &mut [i16; 256]) {
         Q!("    add             " "v24.8h, v24.8h, v31.8h"),
         Q!("    stur            " "q24, [x0, #-0x40]"),
         inout("x0") a.as_mut_ptr() => _,
-        // clobbers
         out("v0") _,
         out("v1") _,
         out("v16") _,

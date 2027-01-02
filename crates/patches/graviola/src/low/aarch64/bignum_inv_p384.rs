@@ -1,26 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Modular inverse modulo p_384 = 2^384 - 2^128 - 2^96 + 2^32 - 1
-// Input x[6]; output z[6]
-//
-// extern void bignum_inv_p384(uint64_t z[static 6],const uint64_t x[static 6]);
-//
-// If the 6-digit input x is coprime to p_384, i.e. is not divisible
-// by it, returns z < p_384 such that x * z == 1 (mod p_384). Note that
-// x does not need to be reduced modulo p_384, but the output always is.
-// If the input is divisible (i.e. is 0 or p_384), then there can be no
-// modular inverse and z = 0 is returned.
-//
-// Standard ARM ABI: X0 = z, X1 = x
-// ----------------------------------------------------------------------------
-
-// Size in bytes of a 64-bit word
 
 macro_rules! N {
     () => {
@@ -28,15 +7,11 @@ macro_rules! N {
     };
 }
 
-// Used for the return pointer
-
 macro_rules! res {
     () => {
         "x20"
     };
 }
-
-// Loop counter and d = 2 * delta value for divstep
 
 macro_rules! i {
     () => {
@@ -48,8 +23,6 @@ macro_rules! d {
         "x22"
     };
 }
-
-// Registers used for matrix element magnitudes and signs
 
 macro_rules! m00 {
     () => {
@@ -92,8 +65,6 @@ macro_rules! s11 {
     };
 }
 
-// Initial carries for combinations
-
 macro_rules! car0 {
     () => {
         "x9"
@@ -104,8 +75,6 @@ macro_rules! car1 {
         "x19"
     };
 }
-
-// Input and output, plain registers treated according to pattern
 
 macro_rules! reg0 {
     () => {
@@ -144,12 +113,6 @@ macro_rules! z {
     };
 }
 
-// Pointer-offset pairs for temporaries on stack
-// The u and v variables are 6 words each as expected, but the f and g
-// variables are 8 words each -- they need to have at least one extra
-// word for a sign word, and to preserve alignment we "round up" to 8.
-// In fact, we currently keep an extra word in u and v as well.
-
 macro_rules! f {
     () => {
         "sp, #0"
@@ -159,22 +122,10 @@ macro_rules! g { () => { Q!("sp, # (8 * " N!() ")") } }
 macro_rules! u { () => { Q!("sp, # (16 * " N!() ")") } }
 macro_rules! v { () => { Q!("sp, # (24 * " N!() ")") } }
 
-// Total size to reserve on the stack
-
 macro_rules! NSPACE { () => { Q!("32 * " N!()) } }
-
-// ---------------------------------------------------------------------------
-// Core signed almost-Montgomery reduction macro. Takes input in
-// [d6;d5;d4;d3;d2;d1;d0] and returns result in [d6;d5d4;d3;d2;d1], adding
-// to the existing [d6;d5;d4;d3;d2;d1], and re-using d0 as a temporary
-// internally as well as t0, t1, t2. This is almost-Montgomery, i.e. the
-// result fits in 6 digits but is not necessarily strictly reduced mod p_384.
-// ---------------------------------------------------------------------------
 
 macro_rules! amontred {
     ($d6:expr, $d5:expr, $d4:expr, $d3:expr, $d2:expr, $d1:expr, $d0:expr, $t3:expr, $t2:expr, $t1:expr) => { Q!(
-        /* We only know the input is -2^444 < x < 2^444. To do traditional  */
-        /* unsigned Montgomery reduction, start by adding 2^61 * p_384.     */
         "mov " $t1 ", #0xe000000000000000;\n"
         "adds " $d0 ", " $d0 ", " $t1 ";\n"
         "mov " $t2 ", #0x000000001fffffff;\n"
@@ -187,11 +138,7 @@ macro_rules! amontred {
         "sbcs " $d5 ", " $d5 ", xzr;\n"
         "mov " $t1 ", #0x1fffffffffffffff;\n"
         "adc " $d6 ", " $d6 ", " $t1 ";\n"
-        /* Our correction multiplier is w = [d0 + (d0<<32)] mod 2^64  */
-        /* Store it back into d0 since we no longer need that digit.  */
         "add " $d0 ", " $d0 ", " $d0 ", lsl #32;\n"
-        /* Now let [t3;t2;t1;-] = (2^384 - p_384) * w                 */
-        /* We know the lowest word will cancel d0 so we don't need it */
         "mov " $t1 ", #0xffffffff00000001;\n"
         "umulh " $t1 ", " $t1 ", " $d0 ";\n"
         "mov " $t2 ", #0x00000000ffffffff;\n"
@@ -200,8 +147,6 @@ macro_rules! amontred {
         "adds " $t1 ", " $t1 ", " $t3 ";\n"
         "adcs " $t2 ", " $t2 ", " $d0 ";\n"
         "cset " $t3 ", cs;\n"
-        /* Now x + p_384 * w = (x + 2^384 * w) - (2^384 - p_384) * w */
-        /* We catch the net top carry from add-subtract in the digit d0 */
         "adds " $d6 ", " $d6 ", " $d0 ";\n"
         "cset " $d0 ", cs;\n"
         "subs " $d1 ", " $d1 ", " $t1 ";\n"
@@ -211,7 +156,6 @@ macro_rules! amontred {
         "sbcs " $d5 ", " $d5 ", xzr;\n"
         "sbcs " $d6 ", " $d6 ", xzr;\n"
         "sbcs " $d0 ", " $d0 ", xzr;\n"
-        /* Now if d0 is nonzero we subtract p_384 (almost-Montgomery) */
         "neg " $d0 ", " $d0 ";\n"
         "and " $t1 ", " $d0 ", #0x00000000ffffffff;\n"
         "and " $t2 ", " $d0 ", #0xffffffff00000000;\n"
@@ -224,13 +168,6 @@ macro_rules! amontred {
         "sbc " $d6 ", " $d6 ", " $d0
     )}
 }
-
-// Very similar to a subroutine call to the s2n-bignum word_divstep59.
-// But different in register usage and returning the final matrix in
-// registers as follows
-//
-// [ m00  m01]
-// [ m10  m11]
 
 macro_rules! divstep59 {
     () => { Q!(
@@ -842,33 +779,17 @@ macro_rules! divstep59 {
     )}
 }
 
-/// Modular inverse modulo p_384 = 2^384 - 2^128 - 2^96 + 2^32 - 1
-///
-/// Input x[6]; output z[6]
-///
-/// If the 6-digit input x is coprime to p_384, i.e. is not divisible
-/// by it, returns z < p_384 such that x * z == 1 (mod p_384). Note that
-/// x does not need to be reduced modulo p_384, but the output always is.
-/// If the input is divisible (i.e. is 0 or p_384), then there can be no
-/// modular inverse and z = 0 is returned.
 pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
-
-        // Save registers and make room for temporaries
 
         Q!("    stp             " "x19, x20, [sp, #-16] !"),
         Q!("    stp             " "x21, x22, [sp, #-16] !"),
         Q!("    stp             " "x23, x24, [sp, #-16] !"),
         Q!("    sub             " "sp, sp, # (" NSPACE!() "+ 0)"),
 
-        // Save the return pointer for the end so we can overwrite x0 later
-
         Q!("    mov             " res!() ", x0"),
-
-        // Copy the prime and input into the main f and g variables respectively.
-        // Make sure x is reduced so that g <= f as assumed in the bound proof.
 
         Q!("    mov             " "x10, #0x00000000ffffffff"),
         Q!("    mov             " "x11, #0xffffffff00000000"),
@@ -901,13 +822,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    stp             " "x6, x7, [" g!() "+ 4 * " N!() "]"),
         Q!("    str             " "xzr, [" g!() "+ 6 * " N!() "]"),
 
-        // Also maintain reduced < 2^384 vector [u,v] such that
-        // [f,g] == x * 2^{5*i-75} * [u,v] (mod p_384)
-        // starting with [p_384,x] == x * 2^{5*0-75} * [0,2^75] (mod p_384)
-        // The weird-looking 5*i modifications come in because we are doing
-        // 64-bit word-sized Montgomery reductions at each stage, which is
-        // 5 bits more than the 59-bit requirement to keep things stable.
-
         Q!("    stp             " "xzr, xzr, [" u!() "]"),
         Q!("    stp             " "xzr, xzr, [" u!() "+ 2 * " N!() "]"),
         Q!("    stp             " "xzr, xzr, [" u!() "+ 4 * " N!() "]"),
@@ -917,17 +831,11 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    stp             " "xzr, xzr, [" v!() "+ 2 * " N!() "]"),
         Q!("    stp             " "xzr, xzr, [" v!() "+ 4 * " N!() "]"),
 
-        // Start of main loop. We jump into the middle so that the divstep
-        // portion is common to the special fifteenth iteration after a uniform
-        // first 14.
-
         Q!("    mov             " i!() ", #15"),
         Q!("    mov             " d!() ", #1"),
         Q!("    b               " Label!("Lbignum_inv_p384_midloop", 2, After)),
 
         Q!(Label!("Lbignum_inv_p384_loop", 3) ":"),
-
-        // Separate the matrix elements into sign-magnitude pairs
 
         Q!("    cmp             " m00!() ", xzr"),
         Q!("    csetm           " s00!() ", mi"),
@@ -945,10 +853,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    csetm           " s11!() ", mi"),
         Q!("    cneg            " m11!() ", " m11!() ", mi"),
 
-        // Adjust the initial values to allow for complement instead of negation
-        // This initial offset is the same for [f,g] and [u,v] compositions.
-        // Save it in stable registers for the [u,v] part and do [f,g] first.
-
         Q!("    and             " "x0, " m00!() ", " s00!()),
         Q!("    and             " "x1, " m01!() ", " s01!()),
         Q!("    add             " car0!() ", x0, x1"),
@@ -956,13 +860,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    and             " "x0, " m10!() ", " s10!()),
         Q!("    and             " "x1, " m11!() ", " s11!()),
         Q!("    add             " car1!() ", x0, x1"),
-
-        // Now the computation of the updated f and g values. This maintains a
-        // 2-word carry between stages so we can conveniently insert the shift
-        // right by 59 before storing back, and not overwrite digits we need
-        // again of the old f and g values.
-        //
-        // Digit 0 of [f,g]
 
         Q!("    ldr             " "x7, [" f!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
@@ -987,8 +884,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    umulh           " "x1, x1, " m11!()),
         Q!("    adds            " "x5, x5, x0"),
         Q!("    adc             " "x3, x3, x1"),
-
-        // Digit 1 of [f,g]
 
         Q!("    ldr             " "x7, [" f!() "+ " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
@@ -1018,8 +913,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    extr            " "x5, x3, x5, #59"),
         Q!("    str             " "x5, [" g!() "]"),
 
-        // Digit 2 of [f,g]
-
         Q!("    ldr             " "x7, [" f!() "+ 2 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
         Q!("    mul             " "x0, x1, " m00!()),
@@ -1047,8 +940,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    adc             " "x2, x2, x1"),
         Q!("    extr            " "x3, x4, x3, #59"),
         Q!("    str             " "x3, [" g!() "+ " N!() "]"),
-
-        // Digit 3 of [f,g]
 
         Q!("    ldr             " "x7, [" f!() "+ 3 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
@@ -1078,8 +969,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    extr            " "x4, x2, x4, #59"),
         Q!("    str             " "x4, [" g!() "+ 2 * " N!() "]"),
 
-        // Digit 4 of [f,g]
-
         Q!("    ldr             " "x7, [" f!() "+ 4 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
         Q!("    mul             " "x0, x1, " m00!()),
@@ -1107,8 +996,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    adc             " "x5, x5, x1"),
         Q!("    extr            " "x2, x6, x2, #59"),
         Q!("    str             " "x2, [" g!() "+ 3 * " N!() "]"),
-
-        // Digits 5 and 6 of [f,g]
 
         Q!("    ldr             " "x7, [" f!() "+ 5 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
@@ -1160,12 +1047,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    asr             " "x4, x4, #59"),
         Q!("    str             " "x4, [" g!() "+ 6 * " N!() "]"),
 
-        // Now the computation of the updated u and v values and their
-        // Montgomery reductions. A very similar accumulation except that
-        // the top words of u and v are unsigned and we don't shift.
-        //
-        // Digit 0 of [u,v]
-
         Q!("    ldr             " "x7, [" u!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
         Q!("    mul             " "x0, x1, " m00!()),
@@ -1191,8 +1072,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    adds            " "x5, x5, x0"),
         Q!("    str             " "x5, [" v!() "]"),
         Q!("    adc             " "x3, x3, x1"),
-
-        // Digit 1 of [u,v]
 
         Q!("    ldr             " "x7, [" u!() "+ " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
@@ -1220,8 +1099,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    str             " "x3, [" v!() "+ " N!() "]"),
         Q!("    adc             " "x4, x4, x1"),
 
-        // Digit 2 of [u,v]
-
         Q!("    ldr             " "x7, [" u!() "+ 2 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
         Q!("    mul             " "x0, x1, " m00!()),
@@ -1247,8 +1124,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    adds            " "x4, x4, x0"),
         Q!("    str             " "x4, [" v!() "+ 2 * " N!() "]"),
         Q!("    adc             " "x2, x2, x1"),
-
-        // Digit 3 of [u,v]
 
         Q!("    ldr             " "x7, [" u!() "+ 3 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
@@ -1276,8 +1151,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    str             " "x2, [" v!() "+ 3 * " N!() "]"),
         Q!("    adc             " "x6, x6, x1"),
 
-        // Digit 4 of [u,v]
-
         Q!("    ldr             " "x7, [" u!() "+ 4 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
         Q!("    mul             " "x0, x1, " m00!()),
@@ -1303,8 +1176,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    adds            " "x6, x6, x0"),
         Q!("    str             " "x6, [" v!() "+ 4 * " N!() "]"),
         Q!("    adc             " "x5, x5, x1"),
-
-        // Digits 5 and 6 of [u,v] (top is unsigned)
 
         Q!("    ldr             " "x7, [" u!() "+ 5 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
@@ -1342,8 +1213,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    adc             " "x4, x4, x1"),
         Q!("    str             " "x4, [" v!() "+ 6 * " N!() "]"),
 
-        // Montgomery reduction of u
-
         Q!("    ldp             " "x0, x1, [" u!() "]"),
         Q!("    ldp             " "x2, x3, [" u!() "+ 16]"),
         Q!("    ldp             " "x4, x5, [" u!() "+ 32]"),
@@ -1352,8 +1221,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    stp             " "x1, x2, [" u!() "]"),
         Q!("    stp             " "x3, x4, [" u!() "+ 16]"),
         Q!("    stp             " "x5, x6, [" u!() "+ 32]"),
-
-        // Montgomery reduction of v
 
         Q!("    ldp             " "x0, x1, [" v!() "]"),
         Q!("    ldp             " "x2, x3, [" v!() "+ 16]"),
@@ -1372,32 +1239,14 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         divstep59!(),
         Q!("    mov             " d!() ", x1"),
 
-        // Next iteration
-
         Q!("    subs            " i!() ", " i!() ", #1"),
         Q!("    bne             " Label!("Lbignum_inv_p384_loop", 3, Before)),
-
-        // The 15th and last iteration does not need anything except the
-        // u value and the sign of f; the latter can be obtained from the
-        // lowest word of f. So it's done differently from the main loop.
-        // Find the sign of the new f. For this we just need one digit
-        // since we know (for in-scope cases) that f is either +1 or -1.
-        // We don't explicitly shift right by 59 either, but looking at
-        // bit 63 (or any bit >= 60) of the unshifted result is enough
-        // to distinguish -1 from +1; this is then made into a mask.
 
         Q!("    ldr             " "x0, [" f!() "]"),
         Q!("    ldr             " "x1, [" g!() "]"),
         Q!("    mul             " "x0, x0, " m00!()),
         Q!("    madd            " "x1, x1, " m01!() ", x0"),
         Q!("    asr             " "x0, x1, #63"),
-
-        // Now separate out the matrix into sign-magnitude pairs
-        // and adjust each one based on the sign of f.
-        //
-        // Note that at this point we expect |f|=1 and we got its
-        // sign above, so then since [f,0] == x * [u,v] (mod p_384)
-        // we want to flip the sign of u according to that of f.
 
         Q!("    cmp             " m00!() ", xzr"),
         Q!("    csetm           " s00!() ", mi"),
@@ -1419,13 +1268,9 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    cneg            " m11!() ", " m11!() ", mi"),
         Q!("    eor             " s11!() ", " s11!() ", x0"),
 
-        // Adjust the initial value to allow for complement instead of negation
-
         Q!("    and             " "x0, " m00!() ", " s00!()),
         Q!("    and             " "x1, " m01!() ", " s01!()),
         Q!("    add             " car0!() ", x0, x1"),
-
-        // Digit 0 of [u]
 
         Q!("    ldr             " "x7, [" u!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
@@ -1441,8 +1286,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    str             " "x4, [" u!() "]"),
         Q!("    adc             " "x2, x2, x1"),
 
-        // Digit 1 of [u]
-
         Q!("    ldr             " "x7, [" u!() "+ " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
         Q!("    mul             " "x0, x1, " m00!()),
@@ -1456,8 +1299,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    adds            " "x2, x2, x0"),
         Q!("    str             " "x2, [" u!() "+ " N!() "]"),
         Q!("    adc             " "x6, x6, x1"),
-
-        // Digit 2 of [u]
 
         Q!("    ldr             " "x7, [" u!() "+ 2 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
@@ -1473,8 +1314,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    str             " "x6, [" u!() "+ 2 * " N!() "]"),
         Q!("    adc             " "x5, x5, x1"),
 
-        // Digit 3 of [u]
-
         Q!("    ldr             " "x7, [" u!() "+ 3 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
         Q!("    mul             " "x0, x1, " m00!()),
@@ -1489,8 +1328,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    str             " "x5, [" u!() "+ 3 * " N!() "]"),
         Q!("    adc             " "x3, x3, x1"),
 
-        // Digit 4 of [u]
-
         Q!("    ldr             " "x7, [" u!() "+ 4 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
         Q!("    mul             " "x0, x1, " m00!()),
@@ -1504,8 +1341,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    adds            " "x3, x3, x0"),
         Q!("    str             " "x3, [" u!() "+ 4 * " N!() "]"),
         Q!("    adc             " "x4, x4, x1"),
-
-        // Digits 5 and 6 of [u] (top is unsigned)
 
         Q!("    ldr             " "x7, [" u!() "+ 5 * " N!() "]"),
         Q!("    eor             " "x1, x7, " s00!()),
@@ -1525,9 +1360,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    str             " "x4, [" u!() "+ 5 * " N!() "]"),
         Q!("    adc             " "x2, x2, x1"),
         Q!("    str             " "x2, [" u!() "+ 6 * " N!() "]"),
-
-        // Montgomery reduction of u. This needs to be strict not "almost"
-        // so it is followed by an optional subtraction of p_384
 
         Q!("    ldp             " "x10, x0, [" u!() "]"),
         Q!("    ldp             " "x1, x2, [" u!() "+ 16]"),
@@ -1553,13 +1385,9 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    csel            " "x4, x4, x14, cc"),
         Q!("    csel            " "x5, x5, x15, cc"),
 
-        // Store it back to the final output
-
         Q!("    stp             " "x0, x1, [" res!() "]"),
         Q!("    stp             " "x2, x3, [" res!() ", #16]"),
         Q!("    stp             " "x4, x5, [" res!() ", #32]"),
-
-        // Restore stack and registers
 
         Q!("    add             " "sp, sp, # (" NSPACE!() "+ 0)"),
         Q!("    ldp             " "x23, x24, [sp], #16"),
@@ -1567,7 +1395,6 @@ pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    ldp             " "x19, x20, [sp], #16"),
         inout("x0") z.as_mut_ptr() => _,
         inout("x1") x.as_ptr() => _,
-        // clobbers
         out("v0") _,
         out("v1") _,
         out("v2") _,

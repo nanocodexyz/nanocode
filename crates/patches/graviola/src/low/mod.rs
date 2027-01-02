@@ -1,11 +1,7 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 #[macro_use]
 mod macros;
 
 pub(crate) mod ct;
-
 
 mod generic {
     pub(super) mod blockwise;
@@ -32,7 +28,6 @@ pub(crate) use generic::ct_equal::ct_equal;
 pub(crate) use generic::poly1305;
 pub(crate) use generic::zeroise::{zeroise, zeroise_value};
 pub(crate) use posint::{PosInt, SecretPosInt};
-
 
 #[cfg(target_arch = "x86_64")]
 mod x86_64;

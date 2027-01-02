@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2026.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 #[inline]
 pub(crate) fn sha3_keccak4_f1600(a: &mut [[u64; 25]; 4], rc: &[u64; 24]) {
     super::sha3_keccak4_f1600_alt::sha3_keccak4_f1600(a, rc, &RHO8, &RHO56);

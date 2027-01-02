@@ -1,23 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Given table: uint64_t[height*width], copy table[idx*width...(idx+1)*width-1]
-// into z[0..width-1].
-//
-//    extern void bignum_copy_row_from_table
-//     (uint64_t *z, const uint64_t *table, uint64_t height, uint64_t width,
-//      uint64_t idx);
-//
-// Standard x86-64 ABI: RDI = z, RSI = table, RDX = height, RCX = width,
-//                      R8 = idx
-// Microsoft x64 ABI:   RCX = z, RDX = table, R8 = height, R9 = width,
-//                      [RSP+40] = idx
-// ----------------------------------------------------------------------------
 
 macro_rules! z {
     () => {
@@ -56,9 +38,6 @@ macro_rules! j {
     };
 }
 
-/// Given table: uint64_t[height*width], copy table[idx*width...(idx+1)*width-1]
-///
-/// into z[0..width-1].
 pub(crate) fn bignum_copy_row_from_table(
     z: &mut [u64],
     table: &[u64],
@@ -95,8 +74,6 @@ pub(crate) fn bignum_copy_row_from_table(
         Q!(Label!("Lbignum_copy_row_from_table_innerloop", 5) ":"),
         Q!("    xor             " "r11, r11"),
         Q!("    cmp             " i!() ", " idx!()),
-        // cmov always read the memory address
-        // https://stackoverflow.com/a/54050427
         Q!("    cmove           " "r11, [rax + 8 * " j!() "]"),
         Q!("    or              " "[" z!() "+ 8 * " j!() "], r11"),
 
@@ -117,7 +94,6 @@ pub(crate) fn bignum_copy_row_from_table(
         inout("rdx") height => _,
         inout("rcx") width => _,
         inout("r8") index => _,
-        // clobbers
         out("r10") _,
         out("r11") _,
         out("r9") _,

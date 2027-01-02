@@ -1,32 +1,11 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Point doubling on NIST curve P-256 in Montgomery-Jacobian coordinates
-//
-//    extern void p256_montjdouble_alt(uint64_t p3[static 12],
-//                                     const uint64_t p1[static 12]);
-//
-// Does p3 := 2 * p1 where all points are regarded as Jacobian triples with
-// each coordinate in the Montgomery domain, i.e. x' = (2^256 * x) mod p_256.
-// A Jacobian triple (x',y',z') represents affine point (x/z^2,y/z^3).
-//
-// Standard ARM ABI: X0 = p3, X1 = p1
-// ----------------------------------------------------------------------------
-
-// Size of individual field elements
 
 macro_rules! NUMSIZE {
     () => {
         "32"
     };
 }
-
-// Stable homes for input arguments during main code sequence
 
 macro_rules! input_z {
     () => {
@@ -39,8 +18,6 @@ macro_rules! input_x {
     };
 }
 
-// Pointer-offset pairs for inputs and outputs
-
 macro_rules! x_1 { () => { Q!(input_x!() ", #0") } }
 macro_rules! y_1 { () => { Q!(input_x!() ", # " NUMSIZE!()) } }
 macro_rules! z_1 { () => { Q!(input_x!() ", # (2 * " NUMSIZE!() ")") } }
@@ -48,9 +25,6 @@ macro_rules! z_1 { () => { Q!(input_x!() ", # (2 * " NUMSIZE!() ")") } }
 macro_rules! x_3 { () => { Q!(input_z!() ", #0") } }
 macro_rules! y_3 { () => { Q!(input_z!() ", # " NUMSIZE!()) } }
 macro_rules! z_3 { () => { Q!(input_z!() ", # (2 * " NUMSIZE!() ")") } }
-
-// Pointer-offset pairs for temporaries, with some aliasing
-// #NSPACE is the total stack needed for these temporaries
 
 macro_rules! z2 { () => { Q!("sp, # (" NUMSIZE!() "* 0)") } }
 macro_rules! y4 { () => { Q!("sp, # (" NUMSIZE!() "* 0)") } }
@@ -69,8 +43,6 @@ macro_rules! x4p { () => { Q!("sp, # (" NUMSIZE!() "* 5)") } }
 macro_rules! d { () => { Q!("sp, # (" NUMSIZE!() "* 5)") } }
 
 macro_rules! NSPACE { () => { Q!(NUMSIZE!() "* 6") } }
-
-// Corresponds exactly to bignum_montmul_p256_alt except registers
 
 macro_rules! montmul_p256 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -190,8 +162,6 @@ macro_rules! montmul_p256 {
     )}
 }
 
-// Corresponds exactly to bignum_montsqr_p256_alt
-
 macro_rules! montsqr_p256 {
     ($P0:expr, $P1:expr) => { Q!(
         "ldp x2, x3, [" $P1 "];\n"
@@ -288,8 +258,6 @@ macro_rules! montsqr_p256 {
     )}
 }
 
-// Corresponds exactly to bignum_sub_p256
-
 macro_rules! sub_p256 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
         "ldp x5, x6, [" $P1 "];\n"
@@ -311,8 +279,6 @@ macro_rules! sub_p256 {
         "stp x7, x8, [" $P0 "+ 16]"
     )}
 }
-
-// Corresponds exactly to bignum_add_p256
 
 macro_rules! add_p256 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -344,8 +310,6 @@ macro_rules! add_p256 {
     )}
 }
 
-// A weak version of add that only guarantees sum in 4 digits
-
 macro_rules! weakadd_p256 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
         "ldp x5, x6, [" $P1 "];\n"
@@ -367,10 +331,6 @@ macro_rules! weakadd_p256 {
         "stp x7, x8, [" $P0 "+ 16]"
     )}
 }
-
-// P0 = C * P1 - D * P2 computed as D * (p_256 - P2) + C * P1
-// Quotient estimation is done just as q = h + 1 as in bignum_triple_p256
-// This also applies to the other functions following.
 
 macro_rules! cmsub_p256 {
     ($P0:expr, $C:expr, $P1:expr, $D:expr, $P2:expr) => { Q!(
@@ -438,13 +398,6 @@ macro_rules! cmsub_p256 {
     )}
 }
 
-// P0 = 4 * P1 - P2, by direct subtraction of P2; the method
-// in bignum_cmul_p256 etc. for quotient estimation still
-// works when the value to be reduced is negative, as
-// long as it is  > -p_256, which is the case here. The
-// actual accumulation of q * p_256 is done a bit differently
-// so it works for the q = 0 case.
-
 macro_rules! cmsub41_p256 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
         "ldp x1, x2, [" $P1 "];\n"
@@ -481,8 +434,6 @@ macro_rules! cmsub41_p256 {
         "stp x2, x3, [" $P0 "+ 16]"
     )}
 }
-
-// P0 = 3 * P1 - 8 * P2, computed as (p_256 - P2) << 3 + 3 * P1
 
 macro_rules! cmsub38_p256 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -543,84 +494,45 @@ macro_rules! cmsub38_p256 {
     )}
 }
 
-/// Point doubling on NIST curve P-256 in Montgomery-Jacobian coordinates
-///
-///
-/// Does p3 := 2 * p1 where all points are regarded as Jacobian triples with
-/// each coordinate in the Montgomery domain, i.e. x' = (2^256 * x) mod p_256.
-/// A Jacobian triple (x',y',z') represents affine point (x/z^2,y/z^3).
 pub(crate) fn p256_montjdouble(p3: &mut [u64; 12], p1: &[u64; 12]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
 
-        // Make room on stack for temporary variables
-
         Q!("    sub             " "sp, sp, # (" NSPACE!() "+ 0)"),
-
-        // Move the input arguments to stable places
 
         Q!("    mov             " input_z!() ", x0"),
         Q!("    mov             " input_x!() ", x1"),
 
-        // Main code, just a sequence of basic field operations
-
-        // z2 = z^2
-        // y2 = y^2
-
         montsqr_p256!(z2!(), z_1!()),
         montsqr_p256!(y2!(), y_1!()),
-
-        // x2p = x^2 - z^4 = (x + z^2) * (x - z^2)
 
         sub_p256!(t2!(), x_1!(), z2!()),
         weakadd_p256!(t1!(), x_1!(), z2!()),
         montmul_p256!(x2p!(), t1!(), t2!()),
 
-        // t1 = y + z
-        // xy2 = x * y^2
-        // x4p = x2p^2
-
         add_p256!(t1!(), y_1!(), z_1!()),
         montmul_p256!(xy2!(), x_1!(), y2!()),
         montsqr_p256!(x4p!(), x2p!()),
 
-        // t1 = (y + z)^2
-
         montsqr_p256!(t1!(), t1!()),
-
-        // d = 12 * xy2 - 9 * x4p
-        // t1 = y^2 + 2 * y * z
 
         cmsub_p256!(d!(), "12", xy2!(), "9", x4p!()),
         sub_p256!(t1!(), t1!(), z2!()),
 
-        // y4 = y^4
-
         montsqr_p256!(y4!(), y2!()),
-
-        // dx2 = d * x2p
 
         montmul_p256!(dx2!(), d!(), x2p!()),
 
-        // z_3' = 2 * y * z
-
         sub_p256!(z_3!(), t1!(), y2!()),
-
-        // x' = 4 * xy2 - d
 
         cmsub41_p256!(x_3!(), xy2!(), d!()),
 
-        // y' = 3 * dx2 - 8 * y4
-
         cmsub38_p256!(y_3!(), dx2!(), y4!()),
-
-        // Restore stack and return
 
         Q!("    add             " "sp, sp, # (" NSPACE!() "+ 0)"),
         inout("x0") p3.as_mut_ptr() => _,
         inout("x1") p1.as_ptr() => _,
-        // clobbers
         out("x10") _,
         out("x11") _,
         out("x12") _,

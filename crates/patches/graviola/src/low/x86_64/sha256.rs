@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use core::arch::x86_64::*;
 
 pub(in crate::low) fn sha256_compress_blocks_shaext(
@@ -10,15 +7,12 @@ pub(in crate::low) fn sha256_compress_blocks_shaext(
 ) {
     debug_assert!(blocks.len().is_multiple_of(64));
     // SAFETY: `_token` proves the caller checked the `sha` feature;
-    // this crate requires the `sse4.1` and `ssse3` features
     unsafe { sha256(state, blocks) }
 }
 
 macro_rules! k {
     ($k:literal) => {
         // SAFETY: `$k` is a compile-time constant and results in a valid index
-        // into the const table `K`.  `K` has proper alignment for this aligned
-        // load.
         unsafe { _mm_load_si128(K.0.as_ptr().add($k * 4).cast()) }
     };
 }

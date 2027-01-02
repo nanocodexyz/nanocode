@@ -1,37 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2017-2024 The OpenSSL Project Authors
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0
-
-// Written by Andy Polyakov, @dot-asm, initially for use in the OpenSSL
-// project.
-
-// ----------------------------------------------------------------------------
-// Keccak-f1600 permutation for SHA3
-// Input a[25], rc[24]; output a[25]
-//
-// Keccak-f1600 permutation operation is at the core of SHA3 and SHAKE
-// and is fully specified here:
-//
-//   https://keccak.team/files/Keccak-reference-3.0.pdf
-//
-//    extern void sha3_keccak_f1600(uint64_t a[25], const uint64_t rc[24]);
-//
-// Standard x86-64 ABI: RDI = a, RSI = rc
-// Microsoft x64 ABI:   RCX = a, RDX = rc
-// ----------------------------------------------------------------------------
-
-/// Keccak-f1600 permutation for SHA3
-///
-/// Input a[25], rc[24]; output a[25]
-///
-/// Keccak-f1600 permutation operation is at the core of SHA3 and SHAKE
-/// and is fully specified here:
-///
-///   https://keccak.team/files/Keccak-reference-3.0.pdf
 pub(crate) fn sha3_keccak_f1600(a: &mut [u64; 25], rc: &[u64; 24]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe { sha3_keccak_f1600_assembly(a.as_mut_ptr(), rc.as_ptr()) };

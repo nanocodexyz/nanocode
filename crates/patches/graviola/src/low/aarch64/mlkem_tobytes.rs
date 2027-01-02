@@ -1,39 +1,11 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Pack ML-KEM polynomial coefficients as 12-bit numbers
-// Input a[256] (signed 16-bit words); output r[384] (bytes)
-//
-// This accepts an array of 256 16-bit numbers assumed to be in the range
-// 0 <= a[i] < 2^12 (typically they will be < 3329, the ML-KEM prime).
-// It packs them into the output array as 12-bit unsigned numbers.
-//
-// extern void mlkem_tobytes(uint8_t r[static 384],const int16_t a[static 256]);
-//
-// Standard ARM ABI: X0 = r, X1 = a
-// ----------------------------------------------------------------------------
-
-/// Pack ML-KEM polynomial coefficients as 12-bit numbers
-///
-/// Input a[256] (signed 16-bit words); output r[384] (bytes)
-///
-/// This accepts an array of 256 16-bit numbers assumed to be in the range
-/// 0 <= a[i] < 2^12 (typically they will be < 3329, the ML-KEM prime).
-/// It packs them into the output array as 12-bit unsigned numbers.
 pub(crate) fn mlkem_tobytes(r: &mut [u8; 384], a: &[i16; 256]) {
     debug_assert!((a.as_ptr() as usize).is_multiple_of(32));
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
-
-        // This code is essentially a verbatim copy of the mlkem-native version
-        // https://github.com/pq-code-package/mlkem-native/blob/main/mlkem/native/aarch64/src/poly_tobytes_asm.S
 
         Q!("    mov             " "x2, #0x10"),
         Q!("    ldr             " "q6, [x1], #0x20"),
@@ -124,7 +96,6 @@ pub(crate) fn mlkem_tobytes(r: &mut [u8; 384], a: &[i16; 256]) {
         Q!("    st3             " "{{ v22.8b, v23.8b, v24.8b }}, [x0], #24"),
         inout("x0") r.as_mut_ptr() => _,
         inout("x1") a.as_ptr() => _,
-        // clobbers
         out("v1") _,
         out("v17") _,
         out("v18") _,

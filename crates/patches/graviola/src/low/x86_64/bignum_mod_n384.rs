@@ -1,21 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Reduce modulo group order, z := x mod n_384
-// Input x[6]; output z[6]
-//
-//    extern void bignum_mod_n384_6(uint64_t z[static 6], const uint64_t x[static 6]);
-//
-// Reduction is modulo the group order of the NIST curve P-384.
-//
-// Standard x86-64 ABI: RDI = z, RSI = x
-// Microsoft x64 ABI:   RCX = z, RDX = x
-// ----------------------------------------------------------------------------
 
 macro_rules! z {
     () => {
@@ -65,27 +49,18 @@ macro_rules! a {
     };
 }
 
-// Re-use the input pointer as a temporary once we're done
-
 macro_rules! c {
     () => {
         "rsi"
     };
 }
 
-/// Reduce modulo group order, z := x mod n_384
-///
-/// Input x[6]; output z[6]
-///
-/// Reduction is modulo the group order of the NIST curve P-384.
 pub(crate) fn bignum_mod_n384(z: &mut [u64; 6], x: &[u64; 6]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
 
         Q!("    endbr64         " ),
-
-        // Load the input and compute x + (2^384 - n_384)
 
         Q!("    mov             " a!() ", 0x1313e695333ad68d"),
         Q!("    mov             " d0!() ", [" x!() "]"),
@@ -101,22 +76,12 @@ pub(crate) fn bignum_mod_n384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    mov             " d5!() ", [" x!() "+ 40]"),
         Q!("    adc             " d5!() ", 0"),
 
-        // Now CF is set iff 2^384 <= x + (2^384 - n_384), i.e. iff n_384 <= x.
-        // Create a mask for the condition x < n. We now want to subtract the
-        // masked (2^384 - n_384), but because we're running out of registers
-        // without using a save-restore sequence, we need some contortions.
-        // Create the lowest digit (re-using a kept from above)
-
         Q!("    sbb             " c!() ", " c!()),
         Q!("    not             " c!()),
         Q!("    and             " a!() ", " c!()),
 
-        // Do the first digit of addition and writeback
-
         Q!("    sub             " d0!() ", " a!()),
         Q!("    mov             " "[" z!() "], " d0!()),
-
-        // Preserve carry chain and do the next digit
 
         Q!("    sbb             " d0!() ", " d0!()),
         Q!("    mov             " a!() ", 0xa7e5f24db74f5885"),
@@ -124,8 +89,6 @@ pub(crate) fn bignum_mod_n384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    neg             " d0!()),
         Q!("    sbb             " d1!() ", " a!()),
         Q!("    mov             " "[" z!() "+ 8], " d1!()),
-
-        // Preserve carry chain once more and do remaining digits
 
         Q!("    sbb             " d0!() ", " d0!()),
         Q!("    mov             " a!() ", 0x389cb27e0bc8d220"),
@@ -142,7 +105,6 @@ pub(crate) fn bignum_mod_n384(z: &mut [u64; 6], x: &[u64; 6]) {
 
         inout("rdi") z.as_mut_ptr() => _,
         inout("rsi") x.as_ptr() => _,
-        // clobbers
         out("r10") _,
         out("r11") _,
         out("r8") _,

@@ -1,58 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Scalar product of 3-element polynomial vectors in NTT domain, with mulcache
-// Inputs a[768], b[768], bt[384] (signed 16-bit words); output r[256] (signed 16-bit words)
-//
-// The inputs a and b are considered as 3-element vectors of linear
-// polynomials in the NTT domain (in Montgomery form), and the bt
-// argument an analogous 3-element vector of mulcaches for the bi:
-//
-//   a0 = a[0..255], a1 = a[256..511], a2 = a[512..767]
-//   b0 = b[0..255], b1 = b[256..511], b2 = b[512..767],
-//   bt0 = bt[0..127], bt1 = bt[128..255], bt2 = bt[256..383]
-//
-// Scalar multiplication of those 3-element vectors is performed,
-// with base multiplication in Fq[X]/(X^2-zeta^i'), with zeta^i'
-// being a power of zeta = 17, with i bit-reversed as used for NTTs,
-// making use of the mulcache for optimization.
-//
-// All input elements are assumed <= 2^12 and the bts are
-// assumed to be as computed by mlkem_mulcache_compute.
-//
-// extern void mlkem_basemul_k3
-//      (int16_t r[static 256],const int16_t a[static 768],
-//       const int16_t b[static 768], const int16_t bt[static 384]);
-//
-// Standard x86-64 ABI: RDI = r, RSI = a, RDX = b, RCX = bt
-// Microsoft x64 ABI:   RCX = r, RDX = a, R8 = b, R9 = bt
-// ----------------------------------------------------------------------------
-
-/// Scalar product of 3-element polynomial vectors in NTT domain, with mulcache
-///
-/// Inputs a[768], b[768], bt[384] (signed 16-bit words); output r[256] (signed 16-bit words)
-///
-/// The inputs a and b are considered as 3-element vectors of linear
-/// polynomials in the NTT domain (in Montgomery form), and the bt
-/// argument an analogous 3-element vector of mulcaches for the bi:
-///
-///   a0 = a[0..255], a1 = a[256..511], a2 = a[512..767]
-///   b0 = b[0..255], b1 = b[256..511], b2 = b[512..767],
-///   bt0 = bt[0..127], bt1 = bt[128..255], bt2 = bt[256..383]
-///
-/// Scalar multiplication of those 3-element vectors is performed,
-/// with base multiplication in Fq[X]/(X^2-zeta^i'), with zeta^i'
-/// being a power of zeta = 17, with i bit-reversed as used for NTTs,
-/// making use of the mulcache for optimization.
-///
-/// All input elements are assumed <= 2^12 and the bts are
-/// assumed to be as computed by mlkem_mulcache_compute.
 pub(crate) fn mlkem_basemul_k3(
     r: &mut [i16; 256],
     a: &[i16; 768],
@@ -788,7 +736,6 @@ pub(crate) fn mlkem_basemul_k3(
         inout("rsi") a.as_ptr() => _,
         inout("rdx") b.as_ptr() => _,
         inout("rcx") bt.as_ptr() => _,
-        // clobbers
         out("rax") _,
         out("zmm0") _,
         out("zmm1") _,

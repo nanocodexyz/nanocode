@@ -1,7 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-/// Multiplex between specialisations of `bignum_copy_row_from_table`
 #[inline]
 pub(crate) fn bignum_copy_row_from_table(
     z: &mut [u64],

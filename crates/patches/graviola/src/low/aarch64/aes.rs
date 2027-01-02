@@ -1,13 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-//
-// refs:
-// - https://documentation-service.arm.com/static/5f202270bb903e39c84d7ede
-// - https://documentation-service.arm.com/static/65fdad3c1bc22b03bca90781
-//   (sections C7.2.8, C7.2.10)
-//
-// cf. the x86_64 version, on which this one is based.
-
 use core::arch::aarch64::*;
 
 use crate::low;
@@ -18,9 +8,6 @@ pub(crate) enum AesKey {
 }
 
 impl AesKey {
-    /// Creates an AesKey.
-    ///
-    /// `key` must be 16 or 32 bytes in length (AES-192 not supported).
     pub(crate) fn new(key: &[u8]) -> Self {
         match key.len() {
             16 => Self::Aes128(AesKey128::new(key.try_into().unwrap())),
@@ -52,8 +39,6 @@ pub(crate) struct AesKey128 {
 
 impl AesKey128 {
     pub(crate) fn new(key: &[u8; 16]) -> Self {
-        // we do the key expansion in 32 bit words, then convert
-        // uint8x16_t as the final step.
         let mut rk32 = [0; (10 + 1) * 4];
         rk32[0] = u32::from_be_bytes(key[0..4].try_into().unwrap());
         rk32[1] = u32::from_be_bytes(key[4..8].try_into().unwrap());
@@ -106,10 +91,8 @@ impl AesKey256 {
         for r in 2..15 {
             let (prev, current) = &mut rk32[((r - 2) * 4)..((r + 1) * 4)].split_at_mut(8);
             if r & 1 == 1 {
-                // odd round
                 current[0] = sub_word(prev[7]) ^ prev[0];
             } else {
-                // even round
                 current[0] = sub_word(prev[7].rotate_left(8)) ^ (RCON[(r - 1) / 2] << 24) ^ prev[0];
             }
             current[1] = current[0] ^ prev[1];
@@ -148,9 +131,6 @@ fn sub_word(w: u32) -> u32 {
 
 #[target_feature(enable = "aes")]
 fn _sub_word(w: u32) -> u32 {
-    // we have the `aese` instruction, which is
-    // `sub_word(shift_rows(w), S)`. however, fortunately
-    // `shift_rows` is the identity for the first 32-bit word
 
     let t2 = vdupq_n_u32(w);
     let t2 = vreinterpretq_u8_u32(t2);

@@ -1,9 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// Once const generics is completed this should be able to be
-// done better that way.
-
 macro_rules! little_endian {
     ([u64; $N:literal], $fn_array_to:ident, $fn_slice_to:ident, $fn_to_bytes:ident) => {
         pub(crate) fn $fn_array_to(b: &[u8; $N * 8]) -> [u64; $N] {
@@ -60,7 +54,6 @@ macro_rules! big_endian {
         }
 
         pub(crate) fn $fn_slice_any_size_to(bytes: &[u8]) -> Option<[u64; $N]> {
-            // short circuit for correct lengths
             if let Ok(array) = bytes.try_into() {
                 return Some($fn_array_to(array));
             }
@@ -73,7 +66,6 @@ macro_rules! big_endian {
 
             fn remove_leading_zeroes(mut bytes: &[u8]) -> Option<[u64; $N]> {
                 loop {
-                    // remove the next leading zero
                     match bytes.split_first() {
                         Some((first, remain)) if *first == 0x00 => {
                             if let Ok(array) = remain.try_into() {

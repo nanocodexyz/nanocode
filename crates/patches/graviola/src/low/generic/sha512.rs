@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 macro_rules! CH {
     ($x:expr, $y:expr, $z:expr) => {
         ($x & $y) ^ (!$x & $z)
@@ -47,16 +44,9 @@ fn sha512_compress_block(state: &mut [u64; 8], block: &[u8]) {
     let mut g = state[6];
     let mut h = state[7];
 
-    // This is a 16-word window into the whole W array.
     let mut w: [u64; 16] = [0; 16];
 
     for t in 0..80 {
-        // For W[0..16] we process the input into W.
-        // For W[16..80] we compute the next W value:
-        //
-        // W[t] = SSIG1(W[t - 2]) + W[t - 7] + SSIG0(W[t - 15]) + W[t - 16];
-        //
-        // But all W indices are reduced mod 16 into our window.
         let w_t = if t < 16 {
             let w_t = u64::from_be_bytes(block[t * 8..(t + 1) * 8].try_into().unwrap());
             w[t] = w_t;

@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use super::asn1::pkix;
 use super::asn1::{self, Type};
 use crate::error::{Error, KeyFormatError};
@@ -8,19 +5,6 @@ use crate::error::{Error, KeyFormatError};
 pub(crate) struct Key<'a>(pkix::OneAsymmetricKey<'a>);
 
 impl<'a> Key<'a> {
-    /// Helper for decoding PKCS#8 key encodings.
-    ///
-    /// This decodes the given slice as a whole `OneAsymmetricKey`, and then:
-    ///
-    /// - ensures the version is 0 if the publicKey field is absent,
-    ///   or the version is 1 if the publicKey field is present.
-    /// - ensures the key algorithm is `algorithm`,
-    /// - ensures the parameters are `parameters`.
-    ///
-    /// The caller must then  validate and process the `private_key()` value.
-    ///
-    /// The caller may also validate and cross-check the `public_key()`, if present,
-    /// against the public key calculated from the private key.
     pub(crate) fn decode(
         slice: &'a [u8],
         algorithm: &asn1::ObjectId,
@@ -46,11 +30,6 @@ impl<'a> Key<'a> {
         Ok(Self(oak))
     }
 
-    /// Construct a PKCS#8 key encoding.
-    ///
-    /// If `public_key_encoding` is given, it is the bytes in the
-    /// `publicKey` BIT STRING and a PKCS#8 v2 object is returned.
-    /// Otherwise, a PKCS#8 v1 object is returned.
     pub(crate) fn construct(
         private_key_encoding: &'a [u8],
         public_key_encoding: Option<&'a [u8]>,
@@ -76,7 +55,6 @@ impl<'a> Key<'a> {
         })
     }
 
-    /// Writes the encoding into `output`, returning the used prefix.
     pub(crate) fn encode<'b>(&self, output: &'b mut [u8]) -> Result<&'b [u8], Error> {
         let len = self
             .0
@@ -86,17 +64,10 @@ impl<'a> Key<'a> {
         output.get(..len).ok_or(Error::WrongLength)
     }
 
-    /// Returns the slice that covers the `privateKey` `OCTET STRING` body.
-    ///
-    /// This can be decoded by the caller as the correct asn1 type.
     pub(crate) fn private_key(&self) -> &'a [u8] {
         self.0.privateKey.as_octets()
     }
 
-    /// Returns the slice that covers the `publicKey` `BIT STRING` body.
-    ///
-    /// This can be decoded by the caller as the correct asn1 type (or
-    /// used raw, depending on the type)
     pub(crate) fn public_key(&self) -> Option<&'a [u8]> {
         self.0.publicKey.inner().as_ref().map(|x| x.as_octets())
     }

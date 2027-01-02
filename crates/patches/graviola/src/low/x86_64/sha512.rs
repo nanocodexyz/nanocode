@@ -1,11 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// This is a port of the code in:
-// "Parallelizing message schedules to accelerate the
-// computations of hash functions", Shay Gueron and Vlad Krasnov,
-// 2012, <https://eprint.iacr.org/2012/067>
-
 use core::arch::x86_64::*;
 
 #[inline]
@@ -20,7 +12,6 @@ fn maj(x: u64, y: u64, z: u64) -> u64 {
 
 #[inline]
 fn bsig0(x: u64) -> u64 {
-    // equiv. x.rotate_right(28) ^ x.rotate_right(34) ^ x.rotate_right(39)
     let mut ret;
 
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
@@ -42,7 +33,6 @@ fn bsig0(x: u64) -> u64 {
 
 #[inline]
 fn bsig1(x: u64) -> u64 {
-    // equiv. x.rotate_right(14) ^ x.rotate_right(18) ^ x.rotate_right(41)
     let mut ret;
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
@@ -91,7 +81,6 @@ macro_rules! k {
     };
 }
 
-// the message scheduling round
 macro_rules! schedule_round {
     ($schedule:ident, $i:expr, $w1:ident, $w2:ident, $w3:ident, $w4:ident) => {
         let k = k!($i);
@@ -197,8 +186,6 @@ fn sha512_compress_4_blocks(state: &mut [u64; 8], block4: *const u64) {
     let mut w = [_mm256_setzero_si256(); 80];
     sha512_quad_message_schedule(&mut w, block4);
 
-    // keep intermediate state in ymm registers to reduce scalar register
-    // pressure
     // SAFETY: `state` is 8 x 64-bit words and readable
     let (save_abcd, save_efgh) = unsafe {
         (
@@ -207,7 +194,6 @@ fn sha512_compress_4_blocks(state: &mut [u64; 8], block4: *const u64) {
         )
     };
 
-    // block 1
     let mut a = _mm256_extract_epi64(save_abcd, 0) as u64;
     let mut b = _mm256_extract_epi64(save_abcd, 1) as u64;
     let mut c = _mm256_extract_epi64(save_abcd, 2) as u64;
@@ -236,7 +222,6 @@ fn sha512_compress_4_blocks(state: &mut [u64; 8], block4: *const u64) {
         _mm256_set_epi64x(h as i64, g as i64, f as i64, e as i64),
     );
 
-    // block 2
     let mut a = _mm256_extract_epi64(save_abcd, 0) as u64;
     let mut b = _mm256_extract_epi64(save_abcd, 1) as u64;
     let mut c = _mm256_extract_epi64(save_abcd, 2) as u64;
@@ -266,7 +251,6 @@ fn sha512_compress_4_blocks(state: &mut [u64; 8], block4: *const u64) {
         _mm256_set_epi64x(h as i64, g as i64, f as i64, e as i64),
     );
 
-    // block 3
     let mut a = _mm256_extract_epi64(save_abcd, 0) as u64;
     let mut b = _mm256_extract_epi64(save_abcd, 1) as u64;
     let mut c = _mm256_extract_epi64(save_abcd, 2) as u64;
@@ -296,7 +280,6 @@ fn sha512_compress_4_blocks(state: &mut [u64; 8], block4: *const u64) {
         _mm256_set_epi64x(h as i64, g as i64, f as i64, e as i64),
     );
 
-    // block 4
     let mut a = _mm256_extract_epi64(save_abcd, 0) as u64;
     let mut b = _mm256_extract_epi64(save_abcd, 1) as u64;
     let mut c = _mm256_extract_epi64(save_abcd, 2) as u64;
@@ -333,13 +316,6 @@ fn sha512_compress_4_blocks(state: &mut [u64; 8], block4: *const u64) {
     }
 }
 
-/// Reads 32 bytes of input from $block & byte swaps it
-///
-/// This is the first 16 terms of W.
-///
-/// Then adds the matching terms of K (dictated by $i, which should be 0..4).
-///
-/// Returns both W, and W+K
 macro_rules! input {
     ($block:ident, $i:literal) => {{
         // SAFETY: `$block` is 128 bytes, and `$i` is 0..4.
@@ -352,28 +328,16 @@ macro_rules! input {
     }};
 }
 
-/// Computes the next four terms of W schedule, and W+K.
-///
-/// $wm16 contains W[-16:-14], $wm12 contains W[-12:-8], etc.
 macro_rules! schedule {
     ($wm16:ident, $wm12:ident, $wm8:ident, $wm4:ident, $k:ident) => {{
-        // reminder: W[t] = SSIG1(W[t - 2]) + W[t - 7] + SSIG0(W[t - 15]) + W[t - 16];
-        //
-        // since we're computing this for four consecutive values of t, 0..4, we need:
-        //
-        // - W[t - 16]: W[-16, -15, -14, -13]
         let wm16_13 = $wm16;
 
-        // - W[t - 15]: W[-15, -14, -13, -12]
         let wm14_11 = _mm256_permute2x128_si256($wm16, $wm12, 0b0010_0001);
         let wm15_12 = _mm256_alignr_epi8(wm14_11, $wm16, 8);
 
-        // - W[t - 7]: W[-7, -6, -5, -4]
         let wm6_3 = _mm256_permute2x128_si256($wm8, $wm4, 0b0010_0001);
         let wm7_4 = _mm256_alignr_epi8(wm6_3, $wm8, 8);
 
-        // The W[t - 2] term is more complex: it is W[-2, -1] followed by the first
-        // two terms of this function.  That means we must compute this in two phases.
         let s0_wm15_12 = sigma_0(wm15_12);
         let w01xx = _mm256_permute4x64_epi64($wm4, 0b11_10_11_10);
         let s1_w01xx = sigma_1(w01xx);
@@ -381,7 +345,6 @@ macro_rules! schedule {
         let tmp = _mm256_add_epi64(wm7_4, tmp);
         let w01xx = _mm256_add_epi64(s1_w01xx, tmp);
 
-        // finally, compute w[2, 3] based on the new w[0, 1]
         let w0101 = _mm256_permute4x64_epi64(w01xx, 0b01_00_01_00);
         let s1_w0101 = sigma_1(w0101);
         let wxx23 = _mm256_add_epi64(s1_w0101, tmp);
@@ -392,15 +355,6 @@ macro_rules! schedule {
     }};
 }
 
-/// AVX2 SHA512 block compression.
-///
-/// This implementation uses the ideas in:
-/// <https://web.archive.org/web/20220121160101/https://www.intel.com/content/dam/www/public/us/en/documents/white-papers/fast-sha512-implementations-ia-processors-paper.pdf>
-/// specifically: we use AVX2 operations for message schedule,
-/// and scalar operations for round computation, interleaved.
-///
-/// That means we interleave computing four words of W, followed by
-/// four rounds.
 #[target_feature(enable = "avx,avx2,bmi2")]
 fn sha512_compress_block(state: &mut [u64; 8], block: &[u8]) {
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
@@ -425,7 +379,6 @@ fn sha512_compress_block(state: &mut [u64; 8], block: &[u8]) {
     round!(c, d, e, f, g, h, a, b, _mm256_extract_epi64(wk12_15, 2));
     round!(b, c, d, e, f, g, h, a, _mm256_extract_epi64(wk12_15, 3));
 
-    // window of 16 W values
     let (mut wm4, mut wm3, mut wm2, mut wm1) = (w0_3, w4_7, w8_11, w12_15);
 
     for t in (16..80).step_by(8) {
@@ -469,7 +422,6 @@ pub(in crate::low) fn sha512_compress_blocks(
     let mut iter4 = blocks.chunks_exact(512);
     for block4 in iter4.by_ref() {
         // SAFETY: `_token` proves caller checked cpu features for `bmi2`;
-        // `avx` and `avx2` required by crate.
         unsafe { sha512_compress_4_blocks(state, block4.as_ptr().cast()) };
     }
     let blocks = iter4.remainder();

@@ -1,34 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Canonical reduction of polynomial coefficients for ML-KEM
-// Input a[256] (signed 16-bit words); output a[256] (signed 16-bit words)
-//
-// This reduces each element of the 256-element array of 16-bit signed
-// integers modulo 3329 with the result being 0 <= r < 3329, in-place.
-// This is intended for use when that array represents polynomial
-// coefficients for ML-KEM, but that is not relevant to its operation.
-//
-// extern void mlkem_reduce(int16_t a[static 256]);
-//
-// Standard x86-64 ABI: RDI = a
-// Microsoft x64 ABI:   RCX = a
-// ----------------------------------------------------------------------------
-
-/// Canonical reduction of polynomial coefficients for ML-KEM
-///
-/// Input a[256] (signed 16-bit words); output a[256] (signed 16-bit words)
-///
-/// This reduces each element of the 256-element array of 16-bit signed
-/// integers modulo 3329 with the result being 0 <= r < 3329, in-place.
-/// This is intended for use when that array represents polynomial
-/// coefficients for ML-KEM, but that is not relevant to its operation.
 pub(crate) fn mlkem_reduce(a: &mut [i16; 256]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
@@ -36,18 +8,14 @@ pub(crate) fn mlkem_reduce(a: &mut [i16; 256]) {
 
         Q!("    endbr64         " ),
 
-        // Load 3329 (0x0D01) into all elements of ymm0:
         Q!("    mov             " "eax, 0x0D010D01"),
         Q!("    movd            " "xmm0, eax"),
         Q!("    vpbroadcastd    " "ymm0, xmm0"),
 
-        // Load 20159 (0x4EBF) into all elements of ymm1:
         Q!("    mov             " "eax, 0x4EBF4EBF"),
         Q!("    movd            " "xmm1, eax"),
         Q!("    vpbroadcastd    " "ymm1, xmm1"),
 
-        // We process 128 coefficients (8 ymm regs) at once.
-        // Reduce the fist 128 coefficients:
         Q!("    vmovdqa         " "ymm2, [rdi + 0x00]"),
         Q!("    vmovdqa         " "ymm3, [rdi + 0x20]"),
         Q!("    vmovdqa         " "ymm4, [rdi + 0x40]"),
@@ -132,7 +100,6 @@ pub(crate) fn mlkem_reduce(a: &mut [i16; 256]) {
         Q!("    vmovdqa         " "[rdi + 0xc0], ymm8"),
         Q!("    vmovdqa         " "[rdi + 0xe0], ymm9"),
 
-        // Reduce the second 128 coefficients:
         Q!("    vmovdqa         " "ymm2, [rdi + 0x100]"),
         Q!("    vmovdqa         " "ymm3, [rdi + 0x120]"),
         Q!("    vmovdqa         " "ymm4, [rdi + 0x140]"),
@@ -218,7 +185,6 @@ pub(crate) fn mlkem_reduce(a: &mut [i16; 256]) {
         Q!("    vmovdqa         " "[rdi + 0x1e0], ymm9"),
 
         inout("rdi") a.as_mut_ptr() => _,
-        // clobbers
         out("rax") _,
         out("zmm0") _,
         out("zmm1") _,

@@ -1,34 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Forward number-theoretic transform from ML-KEM
-// Input a[256], qdata[624] (all signed 16-bit words); output a[256] (signed 16-bit words).
-//
-// The transform is in-place with input and output a[256], with the output
-// in bitreversed order. The second parameter is expected to point to a
-// table of constants whose definitions can be found in the mlkem-native
-// repo or our "tests/test.c".
-//
-// extern void mlkem_ntt_x86(int16_t a[static 256], const int16_t qdata[static 624]);
-//
-// Standard x86-64 ABI: RDI = a, RSI = qdata
-// Microsoft x64 ABI:   RCX = a, RDX = qdata
-// ----------------------------------------------------------------------------
-
-/// Forward number-theoretic transform from ML-KEM
-///
-/// Input a[256], qdata[624] (all signed 16-bit words); output a[256] (signed 16-bit words).
-///
-/// The transform is in-place with input and output a[256], with the output
-/// in bitreversed order. The second parameter is expected to point to a
-/// table of constants whose definitions can be found in the mlkem-native
-/// repo or our "tests/test.c".
 pub(crate) fn mlkem_ntt(a: &mut [i16; 256], qdata: &[i16; 624]) {
     debug_assert!((a.as_mut_ptr() as usize).is_multiple_of(32));
     debug_assert!((qdata.as_ptr() as usize).is_multiple_of(32));
@@ -628,7 +600,6 @@ pub(crate) fn mlkem_ntt(a: &mut [i16; 256], qdata: &[i16; 624]) {
 
         inout("rdi") a.as_mut_ptr() => _,
         inout("rsi") qdata.as_ptr() => _,
-        // clobbers
         out("rax") _,
         out("zmm0") _,
         out("zmm10") _,

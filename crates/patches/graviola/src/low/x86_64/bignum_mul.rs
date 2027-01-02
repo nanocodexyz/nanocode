@@ -1,25 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Multiply z := x * y
-// Inputs x[m], y[n]; output z[k]
-//
-//    extern void bignum_mul(uint64_t k, uint64_t *z, uint64_t m, const uint64_t *x,
-//                           uint64_t n, const uint64_t *y);
-//
-// Does the "z := x * y" operation where x is m digits, y is n, result z is k.
-// Truncates the result in general unless k >= m + n
-//
-// Standard x86-64 ABI: RDI = k, RSI = z, RDX = m, RCX = x, R8 = n, R9 = y
-// Microsoft x64 ABI:   RCX = k, RDX = z, R8 = m, R9 = x, [RSP+40] = n, [RSP+48] = y
-// ----------------------------------------------------------------------------
-
-// These are actually right
 
 macro_rules! p {
     () => {
@@ -36,8 +16,6 @@ macro_rules! n {
         "r8"
     };
 }
-
-// These are not
 
 macro_rules! c {
     () => {
@@ -80,8 +58,6 @@ macro_rules! m {
     };
 }
 
-// These are always local scratch since multiplier result is in these
-
 macro_rules! a {
     () => {
         "rax"
@@ -93,12 +69,6 @@ macro_rules! d {
     };
 }
 
-/// Multiply z := x * y
-///
-/// Inputs x[m], y[n]; output z[k]
-///
-/// Does the "z := x * y" operation where x is m digits, y is n, result z is k.
-/// Truncates the result in general unless k >= m + n
 pub(crate) fn bignum_mul(z: &mut [u64], x: &[u64], y: &[u64]) {
     debug_assert!(z.len() >= x.len() + y.len());
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
@@ -128,8 +98,6 @@ unsafe extern "sysv64" fn bignum_mul_assembly(
 
         Q!("    endbr64         " ),
 
-        // We use too many registers, and also we need rax:rdx for multiplications
-
         Q!("    push            " "rbx"),
         Cfi!(".cfi_adjust_cfa_offset 8"),
         Cfi!(".cfi_rel_offset rbx, 0"),
@@ -150,30 +118,15 @@ unsafe extern "sysv64" fn bignum_mul_assembly(
         Cfi!(".cfi_rel_offset r15, 0"),
         Q!("    mov             " m!() ", rdx"),
 
-        // If the result size is zero, do nothing
-        // Note that even if either or both inputs has size zero, we can't
-        // just give up because we at least need to zero the output array
-        // If we did a multiply-add variant, however, then we could
-
         Q!("    test            " p!() ", " p!()),
         Q!("    jz              " Label!("Lbignum_mul_end", 2, After)),
-
-        // Set initial 2-part sum to zero (we zero c inside the body)
 
         Q!("    xor             " h!() ", " h!()),
         Q!("    xor             " l!() ", " l!()),
 
-        // Otherwise do outer loop k = 0 ... k = p - 1
-
         Q!("    xor             " k!() ", " k!()),
 
         Q!(Label!("Lbignum_mul_outerloop", 3) ":"),
-
-        // Zero our carry term first; we eventually want it and a zero is useful now
-        // Set a =  max 0 (k + 1 - n), i = min (k + 1) m
-        // This defines the range a <= j < i for the inner summation
-        // Note that since k < p < 2^64 we can assume k + 1 doesn't overflow
-        // And since we want to increment it anyway, we might as well do it now
 
         Q!("    xor             " c!() ", " c!()),
         Q!("    inc             " k!()),
@@ -185,10 +138,6 @@ unsafe extern "sysv64" fn bignum_mul_assembly(
         Q!("    mov             " i!() ", " m!()),
         Q!("    cmp             " k!() ", " m!()),
         Q!("    cmovc           " i!() ", " k!()),
-
-        // Turn i into a loop count, and skip things if it's <= 0
-        // Otherwise set up initial pointers x -> x0[a] and y -> y0[k - a]
-        // and then launch into the main inner loop, postdecrementing i
 
         Q!("    mov             " d!() ", " k!()),
         Q!("    sub             " d!() ", " i!()),

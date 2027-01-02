@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use core::fmt::Debug;
 use core::marker::PhantomData;
 use core::mem;
@@ -419,17 +416,6 @@ pub(crate) struct Integer<'a> {
 }
 
 impl<'a> Integer<'a> {
-    /// Returns a positive, zero, or negative ASN.1 integer.
-    ///
-    /// If `bytes` is empty or only consists of zero bytes,
-    /// then zero is returned.
-    ///
-    /// If the top bit of `bytes` is set, then a negative
-    /// number is returned, with any excess leading 0xff
-    /// bytes stripped.
-    ///
-    /// Otherwise, a positive number is returned, with any
-    /// excess leading 0x00 bytes stripped.
     pub(crate) fn new(mut bytes: &'a [u8]) -> Self {
         static ZERO: &[u8] = &[0];
 
@@ -456,20 +442,7 @@ impl<'a> Integer<'a> {
         }
     }
 
-    /// Returns a positive ASN.1 integer.
-    ///
-    /// `value` should be a big-endian aka. radix-256 integer.
-    ///
-    /// It may have leading zeroes, these are removed if needed.
-    ///
-    /// It may have the top bit set, this function will prepend
-    /// a zero byte if needed.
-    ///
-    /// The number of leading zeros is deemed a public property.
-    ///
-    /// `buffer` must be at least 1 octet larger than `magnitude`.
     pub(crate) fn new_positive(buffer: &'a mut [u8], mut value: &'_ [u8]) -> Self {
-        // strip leading zero bytes
         while !value.is_empty() && value[0] == 0x00 {
             value = &value[1..];
         }
@@ -509,17 +482,11 @@ impl<'a> Integer<'a> {
     }
 
     fn minimum_magnitude_check(twos_complement: &'a [u8]) -> Result<Self, Error> {
-        // ref. https://www.itu.int/ITU-T/studygroups/com17/languages/X.690-0207.pdf
 
-        // 8.3.1. "one or more octets"
         if twos_complement.is_empty() {
             return Err(Error::IntegerOutOfRange);
         }
 
-        // 8.3.2. "... more than one octet, then the bits of
-        // the first octet and bit 8 of the second octet
-        // a) shall not be ones; and
-        // b) shall not be zero"
         if let Some(first_two) = twos_complement.get(..2) {
             if first_two[0] == 0xff && first_two[1] & 0x80 == 0x80 {
                 return Err(Error::IntegerOutOfRange);

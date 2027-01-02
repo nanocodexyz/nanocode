@@ -1,32 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Pack ML-KEM polynomial coefficients as 12-bit numbers
-// Input a[256] (signed 16-bit words); output r[384] (bytes)
-//
-// This accepts an array of 256 16-bit numbers assumed to be in the range
-// 0 <= a[i] < 2^12 (typically they will be < 3329, the ML-KEM prime).
-// It packs them into the output array as 12-bit unsigned numbers.
-//
-// extern void mlkem_tobytes(uint8_t r[static 384],const int16_t a[static 256]);
-
-// Standard x86-64 ABI: RDI = r, RSI = a
-// Microsoft x64 ABI:   RCX = r, RDX = a
-// ----------------------------------------------------------------------------
-
-/// Pack ML-KEM polynomial coefficients as 12-bit numbers
-///
-/// Input a[256] (signed 16-bit words); output r[384] (bytes)
-///
-/// This accepts an array of 256 16-bit numbers assumed to be in the range
-/// 0 <= a[i] < 2^12 (typically they will be < 3329, the ML-KEM prime).
-/// It packs them into the output array as 12-bit unsigned numbers.
 pub(crate) fn mlkem_tobytes(r: &mut [u8; 384], a: &[i16; 256]) {
     debug_assert!((a.as_ptr() as usize).is_multiple_of(32));
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
@@ -173,7 +147,6 @@ pub(crate) fn mlkem_tobytes(r: &mut [u8; 384], a: &[i16; 256]) {
 
         inout("rdi") r.as_mut_ptr() => _,
         inout("rsi") a.as_ptr() => _,
-        // clobbers
         out("rax") _,
         out("zmm0") _,
         out("zmm10") _,

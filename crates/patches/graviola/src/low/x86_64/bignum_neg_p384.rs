@@ -1,19 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Negate modulo p_384, z := (-x) mod p_384, assuming x reduced
-// Input x[6]; output z[6]
-//
-//    extern void bignum_neg_p384(uint64_t z[static 6], const uint64_t x[static 6]);
-//
-// Standard x86-64 ABI: RDI = z, RSI = x
-// Microsoft x64 ABI:   RCX = z, RDX = x
-// ----------------------------------------------------------------------------
 
 macro_rules! z {
     () => {
@@ -63,18 +49,12 @@ macro_rules! n0short {
     };
 }
 
-/// Negate modulo p_384, z := (-x) mod p_384, assuming x reduced
-///
-/// Input x[6]; output z[6]
 pub(crate) fn bignum_neg_p384(z: &mut [u64; 6], x: &[u64; 6]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
 
         Q!("    endbr64         " ),
-
-        // Or together the input digits and create a bitmask q if this is nonzero, so
-        // that we avoid doing -0 = p_384 and hence maintain strict modular reduction
 
         Q!("    mov             " n0!() ", [" x!() "]"),
         Q!("    or              " n0!() ", [" x!() "+ 8]"),
@@ -87,8 +67,6 @@ pub(crate) fn bignum_neg_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    neg             " n0!()),
         Q!("    sbb             " q!() ", " q!()),
 
-        // Let [q;n4;n3;n2;n1;n0] = if q then p_384 else 0
-
         Q!("    mov             " n0short!() ", 0x00000000ffffffff"),
         Q!("    and             " n0!() ", " q!()),
         Q!("    mov             " n1!() ", 0xffffffff00000000"),
@@ -98,16 +76,12 @@ pub(crate) fn bignum_neg_p384(z: &mut [u64; 6], x: &[u64; 6]) {
         Q!("    mov             " n3!() ", " q!()),
         Q!("    mov             " n4!() ", " q!()),
 
-        // Do the subtraction
-
         Q!("    sub             " n0!() ", [" x!() "]"),
         Q!("    sbb             " n1!() ", [" x!() "+ 8]"),
         Q!("    sbb             " n2!() ", [" x!() "+ 16]"),
         Q!("    sbb             " n3!() ", [" x!() "+ 24]"),
         Q!("    sbb             " n4!() ", [" x!() "+ 32]"),
         Q!("    sbb             " q!() ", [" x!() "+ 40]"),
-
-        // Write back
 
         Q!("    mov             " "[" z!() "], " n0!()),
         Q!("    mov             " "[" z!() "+ 8], " n1!()),
@@ -118,7 +92,6 @@ pub(crate) fn bignum_neg_p384(z: &mut [u64; 6], x: &[u64; 6]) {
 
         inout("rdi") z.as_mut_ptr() => _,
         inout("rsi") x.as_ptr() => _,
-        // clobbers
         out("r10") _,
         out("r8") _,
         out("r9") _,

@@ -1,33 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Extended Montgomery reduce in 8-digit blocks, results in input-output buffer
-// Inputs z[2*k], m[k], w; outputs function return (extra result bit) and z[2*k]
-//
-//    extern uint64_t bignum_emontredc_8n(uint64_t k, uint64_t *z, const uint64_t *m,
-//                                        uint64_t w);
-//
-// Functionally equivalent to bignum_emontredc (see that file for more detail).
-// But in general assumes that the input k is a multiple of 8.
-// bignum_emontredc_8n is a vectorized version of
-// unopt/bignum_emontredc_8n_base.
-//
-// Standard ARM ABI: X0 = k, X1 = z, X2 = m, X3 = w, returns X0
-// ----------------------------------------------------------------------------
-
-/// Extended Montgomery reduce in 8-digit blocks, results in input-output buffer
-///
-/// Inputs z[2*k], m[k], w; outputs function return (extra result bit) and z[2*k]
-///
-/// Functionally equivalent to bignum_emontredc (see that file for more detail).
-/// But in general assumes that the input k is a multiple of 8.
-/// bignum_emontredc_8n is a vectorized version of
-/// unopt/bignum_emontredc_8n_base.
 pub(crate) fn bignum_emontredc_8n(z: &mut [u64], m: &[u64], w: u64) -> u64 {
     let ret: u64;
     debug_assert!(z.len() == m.len() * 2);
@@ -919,7 +892,6 @@ pub(crate) fn bignum_emontredc_8n(z: &mut [u64], m: &[u64], w: u64) -> u64 {
         inout("x1") z.as_mut_ptr() => _,
         inout("x2") m.as_ptr() => _,
         inout("x3") w => _,
-        // clobbers
         out("v0") _,
         out("v1") _,
         out("v16") _,

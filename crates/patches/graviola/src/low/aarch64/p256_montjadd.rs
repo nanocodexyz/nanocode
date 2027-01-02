@@ -1,33 +1,11 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Point addition on NIST curve P-256 in Montgomery-Jacobian coordinates
-//
-//    extern void p256_montjadd_alt(uint64_t p3[static 12],
-//                                  const uint64_t p1[static 12],
-//                                  const uint64_t p2[static 12]);
-//
-// Does p3 := p1 + p2 where all points are regarded as Jacobian triples with
-// each coordinate in the Montgomery domain, i.e. x' = (2^256 * x) mod p_256.
-// A Jacobian triple (x',y',z') represents affine point (x/z^2,y/z^3).
-//
-// Standard ARM ABI: X0 = p3, X1 = p1, X2 = p2
-// ----------------------------------------------------------------------------
-
-// Size of individual field elements
 
 macro_rules! NUMSIZE {
     () => {
         "32"
     };
 }
-
-// Stable homes for input arguments during main code sequence
 
 macro_rules! input_z {
     () => {
@@ -45,8 +23,6 @@ macro_rules! input_y {
     };
 }
 
-// Pointer-offset pairs for inputs and outputs
-
 macro_rules! x_1 { () => { Q!(input_x!() ", #0") } }
 macro_rules! y_1 { () => { Q!(input_x!() ", # " NUMSIZE!()) } }
 macro_rules! z_1 { () => { Q!(input_x!() ", # (2 * " NUMSIZE!() ")") } }
@@ -58,9 +34,6 @@ macro_rules! z_2 { () => { Q!(input_y!() ", # (2 * " NUMSIZE!() ")") } }
 macro_rules! x_3 { () => { Q!(input_z!() ", #0") } }
 macro_rules! y_3 { () => { Q!(input_z!() ", # " NUMSIZE!()) } }
 macro_rules! z_3 { () => { Q!(input_z!() ", # (2 * " NUMSIZE!() ")") } }
-
-// Pointer-offset pairs for temporaries, with some aliasing
-// #NSPACE is the total stack needed for these temporaries
 
 macro_rules! z1sq { () => { Q!("sp, # (" NUMSIZE!() "* 0)") } }
 macro_rules! ww { () => { Q!("sp, # (" NUMSIZE!() "* 0)") } }
@@ -87,8 +60,6 @@ macro_rules! resz { () => { Q!("sp, # (" NUMSIZE!() "* 5)") } }
 macro_rules! y1a { () => { Q!("sp, # (" NUMSIZE!() "* 6)") } }
 
 macro_rules! NSPACE { () => { Q!(NUMSIZE!() "* 7") } }
-
-// Corresponds to bignum_montmul_p256_alt except registers
 
 macro_rules! montmul_p256 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -208,8 +179,6 @@ macro_rules! montmul_p256 {
     )}
 }
 
-// Corresponds exactly to bignum_montsqr_p256_alt
-
 macro_rules! montsqr_p256 {
     ($P0:expr, $P1:expr) => { Q!(
         "ldp x2, x3, [" $P1 "];\n"
@@ -310,9 +279,6 @@ macro_rules! montsqr_p256 {
     )}
 }
 
-// Almost-Montgomery variant which we use when an input to other muls
-// with the other argument fully reduced (which is always safe).
-
 macro_rules! amontsqr_p256 {
     ($P0:expr, $P1:expr) => { Q!(
         "ldp x2, x3, [" $P1 "];\n"
@@ -411,8 +377,6 @@ macro_rules! amontsqr_p256 {
     )}
 }
 
-// Corresponds exactly to bignum_sub_p256
-
 macro_rules! sub_p256 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
         "ldp x5, x6, [" $P1 "];\n"
@@ -437,28 +401,16 @@ macro_rules! sub_p256 {
     )}
 }
 
-/// Point addition on NIST curve P-256 in Montgomery-Jacobian coordinates
-///
-///
-/// Does p3 := p1 + p2 where all points are regarded as Jacobian triples with
-/// each coordinate in the Montgomery domain, i.e. x' = (2^256 * x) mod p_256.
-/// A Jacobian triple (x',y',z') represents affine point (x/z^2,y/z^3).
 pub(crate) fn p256_montjadd(p3: &mut [u64; 12], p1: &[u64; 12], p2: &[u64; 12]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
-
-        // Make room on stack for temporary variables
-        // Move the input arguments to stable places
 
         Q!("    sub             " "sp, sp, # (" NSPACE!() "+ 0)"),
 
         Q!("    mov             " input_z!() ", x0"),
         Q!("    mov             " input_x!() ", x1"),
         Q!("    mov             " input_y!() ", x2"),
-
-        // Main code, just a sequence of basic field operations
-        // 12 * multiply + 4 * square + 7 * subtract
 
         amontsqr_p256!(z1sq!(), z_1!()),
         amontsqr_p256!(z2sq!(), z_2!()),
@@ -495,11 +447,6 @@ pub(crate) fn p256_montjadd(p3: &mut [u64; 12], p1: &[u64; 12], p2: &[u64; 12]) 
 
         sub_p256!(resy!(), t2!(), t1!()),
 
-        // Load in the z coordinates of the inputs to check for P1 = 0 and P2 = 0
-        // The condition codes get set by a comparison (P2 != 0) - (P1 != 0)
-        // So  "HI" <=> CF /\ ~ZF <=> P1 = 0 /\ ~(P2 = 0)
-        // and "LO" <=> ~CF       <=> ~(P1 = 0) /\ P2 = 0
-
         Q!("    ldp             " "x0, x1, [" z_1!() "]"),
         Q!("    ldp             " "x2, x3, [" z_1!() "+ 16]"),
 
@@ -519,8 +466,6 @@ pub(crate) fn p256_montjadd(p3: &mut [u64; 12], p1: &[u64; 12], p2: &[u64; 12]) 
         Q!("    cset            " "x13, ne"),
 
         Q!("    cmp             " "x13, x12"),
-
-        // Multiplex the outputs accordingly, re-using the z's in registers
 
         Q!("    ldp             " "x8, x9, [" resz!() "]"),
         Q!("    csel            " "x8, x0, x8, lo"),
@@ -565,8 +510,6 @@ pub(crate) fn p256_montjadd(p3: &mut [u64; 12], p1: &[u64; 12], p2: &[u64; 12]) 
         Q!("    csel            " "x6, x12, x6, hi"),
         Q!("    csel            " "x7, x13, x7, hi"),
 
-        // Finally store back the multiplexed values
-
         Q!("    stp             " "x0, x1, [" x_3!() "]"),
         Q!("    stp             " "x2, x3, [" x_3!() "+ 16]"),
         Q!("    stp             " "x4, x5, [" y_3!() "]"),
@@ -574,13 +517,10 @@ pub(crate) fn p256_montjadd(p3: &mut [u64; 12], p1: &[u64; 12], p2: &[u64; 12]) 
         Q!("    stp             " "x8, x9, [" z_3!() "]"),
         Q!("    stp             " "x10, x11, [" z_3!() "+ 16]"),
 
-        // Restore registers and return
-
         Q!("    add             " "sp, sp, # (" NSPACE!() "+ 0)"),
         inout("x0") p3.as_mut_ptr() => _,
         inout("x1") p1.as_ptr() => _,
         inout("x2") p2.as_ptr() => _,
-        // clobbers
         out("x10") _,
         out("x11") _,
         out("x12") _,

@@ -1,76 +1,17 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright (c) 2021-2022 Arm Limited
-// Copyright (c) 2022 Matthias Kannwischer
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Keccak-f1600 permutation for SHA3, batch of two independent operations
-// Input a[50], rc[24]; output a[50]
-//
-// The input/output argument is in effect two 25-element Keccak arrays
-// a[0...24] and a[25..49], which could be considered as type a[25][2].
-//
-// Thinking of each such input/output array as a row-major flattening of a
-// 5x5 matrix of 64-bit words, this performs the Keccak-f1600 permutation,
-// all 24 rounds with the distinct round constants rc[i] for each one. For
-// correct operation, the input pointer rc should point at the standard
-// round constants as in the specification:
-//
-//   https://keccak.team/keccak_specs_summary.html#roundConstants
-//
-// This operation is at the core of SHA3 and is fully specified here:
-//
-//   https://keccak.team/files/Keccak-reference-3.0.pdf
-//
-// extern void sha3_keccak2_f1600(uint64_t a[static 50],
-//                                const uint64_t rc[static 24]);
-//
-// Standard ARM ABI: X0 = a, X1 = rc
-// ----------------------------------------------------------------------------
-
-/// Keccak-f1600 permutation for SHA3, batch of two independent operations
-///
-/// Input a[50], rc[24]; output a[50]
-///
-/// The input/output argument is in effect two 25-element Keccak arrays
-/// a[0...24] and a[25..49], which could be considered as type a[25][2].
-///
-/// Thinking of each such input/output array as a row-major flattening of a
-/// 5x5 matrix of 64-bit words, this performs the Keccak-f1600 permutation,
-/// all 24 rounds with the distinct round constants rc[i] for each one. For
-/// correct operation, the input pointer rc should point at the standard
-/// round constants as in the specification:
-///
-///   https://keccak.team/keccak_specs_summary.html#roundConstants
-///
-/// This operation is at the core of SHA3 and is fully specified here:
-///
-///   https://keccak.team/files/Keccak-reference-3.0.pdf
 #[target_feature(enable = "sha3")]
 pub(crate) fn sha3_keccak2_f1600(a: &mut [[u64; 25]; 2], rc: &[u64; 24]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
 
-        // This is similar to the code in the mlkem-native repository here:
-        //
-        //   mlkem/fips202/native/aarch64/src/keccak_f1600_x2_v84a_asm.S
-        //
-        // The main difference is the avoidance of ld2/st2 in favour of explicit
-        // transposition operations and conventional loads and stores.
-
         Q!("    sub             " "sp, sp, # (64 + 0)"),
         Q!("    stp             " "d8, d9, [sp, # (0 + 0)]"),
         Q!("    stp             " "d10, d11, [sp, # (16 + 0)]"),
         Q!("    stp             " "d12, d13, [sp, # (32 + 0)]"),
         Q!("    stp             " "d14, d15, [sp, # (48 + 0)]"),
-
-        // Load the Keccak initial state into upper and lower parts of Q0..Q24
 
         Q!("    add             " "x2, x0, #0xc8"),
 
@@ -119,8 +60,6 @@ pub(crate) fn sha3_keccak2_f1600(a: &mut [[u64; 25]; 2], rc: &[u64; 24]) {
         Q!("    ldr             " "d24, [x0, #0xc0]"),
         Q!("    ldr             " "d25, [x2, #0xc0]"),
         Q!("    trn1            " "v24.2d, v24.2d, v25.2d"),
-
-        // Now 24 rounds of the iteration
 
         Q!("    mov             " "x2, #24"),
 
@@ -195,8 +134,6 @@ pub(crate) fn sha3_keccak2_f1600(a: &mut [[u64; 25]; 2], rc: &[u64; 24]) {
         Q!("    sub             " "x2, x2, #0x1"),
         Q!("    cbnz            " "x2, " Label!("Lsha3_keccak2_f1600_loop", 2, Before)),
 
-        // Store back the state
-
         Q!("    add             " "x2, x0, #0xc8"),
 
         Q!("    trn1            " "v25.2d, v0.2d, v1.2d"),
@@ -245,8 +182,6 @@ pub(crate) fn sha3_keccak2_f1600(a: &mut [[u64; 25]; 2], rc: &[u64; 24]) {
         Q!("    trn2            " "v24.2d, v24.2d, v24.2d"),
         Q!("    str             " "d24, [x2, #0xc0]"),
 
-        // Restore registers and return
-
         Q!("    ldp             " "d8, d9, [sp, # (0 + 0)]"),
         Q!("    ldp             " "d10, d11, [sp, # (16 + 0)]"),
         Q!("    ldp             " "d12, d13, [sp, # (32 + 0)]"),
@@ -254,7 +189,6 @@ pub(crate) fn sha3_keccak2_f1600(a: &mut [[u64; 25]; 2], rc: &[u64; 24]) {
         Q!("    add             " "sp, sp, # (64 + 0)"),
         inout("x0") a.as_mut_ptr() => _,
         inout("x1") rc.as_ptr() => _,
-        // clobbers
         out("v0") _,
         out("v1") _,
         out("v10") _,

@@ -1,31 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Multiply z := x * y
-// Inputs x[16], y[16]; output z[32]; temporary buffer t[>=32]
-//
-//    extern void bignum_kmul_16_32(uint64_t z[static 32],
-//                                  const uint64_t x[static 16],
-//                                  const uint64_t y[static 16],
-//                                  uint64_t t[static 32]);
-//
-// This is a Karatsuba-style function multiplying half-sized results
-// internally and using temporary buffer t for intermediate results.
-//
-// Standard ARM ABI: X0 = z, X1 = x, X2 = y, X3 = t
-// ----------------------------------------------------------------------------
-
-/// Multiply z := x * y
-///
-/// Inputs x[16], y[16]; output z[32]; temporary buffer t[>=32]
-///
-/// This is a Karatsuba-style function multiplying half-sized results
-/// internally and using temporary buffer t for intermediate results.
 pub(crate) fn bignum_kmul_16_32(z: &mut [u64], x: &[u64], y: &[u64], t: &mut [u64; 32]) {
     debug_assert!(z.len() == 32);
     debug_assert!(x.len() == 16);
@@ -271,7 +246,6 @@ pub(crate) fn bignum_kmul_16_32(z: &mut [u64], x: &[u64], y: &[u64], t: &mut [u6
         Q!("    ldp             " "x23, x24, [sp], #16"),
         Q!("    ldp             " "x21, x22, [sp], #16"),
         Q!("    ldp             " "x19, x20, [sp], #16"),
-        // proc hoisting in -> ret after Lbignum_kmul_16_32_local_mul_8_16
         Q!("    b               " Label!("hoist_finish", 3, After)),
 
         Q!(Label!("Lbignum_kmul_16_32_local_mul_8_16", 2) ":"),
@@ -774,7 +748,6 @@ pub(crate) fn bignum_kmul_16_32(z: &mut [u64], x: &[u64], y: &[u64], t: &mut [u6
         inout("x1") x.as_ptr() => _,
         inout("x2") y.as_ptr() => _,
         inout("x3") t.as_mut_ptr() => _,
-        // clobbers
         out("v0") _,
         out("v1") _,
         out("v2") _,

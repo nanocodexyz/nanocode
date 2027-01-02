@@ -1,62 +1,10 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright (c) 2021-2022 Arm Limited
-// Copyright (c) 2022 Matthias Kannwischer
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Keccak-f1600 permutation for SHA3
-// Input a[25], rc[24]; output a[25]
-//
-// Thinking of the input/output array a as a row-major flattening of a
-// 5x5 matrix of 64-bit words, this performs the Keccak-f1600 permutation,
-// all 24 rounds with the distinct round constants rc[i] for each one. For
-// correct operation, the input pointer rc should point at the standard
-// round constants as in the specification:
-//
-//   https://keccak.team/keccak_specs_summary.html#roundConstants
-//
-// This operation is at the core of SHA3 and is fully specified here:
-//
-//   https://keccak.team/files/Keccak-reference-3.0.pdf
-//
-// extern void sha3_keccak_f1600(uint64_t a[static 25],
-//                               const uint64_t rc[static 24]);
-//
-// Standard ARM ABI: X0 = a, X1 = rc
-// ----------------------------------------------------------------------------
-
-/// Keccak-f1600 permutation for SHA3
-///
-/// Input a[25], rc[24]; output a[25]
-///
-/// Thinking of the input/output array a as a row-major flattening of a
-/// 5x5 matrix of 64-bit words, this performs the Keccak-f1600 permutation,
-/// all 24 rounds with the distinct round constants rc[i] for each one. For
-/// correct operation, the input pointer rc should point at the standard
-/// round constants as in the specification:
-///
-///   https://keccak.team/keccak_specs_summary.html#roundConstants
-///
-/// This operation is at the core of SHA3 and is fully specified here:
-///
-///   https://keccak.team/files/Keccak-reference-3.0.pdf
 pub(crate) fn sha3_keccak_f1600(a: &mut [u64; 25], rc: &[u64; 24]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
-
-        // This is almost exactly the same as the scalar code in the mlkem-native
-        // repository here:
-        //
-        // https://github.com/pq-code-package/mlkem-native/blob/main/mlkem/fips202/native/aarch64/src/keccak_f1600_x1_scalar_asm.S
-        //
-        // The only change is the use of simple 64-bit addressing in place of
-        // the unnecessary down-and-upcasting arising from [x9, w25, uxtw #3]
 
         Q!("    sub             " "sp, sp, # (128 + 0)"),
         Q!("    stp             " "x19, x20, [sp, # (32 + 0)]"),
@@ -191,11 +139,6 @@ pub(crate) fn sha3_keccak_f1600(a: &mut [u64; 25], rc: &[u64; 24]) {
         Q!("    eor             " "x14, x26, x6, ror #46"),
         Q!("    eor             " "x6, x27, x29, ror #41"),
 
-        // Main loop maintains the invariant that there are deferred rotations to
-        // reach the full effect of i Keccak rounds. By absorbing rotations into
-        // shifted operands, the total number of rotation instructions is reduced
-        // relative to a naive implementation.
-
         Q!(Label!("Lsha3_keccak_f1600_loop", 3) ":"),
         Q!("    eor             " "x0, x15, x11, ror #52"),
         Q!("    eor             " "x0, x0, x13, ror #48"),
@@ -311,8 +254,6 @@ pub(crate) fn sha3_keccak_f1600(a: &mut [u64; 25], rc: &[u64; 24]) {
         Q!("    eor             " "x3, x29, x30, ror #24"),
         Q!("    ble             " Label!("Lsha3_keccak_f1600_loop", 3, Before)),
 
-        // Final rotations
-
         Q!("    ror             " "x6, x6, #43"),
         Q!("    ror             " "x11, x11, #50"),
         Q!("    ror             " "x21, x21, #20"),
@@ -359,7 +300,6 @@ pub(crate) fn sha3_keccak_f1600(a: &mut [u64; 25], rc: &[u64; 24]) {
         Q!("    add             " "sp, sp, # (128 + 0)"),
         inout("x0") a.as_mut_ptr() => _,
         inout("x1") rc.as_ptr() => _,
-        // clobbers
         out("x10") _,
         out("x11") _,
         out("x12") _,

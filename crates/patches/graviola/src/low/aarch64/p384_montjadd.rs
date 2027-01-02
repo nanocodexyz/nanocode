@@ -1,33 +1,11 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Point addition on NIST curve P-384 in Montgomery-Jacobian coordinates
-//
-//    extern void p384_montjadd_alt(uint64_t p3[static 18],
-//                                  const uint64_t p1[static 18],
-//                                  const uint64_t p2[static 18]);
-//
-// Does p3 := p1 + p2 where all points are regarded as Jacobian triples with
-// each coordinate in the Montgomery domain, i.e. x' = (2^384 * x) mod p_384.
-// A Jacobian triple (x',y',z') represents affine point (x/z^2,y/z^3).
-//
-// Standard ARM ABI: X0 = p3, X1 = p1, X2 = p2
-// ----------------------------------------------------------------------------
-
-// Size of individual field elements
 
 macro_rules! NUMSIZE {
     () => {
         "48"
     };
 }
-
-// Stable homes for input arguments during main code sequence
 
 macro_rules! input_z {
     () => {
@@ -45,8 +23,6 @@ macro_rules! input_y {
     };
 }
 
-// Pointer-offset pairs for inputs and outputs
-
 macro_rules! x_1 { () => { Q!(input_x!() ", #0") } }
 macro_rules! y_1 { () => { Q!(input_x!() ", # " NUMSIZE!()) } }
 macro_rules! z_1 { () => { Q!(input_x!() ", # (2 * " NUMSIZE!() ")") } }
@@ -58,9 +34,6 @@ macro_rules! z_2 { () => { Q!(input_y!() ", # (2 * " NUMSIZE!() ")") } }
 macro_rules! x_3 { () => { Q!(input_z!() ", #0") } }
 macro_rules! y_3 { () => { Q!(input_z!() ", # " NUMSIZE!()) } }
 macro_rules! z_3 { () => { Q!(input_z!() ", # (2 * " NUMSIZE!() ")") } }
-
-// Pointer-offset pairs for temporaries, with some aliasing
-// #NSPACE is the total stack needed for these temporaries
 
 macro_rules! z1sq { () => { Q!("sp, # (" NUMSIZE!() "* 0)") } }
 macro_rules! ww { () => { Q!("sp, # (" NUMSIZE!() "* 0)") } }
@@ -87,8 +60,6 @@ macro_rules! resz { () => { Q!("sp, # (" NUMSIZE!() "* 5)") } }
 macro_rules! y1a { () => { Q!("sp, # (" NUMSIZE!() "* 6)") } }
 
 macro_rules! NSPACE { () => { Q!(NUMSIZE!() "* 7") } }
-
-// Corresponds exactly to bignum_montmul_p384_alt
 
 macro_rules! montmul_p384 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -366,8 +337,6 @@ macro_rules! montmul_p384 {
     )}
 }
 
-// Corresponds exactly to bignum_montsqr_p384_alt
-
 macro_rules! montsqr_p384 {
     ($P0:expr, $P1:expr) => { Q!(
         "ldp x2, x3, [" $P1 "];\n"
@@ -588,11 +557,6 @@ macro_rules! montsqr_p384 {
     )}
 }
 
-// Almost-Montgomery variant which we use when an input to other muls
-// with the other argument fully reduced (which is always safe). In
-// fact, with the Karatsuba-based Montgomery mul here, we don't even
-// *need* the restriction that the other argument is reduced.
-
 macro_rules! amontsqr_p384 {
     ($P0:expr, $P1:expr) => { Q!(
         "ldp x2, x3, [" $P1 "];\n"
@@ -807,8 +771,6 @@ macro_rules! amontsqr_p384 {
     )}
 }
 
-// Corresponds exactly to bignum_sub_p384
-
 macro_rules! sub_p384 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
         "ldp x5, x6, [" $P1 "];\n"
@@ -841,18 +803,10 @@ macro_rules! sub_p384 {
     )}
 }
 
-/// Point addition on NIST curve P-384 in Montgomery-Jacobian coordinates
-///
-///
-/// Does p3 := p1 + p2 where all points are regarded as Jacobian triples with
-/// each coordinate in the Montgomery domain, i.e. x' = (2^384 * x) mod p_384.
-/// A Jacobian triple (x',y',z') represents affine point (x/z^2,y/z^3).
 pub(crate) fn p384_montjadd(p3: &mut [u64; 18], p1: &[u64; 18], p2: &[u64; 18]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
         core::arch::asm!(
-
-        // Save regs and make room on stack for temporary variables
 
         Q!("    stp             " "x19, x20, [sp, #-16] !"),
         Q!("    stp             " "x21, x22, [sp, #-16] !"),
@@ -860,14 +814,9 @@ pub(crate) fn p384_montjadd(p3: &mut [u64; 18], p1: &[u64; 18], p2: &[u64; 18]) 
         Q!("    stp             " "x25, x26, [sp, #-16] !"),
         Q!("    sub             " "sp, sp, # (" NSPACE!() "+ 0)"),
 
-        // Move the input arguments to stable places
-
         Q!("    mov             " input_z!() ", x0"),
         Q!("    mov             " input_x!() ", x1"),
         Q!("    mov             " input_y!() ", x2"),
-
-        // Main code, just a sequence of basic field operations
-        // 8 * multiply + 3 * square + 7 * subtract
 
         amontsqr_p384!(z1sq!(), z_1!()),
         amontsqr_p384!(z2sq!(), z_2!()),
@@ -904,11 +853,6 @@ pub(crate) fn p384_montjadd(p3: &mut [u64; 18], p1: &[u64; 18], p2: &[u64; 18]) 
 
         sub_p384!(resy!(), t2!(), t1!()),
 
-        // Load in the z coordinates of the inputs to check for P1 = 0 and P2 = 0
-        // The condition codes get set by a comparison (P2 != 0) - (P1 != 0)
-        // So  "HI" <=> CF /\ ~ZF <=> P1 = 0 /\ ~(P2 = 0)
-        // and "LO" <=> ~CF       <=> ~(P1 = 0) /\ P2 = 0
-
         Q!("    ldp             " "x0, x1, [" z_1!() "]"),
         Q!("    ldp             " "x2, x3, [" z_1!() "+ 16]"),
         Q!("    ldp             " "x4, x5, [" z_1!() "+ 32]"),
@@ -934,8 +878,6 @@ pub(crate) fn p384_montjadd(p3: &mut [u64; 18], p1: &[u64; 18], p2: &[u64; 18]) 
         Q!("    cset            " "x21, ne"),
 
         Q!("    cmp             " "x21, x20"),
-
-        // Multiplex the outputs accordingly, re-using the z's in registers
 
         Q!("    ldp             " "x12, x13, [" resz!() "]"),
         Q!("    csel            " "x12, x0, x12, lo"),
@@ -1001,8 +943,6 @@ pub(crate) fn p384_montjadd(p3: &mut [u64; 18], p1: &[u64; 18], p2: &[u64; 18]) 
         Q!("    csel            " "x10, x20, x10, hi"),
         Q!("    csel            " "x11, x21, x11, hi"),
 
-        // Finally store back the multiplexed values
-
         Q!("    stp             " "x0, x1, [" x_3!() "]"),
         Q!("    stp             " "x2, x3, [" x_3!() "+ 16]"),
         Q!("    stp             " "x4, x5, [" x_3!() "+ 32]"),
@@ -1012,8 +952,6 @@ pub(crate) fn p384_montjadd(p3: &mut [u64; 18], p1: &[u64; 18], p2: &[u64; 18]) 
         Q!("    stp             " "x12, x13, [" z_3!() "]"),
         Q!("    stp             " "x14, x15, [" z_3!() "+ 16]"),
         Q!("    stp             " "x16, x17, [" z_3!() "+ 32]"),
-
-        // Restore stack and registers
 
         Q!("    add             " "sp, sp, # (" NSPACE!() "+ 0)"),
 
@@ -1025,7 +963,6 @@ pub(crate) fn p384_montjadd(p3: &mut [u64; 18], p1: &[u64; 18], p2: &[u64; 18]) 
         inout("x0") p3.as_mut_ptr() => _,
         inout("x1") p1.as_ptr() => _,
         inout("x2") p2.as_ptr() => _,
-        // clobbers
         out("x10") _,
         out("x11") _,
         out("x12") _,

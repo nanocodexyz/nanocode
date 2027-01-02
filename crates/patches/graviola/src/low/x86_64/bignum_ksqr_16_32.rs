@@ -1,31 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Square, z := x^2
-// Input x[16]; output z[32]; temporary buffer t[>=24]
-//
-//    extern void bignum_ksqr_16_32(uint64_t z[static 32],
-//                                  const uint64_t x[static 16],
-//                                  uint64_t t[static 24]);
-//
-// In this x86 code the final temporary space argument t is unused, but
-// it is retained in the prototype above for API consistency with ARM.
-//
-// Standard x86-64 ABI: RDI = z, RSI = x, RDX = t
-// Microsoft x64 ABI:   RCX = z, RDX = x, R8 = t
-// ----------------------------------------------------------------------------
-
-/// Square, z := x^2
-///
-/// Input x[16]; output z[32]; temporary buffer t[>=24]
-///
-/// In this x86 code the final temporary space argument t is unused, but
-/// it is retained in the prototype above for API consistency with ARM.
 pub(crate) fn bignum_ksqr_16_32(z: &mut [u64], x: &[u64], t: &mut [u64; 24]) {
     debug_assert!(z.len() == 32);
     debug_assert!(x.len() == 16);

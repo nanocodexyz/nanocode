@@ -1,27 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Montgomery reduce, z := (x' / 2^{64p}) MOD m
-// Inputs x[n], m[k], p; output z[k]
-//
-//    extern void bignum_montredc(uint64_t k, uint64_t *z, uint64_t n,
-//                                const uint64_t *x, const uint64_t *m, uint64_t p);
-//
-// Does a := (x' / 2^{64p}) mod m where x' = x if n <= p + k and in general
-// is the lowest (p+k) digits of x, assuming x' <= 2^{64p} * m. That is,
-// p-fold Montgomery reduction w.r.t. a k-digit modulus m giving a k-digit
-// answer.
-//
-// Standard x86-64 ABI: RDI = k, RSI = z, RDX = n, RCX = x, R8 = m, R9 = p
-// Microsoft x64 ABI:   RCX = k, RDX = z, R8 = n, R9 = x, [RSP+40] = m, [RSP+48] = p
-// ----------------------------------------------------------------------------
-
-// We copy n into r10 but it comes in in rdx originally
 
 macro_rules! k {
     () => {
@@ -54,31 +32,26 @@ macro_rules! p {
     };
 }
 
-// General temp, low part of product and mul input
 macro_rules! a {
     () => {
         "rax"
     };
 }
-// General temp, High part of product
 macro_rules! b {
     () => {
         "rdx"
     };
 }
-// Negated modular inverse
 macro_rules! w {
     () => {
         "QWORD PTR [rsp]"
     };
 }
-// Inner loop counter
 macro_rules! j {
     () => {
         "rbx"
     };
 }
-// Home for i'th digit or Montgomery multiplier
 macro_rules! d {
     () => {
         "rbp"
@@ -110,8 +83,6 @@ macro_rules! c {
     };
 }
 
-// Some more intuitive names for temp regs in initial word-level negmodinv.
-
 macro_rules! t1 {
     () => {
         "rbx"
@@ -139,14 +110,6 @@ macro_rules! jshort {
     };
 }
 
-/// Montgomery reduce, z := (x' / 2^{64p}) MOD m
-///
-/// Inputs x[n], m[k], p; output z[k]
-///
-/// Does a := (x' / 2^{64p}) mod m where x' = x if n <= p + k and in general
-/// is the lowest (p+k) digits of x, assuming x' <= 2^{64p} * m. That is,
-/// p-fold Montgomery reduction w.r.t. a k-digit modulus m giving a k-digit
-/// answer.
 pub(crate) fn bignum_montredc(z: &mut [u64], x: &[u64], m: &[u64], p: u64) {
     debug_assert!(z.len() == m.len());
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
@@ -169,8 +132,6 @@ unsafe extern "sysv64" fn bignum_montredc_assembly(
 
         Q!("    endbr64         " ),
 
-        // Save registers and allocate space on stack for non-register variable w
-
         Q!("    push            " "rbx"),
         Cfi!(".cfi_adjust_cfa_offset 8"),
         Cfi!(".cfi_rel_offset rbx, 0"),
@@ -192,16 +153,10 @@ unsafe extern "sysv64" fn bignum_montredc_assembly(
         Q!("    sub             " "rsp, 8"),
         Cfi!(".cfi_adjust_cfa_offset " "8"),
 
-        // If k = 0 the whole operation is trivial
-
         Q!("    test            " k!() ", " k!()),
         Q!("    jz              " Label!("Lbignum_montredc_end", 2, After)),
 
-        // Move n input into its permanent home, since we need rdx for multiplications
-
         Q!("    mov             " n!() ", rdx"),
-
-        // Compute word-level negated modular inverse w for m == m[0].
 
         Q!("    mov             " a!() ", [" m!() "]"),
 
@@ -236,8 +191,6 @@ unsafe extern "sysv64" fn bignum_montredc_assembly(
 
         Q!("    mov             " w!() ", " t1!()),
 
-        // Initialize z to the lowest k digits of the input, zero-padding if n < k.
-
         Q!("    mov             " j!() ", " k!()),
         Q!("    cmp             " n!() ", " k!()),
         Q!("    cmovc           " j!() ", " n!()),
@@ -264,14 +217,8 @@ unsafe extern "sysv64" fn bignum_montredc_assembly(
         Q!(Label!("Lbignum_montredc_initialized", 5) ":"),
         Q!("    xor             " c!() ", " c!()),
 
-        // Now if p = 0 we just need the corrective tail, and even that is
-        // only needed for the case when the input is exactly the modulus,
-        // to maintain the <= 2^64p * n precondition
-
         Q!("    test            " p!() ", " p!()),
         Q!("    jz              " Label!("Lbignum_montredc_corrective", 6, After)),
-
-        // Outer loop, just doing a standard Montgomery reduction on z
 
         Q!("    xor             " i!() ", " i!()),
         Q!(Label!("Lbignum_montredc_outerloop", 7) ":"),
@@ -314,14 +261,9 @@ unsafe extern "sysv64" fn bignum_montredc_assembly(
         Q!(Label!("Lbignum_montredc_offtheend", 12) ":"),
         Q!("    mov             " "[" z!() "+ 8 * " k!() "-8], " h!()),
 
-        // End of outer loop.
-
         Q!("    inc             " i!()),
         Q!("    cmp             " i!() ", " p!()),
         Q!("    jc              " Label!("Lbignum_montredc_outerloop", 7, Before)),
-
-        // Now do a comparison of (c::z) with (0::m) to set a final correction mask
-        // indicating that (c::z) >= m and so we need to subtract m.
 
         Q!(Label!("Lbignum_montredc_corrective", 6) ":"),
 
@@ -337,8 +279,6 @@ unsafe extern "sysv64" fn bignum_montredc_assembly(
         Q!("    sbb             " c!() ", 0"),
         Q!("    sbb             " d!() ", " d!()),
         Q!("    not             " d!()),
-
-        // Now do a masked subtraction of m for the final reduced result.
 
         Q!("    xor             " e!() ", " e!()),
         Q!("    xor             " j!() ", " j!()),

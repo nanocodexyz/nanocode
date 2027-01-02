@@ -1,7 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-// Originally from cifra
-
 pub(crate) struct ChaCha20 {
     key0: [u32; 4],
     key1: [u32; 4],
@@ -108,6 +104,5 @@ fn core(key0: &[u32; 4], key1: &[u32; 4], nonce: &[u32; 4], out: &mut [u8; 64]) 
     out[60..64].copy_from_slice(&xf.to_le_bytes());
 }
 
-// b"expand 32-byte k" in little-endian
 const SIGMA: [u32; 4] = [0x61707865, 0x3320646e, 0x79622d32, 0x6b206574];
 

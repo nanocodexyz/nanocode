@@ -1,28 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Reorder ML-KEM polynomial coefficients for x86 implementation
-// Input a[256] (signed 16-bit words); output a[256] (signed 16-bit words)
-//
-// This accepts an array of 256 16-bit numbers and reorders them.
-//
-// extern void mlkem_unpack(int16_t a[static 256]);
-
-// Standard x86-64 ABI: RDI = a
-// Microsoft x64 ABI:   RCX = a
-// ----------------------------------------------------------------------------
-
-/// Reorder ML-KEM polynomial coefficients for x86 implementation
-///
-/// Input a[256] (signed 16-bit words); output a[256] (signed 16-bit words)
-///
-/// This accepts an array of 256 16-bit numbers and reorders them.
 pub(crate) fn mlkem_unpack(a: &mut [i16; 256]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {
@@ -160,7 +138,6 @@ pub(crate) fn mlkem_unpack(a: &mut [i16; 256]) {
         Q!("    vmovdqa         " "[480 + rdi], ymm11"),
 
         inout("rdi") a.as_mut_ptr() => _,
-        // clobbers
         out("zmm10") _,
         out("zmm11") _,
         out("zmm3") _,

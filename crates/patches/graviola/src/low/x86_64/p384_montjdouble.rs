@@ -1,36 +1,11 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Point doubling on NIST curve P-384 in Montgomery-Jacobian coordinates
-//
-//    extern void p384_montjdouble(uint64_t p3[static 18],
-//                                 const uint64_t p1[static 18]);
-//
-// Does p3 := 2 * p1 where all points are regarded as Jacobian triples with
-// each coordinate in the Montgomery domain, i.e. x' = (2^384 * x) mod p_384.
-// A Jacobian triple (x',y',z') represents affine point (x/z^2,y/z^3).
-//
-// Standard x86-64 ABI: RDI = p3, RSI = p1
-// Microsoft x64 ABI:   RCX = p3, RDX = p1
-// ----------------------------------------------------------------------------
-
-// Size of individual field elements
 
 macro_rules! NUMSIZE {
     () => {
         "48"
     };
 }
-
-// Pointer-offset pairs for inputs and outputs
-// These assume rdi = p3, rsi = p1. The latter stays true
-// but montsqr below modifies rdi as well. Thus, we need
-// to save rdi and restore it before the writes to outputs.
 
 macro_rules! x_1 {
     () => {
@@ -48,9 +23,6 @@ macro_rules! x_3 {
 macro_rules! y_3 { () => { Q!("rdi + " NUMSIZE!()) } }
 macro_rules! z_3 { () => { Q!("rdi + (2 * " NUMSIZE!() ")") } }
 
-// Pointer-offset pairs for temporaries, with some aliasing
-// NSPACE is the total stack needed for these temporaries
-
 macro_rules! z2 { () => { Q!("rsp + (" NUMSIZE!() "* 0)") } }
 macro_rules! y2 { () => { Q!("rsp + (" NUMSIZE!() "* 1)") } }
 macro_rules! x2p { () => { Q!("rsp + (" NUMSIZE!() "* 2)") } }
@@ -65,8 +37,6 @@ macro_rules! t1 { () => { Q!("rsp + (" NUMSIZE!() "* 5)") } }
 macro_rules! d { () => { Q!("rsp + (" NUMSIZE!() "* 6)") } }
 macro_rules! x4p { () => { Q!("rsp + (" NUMSIZE!() "* 6)") } }
 
-// Safe place for pointer to the output
-
 macro_rules! input_z { () => { Q!("[rsp + (" NUMSIZE!() "* 7)]") } }
 
 macro_rules! NSPACE {
@@ -74,8 +44,6 @@ macro_rules! NSPACE {
         "344"
     };
 }
-
-// Corresponds exactly to bignum_montmul_p384
 
 macro_rules! montmul_p384 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -344,8 +312,6 @@ macro_rules! montmul_p384 {
         "mov [" $P0 "+ 0x28], r11"
     )}
 }
-
-// Corresponds exactly to bignum_montsqr_p384
 
 macro_rules! montsqr_p384 {
     ($P0:expr, $P1:expr) => { Q!(
@@ -619,8 +585,6 @@ macro_rules! sub_p384 {
     )}
 }
 
-// Simplified bignum_add_p384, without carry chain suspension
-
 macro_rules! add_p384 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
         "mov rax, [" $P1 "];\n"
@@ -665,8 +629,6 @@ macro_rules! add_p384 {
         "mov [" $P0 "+ 0x28], r11"
     )}
 }
-
-// P0 = 4 * P1 - P2
 
 macro_rules! cmsub41_p384 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -729,8 +691,6 @@ macro_rules! cmsub41_p384 {
         "mov [" $P0 "+ 0x28], r13"
     )}
 }
-
-// P0 = C * P1 - D * P2
 
 macro_rules! cmsub_p384 {
     ($P0:expr, $C:expr, $P1:expr, $D:expr, $P2:expr) => { Q!(
@@ -818,8 +778,6 @@ macro_rules! cmsub_p384 {
     )}
 }
 
-// A weak version of add that only guarantees sum in 6 digits
-
 macro_rules! weakadd_p384 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
         "mov rax, [" $P1 "];\n"
@@ -855,8 +813,6 @@ macro_rules! weakadd_p384 {
         "mov [" $P0 "+ 0x28], r11"
     )}
 }
-
-// P0 = 3 * P1 - 8 * P2
 
 macro_rules! cmsub38_p384 {
     ($P0:expr, $P1:expr, $P2:expr) => { Q!(
@@ -940,12 +896,6 @@ macro_rules! cmsub38_p384 {
     )}
 }
 
-/// Point doubling on NIST curve P-384 in Montgomery-Jacobian coordinates
-///
-///
-/// Does p3 := 2 * p1 where all points are regarded as Jacobian triples with
-/// each coordinate in the Montgomery domain, i.e. x' = (2^384 * x) mod p_384.
-/// A Jacobian triple (x',y',z') represents affine point (x/z^2,y/z^3).
 pub(crate) fn p384_montjdouble(p3: &mut [u64; 18], p1: &[u64; 18]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe { p384_montjdouble_assembly(p3.as_mut_ptr(), p1.as_ptr()) };
@@ -957,10 +907,6 @@ unsafe extern "sysv64" fn p384_montjdouble_assembly(_: *mut u64, _: *const u64) 
         Cfi!(".cfi_startproc"),
 
         Q!("    endbr64         " ),
-
-        // Save registers and make room on stack for temporary variables
-        // Save the output pointer rdi which gets overwritten in earlier
-        // operations before it is used.
 
         Q!("    push            " "rbx"),
         Cfi!(".cfi_adjust_cfa_offset 8"),
@@ -986,61 +932,32 @@ unsafe extern "sysv64" fn p384_montjdouble_assembly(_: *mut u64, _: *const u64) 
 
         Q!("    mov             " input_z!() ", rdi"),
 
-        // Main code, just a sequence of basic field operations
-
-        // z2 = z^2
-        // y2 = y^2
-
         montsqr_p384!(z2!(), z_1!()),
         montsqr_p384!(y2!(), y_1!()),
-
-        // x2p = x^2 - z^4 = (x + z^2) * (x - z^2)
 
         weakadd_p384!(t1!(), x_1!(), z2!()),
         sub_p384!(t2!(), x_1!(), z2!()),
         montmul_p384!(x2p!(), t1!(), t2!()),
 
-        // t1 = y + z
-        // x4p = x2p^2
-        // xy2 = x * y^2
-
         add_p384!(t1!(), y_1!(), z_1!()),
         montsqr_p384!(x4p!(), x2p!()),
         montmul_p384!(xy2!(), x_1!(), y2!()),
 
-        // t2 = (y + z)^2
-
         montsqr_p384!(t2!(), t1!()),
-
-        // d = 12 * xy2 - 9 * x4p
-        // t1 = y^2 + 2 * y * z
 
         cmsub_p384!(d!(), "12", xy2!(), "9", x4p!()),
         sub_p384!(t1!(), t2!(), z2!()),
 
-        // y4 = y^4
-
         montsqr_p384!(y4!(), y2!()),
 
-        // Restore the output pointer to write to x_3, y_3 and z_3.
-
         Q!("    mov             " "rdi, " input_z!()),
-
-        // z_3' = 2 * y * z
-        // dx2 = d * x2p
 
         sub_p384!(z_3!(), t1!(), y2!()),
         montmul_p384!(dx2!(), d!(), x2p!()),
 
-        // x' = 4 * xy2 - d
-
         cmsub41_p384!(x_3!(), xy2!(), d!()),
 
-        // y' = 3 * dx2 - 8 * y4
-
         cmsub38_p384!(y_3!(), dx2!(), y4!()),
-
-        // Restore stack and registers
 
         Q!("    add             " "rsp, " NSPACE!()),
         Cfi!(".cfi_adjust_cfa_offset -(" NSPACE!() ")"),

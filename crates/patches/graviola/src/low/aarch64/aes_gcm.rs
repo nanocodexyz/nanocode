@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use core::arch::aarch64::*;
 
 use crate::low::AesKey;
@@ -29,7 +26,6 @@ pub(crate) fn decrypt(
     unsafe { _cipher::<false>(key, ghash, initial_counter, aad, cipher_inout) }
 }
 
-// AES-GCM encrypt (if `ENC` is `true`) or decrypt.
 #[target_feature(enable = "aes,neon")]
 fn _cipher<const ENC: bool>(
     key: &AesKey,
@@ -40,7 +36,6 @@ fn _cipher<const ENC: bool>(
 ) {
     ghash.add(aad);
 
-    // counter and inc are big endian, so must be vrev32q_u8'd before use
     // SAFETY: `initial_counter` is 16 bytes and readable
     let counter = unsafe { vld1q_u8(initial_counter.as_ptr().cast()) };
     let mut counter = vreinterpretq_u32_u8(vrev32q_u8(counter));

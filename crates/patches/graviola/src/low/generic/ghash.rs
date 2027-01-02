@@ -1,9 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-/// An extremely slow, by-the-book implementation.
-///
-/// Useful as a test model for faster implementations.
 pub(crate) struct GhashTable {
     h: u128,
 }
@@ -23,9 +17,6 @@ impl<'a> Ghash<'a> {
         Self { table, current: 0 }
     }
 
-    /// Input `bytes` to the computation.
-    ///
-    /// `bytes` is zero-padded, if required.
     pub(crate) fn add(&mut self, bytes: &[u8]) {
         let mut whole_blocks = bytes.chunks_exact(16);
 

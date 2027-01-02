@@ -1,31 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2026.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-//! ML-KEM-768 as standardised by FIPS-203.
-//!
-//! ```
-//! # fn main() -> Result<(), graviola::Error> {
-//! use graviola::key_agreement::mlkem768::{DecapKey, EncapKey};
-//!
-//! // The recipient generates a key pair, and sends the encoded
-//! // encapsulation key to the sender.
-//! let decap_key = DecapKey::generate()?;
-//! let encap_key_bytes = decap_key.encapsulation_key().as_bytes();
-//!
-//! // The sender decodes the encapsulation key, encapsulates a fresh
-//! // shared secret, and sends the ciphertext back to the recipient.
-//! let encap_key = EncapKey::from_bytes(&encap_key_bytes)?;
-//! let (sender_secret, ciphertext) = encap_key.encaps()?;
-//!
-//! // The recipient decapsulates the ciphertext, recovering the same
-//! // shared secret.
-//! let recipient_secret = decap_key.decaps(&ciphertext);
-//!
-//! assert_eq!(sender_secret.as_ref(), recipient_secret.as_ref());
-//! # Ok(())
-//! # }
-//! ```
-
 use core::fmt;
 use core::marker::PhantomData;
 
@@ -38,7 +10,6 @@ use crate::{
     },
 };
 
-/// An ML-KEM-768 decapsulation key.
 pub struct DecapKey {
     ek_pke: EncapKey,
     dk_pke: [u8; K * 384],
@@ -47,9 +18,6 @@ pub struct DecapKey {
 }
 
 impl DecapKey {
-    /// Generate a random [`DecapKey`] (which contains the corresponding [`EncapKey`]).
-    ///
-    /// This fails only if random material generation fails.
     pub fn generate() -> Result<Self, Error> {
         let _entry = low::Entry::new_secret();
         let mut seed = [0u8; 64];
@@ -57,21 +25,16 @@ impl DecapKey {
         Ok(Self::keygen_internal(&seed))
     }
 
-    /// Decapsulate ciphertext `c`, yielding a [`SharedSecret`].
     pub fn decaps(self, c: &Ciphertext) -> SharedSecret {
         let _entry = low::Entry::new_secret();
         self.decaps_internal(c)
     }
 
-    /// Return the corresponding [`EncapKey`].
     pub fn encapsulation_key(&self) -> EncapKey {
         let _entry = low::Entry::new_public();
         self.ek_pke.clone()
     }
 
-    /// Encode the key as bytes.
-    ///
-    /// This is used for testing.
     #[doc(hidden)]
     pub fn as_bytes(&self) -> [u8; K * 768 + 96] {
         let _entry = low::Entry::new_secret();
@@ -86,17 +49,12 @@ impl DecapKey {
 
     #[doc(hidden)]
     pub fn keygen_internal(seed: &[u8; 64]) -> Self {
-        // Preliminaries: split seed into d and z.
         let (d, z) = seed.split_at(32);
         let d = d.try_into().unwrap();
         let z = z.try_into().unwrap();
 
-        // 1. (ekPKE, dkPKE) <- K-PKE.KeyGen(d)
-        // 2. ek <- ekPKE
         let (ek_pke, dk_pke) = Self::kpke_keygen(&d);
 
-        // 3. dk <- (dkPKE || ek || H(ek) || z)
-        // 4. return (ek, dk)
         let mut h = sha3::Sha3_256Context::new();
         h.update(&ek_pke.t_hat);
         h.update(&ek_pke.rho);
@@ -112,11 +70,8 @@ impl DecapKey {
 
     #[doc(hidden)]
     pub fn decaps_internal(&self, c: &Ciphertext) -> SharedSecret {
-        // Steps 1. - 4. are not relevant for us.
-        // 5. m' <- K-PKE.Decrypt(dkPKE, c)
         let m_prime = self.kpke_decrypt(c);
 
-        // 6. (K', r') <- G(m' || h)
         let mut g = sha3::Sha3_512Context::new();
         g.update(&m_prime.0);
         g.update(&self.h_ek);
@@ -124,23 +79,17 @@ impl DecapKey {
         let (k_prime, r_prime) = kr_prime.split_at(32);
         let r_prime = KpkeRandomness(r_prime.try_into().unwrap());
 
-        // 7. K‾ <- J(z || c)
         let mut k_bar = SharedSecret([0u8; 32]);
         sha3::Shake256::new(&[&self.z, &c.0]).read(&mut k_bar.0);
 
-        // 8. c' <- K-PKE.Encrypt(ekPKE, m', r')
         let c_prime = self.ek_pke.kpke_encrypt(m_prime, r_prime);
 
-        // 9. - 11. if c != c' then K' <- K‾
-        // 12. return K'
         let mut k_prime = k_prime.try_into().unwrap();
         ct_copy(ct_equal(&c.0, &c_prime.0), &mut k_prime, &k_bar.0);
         SharedSecret(k_prime)
     }
 
-    /// This is Algorithm 13: K-PKE.KeyGen(d) -> (ek_PKE, dk_PKE)
     fn kpke_keygen(d: &[u8; 32]) -> (EncapKey, [u8; K * 384]) {
-        // 1. (𝜌, 𝜎) <- G(d || k)
         let mut g = sha3::Sha3_512Context::new();
         g.update(d);
         g.update(&[K_BYTE]);
@@ -149,19 +98,14 @@ impl DecapKey {
         let rho: [u8; 32] = rho.try_into().unwrap();
         let sigma = sigma.try_into().unwrap();
 
-        // 3. - 7.
         let a_hat = Coeffs::sample_poly(&rho);
 
-        // 8. - 15.
         let (s, e) = Coeffs::sample_poly_cbd_dual(sigma);
 
-        // 16. ŝ <- NTT(s)
         let mut s_hat = s.ntt();
 
-        // 17. ê <- NTT(e)
         let e_hat = e.ntt();
 
-        // 18. t^ = A^ ∘ ŝ + ê
         let t_hat = a_hat.mul_add(&s_hat, &e_hat);
 
         let encap = EncapKey {
@@ -176,24 +120,16 @@ impl DecapKey {
         (encap, decap)
     }
 
-    /// This is Algorithm 15: K-PKE.Decrypt(dk_PKE, c)
     fn kpke_decrypt(&self, c: &Ciphertext) -> Message {
-        // 1. c_1 <- c[0 ∶ 32 * du * k]
-        // 2. c_2 <- c[32 * du * k ∶ 32 * (du * k + dv)]
         let (c_1, c_2) = c.0.split_at(32 * DU * K);
 
-        // 3. u' <- Decompress_du(ByteDecode_du(c1))
         let u_prime = Coeffs::decompress_from_bytes_du_10(c_1.try_into().unwrap());
-        // 4. v' <- Decompress_dv(ByteDecode_dv(c2))
         let v_prime = Coeffs::decompress_from_bytes_dv_4(c_2.try_into().unwrap());
 
-        // 5. s^ <- ByteDecode_12(dk_PKE)
         let s_hat = Coeffs::from_bytes(&self.dk_pke);
 
-        // 6. w <- v' - NTT-1(transpose(s^) * NTT(u'))
         let w = v_prime.sub(&s_hat.mul_and_inverse_ntt(&u_prime.ntt()));
 
-        // 7. m <- ByteEncode_1(Compress_1(w))
         w.to_message_bits()
     }
 }
@@ -205,7 +141,6 @@ impl Drop for DecapKey {
     }
 }
 
-/// An ML-KEM-768 encapsulation key.
 #[derive(Clone)]
 pub struct EncapKey {
     t_hat: [u8; K * 384],
@@ -214,18 +149,12 @@ pub struct EncapKey {
 }
 
 impl EncapKey {
-    /// Create a new [`EncapKey`] from bytes.
     pub fn from_bytes(input: &[u8; K * 384 + 32]) -> Result<Self, Error> {
         let _entry = low::Entry::new_public();
         let (t_hat, rho) = input.split_at(K * 384);
         let t_hat = t_hat.try_into().unwrap();
         let rho = rho.try_into().unwrap();
 
-        // 2. (Modulus check) Perform the computation
-        //
-        //   test <- ByteEncode_12(ByteDecode_12(ek[0 ∶ 384k]))
-        //
-        // If test != ek[0 ∶ 384k], then input checking failed.
         if t_hat != Coeffs::from_bytes(&t_hat).to_bytes() {
             return Err(Error::OutOfRange);
         }
@@ -239,10 +168,6 @@ impl EncapKey {
         })
     }
 
-    /// Encapsulate a random shared secret, returning the shared secret and a ciphertext.
-    ///
-    /// The ciphertext can be returned to the holder of the [`DecapKey`] who can then
-    /// derive the same [`SharedSecret`].
     pub fn encaps(self) -> Result<(SharedSecret, Ciphertext), Error> {
         let _entry = low::Entry::new_secret();
         let mut m = Message([0; 32]);
@@ -250,7 +175,6 @@ impl EncapKey {
         Ok(self.encaps_internal(m))
     }
 
-    /// Encode the [`EncapKey`] as bytes.
     pub fn as_bytes(&self) -> [u8; K * 384 + 32] {
         let _entry = low::Entry::new_public();
         let mut out = [0u8; K * 384 + 32];
@@ -261,7 +185,6 @@ impl EncapKey {
 
     #[doc(hidden)]
     pub fn encaps_internal(self, m: Message) -> (SharedSecret, Ciphertext) {
-        // 1. (K, r) <- G(m || H(ek))
         let mut h = sha3::Sha3_256Context::new();
         h.update(&self.t_hat);
         h.update(&self.rho);
@@ -275,55 +198,38 @@ impl EncapKey {
         let k = k.try_into().unwrap();
         let r = KpkeRandomness(r.try_into().unwrap());
 
-        // 2. c <- K-PKE.Encrypt(ek, m, r)
         let c = self.kpke_encrypt(m, r);
         (SharedSecret(k), c)
     }
 
     fn kpke_encrypt(&self, m: Message, r: KpkeRandomness) -> Ciphertext {
-        // 2. t^ <- ByteDecode12(ekPKE[0 ∶ 384k])
         let t_hat = Coeffs::from_bytes(&self.t_hat);
 
-        // 3. 𝜌 <- ekPKE[384k ∶ 384k + 32]
-        //  - only required for a_hat expansion
-        // 4. - 8. rolled into self.transpose_a_hat.
-
-        // 9. - 12.
-        // 13. - 16.
         let (y, e_1) = Coeffs::sample_poly_cbd_dual(&r.0);
 
-        // 17. e_2 <- SamplePolyCBD(PRF (r, N))
         let mut buf = [0u8; 128];
         sha3::Shake256::new(&[&r.0, &[K_BYTE * 2]]).read(&mut buf);
         let mut e_2 = Coeffs::zero();
         sample_cbd2(&buf, &mut e_2.0);
 
-        // 18. y^ <- NTT(y)
         let y_hat = y.ntt();
 
-        // 19. u <- NTT^-1(transpose(A^) ∘ y^) + e_1
         let u = self.transpose_a_hat.mul_and_inverse_ntt(&y_hat).add(&e_1);
 
-        // 20. µ <- Decompress_1(ByteDecode_1(m))
         let mu = Coeffs::from_message_bits(m);
 
-        // 21. v <- NTT^-1(transpose(t^) ∘ y^) + e_2 + µ
         let v = t_hat.mul_and_inverse_ntt(&y_hat).add(&e_2).add(&mu);
 
         let mut c = Ciphertext([0; _]);
         let (c_1, c_2) = c.0.split_at_mut(32 * DU * K);
 
-        // 22. c_1 <- ByteEncode_du(Compress_du(u))
         u.compress_into_bytes_du_10(c_1.try_into().unwrap());
-        // 23. c_2 <- ByteEncode_dv(Compress_dv(v))
         v.compress_into_bytes_dv_4(c_2.try_into().unwrap());
 
-        // 24. return c <- (c_1 || c_2)
         c
     }
 }
 
-/// An ML-KEM-768 ciphertext.
 #[derive(Debug, Clone)]
 pub struct Ciphertext([u8; 32 * (DU * K + DV)]);
 
@@ -339,7 +245,6 @@ impl AsRef<[u8; 1088]> for Ciphertext {
     }
 }
 
-/// A K-PKE message.
 #[doc(hidden)]
 pub struct Message(pub [u8; 32]);
 
@@ -349,10 +254,8 @@ impl Drop for Message {
     }
 }
 
-/// K-PKE randomness input.
 struct KpkeRandomness([u8; 32]);
 
-/// An ML-KEM shared secret.
 pub struct SharedSecret([u8; 32]);
 
 impl AsRef<[u8; 32]> for SharedSecret {
@@ -373,20 +276,16 @@ impl Drop for SharedSecret {
     }
 }
 
-/// Tracks what the values in a `Coeffs` mean.
 trait Domain: Clone {}
 
-/// Coefficients in normal domain.
 #[derive(Clone)]
 struct Normal;
 impl Domain for Normal {}
 
-/// Coefficients in NTT domain.
 #[derive(Clone)]
 struct Ntt;
 impl Domain for Ntt {}
 
-/// Multiplication cache values.
 #[derive(Clone)]
 struct MulCache;
 impl Domain for MulCache {}
@@ -400,7 +299,6 @@ impl<const C: usize, D: Domain> Coeffs<C, D> {
         Self([0; C], PhantomData)
     }
 
-    /// Reduce coefficients into [0, Q)
     fn reduce_in_place(&mut self) {
         for k in self.0.as_chunks_mut().0 {
             low::mlkem_reduce(k);
@@ -419,10 +317,6 @@ impl Coeffs<{ K * K * N }, Ntt> {
 
     fn _sample_poly_ntt<const TRANSPOSED: bool>(rho: &[u8; 32]) -> Self {
         let mut r = Coeffs::zero();
-
-        // We have K * K polynomials to generate.  In this case, K := 3, so 9.
-        // We have a by-4 keccak, so we can attack the problem in two
-        // sets of four, followed by one straggler.
 
         let mut work_iter = SAMPLE_POLY_WORK.chunks_exact(4);
 
@@ -519,7 +413,6 @@ impl Coeffs<{ K * K * N }, Ntt> {
         }
     }
 
-    // a * s + e
     fn mul_add(
         &self,
         s: &Coeffs<{ K * N }, Ntt>,
@@ -594,10 +487,8 @@ impl Coeffs<{ K * K * N }, Ntt> {
     }
 }
 
-/// Values for i and j (pre-transpose) plus start offset of N coefficients within
-/// a K * K * N matrix.
 const SAMPLE_POLY_WORK: &[(u8, u8, usize)] = &[
-    (0, 0, 0), //
+    (0, 0, 0),
     (0, 1, N),
     (0, 2, N * 2),
     (1, 0, K * N),
@@ -609,7 +500,6 @@ const SAMPLE_POLY_WORK: &[(u8, u8, usize)] = &[
 ];
 
 impl Coeffs<{ K * N }, Ntt> {
-    /// This is `ByteDecode_12(bytes)`.
     fn from_bytes(bytes: &[u8; 1152]) -> Self {
         let mut r = Coeffs::zero();
 
@@ -624,7 +514,6 @@ impl Coeffs<{ K * N }, Ntt> {
         r
     }
 
-    /// This is `ByteEncode_12(self)`
     fn to_bytes(&self) -> [u8; 1152] {
         let mut r = [0u8; 1152];
 
@@ -638,14 +527,12 @@ impl Coeffs<{ K * N }, Ntt> {
         r
     }
 
-    /// This is `NTT-1(self * s)`
     fn mul_and_inverse_ntt(&self, s: &Coeffs<{ K * N }, Ntt>) -> Coeffs<{ N }, Normal> {
         let mut r = Coeffs::zero();
 
         let s_precomp = s.mul_cache();
 
         low::mlkem_basemul_k3(&mut r.0, &self.0, &s.0, &s_precomp.0);
-        // nb. no need for a tomont here, as `inverse_ntt` incorporates that
 
         r.inverse_ntt()
     }
@@ -673,10 +560,6 @@ impl<const C: usize> Coeffs<C, Ntt> {
     }
 }
 
-/// `Compress_4(x) = round((2^4 / q) * x) mod 2^4`, for x in [0, Q)
-///
-/// Division-free so no variable-time division instruction is emitted
-/// (cf. KyberSlash); the constant is exact over the whole input range.
 fn compress_4(x: i16) -> u8 {
     debug_assert!((0..Q).contains(&x));
     let c = x as u64;
@@ -688,7 +571,6 @@ fn compress_4(x: i16) -> u8 {
     c as u8
 }
 
-/// `Decompress_4(y) = round((q / 2^4) * y)`, for y in [0, 2^4)
 fn decompress_4(y: u16) -> i16 {
     debug_assert!(y < 16);
     let d = y as u32;
@@ -698,7 +580,6 @@ fn decompress_4(y: u16) -> i16 {
     d as i16
 }
 
-/// `Compress_10(x) = round((2^10 / q) * x) mod 2^10`, for x in [0, Q)
 fn compress_10(x: i16) -> u16 {
     debug_assert!((0..Q).contains(&x));
     let c = x as u64;
@@ -710,7 +591,6 @@ fn compress_10(x: i16) -> u16 {
     c as u16
 }
 
-/// `Decompress_10(y) = round((q / 2^10) * y)`, for y in [0, 2^10)
 fn decompress_10(y: u16) -> i16 {
     debug_assert!(y < 1024);
     let d = y as u32;
@@ -720,7 +600,6 @@ fn decompress_10(y: u16) -> i16 {
     d as i16
 }
 
-/// `Compress_1(x)` for eight coefficients in `[0, Q)`
 fn compress_1_x8(coeffs: &[i16; 8]) -> u8 {
     let mut r = 0;
 
@@ -737,15 +616,9 @@ fn compress_1_x8(coeffs: &[i16; 8]) -> u8 {
 }
 
 impl Coeffs<{ K * N }, Normal> {
-    /// This is dual, K-wise `SamplePolyCBD`.
-    ///
-    /// In other words, it produces two noise vectors, diversifying the seed `sigma`
-    /// with indices from 0..2K.
     fn sample_poly_cbd_dual(sigma: &[u8; 32]) -> (Self, Self) {
-        // We need 2 * K samples.
         let mut samples = [[0; 128]; 6];
 
-        // Prepare 6 SHAKE256 inputs.
         let mut buf = [0; 40];
         buf[..32].copy_from_slice(sigma);
         buf[33] = sha3::SHAKE_PAD_BYTE;
@@ -780,7 +653,6 @@ impl Coeffs<{ K * N }, Normal> {
         (a, b)
     }
 
-    /// K-wise NTT
     fn ntt(mut self) -> Coeffs<{ K * N }, Ntt> {
         for ch in self.0.as_chunks_mut().0 {
             low::mlkem_ntt(ch);
@@ -788,10 +660,6 @@ impl Coeffs<{ K * N }, Normal> {
         Coeffs(self.0, PhantomData)
     }
 
-    /// This is `ByteEncode_10(Compress_10(u))`
-    ///
-    /// Each group of four coefficients becomes five bytes,
-    /// little-endian bit order per `BitsToBytes`.
     fn compress_into_bytes_du_10(&self, c_1: &mut [u8; 960]) {
         let (quads, _) = self.0.as_chunks::<4>();
         let (out_chunks, _) = c_1.as_chunks_mut::<5>();
@@ -810,10 +678,6 @@ impl Coeffs<{ K * N }, Normal> {
         }
     }
 
-    /// This is `Decompress_10(ByteDecode_10(c_1))`
-    ///
-    /// The inverse of [`Self::compress_into_bytes_du_10`]: each group of
-    /// five bytes yields four ten-bit values, little-endian bit order.
     fn decompress_from_bytes_du_10(c_1: &[u8; 960]) -> Self {
         let mut r = Self::zero();
 
@@ -837,10 +701,6 @@ impl Coeffs<{ K * N }, Normal> {
 }
 
 impl Coeffs<N, Normal> {
-    /// This is `Decompress_1(ByteDecode_1(m))`
-    ///
-    /// `ByteDecode_1` is just `BytesToBits`.
-    /// `Decompress_1` maps set bits to Q/2.
     fn from_message_bits(m: Message) -> Self {
         let mut r = Self::zero();
 
@@ -853,7 +713,6 @@ impl Coeffs<N, Normal> {
         r
     }
 
-    /// This is `ByteEncode_1(Compress_1(m))`
     fn to_message_bits(&self) -> Message {
         let mut r = Message([0; 32]);
 
@@ -864,9 +723,6 @@ impl Coeffs<N, Normal> {
         r
     }
 
-    /// This is `ByteEncode_4(Compress_4(v))`
-    ///
-    /// Each pair of coefficients becomes one byte, low nibble first.
     fn compress_into_bytes_dv_4(&self, c_2: &mut [u8; 128]) {
         let (pairs, _) = self.0.as_chunks::<2>();
         for (pair, byte) in pairs.iter().zip(c_2.iter_mut()) {
@@ -874,10 +730,6 @@ impl Coeffs<N, Normal> {
         }
     }
 
-    /// This is `Decompress_4(ByteDecode_4(c_2))`
-    ///
-    /// The inverse of [`Self::compress_into_bytes_dv_4`]: each byte yields
-    /// two four-bit values, low nibble first.
     fn decompress_from_bytes_dv_4(c_2: &[u8; 128]) -> Self {
         let mut r = Self::zero();
 
@@ -892,7 +744,6 @@ impl Coeffs<N, Normal> {
 }
 
 impl<const C: usize> Coeffs<C, Normal> {
-    /// Simple addition
     fn add(mut self, term: &Self) -> Self {
         for (ss, tt) in self.0.iter_mut().zip(term.0.iter()) {
             *ss += *tt;
@@ -901,7 +752,6 @@ impl<const C: usize> Coeffs<C, Normal> {
         self
     }
 
-    /// Simple subtraction
     fn sub(mut self, term: &Self) -> Self {
         for (ss, tt) in self.0.iter_mut().zip(term.0.iter()) {
             *ss -= *tt;
@@ -924,7 +774,6 @@ fn sample_cbd2(buf: &[u8; 128], out: &mut [i16; 256]) {
     }
 }
 
-/// SHAKE128, but oriented at use in ML-KEM's `SampleNTT()`
 struct Shake128ForMlKem {
     sponge: sha3::Shake128SqueezingSponge,
 }
@@ -936,28 +785,17 @@ impl Shake128ForMlKem {
         }
     }
 
-    /// Extract 256 coefficients that are < Q by rejection sampling.
-    ///
-    /// Refer to FIPS-203 `SampleNTT()`.  This function is the inner rejection loop.
     fn sample_into(mut self, output: &mut [i16; 256]) {
-        // First, we squeeze three blocks.  Each block contributes up to 112 coefficients,
-        // so we get 336 candidate coefficients.
         let mut initial_bytes = [0; sha3::SHAKE_128_R_BYTES * 3];
         self.sponge.squeeze(&mut initial_bytes);
 
         let tail = Self::sample(&initial_bytes, output);
 
-        // If we were unlucky, 336 candidate coeffients weren't enough.  That
-        // happens with low but not negligible probability (1 in ~120).
         if !tail.is_empty() {
             self.tail_case(tail);
         }
     }
 
-    /// Sample into `output` using the bytes `samples`
-    ///
-    /// Returns the _unwritten_ items in output.  Call `tail_case()` with this value if
-    /// non-empty.
     #[must_use]
     fn sample<'a>(
         samples: &'_ [u8; sha3::SHAKE_128_R_BYTES * 3],
@@ -976,7 +814,6 @@ impl Shake128ForMlKem {
     }
 }
 
-/// Iterates over 12-bit samples drawn from `sponge`.
 struct Shake128TwelveBitIterator {
     sponge: sha3::Shake128SqueezingSponge,
     samples: [i16; Self::SAMPLE_COUNT],
@@ -992,7 +829,6 @@ impl Shake128TwelveBitIterator {
         }
     }
 
-    /// Each three bytes of SHAKE output yields two coefficients.
     const SAMPLE_COUNT: usize = sha3::SHAKE_128_R_BYTES / 3 * 2;
 }
 

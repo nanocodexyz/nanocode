@@ -1,63 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright (c) 2024 The mlkem-native project authors
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT
-
-// ----------------------------------------------------------------------------
-// Uniform rejection sampling for ML-KEM
-// Inputs *buf (unsigned bytes), buflen, table (unsigned bytes); output r[256] (signed 16-bit words), return
-//
-// extern uint64_t mlkem_rej_uniform_VARIABLE_TIME
-//                     (int16_t r[S2N_BIGNUM_STATIC 256],
-//                      const uint8_t *buf,uint64_t buflen,
-//                      const uint8_t *table);
-//
-// Interprets the input buffer as packed 12-bit numbers with a length of
-// buflen bytes, assumed to be a multiple of 12. Fills the output array
-// with those numbers from the packed buffer that are < 3329, in the order
-// of appearance, returning the total number of entries written, with a
-// maximum of 256. The table argument is a specific precomputed table of
-// constants that is defined in this file (see also our test code):
-//
-//   https://github.com/pq-code-package/mlkem-native/blob/main/mlkem/native/aarch64/src/rej_uniform_table.c
-//
-// Unique (at the moment) among s2n-bignum functions this is *not* a
-// constant-time function. The time taken depends not only on the
-// buffer size "buflen", but also how many elements of the buffer are
-// needed to provide the 256 entries for the output.
-//
-// Standard x86-64 ABI: RDI = r, RSI = buf, RDX = buflen, RCX = table
-// Microsoft x64 ABI:   RCX = r, RDX = buf, R8 = buflen, R9 = table
-// ----------------------------------------------------------------------------
-
-// This code is effectively the same as the original here:
-// https://github.com/pq-code-package/mlkem-native/blob/main/mlkem/src/native/x86_64/src/rej_uniform_asm.S
-//
-// There are a few changes:
-//
-// * Use xmm3 in place of xmm6, so we don't need to save/restore it for Windows
-// * Directly test for null input (buflen = 0), and skip body and return 0
-
-/// Uniform rejection sampling for ML-KEM
-///
-/// Inputs *buf (unsigned bytes), buflen, table (unsigned bytes); output r[256] (signed 16-bit words), return
-///
-/// Interprets the input buffer as packed 12-bit numbers with a length of
-/// buflen bytes, assumed to be a multiple of 12. Fills the output array
-/// with those numbers from the packed buffer that are < 3329, in the order
-/// of appearance, returning the total number of entries written, with a
-/// maximum of 256. The table argument is a specific precomputed table of
-/// constants that is defined in this file (see also our test code):
-///
-///   https://github.com/pq-code-package/mlkem-native/blob/main/mlkem/native/aarch64/src/rej_uniform_table.c
-///
-/// Unique (at the moment) among s2n-bignum functions this is *not* a
-/// constant-time function. The time taken depends not only on the
-/// buffer size "buflen", but also how many elements of the buffer are
-/// needed to provide the 256 entries for the output.
 pub(crate) fn mlkem_rej_uniform_vartime(r: &mut [i16; 256], input: &[u8], table: &[i8]) -> u64 {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe {

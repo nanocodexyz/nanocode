@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use super::rsa_pub::{MAX_PUBLIC_MODULUS_BYTES, RsaPublicKey};
 use crate::error::Error;
 use crate::low;
@@ -114,8 +111,6 @@ impl RsaPrivateKey {
         let dq = self.dq.to_bytes_asn1(dq)?;
         let iqmp = self.iqmp.to_bytes_asn1(iqmp)?;
 
-        // We are exporting this key; it is leaving the confines of this
-        // library and becoming public data.
         low::ct::public_slice(p);
         low::ct::public_slice(q);
         low::ct::public_slice(d);
@@ -135,46 +130,23 @@ impl RsaPrivateKey {
         })
     }
 
-    /// returns c ^ d mod n
-    ///
-    /// (albeit via CRT)
     pub(crate) fn private_op(&self, c: &RsaPosIntModN) -> Result<RsaPosIntModN, Error> {
         if !c.less_than(&self.public.n) {
             return Err(Error::OutOfRange);
         }
 
-        // A note about blinding:
-        //
-        // In this library, we only perform RSA signatures, where `c` is
-        // public information, there is little use for base blinding.
-        //
-        // Exponent and modulus blinding are _also_ relatively unnecessary,
-        // since our `PosInt::mod_exp` is side-channel silent.
-        // See the commentary there for why I think that is the case.
-
-        // i.   Let m_1 = c^dP mod p and m_2 = c^dQ mod q.
-        // (do reductions of c first, so the mod exp can be done at
-        // width of p or q rather than pq.)
         let cmp = c.reduce(&self.p, &self.p_montifier);
         let m_1 = cmp.mod_exp(&self.dp, &self.p, &self.p_montifier, self.p0);
         let cmq = c.reduce(&self.q, &self.q_montifier);
         let m_2 = cmq.mod_exp(&self.dq, &self.q, &self.q_montifier, self.q0);
 
-        // ii. If u > 2, let m_i = c^(d_i) mod r_i, i = 3, ..., u.
-        // (we don't support multiprime rsa)
-
-        // iii. Let h = (m_1 - m_2) * qInv mod p.
         let h = m_1
             .sub_mod(&m_2, &self.p)
             .mont_mul(&self.iqmp_mont, &self.p, self.p0);
 
-        // iv.  Let m = m_2 + q * h.
         let m = m_2.widen().add(&low::PosInt::mul(&self.q, &h));
         let m = low::ct::into_public(m);
 
-        // validate the result as a fault attack countermeasure,
-        // at the same time it validates our working above, and
-        // the key halves against each other
         let c2 = self.public.public_op(m.clone())?;
         if c2.equals(c) {
             Ok(m)
@@ -206,11 +178,8 @@ pub(crate) struct RsaComponentsBuffer([u8; Self::LEN]);
 
 impl RsaComponentsBuffer {
     pub(crate) const LEN: usize =
-        // public modulus and private exponent
         (MAX_PUBLIC_MODULUS_BYTES + 1) * 2 +
-            // public exponent
             4 +
-            // private moduli and crt components
             (MAX_PRIVATE_MODULUS_BYTES + 1) * 5;
 }
 

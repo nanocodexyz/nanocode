@@ -1,14 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-//
-//! Refs.
-//! - <https://www.intel.com/content/dam/www/public/us/en/documents/software-support/enabling-high-performance-gcm.pdf>
-//! - <https://www.intel.com/content/dam/develop/external/us/en/documents/clmul-wp-rev-2-02-2014-04-20.pdf>
-//! - <https://patchwork.kernel.org/project/linux-crypto/patch/20240527075626.142576-3-ebiggers@kernel.org/>
-//! - <https://github.com/google/boringssl/blob/d5440dd2c2c500ac2d3bba4afec47a054b4d99ae/crypto/fipsmodule/aes/asm/aes-gcm-avx512-x86_64.pl>
-//!
-//! The latter two especially, as we're using the arithmetic from those.
-
 use core::arch::x86_64::*;
 use core::mem;
 
@@ -48,12 +37,8 @@ impl Drop for GhashTable {
 impl low::generic::zeroise::Zeroable for GhashTable {}
 
 pub(crate) struct GhashTableAvx {
-    /// H, H^2, H^3, H^4, ... H^8
     powers: [__m128i; 8],
 
-    /// `powers_xor[i]` is `powers[i].lo64 ^ powers[i].hi64`
-    ///
-    /// This can be used directly in the middle Karatsuba term.
     powers_xor: [__m128i; 8],
 }
 
@@ -114,7 +99,6 @@ impl GhashTableAvx {
 }
 
 pub(crate) struct GhashTableAvx512 {
-    /// H, H^2, H^3, H^4, ... H^16
     powers: [__m512i; 4],
     avx: GhashTableAvx,
     pub(crate) token: HaveAvx512ForAesGcm,
@@ -122,8 +106,6 @@ pub(crate) struct GhashTableAvx512 {
 
 impl GhashTableAvx512 {
     pub(crate) fn new(h: u128, token: HaveAvx512ForAesGcm) -> Self {
-        // This builds on the AVX version, which is perhaps not the most
-        // efficient option.
         let avx = GhashTableAvx::new(h);
 
         let mut powers = [zero(); 16];
@@ -192,9 +174,6 @@ impl<'a> Ghash<'a> {
         }
     }
 
-    /// Input `bytes` to the computation.
-    ///
-    /// `bytes` is zero-padded, if required.
     pub(crate) fn add(&mut self, mut bytes: &[u8]) {
         (self.current, bytes) = match self.table {
             GhashTable::Avx(avx) => avx.add_wide(bytes, self.current),
@@ -368,7 +347,6 @@ pub(crate) fn _mul16(
     let mi_s = _mm512_shuffle_epi32(mi, 0b01_00_11_10);
     let r = _mm512_ternarylogic_epi32(mi_r, mi_s, hi, TERNARY_XOR);
 
-    // xor together all terms of `r`
     let a = _mm512_extracti32x4_epi32::<0>(r);
     let b = _mm512_extracti32x4_epi32::<1>(r);
     let c = _mm512_extracti32x4_epi32::<2>(r);
@@ -379,8 +357,6 @@ pub(crate) fn _mul16(
 
 #[target_feature(enable = "avx")]
 fn gf128_big_endian(h: __m128i) -> __m128i {
-    // takes a raw hash subkey, and arranges that it can
-    // be used in big endian ordering.
     let t = _mm_shuffle_epi32(h, 0b11_01_00_11);
     let t = _mm_srai_epi32(t, 31);
     let h = _mm_add_epi64(h, h);
@@ -418,26 +394,15 @@ fn u128_to_m128i(v: u128) -> __m128i {
 // SAFETY: sizeof(u128) == sizeof(__m128i), all bits have same meaning
 const BYTESWAP: __m128i = unsafe { mem::transmute(0x00010203_04050607_08090a0b_0c0d0e0fu128) };
 
-/// Constant for vpternlogd which is three-operand XOR.
-///
-/// Find `xorABC` in Table 5.2, Intel Volume 2C: Instruction Set Reference, V
-/// <https://cdrdv2-public.intel.com/825761/326018-sdm-vol-2c.pdf>
 const TERNARY_XOR: i32 = 0x96;
 
-/// The high half of the ghash polynomial R, rotated left by one
-///
-/// R is 0xe100..00u128
-///
-/// We need this in a __m128i, but only the bottom 64-bits are used.
 // SAFETY: sizeof(u128) == sizeof(__m128i), all bits have same meaning
 const GF128_POLY_HI: __m128i = unsafe { mem::transmute(0xc2000000_00000000u128) };
 
-/// The same as GF128_POLY_HI, but in the top qword.
 // SAFETY: sizeof(u128) == sizeof(__m128i), all bits have same meaning
 const GF128_POLY_LO: __m128i =
     unsafe { mem::transmute([0xc2000000_00000000_00000000_00000000u128]) };
 
-/// This is, again, R rotated left by one, but with a 2^64 term
 // SAFETY: sizeof(u128) == sizeof(__m128i), all bits have same meaning
 const GF128_POLY_CARRY_MASK: __m128i =
     unsafe { mem::transmute(0xc2000000_00000001_00000000_00000001u128) };

@@ -1,35 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Square, z := x^2
-// Input x[32]; output z[64]; temporary buffer t[>=72]
-//
-//    extern void bignum_ksqr_32_64(uint64_t z[static 64],
-//                                  const uint64_t x[static 32],
-//                                  uint64_t t[static 72]);
-//
-// This is a Karatsuba-style function squaring half-sized results
-// and using temporary buffer t for intermediate results. The size of 72
-// is an overstatement for compatibility with the ARM version; it actually
-// only uses 65 elements of t (64 + 1 for a suspended carry).
-//
-// Standard x86-64 ABI: RDI = z, RSI = x, RDX = t
-// Microsoft x64 ABI:   RCX = z, RDX = x, R8 = t
-// ----------------------------------------------------------------------------
-
-/// Square, z := x^2
-///
-/// Input x[32]; output z[64]; temporary buffer t[>=72]
-///
-/// This is a Karatsuba-style function squaring half-sized results
-/// and using temporary buffer t for intermediate results. The size of 72
-/// is an overstatement for compatibility with the ARM version; it actually
-/// only uses 65 elements of t (64 + 1 for a suspended carry).
 pub(crate) fn bignum_ksqr_32_64(z: &mut [u64], x: &[u64], t: &mut [u64; 72]) {
     debug_assert!(z.len() == 64);
     debug_assert!(x.len() == 32);

@@ -1,20 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Compare bignums, x < y
-// Inputs x[m], y[n]; output function return
-//
-//    extern uint64_t bignum_lt(uint64_t m, const uint64_t *x, uint64_t n,
-//                              const uint64_t *y);
-//
-// Standard x86-64 ABI: RDI = m, RSI = x, RDX = n, RCX = y, returns RAX
-// Microsoft x64 ABI:   RCX = m, RDX = x, R8 = n, R9 = y, returns RAX
-// ----------------------------------------------------------------------------
 
 macro_rules! m {
     () => {
@@ -53,9 +38,6 @@ macro_rules! ashort {
     };
 }
 
-/// Compare bignums, x < y
-///
-/// Inputs x[m], y[n]; output function return
 pub(crate) fn bignum_cmp_lt(x: &[u64], y: &[u64]) -> u64 {
     let ret: u64;
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
@@ -64,16 +46,10 @@ pub(crate) fn bignum_cmp_lt(x: &[u64], y: &[u64]) -> u64 {
 
         Q!("    endbr64         " ),
 
-        // Zero the main index counter for both branches
-
         Q!("    xor             " i!() ", " i!()),
-
-        // Speculatively form m := m - n and do case split
 
         Q!("    sub             " m!() ", " n!()),
         Q!("    jc              " Label!("Lbignum_lt_ylonger", 2, After)),
-
-        // The case where x is longer or of the same size (m >= n)
 
         Q!("    inc             " m!()),
         Q!("    test            " n!() ", " n!()),
@@ -94,10 +70,7 @@ pub(crate) fn bignum_cmp_lt(x: &[u64], y: &[u64]) -> u64 {
         Q!("    jnz             " Label!("Lbignum_lt_xtoploop", 5, Before)),
         Q!("    sbb             " a!() ", " a!()),
         Q!("    neg             " a!()),
-        // linear hoisting in -> ret after Lbignum_lt_ytoploop
         Q!("    jmp             " Label!("hoist_finish", 6, After)),
-
-        // The case where y is longer (n > m)
 
         Q!(Label!("Lbignum_lt_ylonger", 2) ":"),
         Q!("    add             " m!() ", " n!()),
@@ -125,7 +98,6 @@ pub(crate) fn bignum_cmp_lt(x: &[u64], y: &[u64]) -> u64 {
         inout("rdx") y.len() => _,
         inout("rcx") y.as_ptr() => _,
         out("rax") ret,
-        // clobbers
         out("r8") _,
             )
     };

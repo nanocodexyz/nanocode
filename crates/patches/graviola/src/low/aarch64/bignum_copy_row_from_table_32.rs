@@ -1,27 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Given table: uint64_t[height*32], copy table[idx*32...(idx+1)*32-1]
-// into z[0..row-1].
-// This function is constant-time with respect to the value of `idx`. This is
-// achieved by reading the whole table and using the bit-masking to get the
-// `idx`-th row.
-//
-//    extern void bignum_copy_row_from_table_32
-//     (uint64_t *z, const uint64_t *table, uint64_t height, uint64_t idx);
-//
-// Initial version written by Hanno Becker
-// Standard ARM ABI: X0 = z, X1 = table, X2 = height, X3 = idx
-// ----------------------------------------------------------------------------
-
-// *****************************************************
-// Main code
-// *****************************************************
 
 macro_rules! z {
     () => {
@@ -233,12 +211,6 @@ macro_rules! vmask {
     };
 }
 
-/// Given table: uint64_t[height*32], copy table[idx*32...(idx+1)*32-1]
-///
-/// into z[0..row-1].
-/// This function is constant-time with respect to the value of `idx`. This is
-/// achieved by reading the whole table and using the bit-masking to get the
-/// `idx`-th row.
 pub(crate) fn bignum_copy_row_from_table_32(z: &mut [u64], table: &[u64], height: u64, index: u64) {
     debug_assert!(z.len() == 32);
     debug_assert!(crate::low::ct::into_public(index) < height);
@@ -246,8 +218,6 @@ pub(crate) fn bignum_copy_row_from_table_32(z: &mut [u64], table: &[u64], height
     unsafe {
         core::arch::asm!(
 
-        // Clear accumulator
-        // Zeroing can be done via xor, but xor isn't formalized yet.
         Q!("    dup             " ventry0!() ".2d, xzr"),
         Q!("    mov             " ventry1!() ".16b, " ventry0!() ".16b"),
         Q!("    mov             " ventry2!() ".16b, " ventry0!() ".16b"),
@@ -268,7 +238,6 @@ pub(crate) fn bignum_copy_row_from_table_32(z: &mut [u64], table: &[u64], height
         Q!("    mov             " cnt!() ", #0"),
         Q!(Label!("Lbignum_copy_row_from_table_32_loop", 2) ":"),
 
-        // Compute mask: Check if current index matches target index
         Q!("    subs            " "xzr, " cnt!() ", " idx!()),
         Q!("    cinv            " mask!() ", xzr, eq"),
         Q!("    dup             " vmask!() ".2d, " mask!()),
@@ -350,7 +319,6 @@ pub(crate) fn bignum_copy_row_from_table_32(z: &mut [u64], table: &[u64], height
         inout("x1") table.as_ptr() => _,
         inout("x2") height => _,
         inout("x3") index => _,
-        // clobbers
         out("v0") _,
         out("v1") _,
         out("v16") _,

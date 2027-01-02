@@ -1,24 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Convert from (almost-)Montgomery form z := (x / 2^{64k}) mod m
-// Inputs x[k], m[k]; output z[k]
-//
-//    extern void bignum_demont(uint64_t k, uint64_t *z, const uint64_t *x,
-//                              const uint64_t *m);
-//
-// Does z := (x / 2^{64k}) mod m, hence mapping out of Montgomery domain.
-// In other words, this is a k-fold Montgomery reduction with same-size input.
-// This can handle almost-Montgomery inputs, i.e. any k-digit bignum.
-//
-// Standard x86-64 ABI: RDI = k, RSI = z, RDX = x, RCX = m
-// Microsoft x64 ABI:   RCX = k, RDX = z, R8 = x, R9 = m
-// ----------------------------------------------------------------------------
 
 macro_rules! k {
     () => {
@@ -41,37 +22,31 @@ macro_rules! m {
     };
 }
 
-// General temp, low part of product and mul input
 macro_rules! a {
     () => {
         "rax"
     };
 }
-// General temp, high part of product (no longer x)
 macro_rules! b {
     () => {
         "rdx"
     };
 }
-// Negated modular inverse
 macro_rules! w {
     () => {
         "r8"
     };
 }
-// Outer loop counter
 macro_rules! i {
     () => {
         "r9"
     };
 }
-// Inner loop counter
 macro_rules! j {
     () => {
         "rbx"
     };
 }
-// Home for Montgomery multiplier
 macro_rules! d {
     () => {
         "rbp"
@@ -93,8 +68,6 @@ macro_rules! n {
     };
 }
 
-// A temp reg in the initial word-level negmodinv, same as j
-
 macro_rules! t {
     () => {
         "rbx"
@@ -112,13 +85,6 @@ macro_rules! jshort {
     };
 }
 
-/// Convert from (almost-)Montgomery form z := (x / 2^{64k}) mod m
-///
-/// Inputs x[k], m[k]; output z[k]
-///
-/// Does z := (x / 2^{64k}) mod m, hence mapping out of Montgomery domain.
-/// In other words, this is a k-fold Montgomery reduction with same-size input.
-/// This can handle almost-Montgomery inputs, i.e. any k-digit bignum.
 pub(crate) fn bignum_demont(z: &mut [u64], x: &[u64], m: &[u64]) {
     debug_assert!(z.len() == x.len());
     debug_assert!(z.len() == m.len());
@@ -138,8 +104,6 @@ unsafe extern "sysv64" fn bignum_demont_assembly(
 
         Q!("    endbr64         " ),
 
-        // Save registers
-
         Q!("    push            " "rbx"),
         Cfi!(".cfi_adjust_cfa_offset 8"),
         Cfi!(".cfi_rel_offset rbx, 0"),
@@ -150,12 +114,8 @@ unsafe extern "sysv64" fn bignum_demont_assembly(
         Cfi!(".cfi_adjust_cfa_offset 8"),
         Cfi!(".cfi_rel_offset r12, 0"),
 
-        // If k = 0 the whole operation is trivial
-
         Q!("    test            " k!() ", " k!()),
         Q!("    jz              " Label!("Lbignum_demont_end", 2, After)),
-
-        // Compute word-level negated modular inverse w for m == m[0].
 
         Q!("    mov             " a!() ", [" m!() "]"),
 
@@ -188,10 +148,6 @@ unsafe extern "sysv64" fn bignum_demont_assembly(
         Q!("    add             " a!() ", " t!()),
         Q!("    imul            " w!() ", " a!()),
 
-        // Initially just copy the input to the output. It would be a little more
-        // efficient but somewhat fiddlier to tweak the zeroth iteration below instead.
-        // After this we never use x again and can safely recycle RDX for muls
-
         Q!("    xor             " j!() ", " j!()),
         Q!(Label!("Lbignum_demont_iloop", 3) ":"),
         Q!("    mov             " a!() ", [" x!() "+ 8 * " j!() "]"),
@@ -199,8 +155,6 @@ unsafe extern "sysv64" fn bignum_demont_assembly(
         Q!("    inc             " j!()),
         Q!("    cmp             " j!() ", " k!()),
         Q!("    jc              " Label!("Lbignum_demont_iloop", 3, Before)),
-
-        // Outer loop, just doing a standard Montgomery reduction on z
 
         Q!("    xor             " i!() ", " i!()),
 
@@ -234,14 +188,9 @@ unsafe extern "sysv64" fn bignum_demont_assembly(
         Q!("    adc             " h!() ", 0"),
         Q!("    mov             " "[" z!() "+ 8 * " j!() "-8], " h!()),
 
-        // End of outer loop.
-
         Q!("    inc             " i!()),
         Q!("    cmp             " i!() ", " k!()),
         Q!("    jc              " Label!("Lbignum_demont_outerloop", 4, Before)),
-
-        // Now do a comparison of z with m to set a final correction mask
-        // indicating that z >= m and so we need to subtract m.
 
         Q!("    xor             " j!() ", " j!()),
         Q!("    mov             " n!() ", " k!()),
@@ -253,8 +202,6 @@ unsafe extern "sysv64" fn bignum_demont_assembly(
         Q!("    jnz             " Label!("Lbignum_demont_cmploop", 7, Before)),
         Q!("    sbb             " d!() ", " d!()),
         Q!("    not             " d!()),
-
-        // Now do a masked subtraction of m for the final reduced result.
 
         Q!("    xor             " e!() ", " e!()),
         Q!("    xor             " j!() ", " j!()),

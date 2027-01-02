@@ -1,24 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Add, z := x + y
-// Inputs x[m], y[n]; outputs function return (carry-out) and z[p]
-//
-//    extern uint64_t bignum_add(uint64_t p, uint64_t *z, uint64_t m,
-//                               const uint64_t *x, uint64_t n, const uint64_t *y);
-//
-// Does the z := x + y operation, truncating modulo p words in general and
-// returning a top carry (0 or 1) in the p'th place, only adding the input
-// words below p (as well as m and n respectively) to get the sum and carry.
-//
-// Standard x86-64 ABI: RDI = p, RSI = z, RDX = m, RCX = x, R8 = n, R9 = y, returns RAX
-// Microsoft x64 ABI:   RCX = p, RDX = z, R8 = m, R9 = x, [RSP+40] = n, [RSP+48] = y, returns RAX
-// ----------------------------------------------------------------------------
 
 macro_rules! p {
     () => {
@@ -67,13 +48,6 @@ macro_rules! ashort {
     };
 }
 
-/// Add, z := x + y
-///
-/// Inputs x[m], y[n]; outputs function return (carry-out) and z[p]
-///
-/// Does the z := x + y operation, truncating modulo p words in general and
-/// returning a top carry (0 or 1) in the p'th place, only adding the input
-/// words below p (as well as m and n respectively) to get the sum and carry.
 pub(crate) fn bignum_add(z: &mut [u64], x: &[u64], y: &[u64]) -> u64 {
     let ret: u64;
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
@@ -82,13 +56,7 @@ pub(crate) fn bignum_add(z: &mut [u64], x: &[u64], y: &[u64]) -> u64 {
 
         Q!("    endbr64         " ),
 
-        // Zero the main index counter for both branches
-
         Q!("    xor             " i!() ", " i!()),
-
-        // First clamp the two input sizes m := min(p,m) and n := min(p,n) since
-        // we'll never need words past the p'th. Can now assume m <= p and n <= p.
-        // Then compare the modified m and n and branch accordingly
 
         Q!("    cmp             " p!() ", " m!()),
         Q!("    cmovc           " m!() ", " p!()),
@@ -96,8 +64,6 @@ pub(crate) fn bignum_add(z: &mut [u64], x: &[u64], y: &[u64]) -> u64 {
         Q!("    cmovc           " n!() ", " p!()),
         Q!("    cmp             " m!() ", " n!()),
         Q!("    jc              " Label!("Lbignum_add_ylonger", 2, After)),
-
-        // The case where x is longer or of the same size (p >= m >= n)
 
         Q!("    sub             " p!() ", " m!()),
         Q!("    sub             " m!() ", " n!()),
@@ -124,11 +90,7 @@ pub(crate) fn bignum_add(z: &mut [u64], x: &[u64], y: &[u64]) -> u64 {
         Q!("    adc             " a!() ", 0"),
         Q!("    test            " p!() ", " p!()),
         Q!("    jnz             " Label!("Lbignum_add_tails", 6, After)),
-        // linear hoisting in -> ret after Lbignum_add_tail
         Q!("    jmp             " Label!("hoist_finish", 7, After)),
-
-        // The case where y is longer (p >= n > m)
-
 
         Q!(Label!("Lbignum_add_ylonger", 2) ":"),
         Q!("    sub             " p!() ", " n!()),
@@ -155,8 +117,6 @@ pub(crate) fn bignum_add(z: &mut [u64], x: &[u64], y: &[u64]) -> u64 {
         Q!("    jnz             " Label!("Lbignum_add_tails", 6, After)),
         Q!("    jmp             " Label!("hoist_finish", 7, After)),
 
-        // Adding a non-trivial tail, when p > max(m,n)
-
         Q!(Label!("Lbignum_add_tails", 6) ":"),
         Q!("    mov             " "[" z!() "+ 8 * " i!() "], " a!()),
         Q!("    xor             " a!() ", " a!()),
@@ -175,7 +135,6 @@ pub(crate) fn bignum_add(z: &mut [u64], x: &[u64], y: &[u64]) -> u64 {
         inout("r8") y.len() => _,
         inout("r9") y.as_ptr() => _,
         out("rax") ret,
-        // clobbers
         out("r10") _,
             )
     };

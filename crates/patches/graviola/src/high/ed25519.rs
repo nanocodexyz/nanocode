@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2025.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use crate::Error;
 use crate::error::KeyFormatError;
 use crate::high::asn1::{self, Type, pkix};
@@ -9,12 +6,10 @@ use crate::low::{Entry, ct, zeroise};
 use crate::mid::ed25519;
 use crate::mid::rng::{RandomSource, SystemRandom};
 
-/// An Ed25519 verification public key.
 #[derive(Debug)]
 pub struct Ed25519VerifyingKey(ed25519::VerifyingKey);
 
 impl Ed25519VerifyingKey {
-    /// Decode from `SubjectPublicKeyInfo` DER format.
     pub fn from_spki_der(bytes: &[u8]) -> Result<Self, Error> {
         let _entry = Entry::new_public();
         let decoded = pkix::SubjectPublicKeyInfo::from_bytes(bytes).map_err(Error::Asn1Error)?;
@@ -26,11 +21,6 @@ impl Ed25519VerifyingKey {
         Self::from_bytes(decoded.subjectPublicKey.as_octets())
     }
 
-    /// Encode in `SubjectPublicKeyInfo` DER format.
-    ///
-    /// The encoding is written to the start of `output`, and the used slice is
-    /// returned.  [`Error::WrongLength`] is returned if `output` is not sufficient
-    /// to contain the full encoding.
     pub fn to_spki_der<'a>(&self, output: &'a mut [u8]) -> Result<&'a [u8], Error> {
         let pub_key_buffer = self.as_bytes();
 
@@ -48,22 +38,15 @@ impl Ed25519VerifyingKey {
         Ok(&output[..len])
     }
 
-    /// Decode from the 32-byte Ed25519 public key encoding.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let _entry = Entry::new_public();
         ed25519::VerifyingKey::from_bytes(bytes).map(Self)
     }
 
-    /// Encode using compressed point encoding.
     pub fn as_bytes(&self) -> [u8; 32] {
         self.0.as_bytes()
     }
 
-    /// Verify a `signature` against the given `message`.
-    ///
-    /// The signature must be precisely 64 bytes.
-    ///
-    /// Returns `Error::BadSignature` if the signature is invalid.
     pub fn verify(&self, signature: &[u8], message: &[u8]) -> Result<(), Error> {
         let _entry = Entry::new_public();
 
@@ -74,11 +57,9 @@ impl Ed25519VerifyingKey {
     }
 }
 
-/// An Ed25519 signing private key.
 pub struct Ed25519SigningKey(ed25519::SigningKey);
 
 impl Ed25519SigningKey {
-    /// Generate a new signing key.
     pub fn generate() -> Result<Self, Error> {
         let _entry = Entry::new_secret();
         let mut seed = [0u8; 32];
@@ -88,22 +69,16 @@ impl Ed25519SigningKey {
         r
     }
 
-    /// Sign `message`.
     pub fn sign(&self, message: &[u8]) -> [u8; 64] {
         let _entry = Entry::new_secret();
         self.0.sign(message)
     }
 
-    /// Return the corresponding public key.
     pub fn public_key(&self) -> Ed25519VerifyingKey {
         let _entry = Entry::new_public();
         Ed25519VerifyingKey(self.0.verifying_key().clone())
     }
 
-    /// Load an Ed25519 private key in PKCS#8 format.
-    ///
-    /// This supports PKCS#8 v1 (RFC 5208) and v2 (RFC 5958, which may include the public key).
-    /// If the encoding includes the alleged public key, this is checked against the actual one.
     pub fn from_pkcs8_der(bytes: &[u8]) -> Result<Self, Error> {
         let _entry = Entry::new_secret();
 
@@ -123,13 +98,6 @@ impl Ed25519SigningKey {
         Ok(key)
     }
 
-    /// Encode this private key in PKCS#8 DER format.
-    ///
-    /// This produces an RFC5958 PKCS#8 "v2" format.
-    ///
-    /// The encoding is written to the start of `output`, and the used slice is
-    /// returned.  [`Error::WrongLength`] is returned if `output` is not sufficient
-    /// to contain the full encoding.
     pub fn to_pkcs8_der<'a>(&self, output: &'a mut [u8]) -> Result<&'a [u8], Error> {
         let _entry = Entry::new_secret();
 
@@ -157,7 +125,6 @@ impl Ed25519SigningKey {
         }
     }
 
-    /// Load an Ed25519 private key from a 32-byte seed.
     pub fn from_bytes(seed: &[u8]) -> Result<Self, Error> {
         let _entry = Entry::new_secret();
         seed.try_into()
@@ -165,7 +132,6 @@ impl Ed25519SigningKey {
             .map_err(|_| Error::WrongLength)
     }
 
-    /// Return a reference to the 32-byte seed.
     pub fn as_seed(&self) -> [u8; 32] {
         ct::into_public(*self.0.as_seed_bytes())
     }

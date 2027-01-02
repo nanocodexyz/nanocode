@@ -1,11 +1,5 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use core::arch::x86_64::*;
 
-/// Viewing table as rows of 18 words width, copy the 18 words at
-/// table[idx - 1] into z.  If `idx` is zero or larger than `height`,
-/// `z` is set to zero (ie, a jacobian point at infinity).
 pub(crate) fn bignum_jac_point_select_p384(z: &mut [u64; 18], table: &[u64], index: u8) {
     // SAFETY: this crate requires the `avx` and `avx2` cpu features
     unsafe { _select_jac_p384(z, table, index) }

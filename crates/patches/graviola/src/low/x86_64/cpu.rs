@@ -1,26 +1,17 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use core::arch::x86_64::*;
 
 pub(crate) fn enter_cpu_state() -> u32 {
-    // DOIT: "Data Operand Independent Timing" -- turning this on
-    // is under kernel control, because MSRs are privileged.
-    // <https://www.intel.com/content/www/us/en/developer/articles/technical/software-security-guidance/best-practices/data-operand-independent-timing-isa-guidance.html>
     0
 }
 
 pub(crate) fn leave_cpu_state(_old: u32) {
-    // zeroise simd registers
 
     // SAFETY: this crate requires the `avx` cpu feature.
     // SAFETY: all registers written by `vzeroall` are listed as clobbers.
     unsafe {
         core::arch::asm!(
-            // clear z/y/xmm0-15
             "   vzeroall",
 
-            // TODO: add zmm16-31 here if/when we use AVX512
             out("ymm0") _,
             out("ymm1") _,
             out("ymm2") _,
@@ -41,12 +32,6 @@ pub(crate) fn leave_cpu_state(_old: u32) {
     }
 }
 
-/// Effectively memset(ptr, 0, len), but not visible to optimiser
-///
-/// # Safety
-/// The caller must ensure that there are `len` bytes writable at `ptr`,
-/// and that the pointed-to object has a safe all-zeroes representation.
-/// (see `low::generic::zeroise` which expresses this within the type system).
 pub(in crate::low) fn zero_bytes(ptr: *mut u8, len: usize) {
     // SAFETY: this crate requires the `avx` cpu feature
     unsafe { _zero_bytes(ptr, len) }
@@ -58,14 +43,12 @@ unsafe fn _zero_bytes(ptr: *mut u8, len: usize) {
     unsafe {
         core::arch::asm!(
             "       vpxor   {zero}, {zero}, {zero}",
-            // by-32 loop
             "   2:  cmp {len}, 32",
             "       jl  3f",
             "       vmovdqu [{ptr}], {zero}",
             "       add {ptr}, 32",
             "       sub {len}, 32",
             "       jmp 2b",
-            // by-1 loop
             "   3:  sub {len}, 1",
             "       jl  4f",
             "       mov byte ptr [{ptr}], 0",
@@ -76,20 +59,11 @@ unsafe fn _zero_bytes(ptr: *mut u8, len: usize) {
             ptr = inout(reg) ptr => _,
             len = inout(reg) len => _,
 
-            // clobbers
             zero = out(ymm_reg) _,
         )
     }
 }
 
-/// Effectively memcmp(a, b, len), but guaranteed to visit every element
-/// of a and b.
-///
-/// The return value does not follow memcmp semantics: it is zero if
-/// `a == b`, otherwise it is non-zero.
-///
-/// # Safety
-/// The caller must ensure that there are `len` bytes readable at `a` and `b`,
 pub(in crate::low) unsafe fn ct_compare_bytes(a: *const u8, b: *const u8, len: usize) -> u8 {
     let mut acc = 0u8;
     // SAFETY: reads `len` bytes from `a` and `b`, which the caller guarantees
@@ -115,8 +89,6 @@ pub(in crate::low) unsafe fn ct_compare_bytes(a: *const u8, b: *const u8, len: u
     acc
 }
 
-/// This macro interdicts is_x86_feature_detected to
-/// allow testability.
 macro_rules! have_cpu_feature {
     ("aes") => {
         crate::low::x86_64::cpu::test_toggle("aes", is_x86_feature_detected!("aes"))
@@ -159,9 +131,6 @@ macro_rules! have_cpu_feature {
     };
 }
 
-/// Token type reflecting the check for CPU features needed for AVX512-AES-GCM
-///
-/// A value of this type is proof that the CPU dynamic feature check has happened.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HaveAvx512ForAesGcm(());
 
@@ -179,9 +148,6 @@ impl HaveAvx512ForAesGcm {
     }
 }
 
-/// Token type reflecting the check for CPU features needed for SHA256 using SHA-NI
-///
-/// A value of this type is proof that the CPU dynamic feature check has happened.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HaveSha256(());
 
@@ -194,9 +160,6 @@ impl HaveSha256 {
     }
 }
 
-/// Token type reflecting the check for the BMI2 CPU feature
-///
-/// A value of this type is proof that the CPU dynamic feature check has happened.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct HaveBmi2(());
 
@@ -213,11 +176,7 @@ pub(crate) fn test_toggle(_id: &str, detected: bool) -> bool {
 }
 
 pub(crate) fn verify_cpu_features() {
-    // these are the cpu features we require unconditionally.
-    // this limits the library to x86_64 processors released after approx 2013.
 
-    // mandatory feature requirements
-    // our aes-gcm
     assert!(
         have_cpu_feature!("aes"),
         "graviola requires aes CPU support"
@@ -227,19 +186,16 @@ pub(crate) fn verify_cpu_features() {
         "graviola requires pclmulqdq CPU support"
     );
 
-    // s2n-bignum non _alt versions
     assert!(
         have_cpu_feature!("bmi1"),
         "graviola requires bmi1 CPU support"
     );
 
-    // see this valgrind bug: https://bugs.kde.org/show_bug.cgi?id=494162
     assert!(
         have_cpu_feature!("adx") || option_env!("VALGRIND_BUG_494162").is_some(),
         "graviola requires adx CPU support (rebuild with VALGRIND_BUG_494162 for valgrind compatibility)"
     );
 
-    // assorted intrinsic code
     assert!(
         is_x86_feature_detected!("avx"),
         "graviola requires avx CPU support"
@@ -249,16 +205,8 @@ pub(crate) fn verify_cpu_features() {
         "graviola requires avx2 CPU support"
     );
 
-    // there are more features required, but (eg)
-    // ssse3 is implied by avx.
 }
 
-// --- Safe abstractions over common intrinsics operations ---
-
-/// Prefetch both `table` and `table[stride]`
-///
-/// `table[stride]` is not range checked, as prefetching doesn't need a valid
-/// pointer.
 #[target_feature(enable = "sse")]
 #[inline]
 pub(crate) fn prefetch<T>(table: &[T], stride: usize) {

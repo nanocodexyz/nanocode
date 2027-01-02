@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use core::fmt;
 use core::ops::Range;
 
@@ -11,7 +8,6 @@ use crate::mid::rng::{RandomSource, SystemRandom};
 
 mod precomp;
 
-/// A P-384 public key.
 #[derive(Clone, Debug)]
 pub struct PublicKey {
     point: AffineMontPoint,
@@ -21,18 +17,12 @@ pub struct PublicKey {
 impl PublicKey {
     pub(crate) const BYTES: usize = 1 + FieldElement::BYTES + FieldElement::BYTES;
 
-    /// Create an P-384 [`PublicKey`] from a byte slice.
-    ///
-    /// This must be exactly 97 bytes in length, using the X9.62
-    /// uncompressed encoding.  An error is returned if the point is
-    /// not on the curve.
     pub fn from_x962_uncompressed(bytes: &[u8]) -> Result<Self, Error> {
         let _entry = low::Entry::new_public();
         let point = AffineMontPoint::from_x962_uncompressed(bytes)?;
         Ok(Self::from_affine(point))
     }
 
-    /// Encodes this public key using the X9.62 uncompressed encoding.
     pub fn as_bytes_uncompressed(&self) -> [u8; Self::BYTES] {
         let _entry = low::Entry::new_public();
         self.point.as_bytes_uncompressed()
@@ -46,18 +36,13 @@ impl PublicKey {
     }
 
     pub(crate) fn raw_ecdsa_verify(&self, r: &Scalar, s: &Scalar, e: &Scalar) -> Result<(), Error> {
-        // 4. Compute: u1 = e s^-1 mod n and u2 = r s^−1 mod n
         let s_inv = s.inv().as_mont();
         let u1 = s_inv.mont_mul(&e.as_mont()).demont();
         let u2 = s_inv.mont_mul(&r.as_mont()).demont();
 
-        // 5. Compute: R = (xR, yR) = u1 G + u2 QU
-        //  If R = O, output "invalid" and stop.
         let lhs = JacobianMontPoint::public_base_multiply(&u1);
         let rhs = JacobianMontPoint::public_multiply_w5(&u2, &self.precomp_w5);
 
-        // nb. if lhs == rhs, then we need a doubling rather than addition
-        // (because `p384_montjadd` doesn't handle P + P.)
         let point = if lhs.public_eq(&rhs) {
             lhs.double()
         } else {
@@ -68,11 +53,8 @@ impl PublicKey {
             return Err(Error::BadSignature);
         }
 
-        // 6. Convert the field element xR to an integer xR using the conversion routine specified in Section 2.3.9.
-        // 7. Set v = xR mod n.
         let v = point.x_scalar();
 
-        // 8. Compare v and r — if v = r, output "valid", and if v != r, output "invalid".
         match v.public_eq(r) {
             true => Ok(()),
             false => Err(Error::BadSignature),
@@ -80,34 +62,21 @@ impl PublicKey {
     }
 }
 
-/// A P-384 ephemeral private key.
-///
-/// This can be used at most once for the Diffie-Hellman operation,
-/// and that is the most common usage pattern for key exchange.
 pub struct PrivateKey {
     scalar: Scalar,
 }
 
 impl PrivateKey {
-    /// Generate a new random private key using the system RNG.
     pub fn new_random() -> Result<Self, Error> {
         let _entry = low::Entry::new_secret();
         Self::generate(&mut SystemRandom)
     }
 
-    /// Derive the corresponding public key, and return it in
-    /// X9.62 uncompressed encoding.
     pub fn public_key_uncompressed(&self) -> [u8; PublicKey::BYTES] {
         let _entry = low::Entry::new_secret();
         self.public_point().as_bytes_uncompressed()
     }
 
-    /// Do the Diffie-Hellman operation.
-    ///
-    /// `peer` is the peer's public key (and this type means it was
-    /// already checked to be on the curve.)
-    ///
-    /// Returns a [`SharedSecret`].  May return an error in fault conditions.
     pub fn diffie_hellman(self, peer: &PublicKey) -> Result<SharedSecret, Error> {
         let _entry = low::Entry::new_secret();
         let result = JacobianMontPoint::multiply_w5(&self.scalar, &peer.precomp_w5).as_affine();
@@ -153,50 +122,28 @@ impl fmt::Debug for PrivateKey {
     }
 }
 
-/// A P-384 static private key.
-///
-/// This can be used many times for the Diffie-Hellman operation.
-/// It can also be serialized and deserialized.
 pub struct StaticPrivateKey(PrivateKey);
 
 impl StaticPrivateKey {
-    /// Generate a new random private key using the system RNG.
     pub fn new_random() -> Result<Self, Error> {
         let _entry = low::Entry::new_secret();
         Self::generate(&mut SystemRandom)
     }
 
-    /// Decode a private key from `bytes`.
-    ///
-    /// `bytes` may be larger or smaller than the size of `n`: excess bytes
-    /// must be zero.  If given a variable-sized input, this is deemed a
-    /// non-secret property.  Prefer to use fixed-sized inputs.
-    ///
-    /// An error is returned if the magnitude of the value is larger than
-    /// `n` (ie, the input is never reduced mod n),  or the value is zero.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, Error> {
         let _entry = low::Entry::new_secret();
         PrivateKey::from_bytes(bytes).map(Self)
     }
 
-    /// Return a fixed-length encoding of this private key's value.
     pub fn as_bytes(&self) -> [u8; Scalar::BYTES] {
         low::ct::into_public(self.0.scalar.as_bytes())
     }
 
-    /// Derive the corresponding public key, and return it in
-    /// X9.62 uncompressed encoding.
     pub fn public_key_uncompressed(&self) -> [u8; PublicKey::BYTES] {
         let _entry = low::Entry::new_secret();
         self.0.public_point().as_bytes_uncompressed()
     }
 
-    /// Do the Diffie-Hellman operation.
-    ///
-    /// `peer` is the peer's public key (and this type means it was
-    /// already checked to be on the curve.)
-    ///
-    /// Returns a [`SharedSecret`].  May return an error in fault conditions.
     pub fn diffie_hellman(&self, peer: &PublicKey) -> Result<SharedSecret, Error> {
         let _entry = low::Entry::new_secret();
         PrivateKey {
@@ -215,7 +162,6 @@ impl StaticPrivateKey {
     }
 
     pub(crate) fn raw_ecdsa_sign(&self, k: &Self, e: &Scalar, r: &Scalar) -> Scalar {
-        // this is (e + r * d) / k
         let lhs_mont = self
             .0
             .scalar
@@ -228,7 +174,6 @@ impl StaticPrivateKey {
     }
 }
 
-/// A shared secret output from a P-384 Diffie-Hellman operation.
 pub struct SharedSecret(pub [u8; FieldElement::BYTES]);
 
 impl Drop for SharedSecret {
@@ -293,17 +238,11 @@ impl AffineMontPoint {
     }
 
     fn on_curve(&self) -> bool {
-        // Compute the curve equation:
-        //
-        // y ^ 2 === x ^ 3 + ax + b
-        //
-        // all in GF(p)
-        //
 
         let x = self.x();
-        let rhs = x.mont_sqr(); // x ^ 2
-        let rhs = rhs.add(&CURVE_A_MONT); // x ^ 2 + a
-        let rhs = rhs.mont_mul(&x); // (x ^ 2 + a) * x   equiv  x ^ 3 + ax
+        let rhs = x.mont_sqr();
+        let rhs = rhs.add(&CURVE_A_MONT);
+        let rhs = rhs.mont_mul(&x);
         let rhs = rhs.add(&CURVE_B_MONT);
 
         let lhs = self.y().mont_sqr();
@@ -322,12 +261,9 @@ impl AffineMontPoint {
         r
     }
 
-
     fn public_precomp_w5(&self) -> JacobianMontPointTableW5 {
         let mut r = [JacobianMontPoint::zero(); 16];
 
-        // indices into r are intuitively 1-based; index i contains i * G,
-        // and 0 * G is not useful to store.
         macro_rules! index {
             ($i:literal) => {
                 $i - 1
@@ -371,7 +307,6 @@ impl JacobianMontPoint {
     const Y: Range<usize> = 6..12;
     const XY: Range<usize> = 0..12;
     const Z: Range<usize> = 12..18;
-
 
     fn infinity() -> Self {
         Self {
@@ -459,12 +394,9 @@ impl JacobianMontPoint {
     }
 
     fn as_affine(&self) -> AffineMontPoint {
-        // recover (x, y) from (x / z ^ 2, x / z ^ 3, z)
         let z2 = self.z().mont_sqr();
         let z3 = self.z().mont_mul(&z2);
 
-        // inversion calculated outside montgomery domain
-        // (benchmarked vs addition chain in montgomery)
         let z2_inv = z2.demont().inv().as_mont();
         let z3_inv = z3.demont().inv().as_mont();
 
@@ -475,10 +407,6 @@ impl JacobianMontPoint {
     }
 
     fn public_eq(&self, other: &Self) -> bool {
-        // we can't compare these directly, because they could be
-        // the same point but with different z factors.  instead,
-        // convert one to affine, and then bring it back into
-        // jacobian using other's z factors.
         let a = self.as_affine();
 
         let b_z2 = other.z().mont_sqr();
@@ -491,7 +419,6 @@ impl JacobianMontPoint {
     }
 
     fn x_scalar(&self) -> Scalar {
-        // this is a faster version of `as_affine().x_scalar()`
         let z2 = self.z().mont_sqr();
         let z2_inv = z2.demont().inv().as_mont();
         let x = self.x().mont_mul(&z2_inv).demont();
@@ -525,15 +452,12 @@ impl JacobianMontPoint {
         r
     }
 
-
-    /// Returns table[i - 1] if index > 0, or else infinity
     fn lookup_w5(table: &JacobianMontPointTableW5, index: u8) -> Self {
         let mut r = Self::infinity();
         low::bignum_jac_point_select_p384(&mut r.xyz, table, index);
         r
     }
 
-    /// Returns table[i - 1] if index > 0, or else infinity
     fn public_lookup_w5(table: &JacobianMontPointTableW5, index: u8) -> Self {
         let mut r = Self::infinity();
         if index > 0 {
@@ -568,35 +492,30 @@ impl FieldElement {
         r
     }
 
-    /// Montgomery squaring mod p384
     fn mont_sqr(&self) -> Self {
         let mut r = Self::default();
         low::bignum_montsqr_p384(&mut r.0, &self.0);
         r
     }
 
-    /// Addition mod p384
     fn add(&self, other: &Self) -> Self {
         let mut r = Self::default();
         low::bignum_add_p384(&mut r.0, &self.0, &other.0);
         r
     }
 
-    /// Montgomery multiplication mod p384
     fn mont_mul(&self, other: &Self) -> Self {
         let mut r = Self::default();
         low::bignum_montmul_p384(&mut r.0, &self.0, &other.0);
         r
     }
 
-    /// Remove one montgomery factor
     fn demont(&self) -> Self {
         let mut r = Self::default();
         low::bignum_demont_p384(&mut r.0, &self.0);
         r
     }
 
-    /// Add a montgomery factor
     fn as_mont(&self) -> Self {
         let mut r = Self::default();
         low::bignum_tomont_p384(&mut r.0, &self.0);
@@ -609,12 +528,10 @@ impl FieldElement {
         r
     }
 
-    /// Public equality
     fn public_eq(&self, other: &Self) -> bool {
         self.0 == other.0
     }
 
-    /// Return p0 if select == 0, p1 otherwise
     fn select(p0: &Self, p1: &Self, select: u8) -> Self {
         let mut r = Self::default();
         let select = select as u64;
@@ -629,25 +546,12 @@ pub struct Scalar([u64; 6]);
 impl Scalar {
     pub(crate) const BYTES: usize = 48;
 
-    /// Create a scalar from the given slice, which can be any size.
-    ///
-    /// If it is larger than 48 bytes, the leading bytes must be
-    /// zero (this is deemed a non-secret property).
-    ///
-    /// This returns an error if the scalar is zero or larger than
-    /// the curve order.
-    ///
-    /// Prefer to use `from_array_checked` if you always have 48 bytes.
     pub fn from_bytes_checked(bytes: &[u8]) -> Result<Self, Error> {
         let full = Self(util::big_endian_slice_any_size_to_u64x6(bytes).ok_or(Error::WrongLength)?);
 
         full.into_range_check()
     }
 
-    /// Create a scalar from the given array.
-    ///
-    /// This returns an error if the scalar is zero or larger than
-    /// the curve order.
     pub fn from_array_checked(array: &[u8; Self::BYTES]) -> Result<Self, Error> {
         let full = Self(util::big_endian_to_u64x6(array));
 
@@ -675,55 +579,42 @@ impl Scalar {
         util::u64x6_to_big_endian(&self.0)
     }
 
-
-    /// Private test for zero
     pub fn is_zero(&self) -> bool {
         self.private_eq(&Self::default())
     }
 
-    /// Private equality
     fn private_eq(&self, other: &Self) -> bool {
         low::bignum_eq(&self.0, &other.0)
     }
 
-    /// Public equality
     fn public_eq(&self, other: &Self) -> bool {
         low::bignum_eq(&self.0, &other.0)
     }
 
-    /// Reduce mod n (curve order)
     fn reduce_mod_n(&self) -> Self {
         let mut r = Self::default();
         low::bignum_mod_n384(&mut r.0, &self.0);
         r
     }
 
-    /// Remove one montgomery factor mod n
     fn demont(&self) -> Self {
         let mut r = Self::default();
         low::bignum_demont(&mut r.0, &self.0, &CURVE_ORDER);
         r
     }
 
-    /// Add a montgomery factor mod n
     fn as_mont(&self) -> Self {
         let mut r = Self::default();
         low::bignum_montmul(&mut r.0, &self.0, &CURVE_ORDER_MM, &CURVE_ORDER);
         r
     }
 
-
-    /// Montgomery multiplication mod n
-    ///
-    /// Assumes `self` and `other` are in montgomery domain.
-    /// Result is in montgomery domain.
     fn mont_mul(&self, other: &Self) -> Self {
         let mut r = Self::default();
         low::bignum_montmul(&mut r.0, &self.0, &other.0, &CURVE_ORDER);
         r
     }
 
-    /// Find the multiplicative inverse of `self` mod n
     fn inv(&self) -> Self {
         let mut r = Self::default();
         let mut temp = [0u64; 6 * 3];
@@ -731,15 +622,12 @@ impl Scalar {
         r
     }
 
-    /// Add `self` + `other` mod n
     fn add(&self, other: &Self) -> Self {
         let mut r = Self::default();
         low::bignum_modadd(&mut r.0, &self.0, &other.0, &CURVE_ORDER);
         r
     }
 
-
-    /// Iterator of 76 * 5-bit elements, LSB first, sign bit and final flag is separate
     fn reversed_booth_recoded_w5(&self) -> BoothRecodeW5 {
         BoothRecodeW5::new(self)
     }
@@ -751,10 +639,7 @@ impl Drop for Scalar {
     }
 }
 
-
-
 struct BoothRecodeW5 {
-    // little endian
     bytes: [u8; 49],
     index: usize,
 }
@@ -774,8 +659,6 @@ impl BoothRecodeW5 {
     }
 
     fn recode(v: u8) -> (u8, u8) {
-        // see the comment above boringssl's `ec_GFp_nistp_recode_scalar_bits` for
-        // references
         let sign = !((v >> 5).wrapping_sub(1));
 
         let d = (1u16 << 6).wrapping_sub(v as u16).wrapping_sub(1) as u8;
@@ -816,7 +699,6 @@ impl Iterator for BoothRecodeW5 {
     }
 }
 
-/// 16 jacobian points
 type JacobianMontPointTableW5 = [u64; 288];
 
 const CURVE_A_MONT: FieldElement = FieldElement([

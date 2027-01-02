@@ -1,8 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-//
-//! Ref. <https://www.intel.com/content/dam/www/public/us/en/documents/white-papers/communications-ia-cryptographic-paper.pdf>
-
 use core::arch::x86_64::*;
 use core::mem;
 
@@ -22,7 +17,6 @@ pub(crate) fn encrypt(
         (cipher_inout.len() >= AVX512_MINIMUM_CIPHER_LEN, ghash.table)
     {
         // SAFETY: this crate requires the `aes`, `sse3`, `ssse3`, `pclmulqdq`, `avx` and `avx2` cpu features;
-        // `token` proves the remaining features were dynamically checked
         unsafe { _cipher_avx512::<true>(key, ghash, initial_counter, aad, cipher_inout, *token) };
         return;
     }
@@ -42,7 +36,6 @@ pub(crate) fn decrypt(
         (cipher_inout.len() >= AVX512_MINIMUM_CIPHER_LEN, ghash.table)
     {
         // SAFETY: this crate requires the `aes`, `sse3`, `ssse3`, `pclmulqdq`, `avx` and `avx2` cpu features;
-        // `token` proves the remaining features were dynamically checked
         unsafe { _cipher_avx512::<false>(key, ghash, initial_counter, aad, cipher_inout, *token) };
         return;
     }
@@ -67,7 +60,6 @@ fn _cipher<const ENC: bool>(
     let avx_ghash_table = ghash.table.avx();
 
     for blocks in by8_iter.by_ref() {
-        // prefetch to avoid any stall later
         super::cpu::prefetch(blocks, 64);
 
         let c1 = counter.next();
@@ -248,7 +240,6 @@ fn _cipher_avx512<const ENC: bool>(
     };
 
     for blocks in by16_iter.by_ref() {
-        // prefetch to avoid any stall later
         super::cpu::prefetch(blocks, 256);
 
         let c0123 = counter.next4();
@@ -378,12 +369,8 @@ fn _cipher_avx512<const ENC: bool>(
     }
 }
 
-/// How many message bytes needed to benefit from the AVX512 by-16 impl
-///
-/// `cipher_avx512` _works_ for shorter lengths, but is not worth it.
 const AVX512_MINIMUM_CIPHER_LEN: usize = 16 * 16;
 
-/// This stores the current four counter values, in big endian.
 #[derive(Debug)]
 struct Counter512(__m512i);
 
@@ -424,7 +411,6 @@ impl Counter512 {
     }
 }
 
-/// This stores the current counter value, in big endian.
 #[derive(Clone, Copy, Debug)]
 struct Counter(__m128i);
 
@@ -435,7 +421,7 @@ impl Counter {
         // SAFETY: `bytes` is a 128-bit value and can be loaded from
         let c = unsafe { _mm_lddqu_si128(bytes.as_ptr().cast()) };
         let c = _mm_shuffle_epi8(c, BYTESWAP_EPI64);
-        let c = _mm_add_epi32(c, COUNTER_1); // skip first counter (it was already used as y0)
+        let c = _mm_add_epi32(c, COUNTER_1);
 
         Self(c)
     }
@@ -456,10 +442,10 @@ const COUNTER_1: __m128i = unsafe { mem::transmute(1u128 << 64) };
 // SAFETY: [u8; 64] and __m512i have the same size
 const COUNTER_512_4: __m512i = unsafe {
     mem::transmute([
-        0u8, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, //
-        0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, //
-        0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, //
-        0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0, //
+        0u8, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0, 4, 0, 0, 0, 0, 0, 0, 0,
     ])
 };
 
@@ -473,19 +459,19 @@ const BYTESWAP_EPI64: __m128i =
 // SAFETY: [u8; 64] and __m512i have the same size
 const BYTESWAP_512: __m512i = unsafe {
     mem::transmute([
-        15u8, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0, //
-        31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16, //
-        47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32, //
-        63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48, //
+        15u8, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0,
+        31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17, 16,
+        47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33, 32,
+        63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49, 48,
     ])
 };
 
 // SAFETY: [u8; 64] and __m512i have the same size
 const BYTESWAP_512_EPI64: __m512i = unsafe {
     mem::transmute([
-        7, 6, 5, 4, 3, 2, 1, 0, 15u8, 14, 13, 12, 11, 10, 9, 8, //
-        23, 22, 21, 20, 19, 18, 17, 16, 31, 30, 29, 28, 27, 26, 25, 24, //
-        39, 38, 37, 36, 35, 34, 33, 32, 47, 46, 45, 44, 43, 42, 41, 40, //
+        7, 6, 5, 4, 3, 2, 1, 0, 15u8, 14, 13, 12, 11, 10, 9, 8,
+        23, 22, 21, 20, 19, 18, 17, 16, 31, 30, 29, 28, 27, 26, 25, 24,
+        39, 38, 37, 36, 35, 34, 33, 32, 47, 46, 45, 44, 43, 42, 41, 40,
         55, 54, 53, 52, 51, 50, 49, 48, 63, 62, 61, 60, 59, 58, 57, 56,
     ])
 };

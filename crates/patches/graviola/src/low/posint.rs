@@ -1,6 +1,3 @@
-// Written for Graviola by Joe Birr-Pixton, 2024.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
 use core::ops::{Deref, DerefMut};
 
 use crate::Error;
@@ -13,7 +10,6 @@ pub(crate) struct PosInt<const N: usize> {
 }
 
 impl<const N: usize> PosInt<N> {
-    /// Makes a minimum-width zero.
     pub(crate) fn zero() -> Self {
         Self {
             words: [0; N],
@@ -21,14 +17,12 @@ impl<const N: usize> PosInt<N> {
         }
     }
 
-    /// Makes a minimum-width, single-word value.
     pub(crate) fn word(w: u64) -> Self {
         let mut r = Self::zero();
         r.push_word(w).unwrap();
         r
     }
 
-    /// Makes a minimum-width one.
     pub(crate) fn one() -> Self {
         let mut r = Self::zero();
         r.words[0] = 1;
@@ -36,26 +30,16 @@ impl<const N: usize> PosInt<N> {
         r
     }
 
-    /// Makes a one, but at the width of `self`.
     pub(crate) fn fixed_one(&self) -> Self {
         let mut one = Self::one();
         one.expand(self);
         one
     }
 
-    /// Widen `self` to `other`.
     pub(crate) fn expand(&mut self, other: &Self) {
-        // nb, self and other are both of type `Self`, so they have
-        // the same size backing store, and `self` has zero words above
-        // its used words. inductively that means this is safe.
-        // compare this with `widen()`.
         self.used = other.used;
     }
 
-    /// Replaces top word with `word` and increases `used`.
-    ///
-    /// This means `Self::zero().push_word(1)` == `Self::one()`,
-    /// and notably that is not the same as `1 << 64`!
     fn push_word(&mut self, word: u64) -> Result<(), Error> {
         if self.used == N {
             return Err(Error::OutOfRange);
@@ -105,10 +89,6 @@ impl<const N: usize> PosInt<N> {
         Ok(out)
     }
 
-    /// Like `to_bytes`, but guarantees a zero byte prefix.
-    ///
-    /// This means, if the result is used in an ASN.1 encoded integer, the encoding
-    /// is positive.
     pub(crate) fn to_bytes_asn1<'a>(&self, out: &'a mut [u8]) -> Result<&'a [u8], Error> {
         let required_bytes = self.used * 8 + 1;
         let out = out.get_mut(..required_bytes).ok_or(Error::OutOfRange)?;
@@ -160,32 +140,20 @@ impl<const N: usize> PosInt<N> {
         self.len_bits() == 0
     }
 
-    /// Return true if `gcd(self, other)` is one
     pub(crate) fn is_coprime(&self, other: &Self) -> bool {
         let mut tmp = vec![0u64; N + N];
         low::bignum_coprime(self.as_words(), other.as_words(), &mut tmp)
     }
 
-    /// Returns the multiplicative inverse of `self` mod `m`.
-    ///
-    /// Unlike `mod_inverse`, this function does not require `m` to be odd.
-    ///
-    /// Returns `None` if `self` and `m` are both even, or are zero.
     pub(crate) fn invert_vartime(&self, m: &Self) -> Option<Self> {
-        // See https://github.com/mit-plv/fiat-crypto/blob/b4f94a230ea6d322318988724fdace4d5f0eaf69/src/Arithmetic/BinaryExtendedGCD.v
-        // for details, which describes a variation on the algorithm in HAC
-        // algorithm 14.61 <https://cacr.uwaterloo.ca/hac/about/chap14.pdf>
 
         let x = self;
         let y = m;
 
-        // We're not interested in handling the case where both `a` and `m` are even.
-        // (steps 1 and 2 in HAC).  This fixes `g` as 1, so is eliminated.
         if x.is_zero() || y.is_zero() || (x.is_even() && y.is_even()) {
             return None;
         }
 
-        // 3. u <- a, v <- m, A <- 1, B <- 0, C <- 0, D <- 1.
         let mut u = x.clone();
         let mut v = y.clone();
         let mut a = Self::one();
@@ -244,10 +212,6 @@ impl<const N: usize> PosInt<N> {
         }
     }
 
-    /// Returns `self` >> shift.
-    ///
-    /// This leaks the value of `shift` / 64, because this affects
-    /// the number of words it reads from `self`.
     pub(crate) fn shift_right_vartime(&self, shift: usize) -> Self {
         debug_assert!(shift < self.len_bits());
 
@@ -260,7 +224,6 @@ impl<const N: usize> PosInt<N> {
         r
     }
 
-    /// Returns `self` >> 1.
     pub(crate) fn shift_right_1(&self) -> Self {
         let mut r = Self::zero();
         r.used = self.used;
@@ -276,26 +239,18 @@ impl<const N: usize> PosInt<N> {
         &mut self.words[..self.used]
     }
 
-    /// This is `as_words()`, but taking the length of `len`.
-    ///
-    /// This is safe assuming `len.used` is in range (a fundamental invariant in this type)
-    /// because `len` and `self` share the same type.
     fn as_words_with_len_of(&self, len: &Self) -> &[u64] {
         &self.words[..len.used]
     }
 
-    /// Constant-time equality
     pub(crate) fn equals(&self, other: &Self) -> bool {
         low::bignum_eq(self.as_words(), other.as_words())
     }
 
-
-    /// Returns `self` < `other`.
     pub(crate) fn less_than(&self, other: &Self) -> bool {
         low::bignum_cmp_lt(self.as_words(), other.as_words()) > 0
     }
 
-    /// Returns the "montifier" for arithmetic mod `self`: M^2 mod self.
     #[must_use]
     pub(crate) fn montifier(&self) -> Self {
         let mut tmp = Self::zero();
@@ -310,7 +265,6 @@ impl<const N: usize> PosInt<N> {
         montifier
     }
 
-    /// Bring `self` into montgomery domain, self * M^2 * M^-1 mod n
     #[must_use]
     pub(crate) fn to_montgomery(&self, montifier: &Self, n: &Self) -> Self {
         let mut mont = Self::zero();
@@ -332,9 +286,6 @@ impl<const N: usize> PosInt<N> {
         tmp.words[0]
     }
 
-    /// Return `self` ^ 2 in montgomery domain, self ^ 2 * M^-1 mod n.
-    ///
-    /// `n0` is `n.mont_neg_inverse()`.
     #[must_use]
     pub(crate) fn mont_sqr(&self, n: &Self, n0: u64) -> Self {
         match (self.used, n.used) {
@@ -353,9 +304,6 @@ impl<const N: usize> PosInt<N> {
         tmp
     }
 
-    /// Return `self` * v in montgomery domain, self * v * M^-1 mod n.
-    ///
-    /// `n0` is `n.mont_neg_inverse()`.
     #[must_use]
     pub(crate) fn mont_mul(&self, v: &Self, n: &Self, n0: u64) -> Self {
         match (self.used, v.used, n.used) {
@@ -374,7 +322,6 @@ impl<const N: usize> PosInt<N> {
         tmp
     }
 
-    /// Specialisation of `mont_mul`, using 1024-bit karatsuba multiplier
     fn mont_mul_1024(&self, v: &Self, n: &Self, n0: u64) -> Self {
         let mut tmp = [0u64; 32];
         let mut res = [0u64; 32];
@@ -383,7 +330,6 @@ impl<const N: usize> PosInt<N> {
         Self::mont_reduce8(&mut res, n, n0)
     }
 
-    /// Specialisation of `mont_mul`, using 2048-bit karatsuba multiplier
     fn mont_mul_2048(&self, v: &Self, n: &Self, n0: u64) -> Self {
         let mut tmp = [0u64; 96];
         let mut res = [0u64; 64];
@@ -392,7 +338,6 @@ impl<const N: usize> PosInt<N> {
         Self::mont_reduce8(&mut res, n, n0)
     }
 
-    /// Specialisation of `mont_sqr`, using 1024-bit karatsuba squaring
     fn mont_sqr_1024(&self, n: &Self, n0: u64) -> Self {
         let mut tmp = [0u64; 24];
         let mut res = [0u64; 32];
@@ -401,7 +346,6 @@ impl<const N: usize> PosInt<N> {
         Self::mont_reduce8(&mut res, n, n0)
     }
 
-    /// Specialisation of `mont_sqr`, using 2048-bit karatsuba squaring
     fn mont_sqr_2048(&self, n: &Self, n0: u64) -> Self {
         let mut tmp = [0u64; 72];
         let mut res = [0u64; 64];
@@ -410,9 +354,6 @@ impl<const N: usize> PosInt<N> {
         Self::mont_reduce8(&mut res, n, n0)
     }
 
-    /// Full montgomery reduction, specialised for multiples of 8 word reductions.
-    ///
-    /// `n0` is `n.mont_neg_inverse()`.
     fn mont_reduce8(product: &mut [u64], n: &Self, n0: u64) -> Self {
         let carry = low::bignum_emontredc_8n(product, n.as_words(), n0);
         let (_, reduced) = product.split_at(product.len() / 2);
@@ -438,10 +379,6 @@ impl<const N: usize> PosInt<N> {
         tmp
     }
 
-    /// Reduce `self` mod `n`.
-    ///
-    /// `n` must be odd.
-    /// `n_montifier` is `n.montifier()`.
     #[must_use]
     pub(crate) fn reduce<const M: usize>(
         &self,
@@ -449,11 +386,9 @@ impl<const N: usize> PosInt<N> {
         n_montifier: &PosInt<M>,
     ) -> PosInt<M> {
         assert!(M < N);
-        // do this by montgomery reduction (leaving one inverse-M term) then multiply out M
         self.mont_redc(n).to_montgomery(n_montifier, n)
     }
 
-    /// Bring `self` out of montgomery domain, self * M^-1 mod n.
     #[must_use]
     #[allow(clippy::wrong_self_convention)]
     pub(crate) fn from_montgomery(self, n: &Self) -> Self {
@@ -463,7 +398,6 @@ impl<const N: usize> PosInt<N> {
         demont
     }
 
-    /// Returns a * b
     #[must_use]
     pub(crate) fn mul<const M: usize>(a: &Self, b: &Self) -> PosInt<M> {
         assert!(M >= N + N);
@@ -473,15 +407,6 @@ impl<const N: usize> PosInt<N> {
         r
     }
 
-    /// Computes `self` ^ `e` mod `n`.
-    ///
-    /// `self` is not in the montgomery domain, and neither is the result.
-    ///
-    /// `n_montifier` is `n.montifier()`.
-    /// `n_0` is `n.mont_neg_inverse()`.
-    ///
-    /// This is done in a side-channel-free way, with respect to the values of `self`, `e`,
-    /// `n` and `n_0`.  The instruction trace depends only on `e.used` and `n.used`.
     pub(crate) fn mod_exp(&self, e: &Self, n: &Self, n_montifier: &Self, n_0: u64) -> Self {
         let one_mont = n.fixed_one().mont_mul(n_montifier, n, n_0);
         let self_mont = self.to_montgomery(n_montifier, n);
@@ -489,48 +414,25 @@ impl<const N: usize> PosInt<N> {
         self_mont.mont_exp(one_mont, e, n, n_0).from_montgomery(n)
     }
 
-    /// Computes `self` ^ `e` mod `n`.
-    ///
-    /// `self` is in the montgomery domain, and so is the result.
-    ///
-    /// `one_mont` is the identity in the montgomery domain.
-    /// `n_0` is `n.mont_neg_inverse()`.
-    ///
-    /// This is done in a side-channel-free way, with respect to the values of `self`, `e`,
-    /// `n` and `n_0`.  The instruction trace depends only on `e.used` and `n.used`.
     pub(crate) fn mont_exp(&self, one_mont: Self, e: &Self, n: &Self, n_0: u64) -> Self {
         let mut accum = one_mont;
 
-        // our window size is 4 bits, so precompute a table of 2**4 multiples of self
-        //
-        // the window size also evenly divides our 64-bit word size, so there is no
-        // need to have a degenerate case at the end of the loop
-        //
-        // put this on the heap, so only n.used * 16 entries are needed (rather than
-        // N * 16, which is not possible to express with half-finished const generics)
-
         let mut table = Vec::with_capacity(n.used * 16);
 
-        // 0: identity in montgomery domain
         table.extend_from_slice(accum.as_words());
 
-        // 1: self
         let t1 = self;
         table.extend_from_slice(t1.as_words());
 
-        // 2: self ^ 2
         let t2 = t1.mont_sqr(n, n_0);
         table.extend_from_slice(t2.as_words());
 
-        // 3: self ^ 2 * self
         let t3 = t2.mont_mul(t1, n, n_0);
         table.extend_from_slice(t3.as_words());
 
-        // 4: self ^ 2 ^ 2
         let t4 = t2.mont_sqr(n, n_0);
         table.extend_from_slice(t4.as_words());
 
-        // (and so on)
         let t5 = t4.mont_mul(t1, n, n_0);
         table.extend_from_slice(t5.as_words());
 
@@ -572,8 +474,6 @@ impl<const N: usize> PosInt<N> {
         term.used = n.used;
 
         for bit in BitsMsbFirstIter::new(e.as_words()) {
-            // for the first exponent bit, `accum` is 1M;
-            // squaring this would be a waste of effort.
             let tmp = if first {
                 first = false;
                 accum.clone()
@@ -581,15 +481,10 @@ impl<const N: usize> PosInt<N> {
                 accum.mont_sqr(n, n_0)
             };
 
-            // accumulate exponent bits into the window.
             window = (window << 1) | bit;
             wcount += 1;
 
-            // until we have a full window of bits
             if wcount == 4 {
-                // and then use that to select the term from `table`;
-                // relying on `bignum_copy_row_from_table` being side-channel
-                // silent.
                 low::bignum_copy_row_from_table(
                     term.as_mut_words(),
                     table.as_slice(),
@@ -598,7 +493,6 @@ impl<const N: usize> PosInt<N> {
                     window,
                 );
 
-                // then multiply that in, mod n.
                 accum = tmp.mont_mul(&term, n, n_0);
                 wcount = 0;
                 window = 0;
@@ -611,10 +505,6 @@ impl<const N: usize> PosInt<N> {
         accum
     }
 
-    /// Computes the multiplicative inverse of `self` mod `n`.
-    ///
-    /// For that, `self` and `n` must be coprime: check with `is_coprime()`
-    /// first.
     #[must_use]
     pub(crate) fn mod_inverse(&self, n: &Self) -> Self {
         let mut r = Self::zero();
@@ -629,9 +519,6 @@ impl<const N: usize> PosInt<N> {
         r
     }
 
-    /// Computes `self` mod `m`, where m` may be even.
-    ///
-    /// Use `reduce()` if `m` is odd; it will be faster.
     #[must_use]
     pub(crate) fn reduce_even<const M: usize>(&self, m: &PosInt<M>) -> PosInt<M> {
         assert!(M < N);
@@ -640,22 +527,16 @@ impl<const N: usize> PosInt<N> {
         r.used = m.used;
         let mut addend = r.clone();
 
-        // First, observe that any value of M-1 words cannot change
-        // when reduced by m (M := |m|).  So we can copy these top words
-        // in directly.
         let limit = r.used.saturating_sub(1);
         let i = self.used.saturating_sub(limit);
         r.words[..limit].copy_from_slice(&self.words[i..self.used]);
 
-        // For the remaining bits, we double-and-add them.
         for j in (0..i).rev() {
             let word = self.words[j];
 
             for b in (0..64).rev() {
                 let bit = (word >> b) & 1;
 
-                // First, double r mod m; ie shift it left once.
-                // TODO: `bignum_moddouble` should be faster.
                 let mut next = r.clone();
                 low::bignum_modadd(
                     next.as_mut_words(),
@@ -664,7 +545,6 @@ impl<const N: usize> PosInt<N> {
                     m.as_words(),
                 );
 
-                // Now add the new bit.  This might add zero.
                 addend.words[0] = bit;
                 low::bignum_modadd(
                     r.as_mut_words(),
@@ -678,7 +558,6 @@ impl<const N: usize> PosInt<N> {
         r
     }
 
-    /// Computes `self` + `b`
     #[must_use]
     pub(crate) fn add(&self, b: &Self) -> Self {
         let mut r = Self::zero();
@@ -687,7 +566,6 @@ impl<const N: usize> PosInt<N> {
         r
     }
 
-    /// Computes (`self` + `b`) >> 1
     #[must_use]
     pub(crate) fn add_shift_right_1(&self, b: &Self) -> Self {
         let mut tmp = Self::zero();
@@ -698,13 +576,11 @@ impl<const N: usize> PosInt<N> {
         low::bignum_shr_small(&mut r.words, tmp.as_words(), 1);
         r.used = tmp.used;
 
-        // insert carry at top
         r.words[r.used - 1] |= carry << 63;
 
         r
     }
 
-    /// Computes `self` + `b` mod `m`
     #[must_use]
     pub(crate) fn add_mod(&self, b: &Self, m: &Self) -> Self {
         let mut r = Self::zero();
@@ -719,17 +595,14 @@ impl<const N: usize> PosInt<N> {
         r
     }
 
-    /// Computes `self` - `b`
     #[must_use]
     pub(crate) fn sub(&self, b: &Self) -> Self {
         let mut r = Self::zero();
         r.used = self.used;
-        // TODO: could pull in bignum_sub for this.
         low::bignum_optsub(r.as_mut_words(), self.as_words(), b.as_words(), 1);
         r
     }
 
-    /// Computes `self` - `b` mod `p`
     #[must_use]
     pub(crate) fn sub_mod(&self, b: &Self, p: &Self) -> Self {
         let mut r = Self::zero();
@@ -743,7 +616,6 @@ impl<const N: usize> PosInt<N> {
         r
     }
 
-    /// Zero extends `self` to have a larger representation.
     #[must_use]
     pub(crate) fn widen<const M: usize>(&self) -> PosInt<M> {
         assert!(M >= N);
@@ -754,9 +626,6 @@ impl<const N: usize> PosInt<N> {
     }
 }
 
-/// A `SecretPosInt` is a `PosInt` containing long-term key material.
-///
-/// It is zeroed on drop.
 pub(crate) struct SecretPosInt<const N: usize>(PosInt<N>);
 
 impl<const N: usize> From<PosInt<N>> for SecretPosInt<N> {

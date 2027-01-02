@@ -1,30 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Square, z := x^2
-// Input x[16]; output z[32]; temporary buffer t[>=24]
-//
-//    extern void bignum_ksqr_16_32(uint64_t z[static 32],
-//                                  const uint64_t x[static 16],
-//                                  uint64_t t[static 24]);
-//
-// This is a Karatsuba-style function squaring half-sized results
-// and using temporary buffer t for intermediate results.
-//
-// Standard ARM ABI: X0 = z, X1 = x, X2 = t
-// ----------------------------------------------------------------------------
-
-/// Square, z := x^2
-///
-/// Input x[16]; output z[32]; temporary buffer t[>=24]
-///
-/// This is a Karatsuba-style function squaring half-sized results
-/// and using temporary buffer t for intermediate results.
 pub(crate) fn bignum_ksqr_16_32(z: &mut [u64], x: &[u64], t: &mut [u64; 24]) {
     debug_assert!(z.len() == 32);
     debug_assert!(x.len() == 16);
@@ -206,7 +182,6 @@ pub(crate) fn bignum_ksqr_16_32(z: &mut [u64], x: &[u64], t: &mut [u64; 24]) {
         Q!("    ldp             " "x23, x24, [sp], #16"),
         Q!("    ldp             " "x21, x22, [sp], #16"),
         Q!("    ldp             " "x19, x20, [sp], #16"),
-        // proc hoisting in -> ret after Lbignum_ksqr_16_32_local_sqr_8_16
         Q!("    b               " Label!("hoist_finish", 3, After)),
 
         Q!(Label!("Lbignum_ksqr_16_32_local_sqr_8_16", 2) ":"),
@@ -579,7 +554,6 @@ pub(crate) fn bignum_ksqr_16_32(z: &mut [u64], x: &[u64], t: &mut [u64; 24]) {
         inout("x0") z.as_mut_ptr() => _,
         inout("x1") x.as_ptr() => _,
         inout("x2") t.as_mut_ptr() => _,
-        // clobbers
         out("v0") _,
         out("v1") _,
         out("v16") _,

@@ -1,23 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Reduce modulo basepoint order, z := x mod n_25519
-// Input x[k]; output z[4]
-//
-//    extern void bignum_mod_n25519(uint64_t z[static 4], uint64_t k,
-//                                  const uint64_t *x);
-//
-// Reduction is modulo the order of the curve25519/edwards25519 basepoint,
-// which is n_25519 = 2^252 + 27742317777372353535851937790883648493
-//
-// Standard x86-64 ABI: RDI = z, RSI = k, RDX = x
-// Microsoft x64 ABI:   RCX = z, RDX = k, R8 = x
-// ----------------------------------------------------------------------------
 
 macro_rules! z {
     () => {
@@ -67,12 +49,6 @@ macro_rules! q {
     };
 }
 
-/// Reduce modulo basepoint order, z := x mod n_25519
-///
-/// Input x[k]; output z[4]
-///
-/// Reduction is modulo the order of the curve25519/edwards25519 basepoint,
-/// which is n_25519 = 2^252 + 27742317777372353535851937790883648493
 pub(crate) fn bignum_mod_n25519(z: &mut [u64; 4], x: &[u64]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe { bignum_mod_n25519_assembly(z.as_mut_ptr(), x.len(), x.as_ptr()) };
@@ -85,8 +61,6 @@ unsafe extern "sysv64" fn bignum_mod_n25519_assembly(_: *mut u64, _: usize, _: *
 
         Q!("    endbr64         " ),
 
-        // Save extra registers
-
         Q!("    push            " "rbx"),
         Cfi!(".cfi_adjust_cfa_offset 8"),
         Cfi!(".cfi_rel_offset rbx, 0"),
@@ -97,13 +71,8 @@ unsafe extern "sysv64" fn bignum_mod_n25519_assembly(_: *mut u64, _: usize, _: *
         Cfi!(".cfi_adjust_cfa_offset 8"),
         Cfi!(".cfi_rel_offset r12, 0"),
 
-        // If the input is already <= 3 words long, go to a trivial "copy" path
-
         Q!("    cmp             " k!() ", 4"),
         Q!("    jc              " Label!("Lbignum_mod_n25519_shortinput", 2, After)),
-
-        // Otherwise load the top 4 digits (top-down) and reduce k by 4
-        // This [m3;m2;m1;m0] is the initial x where we begin reduction.
 
         Q!("    sub             " k!() ", 4"),
         Q!("    mov             " m3!() ", [rdx + 8 * " k!() "+ 24]"),
@@ -111,20 +80,13 @@ unsafe extern "sysv64" fn bignum_mod_n25519_assembly(_: *mut u64, _: usize, _: *
         Q!("    mov             " m1!() ", [rdx + 8 * " k!() "+ 8]"),
         Q!("    mov             " m0!() ", [rdx + 8 * " k!() "]"),
 
-        // Move x into another register to leave rdx free for multiplies
-
         Q!("    mov             " x!() ", rdx"),
-
-        // Get the quotient estimate q = floor(x/2^252).
-        // Also delete it from m3, in effect doing x' = x - q * 2^252
 
         Q!("    mov             " q!() ", " m3!()),
         Q!("    shr             " q!() ", 60"),
 
         Q!("    shl             " m3!() ", 4"),
         Q!("    shr             " m3!() ", 4"),
-
-        // Let [rdx;d;rbp] = q * (n_25519 - 2^252)
 
         Q!("    mov             " "rax, 0x5812631a5cf5d3ed"),
         Q!("    mul             " q!()),
@@ -136,16 +98,10 @@ unsafe extern "sysv64" fn bignum_mod_n25519_assembly(_: *mut u64, _: usize, _: *
         Q!("    add             " d!() ", rax"),
         Q!("    adc             " "rdx, 0"),
 
-        // Subtract to get x' - q * (n_25519 - 2^252) = x - q * n_25519
-
         Q!("    sub             " m0!() ", rbp"),
         Q!("    sbb             " m1!() ", " d!()),
         Q!("    sbb             " m2!() ", rdx"),
         Q!("    sbb             " m3!() ", 0"),
-
-        // Get a bitmask for the borrow and create a masked version of
-        // non-trivial digits of [rbx;0;rdx;rax] = n_25519, then add it.
-        // The masked n3 digit exploits the fact that bit 60 of n0 is set.
 
         Q!("    sbb             " "rbx, rbx"),
 
@@ -161,18 +117,10 @@ unsafe extern "sysv64" fn bignum_mod_n25519_assembly(_: *mut u64, _: usize, _: *
         Q!("    adc             " m2!() ", 0"),
         Q!("    adc             " m3!() ", rbx"),
 
-        // Now do (k-4) iterations of 5->4 word modular reduction. Each one
-        // is similar to the sequence above except for the more refined quotient
-        // estimation process.
-
         Q!("    test            " k!() ", " k!()),
         Q!("    jz              " Label!("Lbignum_mod_n25519_writeback", 3, After)),
 
         Q!(Label!("Lbignum_mod_n25519_loop", 4) ":"),
-
-        // Assume that the new 5-digit x is 2^64 * previous_x + next_digit.
-        // Get the quotient estimate q = max (floor(x/2^252)) (2^64 - 1)
-        // and first compute x' = x - 2^252 * q.
 
         Q!("    mov             " q!() ", " m3!()),
         Q!("    shld            " q!() ", " m2!() ", 4"),
@@ -180,8 +128,6 @@ unsafe extern "sysv64" fn bignum_mod_n25519_assembly(_: *mut u64, _: usize, _: *
         Q!("    sub             " q!() ", " m3!()),
         Q!("    shl             " m2!() ", 4"),
         Q!("    shrd            " m2!() ", " m3!() ", 4"),
-
-        // Let [rdx;m3;rbp] = q * (n_25519 - 2^252)
 
         Q!("    mov             " "rax, 0x5812631a5cf5d3ed"),
         Q!("    mul             " q!()),
@@ -193,20 +139,12 @@ unsafe extern "sysv64" fn bignum_mod_n25519_assembly(_: *mut u64, _: usize, _: *
         Q!("    add             " m3!() ", rax"),
         Q!("    adc             " "rdx, 0"),
 
-        // Load the next digit
-
         Q!("    mov             " d!() ", [" x!() "+ 8 * " k!() "-8]"),
-
-        // Subtract to get x' - q * (n_25519 - 2^252) = x - q * n_25519
 
         Q!("    sub             " d!() ", rbp"),
         Q!("    sbb             " m0!() ", " m3!()),
         Q!("    sbb             " m1!() ", rdx"),
         Q!("    sbb             " m2!() ", 0"),
-
-        // Get a bitmask for the borrow and create a masked version of
-        // non-trivial digits of [rbx;0;rdx;rax] = n_25519, then add it.
-        // The masked n3 digit exploits the fact that bit 60 of n0 is set.
 
         Q!("    sbb             " "rbx, rbx"),
 
@@ -221,8 +159,6 @@ unsafe extern "sysv64" fn bignum_mod_n25519_assembly(_: *mut u64, _: usize, _: *
         Q!("    adc             " m0!() ", rdx"),
         Q!("    adc             " m1!() ", 0"),
         Q!("    adc             " m2!() ", rbx"),
-
-        // Now shuffle registers up and loop
 
         Q!("    mov             " m3!() ", " m2!()),
         Q!("    mov             " m2!() ", " m1!()),
@@ -250,16 +186,12 @@ unsafe extern "sysv64" fn bignum_mod_n25519_assembly(_: *mut u64, _: usize, _: *
         Q!("    jz              " Label!("Lbignum_mod_n25519_writeback", 3, After)),
         Q!("    mov             " m2!() ", [rdx + 16]"),
 
-        // Write back
-
         Q!(Label!("Lbignum_mod_n25519_writeback", 3) ":"),
 
         Q!("    mov             " "[" z!() "], " m0!()),
         Q!("    mov             " "[" z!() "+ 8], " m1!()),
         Q!("    mov             " "[" z!() "+ 16], " m2!()),
         Q!("    mov             " "[" z!() "+ 24], " m3!()),
-
-        // Restore registers and return
 
         Q!("    pop             " "r12"),
         Cfi!(".cfi_adjust_cfa_offset -8"),

@@ -1,39 +1,11 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Modular inverse modulo p_384 = 2^384 - 2^128 - 2^96 + 2^32 - 1
-// Input x[6]; output z[6]
-//
-// extern void bignum_inv_p384(uint64_t z[static 6],const uint64_t x[static 6]);
-//
-// If the 6-digit input x is coprime to p_384, i.e. is not divisible
-// by it, returns z < p_384 such that x * z == 1 (mod p_384). Note that
-// x does not need to be reduced modulo p_384, but the output always is.
-// If the input is divisible (i.e. is 0 or p_384), then there can be no
-// modular inverse and z = 0 is returned.
-//
-// Standard x86-64 ABI: RDI = z, RSI = x
-// Microsoft x64 ABI:   RCX = z, RDX = x
-// ----------------------------------------------------------------------------
-
-// Size in bytes of a 64-bit word
 
 macro_rules! N {
     () => {
         "8"
     };
 }
-
-// Pointer-offset pairs for temporaries on stack
-// The u and v variables are 6 words each as expected, but the f and g
-// variables are 8 words each -- they need to have at least one extra
-// word for a sign word, and to preserve alignment we "round up" to 8.
-// In fact, we currently keep an extra word in u and v as well.
 
 macro_rules! f {
     () => {
@@ -50,15 +22,9 @@ macro_rules! d { () => { Q!("QWORD PTR [rsp + (35 * " N!() ")]") } }
 
 macro_rules! mat { () => { Q!("rsp + (36 * " N!() ")") } }
 
-// Backup for the input pointer
-
 macro_rules! res { () => { Q!("QWORD PTR [rsp + (40 * " N!() ")]") } }
 
-// Total size to reserve on the stack
-
 macro_rules! NSPACE { () => { Q!("42 * " N!()) } }
-
-// Syntactic variants to make x86_att version simpler to generate
 
 macro_rules! F {
     () => {
@@ -77,14 +43,8 @@ macro_rules! ff {
 }
 macro_rules! gg { () => { Q!("QWORD PTR [rsp + (8 * " N!() ")]") } }
 
-// ---------------------------------------------------------------------------
-// Core signed almost-Montgomery reduction macro from P[6..0] to P[5..0].
-// ---------------------------------------------------------------------------
-
 macro_rules! amontred {
     ($P:expr) => { Q!(
-        /* We only know the input is -2^444 < x < 2^444. To do traditional  */
-        /* unsigned Montgomery reduction, start by adding 2^61 * p_384.     */
         "mov r8, 0xe000000000000000;\n"
         "xor eax, eax;\n"
         "add r8, [" $P "];\n"
@@ -101,12 +61,9 @@ macro_rules! amontred {
         "adc r13, rax;\n"
         "mov r14, 0x1fffffffffffffff;\n"
         "adc r14, [" $P "+ 6 * " N!() "];\n"
-        /* Correction multiplier is rbx = w = [d0 + (d0<<32)] mod 2^64 */
         "mov rbx, r8;\n"
         "shl rbx, 32;\n"
         "add rbx, r8;\n"
-        /* Construct [rbp;rdx;rax;-] = (2^384 - p_384) * w */
-        /* We know lowest word will cancel so can re-use r8 as a temp */
         "xor ebp, ebp;\n"
         "mov rax, 0xffffffff00000001;\n"
         "mul rbx;\n"
@@ -116,7 +73,6 @@ macro_rules! amontred {
         "add rax, r8;\n"
         "adc rdx, rbx;\n"
         "adc ebp, ebp;\n"
-        /*  Now subtract that and add 2^384 * w, catching carry in rax  */
         "sub r9, rax;\n"
         "sbb r10, rdx;\n"
         "sbb r11, rbp;\n"
@@ -126,7 +82,6 @@ macro_rules! amontred {
         "sbb rax, rax;\n"
         "add r14, rbx;\n"
         "adc rax, 0;\n"
-        /* Now if top is nonzero we subtract p_384 (almost-Montgomery) */
         "neg rax;\n"
         "mov rbx, 0x00000000ffffffff;\n"
         "and rbx, rax;\n"
@@ -148,14 +103,6 @@ macro_rules! amontred {
         "mov [" $P "+ 5 * " N!() "], r14"
     )}
 }
-
-// Very similar to a subroutine call to the s2n-bignum word_divstep59.
-// But different in register usage and returning the final matrix as
-//
-// [ r8   r10]
-// [ r12  r14]
-//
-// and also returning the matrix still negated (which doesn't matter)
 
 macro_rules! divstep59 {
     ($din:expr, $fin:expr, $gin:expr) => { Q!(
@@ -1060,15 +1007,6 @@ macro_rules! divstep59 {
     )}
 }
 
-/// Modular inverse modulo p_384 = 2^384 - 2^128 - 2^96 + 2^32 - 1
-///
-/// Input x[6]; output z[6]
-///
-/// If the 6-digit input x is coprime to p_384, i.e. is not divisible
-/// by it, returns z < p_384 such that x * z == 1 (mod p_384). Note that
-/// x does not need to be reduced modulo p_384, but the output always is.
-/// If the input is divisible (i.e. is 0 or p_384), then there can be no
-/// modular inverse and z = 0 is returned.
 pub(crate) fn bignum_inv_p384(z: &mut [u64; 6], x: &[u64; 6]) {
     // SAFETY: inline assembly. see [crate::low::inline_assembly_safety] for safety info.
     unsafe { bignum_inv_p384_assembly(z.as_mut_ptr(), x.as_ptr()) };
@@ -1080,8 +1018,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Cfi!(".cfi_startproc"),
 
         Q!("    endbr64         " ),
-
-        // Save registers and make room for temporaries
 
         Q!("    push            " "rbx"),
         Cfi!(".cfi_adjust_cfa_offset 8"),
@@ -1105,11 +1041,7 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    sub             " "rsp, " NSPACE!()),
         Cfi!(".cfi_adjust_cfa_offset " NSPACE!()),
 
-        // Save the return pointer for the end so we can overwrite rdi later
-
         Q!("    mov             " res!() ", rdi"),
-
-        // Copy the constant p_384 into f including the 7th zero digit
 
         Q!("    mov             " "eax, 0xffffffff"),
         Q!("    mov             " "[rsp + " F!() "], rax"),
@@ -1124,9 +1056,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    mov             " "[rsp + " F!() "+ 4 * " N!() "], rdx"),
         Q!("    mov             " "[rsp + " F!() "+ 5 * " N!() "], rdx"),
         Q!("    mov             " "[rsp + " F!() "+ 6 * " N!() "], rbp"),
-
-        // Copy input but to g, reduced mod p_384 so that g <= f as assumed
-        // in the divstep bound proof.
 
         Q!("    mov             " "r8, [rsi]"),
         Q!("    sub             " "r8, rax"),
@@ -1156,13 +1085,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    mov             " "[rsp + " G!() "+ 5 * " N!() "], r13"),
         Q!("    mov             " "[rsp + " G!() "+ 6 * " N!() "], rbp"),
 
-        // Also maintain reduced < 2^384 vector [u,v] such that
-        // [f,g] == x * 2^{5*i-75} * [u,v] (mod p_384)
-        // starting with [p_384,x] == x * 2^{5*0-75} * [0,2^75] (mod p_384)
-        // The weird-looking 5*i modifications come in because we are doing
-        // 64-bit word-sized Montgomery reductions at each stage, which is
-        // 5 bits more than the 59-bit requirement to keep things stable.
-
         Q!("    xor             " "eax, eax"),
         Q!("    mov             " "[rsp + " U!() "], rax"),
         Q!("    mov             " "[rsp + " U!() "+ " N!() "], rax"),
@@ -1179,17 +1101,11 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    mov             " "[rsp + " V!() "+ 4 * " N!() "], rax"),
         Q!("    mov             " "[rsp + " V!() "+ 5 * " N!() "], rax"),
 
-        // Start of main loop. We jump into the middle so that the divstep
-        // portion is common to the special fifteenth iteration after a uniform
-        // first 14.
-
         Q!("    mov             " i!() ", 15"),
         Q!("    mov             " d!() ", 1"),
         Q!("    jmp             " Label!("Lbignum_inv_p384_midloop", 2, After)),
 
         Q!(Label!("Lbignum_inv_p384_loop", 3) ":"),
-
-        // Separate out the matrix into sign-magnitude pairs
 
         Q!("    mov             " "r9, r8"),
         Q!("    sar             " "r9, 63"),
@@ -1211,10 +1127,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    xor             " "r14, r15"),
         Q!("    sub             " "r14, r15"),
 
-        // Adjust the initial values to allow for complement instead of negation
-        // This initial offset is the same for [f,g] and [u,v] compositions.
-        // Save it in temporary storage for the [u,v] part and do [f,g] first.
-
         Q!("    mov             " "rax, r8"),
         Q!("    and             " "rax, r9"),
         Q!("    mov             " "rdi, r10"),
@@ -1228,13 +1140,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    and             " "rsi, r15"),
         Q!("    add             " "rsi, rax"),
         Q!("    mov             " tmp2!() ", rsi"),
-
-        // Now the computation of the updated f and g values. This maintains a
-        // 2-word carry between stages so we can conveniently insert the shift
-        // right by 59 before storing back, and not overwrite digits we need
-        // again of the old f and g values.
-        //
-        // Digit 0 of [f,g]
 
         Q!("    xor             " "ebx, ebx"),
         Q!("    mov             " "rax, [rsp + " F!() "]"),
@@ -1259,8 +1164,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    mul             " "r14"),
         Q!("    add             " "rsi, rax"),
         Q!("    adc             " "rbp, rdx"),
-
-        // Digit 1 of [f,g]
 
         Q!("    xor             " "ecx, ecx"),
         Q!("    mov             " "rax, [rsp + " F!() "+ " N!() "]"),
@@ -1290,8 +1193,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    shrd            " "rsi, rbp, 59"),
         Q!("    mov             " "[rsp + " G!() "], rsi"),
 
-        // Digit 2 of [f,g]
-
         Q!("    xor             " "esi, esi"),
         Q!("    mov             " "rax, [rsp + " F!() "+ 2 * " N!() "]"),
         Q!("    xor             " "rax, r9"),
@@ -1319,8 +1220,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    adc             " "rbx, rdx"),
         Q!("    shrd            " "rbp, rdi, 59"),
         Q!("    mov             " "[rsp + " G!() "+ " N!() "], rbp"),
-
-        // Digit 3 of [f,g]
 
         Q!("    xor             " "ebp, ebp"),
         Q!("    mov             " "rax, [rsp + " F!() "+ 3 * " N!() "]"),
@@ -1350,8 +1249,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    shrd            " "rdi, rbx, 59"),
         Q!("    mov             " "[rsp + " G!() "+ 2 * " N!() "], rdi"),
 
-        // Digit 4 of [f,g]
-
         Q!("    xor             " "edi, edi"),
         Q!("    mov             " "rax, [rsp + " F!() "+ 4 * " N!() "]"),
         Q!("    xor             " "rax, r9"),
@@ -1379,8 +1276,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    adc             " "rsi, rdx"),
         Q!("    shrd            " "rbx, rcx, 59"),
         Q!("    mov             " "[rsp + " G!() "+ 3 * " N!() "], rbx"),
-
-        // Digits 5 and 6 of [f,g]
 
         Q!("    mov             " "rax, [rsp + " F!() "+ 5 * " N!() "]"),
         Q!("    xor             " "rax, r9"),
@@ -1434,12 +1329,8 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    sar             " "rdi, 59"),
         Q!("    mov             " "[rsp + " G!() "+ 6 * " N!() "], rdi"),
 
-        // Get the initial carries back from storage and do the [u,v] accumulation
-
         Q!("    mov             " "rbx, " tmp!()),
         Q!("    mov             " "rbp, " tmp2!()),
-
-        // Digit 0 of [u,v]
 
         Q!("    xor             " "ecx, ecx"),
         Q!("    mov             " "rax, [rsp + " U!() "]"),
@@ -1467,8 +1358,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    adc             " "rsi, rdx"),
         Q!("    mov             " "[rsp + " V!() "], rbp"),
 
-        // Digit 1 of [u,v]
-
         Q!("    xor             " "ebx, ebx"),
         Q!("    mov             " "rax, [rsp + " U!() "+ " N!() "]"),
         Q!("    xor             " "rax, r9"),
@@ -1494,8 +1383,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    add             " "rsi, rax"),
         Q!("    adc             " "rbp, rdx"),
         Q!("    mov             " "[rsp + " V!() "+ " N!() "], rsi"),
-
-        // Digit 2 of [u,v]
 
         Q!("    xor             " "ecx, ecx"),
         Q!("    mov             " "rax, [rsp + " U!() "+ 2 * " N!() "]"),
@@ -1523,8 +1410,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    adc             " "rsi, rdx"),
         Q!("    mov             " "[rsp + " V!() "+ 2 * " N!() "], rbp"),
 
-        // Digit 3 of [u,v]
-
         Q!("    xor             " "ebx, ebx"),
         Q!("    mov             " "rax, [rsp + " U!() "+ 3 * " N!() "]"),
         Q!("    xor             " "rax, r9"),
@@ -1550,8 +1435,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    add             " "rsi, rax"),
         Q!("    adc             " "rbp, rdx"),
         Q!("    mov             " "[rsp + " V!() "+ 3 * " N!() "], rsi"),
-
-        // Digit 4 of [u,v]
 
         Q!("    xor             " "ecx, ecx"),
         Q!("    mov             " "rax, [rsp + " U!() "+ 4 * " N!() "]"),
@@ -1579,8 +1462,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    adc             " "rsi, rdx"),
         Q!("    mov             " "[rsp + " V!() "+ 4 * " N!() "], rbp"),
 
-        // Digits 5 and 6 of u (top is unsigned)
-
         Q!("    mov             " "rax, [rsp + " U!() "+ 5 * " N!() "]"),
         Q!("    xor             " "rax, r9"),
         Q!("    mov             " "rbx, r9"),
@@ -1598,13 +1479,9 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    add             " "rcx, rax"),
         Q!("    adc             " "rdx, rbx"),
 
-        // Preload for last use of old u digit 3
-
         Q!("    mov             " "rax, [rsp + " U!() "+ 5 * " N!() "]"),
         Q!("    mov             " "[rsp + " U!() "+ 5 * " N!() "], rcx"),
         Q!("    mov             " "[rsp + " U!() "+ 6 * " N!() "], rdx"),
-
-        // Digits 5 and 6 of v (top is unsigned)
 
         Q!("    xor             " "rax, r13"),
         Q!("    mov             " "rcx, r13"),
@@ -1624,11 +1501,7 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    mov             " "[rsp + " V!() "+ 5 * " N!() "], rsi"),
         Q!("    mov             " "[rsp + " V!() "+ 6 * " N!() "], rdx"),
 
-        // Montgomery reduction of u
-
         amontred!(u!()),
-
-        // Montgomery reduction of v
 
         amontred!(v!()),
 
@@ -1637,19 +1510,8 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         divstep59!(d!(), ff!(), gg!()),
         Q!("    mov             " d!() ", rsi"),
 
-        // Next iteration
-
         Q!("    dec             " i!()),
         Q!("    jnz             " Label!("Lbignum_inv_p384_loop", 3, Before)),
-
-        // The 15th and last iteration does not need anything except the
-        // u value and the sign of f; the latter can be obtained from the
-        // lowest word of f. So it's done differently from the main loop.
-        // Find the sign of the new f. For this we just need one digit
-        // since we know (for in-scope cases) that f is either +1 or -1.
-        // We don't explicitly shift right by 59 either, but looking at
-        // bit 63 (or any bit >= 60) of the unshifted result is enough
-        // to distinguish -1 from +1; this is then made into a mask.
 
         Q!("    mov             " "rax, [rsp + " F!() "]"),
         Q!("    mov             " "rcx, [rsp + " G!() "]"),
@@ -1657,13 +1519,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    imul            " "rcx, r10"),
         Q!("    add             " "rax, rcx"),
         Q!("    sar             " "rax, 63"),
-
-        // Now separate out the matrix into sign-magnitude pairs
-        // and adjust each one based on the sign of f.
-        //
-        // Note that at this point we expect |f|=1 and we got its
-        // sign above, so then since [f,0] == x * [u,v] (mod p_384)
-        // we want to flip the sign of u according to that of f.
 
         Q!("    mov             " "r9, r8"),
         Q!("    sar             " "r9, 63"),
@@ -1689,15 +1544,11 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    sub             " "r14, r15"),
         Q!("    xor             " "r15, rax"),
 
-        // Adjust the initial value to allow for complement instead of negation
-
         Q!("    mov             " "rax, r8"),
         Q!("    and             " "rax, r9"),
         Q!("    mov             " "r12, r10"),
         Q!("    and             " "r12, r11"),
         Q!("    add             " "r12, rax"),
-
-        // Digit 0 of [u]
 
         Q!("    xor             " "r13d, r13d"),
         Q!("    mov             " "rax, [rsp + " U!() "]"),
@@ -1712,8 +1563,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    mov             " "[rsp + " U!() "], r12"),
         Q!("    adc             " "r13, rdx"),
 
-        // Digit 1 of [u]
-
         Q!("    xor             " "r14d, r14d"),
         Q!("    mov             " "rax, [rsp + " U!() "+ " N!() "]"),
         Q!("    xor             " "rax, r9"),
@@ -1726,8 +1575,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    add             " "r13, rax"),
         Q!("    mov             " "[rsp + " U!() "+ " N!() "], r13"),
         Q!("    adc             " "r14, rdx"),
-
-        // Digit 2 of [u]
 
         Q!("    xor             " "r15d, r15d"),
         Q!("    mov             " "rax, [rsp + " U!() "+ 2 * " N!() "]"),
@@ -1742,8 +1589,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    mov             " "[rsp + " U!() "+ 2 * " N!() "], r14"),
         Q!("    adc             " "r15, rdx"),
 
-        // Digit 3 of [u]
-
         Q!("    xor             " "r14d, r14d"),
         Q!("    mov             " "rax, [rsp + " U!() "+ 3 * " N!() "]"),
         Q!("    xor             " "rax, r9"),
@@ -1757,8 +1602,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    mov             " "[rsp + " U!() "+ 3 * " N!() "], r15"),
         Q!("    adc             " "r14, rdx"),
 
-        // Digit 4 of [u]
-
         Q!("    xor             " "r15d, r15d"),
         Q!("    mov             " "rax, [rsp + " U!() "+ 4 * " N!() "]"),
         Q!("    xor             " "rax, r9"),
@@ -1771,8 +1614,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    add             " "r14, rax"),
         Q!("    mov             " "[rsp + " U!() "+ 4 * " N!() "], r14"),
         Q!("    adc             " "r15, rdx"),
-
-        // Digits 5 and 6 of u (top is unsigned)
 
         Q!("    mov             " "rax, [rsp + " U!() "+ 5 * " N!() "]"),
         Q!("    xor             " "rax, r9"),
@@ -1792,11 +1633,7 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    adc             " "r9, rdx"),
         Q!("    mov             " "[rsp + " U!() "+ 6 * " N!() "], r9"),
 
-        // Montgomery reduce u
-
         amontred!(u!()),
-
-        // Perform final strict reduction mod p_384 and copy to output
 
         Q!("    mov             " "eax, 0xffffffff"),
         Q!("    mov             " "rbx, rax"),
@@ -1832,8 +1669,6 @@ unsafe extern "sysv64" fn bignum_inv_p384_assembly(_: *mut u64, _: *const u64) {
         Q!("    mov             " "[rdi + 3 * " N!() "], r11"),
         Q!("    mov             " "[rdi + 4 * " N!() "], r12"),
         Q!("    mov             " "[rdi + 5 * " N!() "], r13"),
-
-        // Restore stack and registers
 
         Q!("    add             " "rsp, " NSPACE!()),
         Cfi!(".cfi_adjust_cfa_offset -(" NSPACE!() ")"),

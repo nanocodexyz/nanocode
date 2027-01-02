@@ -1,30 +1,6 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
 
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Square, z := x^2
-// Input x[32]; output z[64]; temporary buffer t[>=72]
-//
-//    extern void bignum_ksqr_32_64(uint64_t z[static 64],
-//                                  const uint64_t x[static 32],
-//                                  uint64_t t[static 72]);
-//
-// This is a Karatsuba-style function squaring half-sized results
-// and using temporary buffer t for intermediate results.
-//
-// Standard ARM ABI: X0 = z, X1 = x, X2 = t
-// ----------------------------------------------------------------------------
-
-/// Square, z := x^2
-///
-/// Input x[32]; output z[64]; temporary buffer t[>=72]
-///
-/// This is a Karatsuba-style function squaring half-sized results
-/// and using temporary buffer t for intermediate results.
 pub(crate) fn bignum_ksqr_32_64(z: &mut [u64], x: &[u64], t: &mut [u64; 72]) {
     debug_assert!(z.len() == 64);
     debug_assert!(x.len() == 32);
@@ -388,7 +364,6 @@ pub(crate) fn bignum_ksqr_32_64(z: &mut [u64], x: &[u64], t: &mut [u64; 72]) {
         Q!("    stp             " "x0, x1, [x19, #496]"),
         Q!("    ldp             " "x21, x30, [sp], #16"),
         Q!("    ldp             " "x19, x20, [sp], #16"),
-        // proc hoisting in -> ret after Lbignum_ksqr_32_64_local_sqr_8_16
         Q!("    b               " Label!("hoist_finish", 3, After)),
 
         Q!(Label!("Lbignum_ksqr_32_64_local_ksqr_16_32", 2) ":"),
@@ -939,7 +914,6 @@ pub(crate) fn bignum_ksqr_32_64(z: &mut [u64], x: &[u64], t: &mut [u64; 72]) {
         inout("x0") z.as_mut_ptr() => _,
         inout("x1") x.as_ptr() => _,
         inout("x2") t.as_mut_ptr() => _,
-        // clobbers
         out("v0") _,
         out("v1") _,
         out("v16") _,

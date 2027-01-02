@@ -1,22 +1,5 @@
-// generated source. do not edit.
 #![allow(non_upper_case_globals, unused_macros, unused_imports)]
 use crate::low::macros::*;
-
-// Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
-// SPDX-License-Identifier: Apache-2.0 OR ISC OR MIT-0
-
-// ----------------------------------------------------------------------------
-// Montgomery multiply, z := (x * y / 2^{64k}) mod m
-// Inputs x[k], y[k], m[k]; output z[k]
-//
-//    extern void bignum_montmul(uint64_t k, uint64_t *z, const uint64_t *x,
-//                               const uint64_t *y, const uint64_t *m);
-//
-// Does z := (x * y / 2^{64k}) mod m, assuming x * y <= 2^{64k} * m, which is
-// guaranteed in particular if x < m, y < m initially (the "intended" case).
-//
-// Standard ARM ABI: X0 = k, X1 = z, X2 = x, X3 = y, X4 = m
-// ----------------------------------------------------------------------------
 
 macro_rules! k {
     () => {
@@ -44,37 +27,31 @@ macro_rules! m {
     };
 }
 
-// Negated modular inverse
 macro_rules! w {
     () => {
         "x5"
     };
 }
-// Top carry for k'th position
 macro_rules! c0 {
     () => {
         "x6"
     };
 }
-// Additional top carry for (k+1)'th position
 macro_rules! c1 {
     () => {
         "x7"
     };
 }
-// Outer loop counter
 macro_rules! i {
     () => {
         "x8"
     };
 }
-// Home for i'th digit or Montgomery multiplier
 macro_rules! d {
     () => {
         "x9"
     };
 }
-// Inner loop counter
 macro_rules! j {
     () => {
         "x10"
@@ -102,17 +79,11 @@ macro_rules! a {
     };
 }
 
-// This is just a short-term temporary used in zero-test subtraction.
-// It's aliased to the same register as "a" which is always safe here.
-
 macro_rules! t {
     () => {
         "x14"
     };
 }
-
-// Some more intuitive names for temp regs in initial word-level negmodinv.
-// These just use c0 and c1 again, which aren't initialized early on.
 
 macro_rules! one {
     () => {
@@ -140,12 +111,6 @@ macro_rules! e8 {
     };
 }
 
-/// Montgomery multiply, z := (x * y / 2^{64k}) mod m
-///
-/// Inputs x[k], y[k], m[k]; output z[k]
-///
-/// Does z := (x * y / 2^{64k}) mod m, assuming x * y <= 2^{64k} * m, which is
-/// guaranteed in particular if x < m, y < m initially (the "intended" case).
 pub(crate) fn bignum_montmul(z: &mut [u64], x: &[u64], y: &[u64], m: &[u64]) {
     debug_assert!(z.len() == x.len());
     debug_assert!(z.len() == y.len());
@@ -154,12 +119,7 @@ pub(crate) fn bignum_montmul(z: &mut [u64], x: &[u64], y: &[u64], m: &[u64]) {
     unsafe {
         core::arch::asm!(
 
-        // If k = 0 the whole operation is trivial
-
         Q!("    cbz             " k!() ", " Label!("Lbignum_montmul_end", 2, After)),
-
-        // Compute word-level negated modular inverse w for m == m[0].
-        // This is essentially the same as word_negmodinv.
 
         Q!("    ldr             " a!() ", [" m!() "]"),
         Q!("    lsl             " w!() ", " a!() ", #2"),
@@ -175,10 +135,6 @@ pub(crate) fn bignum_montmul(z: &mut [u64], x: &[u64], y: &[u64], m: &[u64]) {
         Q!("    madd            " w!() ", " e4!() ", " w!() ", " w!()),
         Q!("    madd            " w!() ", " e8!() ", " w!() ", " w!()),
 
-        // Initialize the output c0::z to zero so we can then consistently add rows.
-        // It would be a bit more efficient to special-case the zeroth row, but
-        // this keeps the code slightly simpler.
-
         Q!("    mov             " i!() ", xzr"),
         Q!(Label!("Lbignum_montmul_zoop", 3) ":"),
         Q!("    str             " "xzr, [" z!() ", " i!() ", lsl #3]"),
@@ -187,14 +143,8 @@ pub(crate) fn bignum_montmul(z: &mut [u64], x: &[u64], y: &[u64], m: &[u64]) {
         Q!("    bcc             " Label!("Lbignum_montmul_zoop", 3, Before)),
         Q!("    mov             " c0!() ", xzr"),
 
-        // Outer loop pulling down digits d=x[i], multiplying by y and reducing
-
         Q!("    mov             " i!() ", xzr"),
         Q!(Label!("Lbignum_montmul_outerloop", 4) ":"),
-
-        // Multiply-add loop where we always have CF + previous high part h to add in
-        // Note that in general we do need yet one more carry in this phase and hence
-        // initialize c1 with the top carry.
 
         Q!("    ldr             " d!() ", [" x!() ", " i!() ", lsl #3]"),
         Q!("    mov             " j!() ", xzr"),
@@ -213,8 +163,6 @@ pub(crate) fn bignum_montmul(z: &mut [u64], x: &[u64], y: &[u64], m: &[u64]) {
         Q!("    cbnz            " t!() ", " Label!("Lbignum_montmul_maddloop", 5, Before)),
         Q!("    adcs            " c0!() ", " c0!() ", " h!()),
         Q!("    adc             " c1!() ", xzr, xzr"),
-
-        // Montgomery reduction loop, similar but offsetting writebacks
 
         Q!("    ldr             " e!() ", [" z!() "]"),
         Q!("    mul             " d!() ", " e!() ", " w!()),
@@ -244,14 +192,9 @@ pub(crate) fn bignum_montmul(z: &mut [u64], x: &[u64], y: &[u64], m: &[u64]) {
         Q!("    sub             " l!() ", " j!() ", #1"),
         Q!("    str             " h!() ", [" z!() ", " l!() ", lsl #3]"),
 
-        // End of outer loop
-
         Q!("    add             " i!() ", " i!() ", #1"),
         Q!("    cmp             " i!() ", " k!()),
         Q!("    bcc             " Label!("Lbignum_montmul_outerloop", 4, Before)),
-
-        // Now do a comparison of (c0::z) with (0::m) to set a final correction mask
-        // indicating that (c0::z) >= m and so we need to subtract m.
 
         Q!("    subs            " j!() ", xzr, xzr"),
         Q!(Label!("Lbignum_montmul_cmploop", 8) ":"),
@@ -264,8 +207,6 @@ pub(crate) fn bignum_montmul(z: &mut [u64], x: &[u64], y: &[u64], m: &[u64]) {
 
         Q!("    sbcs            " "xzr, " c0!() ", xzr"),
         Q!("    csetm           " c0!() ", cs"),
-
-        // Now do a masked subtraction of m for the final reduced result.
 
         Q!("    subs            " j!() ", xzr, xzr"),
         Q!(Label!("Lbignum_montmul_corrloop", 9) ":"),
@@ -284,7 +225,6 @@ pub(crate) fn bignum_montmul(z: &mut [u64], x: &[u64], y: &[u64], m: &[u64]) {
         inout("x2") x.as_ptr() => _,
         inout("x3") y.as_ptr() => _,
         inout("x4") m.as_ptr() => _,
-        // clobbers
         out("x10") _,
         out("x11") _,
         out("x12") _,
