@@ -1,8 +1,8 @@
+use nanocode_sync::Atom;
 use std::sync::{
     Arc,
     atomic::{AtomicU64, Ordering},
 };
-use nanocode_sync::Atom;
 
 use nanocode_durability_core::{StoreError, StoreFuture};
 use nanocode_gatelog::{

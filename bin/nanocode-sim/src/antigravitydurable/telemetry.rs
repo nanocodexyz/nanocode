@@ -230,7 +230,10 @@ fn spans_ok(spans: &[RecordedSpan], first_event_ns: u64) -> Result<(), String> {
         return Err("ModelCallFailed nc.model_call did not set otel.status_code=ERROR".to_owned());
     }
     let failed_without_ttfe = model_calls[2];
-    if failed_without_ttfe.f64("model_call.first_event_ms").is_some() {
+    if failed_without_ttfe
+        .f64("model_call.first_event_ms")
+        .is_some()
+    {
         return Err(
             "ModelCallFailed without time_to_first_event_ns unexpectedly recorded model_call.first_event_ms"
                 .to_owned(),

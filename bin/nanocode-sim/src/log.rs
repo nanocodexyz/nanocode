@@ -122,8 +122,10 @@ impl Visit for SpanRecorder<'_> {
     }
 
     fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
-        self.0
-            .insert(field.name().to_owned(), SpanValue::Str(format!("{value:?}")));
+        self.0.insert(
+            field.name().to_owned(),
+            SpanValue::Str(format!("{value:?}")),
+        );
     }
 }
 

@@ -16,6 +16,7 @@ pub(crate) struct SequenceDecodeEntry {
 }
 
 #[derive(Clone)]
+#[repr(align(64))]
 pub(crate) struct SequenceDTable {
     pub(crate) table_log: u16,
     pub(crate) entries: [SequenceDecodeEntry; TABLESIZE_MAX],

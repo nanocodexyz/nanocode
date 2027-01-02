@@ -298,7 +298,9 @@ impl WireParityMutation {
             Self::BlockSleepWithoutBgJobs => "block_sleep_without_bg_jobs",
             Self::DropImagesOnFrameCut => "drop_images_on_frame_cut",
             Self::ClaudeRefusedPdfRecoverySkipped => "claude_refused_pdf_recovery_skipped",
-            Self::AntigravityRefusedPdfRecoverySkipped => "antigravity_refused_pdf_recovery_skipped",
+            Self::AntigravityRefusedPdfRecoverySkipped => {
+                "antigravity_refused_pdf_recovery_skipped"
+            }
             Self::AntigravityFinishRecoverySkipped => "antigravity_finish_recovery_skipped",
             Self::SubagentInheritsFastMode => "subagent_inherits_fast_mode",
             Self::SubagentInheritsOneHourCache => "subagent_inherits_one_hour_cache",
@@ -1385,7 +1387,10 @@ fn check_extended_parity(
         ));
     }
     if !probe.bash_first_covers_models {
-        return Err("prompts/bash-first.json must steer exactly claude-fable-5-1 and claude-opus-5-5".to_owned());
+        return Err(
+            "prompts/bash-first.json must steer exactly claude-fable-5-1 and claude-opus-5-5"
+                .to_owned(),
+        );
     }
     if !probe.image_block_wire_forwarded {
         return Err(

@@ -298,8 +298,14 @@ impl SimLogPg {
                         ));
                     };
                     out.push(vec![
-                        Cell::Int(ver), Cell::Null, Cell::Null, Cell::Null,
-                        Cell::Null, Cell::Null, Cell::Int(-2), Cell::Null,
+                        Cell::Int(ver),
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Int(-2),
+                        Cell::Null,
                     ]);
                     if ver != expected_ver {
                         return Ok(out);
@@ -308,31 +314,53 @@ impl SimLogPg {
                 let snap = tables.templates.get(&snap_key).cloned();
                 if let Some(ref body) = snap {
                     out.push(vec![
-                        Cell::Null, Cell::Null, Cell::Null, Cell::Null,
-                        Cell::Bytes(body.clone()), Cell::Null, Cell::Int(-1), Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Bytes(body.clone()),
+                        Cell::Null,
+                        Cell::Int(-1),
+                        Cell::Null,
                     ]);
                 }
                 if let Some((epoch, _)) = tables.owners.get(&session) {
                     let last = tables.last(session);
                     let root = tables.root(session);
                     out.push(vec![
-                        Cell::Int(*epoch), Cell::Int(last), Cell::Int(root),
-                        Cell::Null, Cell::Null, Cell::Null, Cell::Int(0), Cell::Null,
+                        Cell::Int(*epoch),
+                        Cell::Int(last),
+                        Cell::Int(root),
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Int(0),
+                        Cell::Null,
                     ]);
                     if last > 0 {
                         if snap.is_some() {
                             if let Some((body, _)) = tables.log.get(&(session, last)) {
                                 out.push(vec![
-                                    Cell::Null, Cell::Null, Cell::Null, Cell::Int(last),
-                                    Cell::Bytes(body.clone()), Cell::Null, Cell::Null, Cell::Null,
+                                    Cell::Null,
+                                    Cell::Null,
+                                    Cell::Null,
+                                    Cell::Int(last),
+                                    Cell::Bytes(body.clone()),
+                                    Cell::Null,
+                                    Cell::Null,
+                                    Cell::Null,
                                 ]);
                             }
                         } else {
                             let floor = root.max(1);
                             let mut seen_tpl = std::collections::BTreeSet::new();
                             let mut gates_out = Vec::new();
-                            for (&(s_id, seq), (body, tpls)) in tables.log.range((session, floor)..=(session, last)) {
-                                if s_id != session { continue; }
+                            for (&(s_id, seq), (body, tpls)) in
+                                tables.log.range((session, floor)..=(session, last))
+                            {
+                                if s_id != session {
+                                    continue;
+                                }
                                 if let Some(tpls) = tpls {
                                     for d in tpls {
                                         seen_tpl.insert(d.clone());
@@ -343,15 +371,27 @@ impl SimLogPg {
                             for d in seen_tpl {
                                 if let Some(body) = tables.templates.get(&d) {
                                     out.push(vec![
-                                        Cell::Null, Cell::Null, Cell::Null, Cell::Null,
-                                        Cell::Bytes(body.clone()), Cell::Bytes(d), Cell::Int(1), Cell::Null,
+                                        Cell::Null,
+                                        Cell::Null,
+                                        Cell::Null,
+                                        Cell::Null,
+                                        Cell::Bytes(body.clone()),
+                                        Cell::Bytes(d),
+                                        Cell::Int(1),
+                                        Cell::Null,
                                     ]);
                                 }
                             }
                             for (seq, body) in gates_out {
                                 out.push(vec![
-                                    Cell::Null, Cell::Null, Cell::Null, Cell::Int(seq),
-                                    Cell::Bytes(body), Cell::Null, Cell::Null, Cell::Null,
+                                    Cell::Null,
+                                    Cell::Null,
+                                    Cell::Null,
+                                    Cell::Int(seq),
+                                    Cell::Bytes(body),
+                                    Cell::Null,
+                                    Cell::Null,
+                                    Cell::Null,
                                 ]);
                             }
                         }
@@ -362,15 +402,102 @@ impl SimLogPg {
             ("mws_log_claim_gate", 0) => {
                 let session = p_int(params, 0)?;
                 let id = p_text(params, 1)?;
-                let (fresh, single_col, seq, deferred, body, hashes, bodies, named, digests, texts, exp_epoch, exp_last, exp_root) =
-                    match params.len() {
-                        3 => (true, true, 1, 0, p_bytes(params, 2)?, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), 0, 0, 0),
-                        6 => (true, true, 1, 0, p_bytes(params, 2)?, Vec::new(), Vec::new(), p_array(params, 3)?, p_array(params, 4)?, p_array(params, 5)?, 0, 0, 0),
-                        7 => (false, true, p_int(params, 2)?, 0, p_bytes(params, 3)?, Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), p_int(params, 4)?, p_int(params, 5)?, p_int(params, 6)?),
-                        11 => (true, false, p_int(params, 2)?, p_int(params, 3)?, p_bytes(params, 4)?, p_array(params, 5)?, p_array(params, 6)?, p_array(params, 7)?, p_array(params, 8)?, p_array(params, 9)?, 0, 0, 0),
-                        14 => (false, false, p_int(params, 2)?, p_int(params, 3)?, p_bytes(params, 4)?, p_array(params, 5)?, p_array(params, 6)?, p_array(params, 7)?, p_array(params, 8)?, p_array(params, 9)?, p_int(params, 11)?, p_int(params, 12)?, p_int(params, 13)?),
-                        n => return Err(StoreError::Backend(format!("unexpected mws_log_claim_gate params {n}"))),
-                    };
+                let (
+                    fresh,
+                    single_col,
+                    seq,
+                    deferred,
+                    body,
+                    hashes,
+                    bodies,
+                    named,
+                    digests,
+                    texts,
+                    exp_epoch,
+                    exp_last,
+                    exp_root,
+                ) = match params.len() {
+                    3 => (
+                        true,
+                        true,
+                        1,
+                        0,
+                        p_bytes(params, 2)?,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        0,
+                        0,
+                        0,
+                    ),
+                    6 => (
+                        true,
+                        true,
+                        1,
+                        0,
+                        p_bytes(params, 2)?,
+                        Vec::new(),
+                        Vec::new(),
+                        p_array(params, 3)?,
+                        p_array(params, 4)?,
+                        p_array(params, 5)?,
+                        0,
+                        0,
+                        0,
+                    ),
+                    7 => (
+                        false,
+                        true,
+                        p_int(params, 2)?,
+                        0,
+                        p_bytes(params, 3)?,
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        Vec::new(),
+                        p_int(params, 4)?,
+                        p_int(params, 5)?,
+                        p_int(params, 6)?,
+                    ),
+                    11 => (
+                        true,
+                        false,
+                        p_int(params, 2)?,
+                        p_int(params, 3)?,
+                        p_bytes(params, 4)?,
+                        p_array(params, 5)?,
+                        p_array(params, 6)?,
+                        p_array(params, 7)?,
+                        p_array(params, 8)?,
+                        p_array(params, 9)?,
+                        0,
+                        0,
+                        0,
+                    ),
+                    14 => (
+                        false,
+                        false,
+                        p_int(params, 2)?,
+                        p_int(params, 3)?,
+                        p_bytes(params, 4)?,
+                        p_array(params, 5)?,
+                        p_array(params, 6)?,
+                        p_array(params, 7)?,
+                        p_array(params, 8)?,
+                        p_array(params, 9)?,
+                        p_int(params, 11)?,
+                        p_int(params, 12)?,
+                        p_int(params, 13)?,
+                    ),
+                    n => {
+                        return Err(StoreError::Backend(format!(
+                            "unexpected mws_log_claim_gate params {n}"
+                        )));
+                    }
+                };
                 let ok_owner = if fresh {
                     if tables.owners.contains_key(&session) || seq != 1 {
                         false
@@ -407,17 +534,19 @@ impl SimLogPg {
                     .insert((session, seq), (body, (!named.is_empty()).then_some(named)));
                 let bases = i64::from(deferred > 0 && tables.bases.insert((session, deferred)));
                 if bases == 1 && sql.contains("DELETE FROM mws_log") {
-                    tables.log.retain(|&(s, q), _| s != session || q >= deferred);
+                    tables
+                        .log
+                        .retain(|&(s, q), _| s != session || q >= deferred);
                     tables
                         .chunks
                         .retain(|&(s, q, _), _| s != session || q >= deferred);
-                    tables
-                        .bases
-                        .retain(|&(s, q)| s != session || q >= deferred);
+                    tables.bases.retain(|&(s, q)| s != session || q >= deferred);
                 }
                 let chunks = hashes.len() as i64;
                 for (ord, (hash, chunk)) in hashes.into_iter().zip(bodies).enumerate() {
-                    tables.chunks.insert((session, seq, ord as i64), (hash, chunk));
+                    tables
+                        .chunks
+                        .insert((session, seq, ord as i64), (hash, chunk));
                 }
                 for (digest, text) in digests.into_iter().zip(texts) {
                     tables.templates.entry(digest).or_insert(text);
@@ -479,13 +608,13 @@ impl SimLogPg {
                     .insert((session, seq), (body, (!named.is_empty()).then_some(named)));
                 let bases = i64::from(deferred > 0 && tables.bases.insert((session, deferred)));
                 if bases == 1 && sql.contains("DELETE FROM mws_log") {
-                    tables.log.retain(|&(s, q), _| s != session || q >= deferred);
+                    tables
+                        .log
+                        .retain(|&(s, q), _| s != session || q >= deferred);
                     tables
                         .chunks
                         .retain(|&(s, q, _), _| s != session || q >= deferred);
-                    tables
-                        .bases
-                        .retain(|&(s, q)| s != session || q >= deferred);
+                    tables.bases.retain(|&(s, q)| s != session || q >= deferred);
                 }
                 let chunks = hashes.len() as i64;
                 for (ord, (hash, chunk)) in hashes.into_iter().zip(bodies).enumerate() {
@@ -837,7 +966,13 @@ impl Sql for SimLogPg {
                 return Ok(());
             }
             for (at, statement) in statements.iter().enumerate() {
-                for row in self.answer(operation, at, statements.len(), statement.sql, &statement.params)? {
+                for row in self.answer(
+                    operation,
+                    at,
+                    statements.len(),
+                    statement.sql,
+                    &statement.params,
+                )? {
                     let encoded: Vec<Option<Vec<u8>>> =
                         row.iter().map(|cell| cell.encode(self.binary)).collect();
                     let columns: Vec<Option<&[u8]>> =

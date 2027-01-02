@@ -239,15 +239,17 @@ fn parse_dir(text: &str) -> Vec<(i64, [i64; DIR_FIELDS])> {
 }
 
 fn parity(sql: &str) -> Option<u8> {
-    ["mws_shard_spill_", "mws_shard_"].into_iter().find_map(|prefix| {
-        sql.match_indices(prefix).find_map(|(at, _)| {
-            sql[at + prefix.len()..]
-                .chars()
-                .next()
-                .and_then(|digit| digit.to_digit(10))
-                .and_then(|digit| u8::try_from(digit).ok())
+    ["mws_shard_spill_", "mws_shard_"]
+        .into_iter()
+        .find_map(|prefix| {
+            sql.match_indices(prefix).find_map(|(at, _)| {
+                sql[at + prefix.len()..]
+                    .chars()
+                    .next()
+                    .and_then(|digit| digit.to_digit(10))
+                    .and_then(|digit| u8::try_from(digit).ok())
+            })
         })
-    })
 }
 
 fn put_word(out: &mut Vec<u8>, value: u64) {
@@ -527,9 +529,10 @@ impl Tables {
 
     fn stray(&self) -> Option<u8> {
         self.shards.keys().copied().find(|table| {
-            !self.segments.iter().any(|(seg, (_, _, state))| {
-                *state == 0 && seg % 2 == u64::from(*table)
-            })
+            !self
+                .segments
+                .iter()
+                .any(|(seg, (_, _, state))| *state == 0 && seg % 2 == u64::from(*table))
         })
     }
 }
@@ -644,7 +647,10 @@ impl Home {
                     .collect());
             }
             if sql.starts_with("INSERT INTO nanocode_formats") {
-                put(next, Op::Format(params.text(0), params.int(1).cast_unsigned()));
+                put(
+                    next,
+                    Op::Format(params.text(0), params.int(1).cast_unsigned()),
+                );
             }
             return none;
         }
@@ -711,7 +717,10 @@ impl Home {
             if let Some((first, opened, state)) = next.segments.get(&seg).copied()
                 && (!packing || state == 0)
             {
-                put(next, Op::Segment(seg, first, opened, if packing { 1 } else { 2 }));
+                put(
+                    next,
+                    Op::Segment(seg, first, opened, if packing { 1 } else { 2 }),
+                );
             }
             return none;
         }
@@ -948,7 +957,11 @@ impl Home {
         }
         if sql.starts_with("INSERT INTO mws_shard_") {
             let id = params.int(0).cast_unsigned();
-            if next.shards.values().any(|shard| shard.rows.contains_key(&id)) {
+            if next
+                .shards
+                .values()
+                .any(|shard| shard.rows.contains_key(&id))
+            {
                 return Err(StoreError::Backend(format!(
                     "UNIQUE constraint failed: mws_shard_{table}.id"
                 )));
@@ -1312,13 +1325,19 @@ struct SimPacks {
 }
 
 impl gatelog::PackStore for SimPacks {
-    fn put<'a>(&'a self, name: &'a str, bytes: &'a [u8]) -> StoreFuture<'a, Result<(), StoreError>> {
+    fn put<'a>(
+        &'a self,
+        name: &'a str,
+        bytes: &'a [u8],
+    ) -> StoreFuture<'a, Result<(), StoreError>> {
         Box::pin(async move {
             self.objects.update(|objects| {
                 match objects.fail_put {
                     Some(0) => {
                         objects.fail_put = None;
-                        return Err(StoreError::Backend(format!("the sim pack store lost {name}")));
+                        return Err(StoreError::Backend(format!(
+                            "the sim pack store lost {name}"
+                        )));
                     }
                     Some(left) => objects.fail_put = Some(left - 1),
                     None => {}
@@ -1351,7 +1370,9 @@ impl gatelog::PackStore for SimPacks {
             });
             self.objects.update(|objects| objects.slices += 1);
             found.ok_or_else(|| {
-                StoreError::Backend(format!("the sim pack store has no {name} [{at}, +{length})"))
+                StoreError::Backend(format!(
+                    "the sim pack store has no {name} [{at}, +{length})"
+                ))
             })
         })
     }
@@ -1416,8 +1437,13 @@ fn open_shard(
     clock: u64,
 ) -> gatelog::ShardGates<dyn Sql> {
     let packs: Arc<dyn gatelog::PackStore> = Arc::clone(packs) as Arc<dyn gatelog::PackStore>;
-    block_on(gatelog::ShardGates::open(Arc::clone(host), packs, policy, clock))
-        .expect("the sim SQLite takes the shard schema")
+    block_on(gatelog::ShardGates::open(
+        Arc::clone(host),
+        packs,
+        policy,
+        clock,
+    ))
+    .expect("the sim SQLite takes the shard schema")
 }
 
 impl RealShard {
@@ -1430,8 +1456,8 @@ impl RealShard {
                 .expect("a positive tips interval"),
         };
         let segmented = rng.below(SEGMENT_ODDS) != 0;
-        let pack_bytes = NonZeroU64::new(PACK_BYTES[rng.pick(PACK_BYTES.len())])
-            .expect("a positive pack size");
+        let pack_bytes =
+            NonZeroU64::new(PACK_BYTES[rng.pick(PACK_BYTES.len())]).expect("a positive pack size");
         let seg = tables.segments.get_max().map_or(1, |(seg, _)| *seg);
         let packs = Arc::new(SimPacks {
             objects: Atom::new(Objects::default()),
@@ -1675,11 +1701,7 @@ impl RealShard {
             Err(gatelog::GateError::Uncertain) => {
                 self.covered.push("shard_flush_lost");
                 let mine = self.session.key().cast_signed();
-                if self
-                    .home()
-                    .tables
-                    .holds(mine, request.seq.cast_signed())
-                {
+                if self.home().tables.holds(mine, request.seq.cast_signed()) {
                     self.covered.push("shard_flush_landed_unacked");
                     Appended::Durable
                 } else {
@@ -1766,7 +1788,8 @@ impl RealShard {
             );
             let dir = dir_text(&row.dir).len() - "{}".len();
             let tips = row.tips.as_deref().map_or(0, <[u8]>::len);
-            let bound = per_byte * (row.body.len() + tips) as u64 + dir as u64 + ROW_FIXED_MAX as u64;
+            let bound =
+                per_byte * (row.body.len() + tips) as u64 + dir as u64 + ROW_FIXED_MAX as u64;
             bound + per_byte * bytes.cast_unsigned() + entry.len() as u64 <= limit
         })
     }
@@ -1914,7 +1937,9 @@ impl RealShard {
                 1 => self.home().fault = Some(("mws_shard_spill", Side::After)),
                 _ => {
                     let at = self.rng.below(PUT_FAULT_AT);
-                    self.packs.objects.update(|objects| objects.fail_put = Some(at));
+                    self.packs
+                        .objects
+                        .update(|objects| objects.fail_put = Some(at));
                 }
             }
         }
@@ -1947,7 +1972,12 @@ impl RealShard {
                 self.reopen();
             }
         }
-        let state = self.home().tables.segments.get(&seg).map(|(_, _, state)| *state);
+        let state = self
+            .home()
+            .tables
+            .segments
+            .get(&seg)
+            .map(|(_, _, state)| *state);
         if state == Some(1) {
             self.spilled += 1;
             self.closed = None;
@@ -1968,7 +1998,10 @@ impl RealShard {
         self.same(&before, &format!("spilling segment {seg}"));
         if self.rng.below(REOPEN_ODDS) == 0 {
             self.reopen();
-            self.same(&before, &format!("a cold load after spilling segment {seg}"));
+            self.same(
+                &before,
+                &format!("a cold load after spilling segment {seg}"),
+            );
         }
         if self.packs.objects.read(|objects| objects.slices) > 0 {
             self.covered.push("shard_packed_read");
@@ -2006,12 +2039,16 @@ impl RealShard {
             .collect();
         let faulted = self.rng.below(EXPIRE_FAULT_ODDS) == 0;
         if faulted {
-            self.packs.objects.update(|objects| objects.fail_delete = true);
+            self.packs
+                .objects
+                .update(|objects| objects.fail_delete = true);
         }
         let mut expired = self
             .lend(async |shard, _, _| shard.expire(seg).await)
             .expect("the shard lends");
-        self.packs.objects.update(|objects| objects.fail_delete = false);
+        self.packs
+            .objects
+            .update(|objects| objects.fail_delete = false);
         if expired.is_err() {
             self.covered.push("shard_expire_retried");
             self.reopen();

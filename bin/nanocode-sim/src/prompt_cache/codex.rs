@@ -3041,7 +3041,10 @@ fn parse_model_call_events(
         let parsed: Value = serde_json::from_str(logged.event.get())
             .map_err(|err| format!("parse logged event: {err}"))?;
         if parsed["event"]["type"].as_str() == Some("model.call.completed") {
-            calls.push((logged.request_id.clone(), parsed["event"]["payload"].clone()));
+            calls.push((
+                logged.request_id.clone(),
+                parsed["event"]["payload"].clone(),
+            ));
         }
     }
     Ok(calls)
@@ -3812,7 +3815,10 @@ fn check_reasoning_summary_opt_in(
         expected.push(Some(summary.as_str()));
     }
     for (index, (req, want)) in reqs.iter().zip(expected).enumerate() {
-        let got = req.json.pointer("/reasoning/summary").and_then(Value::as_str);
+        let got = req
+            .json
+            .pointer("/reasoning/summary")
+            .and_then(Value::as_str);
         if got != want {
             return Err(format!(
                 "codex_reasoning_summary_dropped: request {index} for {model} expected reasoning.summary={want:?}, got {got:?}"
@@ -3991,7 +3997,10 @@ fn check_reasoning_summary_parts_distinct(
             .map_err(|err| format!("parts harness runtime: {err}"))?;
         let (agent, mut events) = runtime
             .spawn()
-            .harness_model(ModelSelection::new(HarnessFamily::Codex, Model::Sol.as_str()))
+            .harness_model(ModelSelection::new(
+                HarnessFamily::Codex,
+                Model::Sol.as_str(),
+            ))
             .build()
             .await
             .map_err(|err| format!("parts harness agent: {err}"))?;
@@ -4040,7 +4049,10 @@ fn check_reasoning_summary_parts_distinct(
         (Some(format!("{rs_one}:summary:0")), part0),
         (Some(format!("{rs_one}:summary:1")), part1.to_owned()),
         (Some(format!("{rs_one}:summary:2")), part2.to_owned()),
-        (Some(format!("{rs_two}:summary:0")), part_two_item.to_owned()),
+        (
+            Some(format!("{rs_two}:summary:0")),
+            part_two_item.to_owned(),
+        ),
     ];
     if parts != expected {
         return Err(format!(

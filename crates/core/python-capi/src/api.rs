@@ -2622,6 +2622,7 @@ binary_numbers! {
     PyNumber_InPlaceAdd => _iadd,
     PyNumber_InPlaceSubtract => _isub,
     PyNumber_InPlaceMultiply => _imul,
+    PyNumber_InPlaceRemainder => _imod,
     PyNumber_MatrixMultiply => _matmul,
     PyNumber_InPlaceTrueDivide => _itruediv,
     PyNumber_InPlaceFloorDivide => _ifloordiv,
@@ -2667,6 +2668,30 @@ pub extern "C" fn PyArg_ValidateKeywordArguments(keywords: *mut Object) -> c_int
 #[unsafe(no_mangle)]
 pub extern "C" fn PyUnicode_AsASCIIString(pointer: *mut Object) -> *mut Object {
     object(|vm| vm.call_method(&*arg(vm, pointer)?, "encode", ("ascii",)))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn PyUnicode_Decode(
+    data: *const c_char,
+    length: isize,
+    encoding: *const c_char,
+    errors: *const c_char,
+) -> *mut Object {
+    object(|vm| {
+        let bytes = if data.is_null() || length <= 0 {
+            &[]
+        } else {
+            unsafe { slice::from_raw_parts(data.cast::<u8>(), length as usize) }
+        };
+        vm.call_method(
+            vm.ctx.new_bytes(bytes.to_vec()).as_object(),
+            "decode",
+            (
+                text(encoding).unwrap_or("utf-8"),
+                text(errors).unwrap_or("strict"),
+            ),
+        )
+    })
 }
 
 #[unsafe(no_mangle)]

@@ -105,7 +105,8 @@ fn land(
     meter: &mut StoreMeter,
 ) -> Appended {
     let head = read_head(disk, instance);
-    let single = request.epoch == instance || mutation == WriteSetMutation::Do(Mutation::DoTwoInstances);
+    let single =
+        request.epoch == instance || mutation == WriteSetMutation::Do(Mutation::DoTwoInstances);
     if !single || head.last + 1 != request.seq {
         return Appended::Fenced;
     }
@@ -191,8 +192,12 @@ impl Store for DoStore {
             gate: gate.to_vec(),
             chunks: chunks.to_vec(),
         };
-        let (disk, instance, overflow, mutation) =
-            (&mut self.disk, self.instance, &mut self.overflow, self.mutation);
+        let (disk, instance, overflow, mutation) = (
+            &mut self.disk,
+            self.instance,
+            &mut self.overflow,
+            self.mutation,
+        );
         let appended = self.ops.append(request, &mut |request, meter| {
             land(disk, instance, overflow, mutation, request, meter)
         });
@@ -324,7 +329,11 @@ impl Shard {
     }
 
     const fn bound(self) -> u64 {
-        if self.agents < WINDOWS { self.agents } else { WINDOWS }
+        if self.agents < WINDOWS {
+            self.agents
+        } else {
+            WINDOWS
+        }
     }
 }
 
@@ -343,7 +352,11 @@ struct Frame {
 }
 
 fn word(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(bytes[at..at + WORD].try_into().expect("a word is eight bytes"))
+    u64::from_le_bytes(
+        bytes[at..at + WORD]
+            .try_into()
+            .expect("a word is eight bytes"),
+    )
 }
 
 fn frames(row: &[u8]) -> Vec<Frame> {
@@ -376,20 +389,38 @@ fn encode_row(time: u64, frame: &Frame) -> Vec<u8> {
     row.extend_from_slice(&frame.prev.to_le_bytes());
     row.extend_from_slice(&frame.seq.to_le_bytes());
     row.push(if frame.root { ROOT_FLAG } else { 0 });
-    row.extend_from_slice(&u32::try_from(frame.gate.len()).expect("a gate fits a frame").to_le_bytes());
+    row.extend_from_slice(
+        &u32::try_from(frame.gate.len())
+            .expect("a gate fits a frame")
+            .to_le_bytes(),
+    );
     row.extend_from_slice(&frame.gate);
     row
 }
 
 fn row_of(disk: &Disk, row: u64) -> Option<(Vec<u8>, bool)> {
-    if let Some(body) = disk.get(&Key { table: ROWS, a: row, b: 0 }).filter(|body| !body.is_empty()) {
+    if let Some(body) = disk
+        .get(&Key {
+            table: ROWS,
+            a: row,
+            b: 0,
+        })
+        .filter(|body| !body.is_empty())
+    {
         return Some((body.to_vec(), false));
     }
-    let (_, pack) = disk.table(PACKS, 0).take_while(|(key, _)| key.a <= row).last()?;
+    let (_, pack) = disk
+        .table(PACKS, 0)
+        .take_while(|(key, _)| key.a <= row)
+        .last()?;
     let mut at = 0;
     while at + WORD + LEN <= pack.len() {
         let id = word(pack, at);
-        let len = u32::from_le_bytes(pack[at + WORD..at + WORD + LEN].try_into().expect("a length is four bytes")) as usize;
+        let len = u32::from_le_bytes(
+            pack[at + WORD..at + WORD + LEN]
+                .try_into()
+                .expect("a length is four bytes"),
+        ) as usize;
         let Some(body) = pack.get(at + WORD + LEN..at + WORD + LEN + len) else {
             break;
         };
@@ -405,7 +436,10 @@ fn tip_of(disk: &Disk) -> Option<Tip> {
     let own = |body: &[u8]| frames(body).into_iter().rfind(|frame| frame.agent == AGENT);
     for (key, body) in disk.table(ROWS, 0).rev() {
         if let Some(frame) = (!body.is_empty()).then(|| own(body)).flatten() {
-            return Some(Tip { row: key.a, seq: frame.seq });
+            return Some(Tip {
+                row: key.a,
+                seq: frame.seq,
+            });
         }
     }
     let (_, pack) = disk.table(PACKS, 0).next_back()?;
@@ -413,12 +447,19 @@ fn tip_of(disk: &Disk) -> Option<Tip> {
     let mut at = 0;
     while at + WORD + LEN <= pack.len() {
         let id = word(pack, at);
-        let len = u32::from_le_bytes(pack[at + WORD..at + WORD + LEN].try_into().expect("a length is four bytes")) as usize;
+        let len = u32::from_le_bytes(
+            pack[at + WORD..at + WORD + LEN]
+                .try_into()
+                .expect("a length is four bytes"),
+        ) as usize;
         let Some(body) = pack.get(at + WORD + LEN..at + WORD + LEN + len) else {
             break;
         };
         if let Some(frame) = own(body) {
-            found = Some(Tip { row: id, seq: frame.seq });
+            found = Some(Tip {
+                row: id,
+                seq: frame.seq,
+            });
         }
         at += WORD + LEN + len;
     }
@@ -464,16 +505,34 @@ fn spill(disk: &mut Disk, clock: u64, meter: &mut StoreMeter) -> bool {
         }
         let (_, pack) = packs.last_mut().expect("a pack was just opened");
         pack.extend_from_slice(&row.to_le_bytes());
-        pack.extend_from_slice(&u32::try_from(body.len()).expect("a row fits a pack").to_le_bytes());
+        pack.extend_from_slice(
+            &u32::try_from(body.len())
+                .expect("a row fits a pack")
+                .to_le_bytes(),
+        );
         pack.extend_from_slice(body);
     }
     for (first, pack) in packs {
         meter.written += pack.len() as u64;
-        disk.put(Key { table: PACKS, a: first, b: 0 }, pack);
+        disk.put(
+            Key {
+                table: PACKS,
+                a: first,
+                b: 0,
+            },
+            pack,
+        );
     }
     disk.sync();
     for (row, _) in due {
-        disk.put(Key { table: ROWS, a: row, b: 0 }, Vec::new());
+        disk.put(
+            Key {
+                table: ROWS,
+                a: row,
+                b: 0,
+            },
+            Vec::new(),
+        );
     }
     disk.sync();
     true
@@ -491,10 +550,21 @@ fn land_shard(state: &mut ShardState<'_>, request: &Request, meter: &mut StoreMe
     for (ord, chunk) in request.chunks.iter().enumerate() {
         let body = [chunk.hash.as_slice(), &chunk.body].concat();
         dirty += pages(body.len() as u64);
-        state.disk.put(Key { table: CONTENT, a: request.seq, b: ord as u64 }, body);
+        state.disk.put(
+            Key {
+                table: CONTENT,
+                a: request.seq,
+                b: ord as u64,
+            },
+            body,
+        );
     }
     *state.clock += GATE_INTERVAL_MS;
-    let row = state.disk.table(ROWS, 0).next_back().map_or(0, |(key, _)| key.a + 1);
+    let row = state
+        .disk
+        .table(ROWS, 0)
+        .next_back()
+        .map_or(0, |(key, _)| key.a + 1);
     let frame = Frame {
         agent: AGENT,
         prev: state.tip.map_or(NO_ROW, |tip| tip.row),
@@ -504,7 +574,10 @@ fn land_shard(state: &mut ShardState<'_>, request: &Request, meter: &mut StoreMe
     };
     let time = state.clock.div_ceil(FLUSH_WINDOW_MS) * FLUSH_WINDOW_MS;
     let mut body = encode_row(time, &frame);
-    let beside = if matches!(state.mutation, WriteSetMutation::Do(Mutation::DoShardRowPerGate)) {
+    let beside = if matches!(
+        state.mutation,
+        WriteSetMutation::Do(Mutation::DoShardRowPerGate)
+    ) {
         0
     } else {
         state.shard.beside
@@ -520,11 +593,21 @@ fn land_shard(state: &mut ShardState<'_>, request: &Request, meter: &mut StoreMe
         body.extend_from_slice(&encode_row(time, &peer)[WORD..]);
     }
     dirty += pages(body.len() as u64);
-    state.disk.put(Key { table: ROWS, a: row, b: 0 }, body);
+    state.disk.put(
+        Key {
+            table: ROWS,
+            a: row,
+            b: 0,
+        },
+        body,
+    );
     if state.mutation != WriteSetMutation::Do(Mutation::DoShardAcksBeforeFlush) {
         state.disk.sync();
     }
-    *state.tip = Some(Tip { row, seq: request.seq });
+    *state.tip = Some(Tip {
+        row,
+        seq: request.seq,
+    });
     meter.shard_rows += state.shard.rows(state.mutation);
     meter.agent_gates += state.shard.agents;
     meter.rows += 1 + request.chunks.len() as u64;
@@ -556,7 +639,10 @@ impl DoShardStore {
                 break;
             };
             packed |= from_pack;
-            let Some(frame) = frames(&body).into_iter().rfind(|frame| frame.agent == AGENT) else {
+            let Some(frame) = frames(&body)
+                .into_iter()
+                .rfind(|frame| frame.agent == AGENT)
+            else {
                 break;
             };
             row = frame.prev;
@@ -621,9 +707,9 @@ impl Store for DoShardStore {
             mutation: self.mutation,
         };
         let before = self.ops.meter.shard_rows;
-        let appended = self
-            .ops
-            .append(request, &mut |request, meter| land_shard(&mut state, request, meter));
+        let appended = self.ops.append(request, &mut |request, meter| {
+            land_shard(&mut state, request, meter)
+        });
         let rows = self.ops.meter.shard_rows - before;
         let bound = self.shard.bound();
         if rows > 0 && self.shard.beside > 0 && rows < self.shard.agents {
@@ -709,4 +795,3 @@ impl Store for DoShardStore {
         })
     }
 }
-

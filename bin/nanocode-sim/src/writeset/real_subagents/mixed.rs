@@ -157,7 +157,8 @@ impl nanocode::http::Layer for MixedCodexWire {
         &'a self,
         request: nanocode::http::Request,
         _next: nanocode::http::Next<'a>,
-    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>> {
+    ) -> nanocode::http::BoxFuture<'a, Result<nanocode::http::Response, nanocode::http::Error>>
+    {
         Box::pin(async move {
             let call = self.calls.fetch_add(1, Ordering::AcqRel);
             let body: Json = serde_json::from_slice(&request.body.collect().await?)
@@ -254,8 +255,8 @@ impl HttpTransport for MixedClaudeWire {
                     unsent: false,
                 });
             }
-            let body: Json = serde_json::from_str(&request.body)
-                .expect("Claude sends a JSON request");
+            let body: Json =
+                serde_json::from_str(&request.body).expect("Claude sends a JSON request");
             let messages = body["messages"].as_array().cloned().unwrap_or_default();
             let id = format!("claude_mixed_{call}");
             let sse = if answered(&messages) {
@@ -392,10 +393,7 @@ fn preread_facts(memory: &Arc<MemoryGates>) -> Arc<GateFacts> {
     facts
 }
 
-async fn run_preread_then_open(
-    memory: &Arc<MemoryGates>,
-    open_task: bool,
-) -> Result<(), String> {
+async fn run_preread_then_open(memory: &Arc<MemoryGates>, open_task: bool) -> Result<(), String> {
     let facts = preread_facts(memory);
     let history = facts
         .history(MIXED_ROOT.to_owned())
@@ -480,7 +478,9 @@ async fn run_preread_then_open(
                 },
             )
             .await
-            .map_err(|error| format!("described same-family child after pre-runtime rebuild: {error}"))?;
+            .map_err(|error| {
+                format!("described same-family child after pre-runtime rebuild: {error}")
+            })?;
         let (_child, _child_events) = runtime
             .open_session(&child_state)
             .await
@@ -643,7 +643,11 @@ fn family_compaction(family: &str) -> (Json, Json) {
     }
 }
 
-fn family_effect_output(family: &str, tool: &str, payload: &Json) -> Result<Box<serde_json::value::RawValue>, String> {
+fn family_effect_output(
+    family: &str,
+    tool: &str,
+    payload: &Json,
+) -> Result<Box<serde_json::value::RawValue>, String> {
     if family == "pi" {
         raw(&json!({
             "tool_name": tool,
@@ -699,7 +703,10 @@ fn claude_default_facts(memory: &Arc<MemoryGates>, listed: bool) -> Arc<GateFact
     }))
 }
 
-async fn write_all_families_tree(memory: &Arc<MemoryGates>, listed: bool) -> Result<Vec<(String, &'static str)>, String> {
+async fn write_all_families_tree(
+    memory: &Arc<MemoryGates>,
+    listed: bool,
+) -> Result<Vec<(String, &'static str)>, String> {
     let writer = claude_default_facts(memory, listed);
     for family in ALL_FAMILIES {
         writer.register_family(family, family_extract(family, listed));
@@ -971,7 +978,10 @@ async fn run_family_overwrite_tool_table() -> Result<(), String> {
     let pi_writer = claude_default_facts(&memory, false);
     put_family_summary(&memory, pi_state, None, "pi").await?;
     pi_writer
-        .bind(pi_state, &(Arc::new(PiExtract::new(Vec::new())) as Arc<dyn Extract>))
+        .bind(
+            pi_state,
+            &(Arc::new(PiExtract::new(Vec::new())) as Arc<dyn Extract>),
+        )
         .map_err(|error| error.to_string())?;
     put_live(
         &pi_writer,
@@ -997,7 +1007,11 @@ async fn run_family_overwrite_tool_table() -> Result<(), String> {
                 "pi",
                 &[
                     ("call_pi_read".to_owned(), "read", json!({"path": "a"})),
-                    ("call_pi_bash".to_owned(), "bash", json!({"command": "true"})),
+                    (
+                        "call_pi_bash".to_owned(),
+                        "bash",
+                        json!({"command": "true"}),
+                    ),
                 ],
             ))?),
             content: None,
@@ -1157,7 +1171,10 @@ async fn run_family_overwrite_tool_table() -> Result<(), String> {
         )
         .await?;
     }
-    claude_writer.ack().await.map_err(|error| error.to_string())?;
+    claude_writer
+        .ack()
+        .await
+        .map_err(|error| error.to_string())?;
 
     let claude_reader = Arc::new(GateFacts::new(GateConfig {
         store: Arc::clone(&memory) as Arc<dyn GateStore>,
@@ -1413,8 +1430,10 @@ async fn run_concurrent_replay_and_bind() -> Result<(), String> {
         workspace: None,
     }));
     let extract_a: Arc<dyn Extract> = Arc::new(ClaudeExtract::new(Vec::new()));
-    let extract_b: Arc<dyn Extract> =
-        Arc::new(ClaudeExtract::new(vec!["exec".to_owned(), "wait".to_owned()]));
+    let extract_b: Arc<dyn Extract> = Arc::new(ClaudeExtract::new(vec![
+        "exec".to_owned(),
+        "wait".to_owned(),
+    ]));
     facts.register_family("claude", Arc::clone(&extract_a));
 
     let facts_replay = Arc::clone(&facts);
@@ -1451,7 +1470,10 @@ async fn run_concurrent_replay_and_bind() -> Result<(), String> {
         }),
     )
     .await?;
-    facts.ack().await.map_err(|error| format!("post-race ack: {error}"))?;
+    facts
+        .ack()
+        .await
+        .map_err(|error| format!("post-race ack: {error}"))?;
 
     let verify = Arc::new(GateFacts::new(GateConfig {
         store: Arc::clone(&memory) as Arc<dyn GateStore>,
@@ -1532,12 +1554,14 @@ async fn run_concurrent_replay_and_bind() -> Result<(), String> {
             sink.append(Fact::Input(Input {
                 turn: "detached-turn".to_owned(),
                 kind: InputKind::Prompt,
-                value: Value::Inline(serde_json::value::RawValue::from_string(
-                    "{}".to_owned(),
-                ).expect("empty json object")),
-                metadata: Value::Inline(serde_json::value::RawValue::from_string(
-                    "{}".to_owned(),
-                ).expect("empty json object")),
+                value: Value::Inline(
+                    serde_json::value::RawValue::from_string("{}".to_owned())
+                        .expect("empty json object"),
+                ),
+                metadata: Value::Inline(
+                    serde_json::value::RawValue::from_string("{}".to_owned())
+                        .expect("empty json object"),
+                ),
                 hand: None,
                 first: None,
                 session_id: None,

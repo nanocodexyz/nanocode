@@ -1,8 +1,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use nanocode_gatelog::{
-    Codec, Content, Entry, Header, Kind as GateKind, ValueKind,
-    decode as gate_decode, encode as gate_encode,
+    Codec, Content, Entry, Header, Kind as GateKind, ValueKind, decode as gate_decode,
+    encode as gate_encode,
 };
 
 use crate::dlog::{
@@ -26,14 +26,13 @@ fn encode_body(records: &[Record]) -> String {
     };
     let encoded = gate_encode(SESSION_KEY, header, &entries, Vec::new(), Codec::Plain)
         .unwrap_or_else(|error| panic!("gate encoding failed: {error}"));
-    nanocode_sys::base64::STANDARD_NO_PAD
-        .encode(&encoded.bytes)
+    nanocode_sys::base64::STANDARD_NO_PAD.encode(&encoded.bytes)
 }
 
 fn encode_snapshot(snapshot: &str) -> String {
-    let entries = vec![
-        Entry::Summary(Content::Inline(snapshot.as_bytes().to_vec())),
-    ];
+    let entries = vec![Entry::Summary(Content::Inline(
+        snapshot.as_bytes().to_vec(),
+    ))];
     let header = Header {
         kind: GateKind::Compaction,
         epoch: 1,
@@ -133,12 +132,16 @@ impl TurnDurability for GateLogPolicy {
     fn load(&mut self, log: &mut dyn Log, scope: &str) -> ScopeState {
         let scan = log.scan(scope);
         let mut written = Written::default();
-        let mut state = scan.snap.as_ref().and_then(|snap| {
-            decode_snapshot(&snap.body).map(|text| {
-                written.snapshot = Some(len(&text));
-                ScopeState::restore(&text)
+        let mut state = scan
+            .snap
+            .as_ref()
+            .and_then(|snap| {
+                decode_snapshot(&snap.body).map(|text| {
+                    written.snapshot = Some(len(&text));
+                    ScopeState::restore(&text)
+                })
             })
-        }).unwrap_or_default();
+            .unwrap_or_default();
         for row in &scan.rows {
             let records = decode_body(&row.body);
             if !records.is_empty() {

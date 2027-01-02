@@ -6,8 +6,8 @@ use std::{
 
 use crate::rng::{FNV_OFFSET, Rng, fnv};
 
-pub use real_native::child_main as native_child;
 pub(crate) use lite::Lite;
+pub use real_native::child_main as native_child;
 pub(crate) use real_sessions::Media;
 
 mod claims;

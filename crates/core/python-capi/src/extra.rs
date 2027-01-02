@@ -328,6 +328,15 @@ pub extern "C" fn PyNumber_Power(a: *mut Object, b: *mut Object, c: *mut Object)
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn PyNumber_InPlacePower(
+    a: *mut Object,
+    b: *mut Object,
+    c: *mut Object,
+) -> *mut Object {
+    object(|vm| vm._ipow(&*arg(vm, a)?, &*arg(vm, b)?, &*arg(vm, c)?))
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn PySequence_InPlaceRepeat(a: *mut Object, count: isize) -> *mut Object {
     object(|vm| vm._imul(&*arg(vm, a)?, vm.ctx.new_int(count).as_object()))
 }

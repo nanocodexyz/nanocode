@@ -15,10 +15,10 @@ use nanocode_durability_core::{
     OwnedState, OwnerId, OwnerToken, StateStore, StoreError, StoreFuture, StoreRecord, StoredState,
 };
 use nanocode_subagents::{
-    BoardAgents,
-    AgentDirectoryEntry, AgentId, AgentStartReport, AgentStatus, AgentTask, Coordination,
-    DEFAULT_MAX_SUBAGENTS, DISPATCH_LABEL, DISPATCH_POLL_MS, DISPATCH_ROLE, HostedView,
-    MessagePriority, MessagePurpose, Registry, ScopedAgentUpdate, SubagentControl, SubagentPool,
+    AgentDirectoryEntry, AgentId, AgentStartReport, AgentStatus, AgentTask, BoardAgents,
+    Coordination, DEFAULT_MAX_SUBAGENTS, DISPATCH_LABEL, DISPATCH_POLL_MS, DISPATCH_ROLE,
+    HostedView, MessagePriority, MessagePurpose, Registry, ScopedAgentUpdate, SubagentControl,
+    SubagentPool,
 };
 use nanocode_sync::mpsc::UnboundedReceiver;
 use nanocode_turnlog::{LogHost, MemoryLog};
@@ -1404,9 +1404,8 @@ impl Admitted {
                 | WaitClaim::CodeModePostCell
                 | WaitClaim::CodeModeTruncated
         ) {
-            let runtime = CodeModeRuntime::new_with_turn(Arc::new(
-                std::sync::atomic::AtomicU64::new(1),
-            ));
+            let runtime =
+                CodeModeRuntime::new_with_turn(Arc::new(std::sync::atomic::AtomicU64::new(1)));
             let wait_arg = serde_json::json!({
                 "agent_ids": [self.id],
                 "timeout_ms": self.bound.as_millis()
@@ -1427,14 +1426,9 @@ impl Admitted {
                 }
                 _ => unreachable!(),
             };
-            let context = OwnedToolContext::new(
-                "sim",
-                self.session,
-                ADMITTED_EXEC,
-                Arc::default(),
-                1000,
-            )
-            .with_turn_id(Some(Arc::from(ADMITTED_TURN)));
+            let context =
+                OwnedToolContext::new("sim", self.session, ADMITTED_EXEC, Arc::default(), 1000)
+                    .with_turn_id(Some(Arc::from(ADMITTED_TURN)));
             let execution = if scenario == WaitClaim::CodeModePostCell {
                 let release = async {
                     nanocode_platform::sleep(self.bound / 4).await;
@@ -1446,9 +1440,7 @@ impl Admitted {
                 );
                 execution
             } else {
-                runtime
-                    .execute(&source, self.tools.clone(), context)
-                    .await
+                runtime.execute(&source, self.tools.clone(), context).await
             };
             if !execution.success {
                 return Err(format!(
@@ -1632,7 +1624,9 @@ fn read_by_model(
     }
     let started = serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN});
     let completed = match carried_in_request {
-        true => serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN, "tool_results": [call]}),
+        true => {
+            serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN, "tool_results": [call]})
+        }
         false => serde_json::json!({"call_index": 1, "turn_id": ADMITTED_TURN}),
     };
     publish(publisher, AgentEventKind::ToolResult, &result)?;
@@ -2011,10 +2005,7 @@ async fn kept_once(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
 
 const PLAIN_FINAL_SESSION: &str = "plain-final";
 
-async fn plain_final_message_accepted(
-    shape: &Shape,
-    ledger: &Arc<Ledger>,
-) -> Result<(), String> {
+async fn plain_final_message_accepted(shape: &Shape, ledger: &Arc<Ledger>) -> Result<(), String> {
     let poll = Duration::from_millis(shape.script.step_latency_ms_min);
     let cases = [
         (
@@ -2058,9 +2049,10 @@ async fn plain_final_message_accepted(
         .map_err(|error| format!("start_agents for {session_id} failed: {error}"))?
         .into_iter()
         .map(|report| report.agent_id)
-        .collect::<Vec<_>>()[..]
-        else {
-            return Err(format!("start_agents for {session_id} returned unexpected count"));
+        .collect::<Vec<_>>()[..] else {
+            return Err(format!(
+                "start_agents for {session_id} returned unexpected count"
+            ));
         };
         let status = loop {
             let listed = registry

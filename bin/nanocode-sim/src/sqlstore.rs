@@ -120,7 +120,9 @@ impl Journals {
         let Some(lost) = &self.lost else {
             return false;
         };
-        let mut lost = lost.lock().expect("the journal fault state is not poisoned");
+        let mut lost = lost
+            .lock()
+            .expect("the journal fault state is not poisoned");
         if CLAIMS.contains(&operation) {
             let claimed: Vec<&str> = statements
                 .iter()
@@ -149,7 +151,10 @@ impl Journals {
             let Some(&(owner, fence)) = heads.get(state.as_str()) else {
                 continue;
             };
-            if !JOURNAL_SUFFIXES.iter().any(|suffix| state.ends_with(suffix)) {
+            if !JOURNAL_SUFFIXES
+                .iter()
+                .any(|suffix| state.ends_with(suffix))
+            {
                 continue;
             }
             let head = (owner.to_owned(), fence.to_owned());
@@ -180,19 +185,18 @@ impl Sql for Journals {
             if !self.lost(operation, statements, &results) {
                 return Ok(results);
             }
-            let fenced = self
-                .lost
-                .as_ref()
-                .is_some_and(|lost| {
-                    lost.lock()
-                        .expect("the journal fault state is not poisoned")
-                        .rng
-                        .chance(FENCED_PPM)
-                });
+            let fenced = self.lost.as_ref().is_some_and(|lost| {
+                lost.lock()
+                    .expect("the journal fault state is not poisoned")
+                    .rng
+                    .chance(FENCED_PPM)
+            });
             Err(if fenced {
                 StoreError::Fenced
             } else {
-                StoreError::Backend(format!("sim: {operation} landed a journal head and reported it lost"))
+                StoreError::Backend(format!(
+                    "sim: {operation} landed a journal head and reported it lost"
+                ))
             })
         })
     }

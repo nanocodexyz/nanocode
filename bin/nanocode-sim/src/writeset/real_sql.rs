@@ -205,7 +205,10 @@ impl SimPg {
     }
 
     fn count(&self, operation: &str, statements: usize) {
-        if matches!(operation, "mws_gate" | "mws_log_gate" | "mws_log_claim_gate") {
+        if matches!(
+            operation,
+            "mws_gate" | "mws_log_gate" | "mws_log_claim_gate"
+        ) {
             self.calls.gates.fetch_add(1, Ordering::SeqCst);
             self.calls
                 .gate_statements
@@ -319,8 +322,14 @@ impl SimPg {
                         ));
                     }
                     rows.push(vec![
-                        Cell::Int(version), Cell::Null, Cell::Null, Cell::Null,
-                        Cell::Null, Cell::Null, Cell::Int((-2_i64) as u64), Cell::Null,
+                        Cell::Int(version),
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Null,
+                        Cell::Int((-2_i64) as u64),
+                        Cell::Null,
                     ]);
                 }
                 let head = store.head().map_err(|Crashed| self.crashed())?;
@@ -338,8 +347,14 @@ impl SimPg {
                     });
                     for (seq, body) in gates {
                         rows.push(vec![
-                            Cell::Null, Cell::Null, Cell::Null, Cell::Int(seq),
-                            Cell::Bytes(body), Cell::Null, Cell::Null, Cell::Null,
+                            Cell::Null,
+                            Cell::Null,
+                            Cell::Null,
+                            Cell::Int(seq),
+                            Cell::Bytes(body),
+                            Cell::Null,
+                            Cell::Null,
+                            Cell::Null,
                         ]);
                     }
                 }
@@ -350,20 +365,91 @@ impl SimPg {
                     Params::Typed(t) => t.len(),
                     Params::Text(t) => t.len(),
                 };
-                let (fresh, single_col, seq, deferred_base, body, hashes, bodies, exp_epoch, exp_last, exp_root) =
-                    match n {
-                        3 => (true, true, 1, 0, params.bytes(2), Vec::new(), Vec::new(), 0, 0, 0),
-                        6 => (true, true, 1, 0, params.bytes(2), Vec::new(), Vec::new(), 0, 0, 0),
-                        7 => (false, true, params.int(2), 0, params.bytes(3), Vec::new(), Vec::new(), params.int(4), params.int(5), params.int(6)),
-                        11 => (true, false, params.int(2), params.int(3), params.bytes(4), params.bytes_array(5), params.bytes_array(6), 0, 0, 0),
-                        14 => (false, false, params.int(2), params.int(3), params.bytes(4), params.bytes_array(5), params.bytes_array(6), params.int(11), params.int(12), params.int(13)),
-                        _ => return Err(StoreError::Backend(format!("unexpected mws_log_claim_gate params {n}"))),
-                    };
+                let (
+                    fresh,
+                    single_col,
+                    seq,
+                    deferred_base,
+                    body,
+                    hashes,
+                    bodies,
+                    exp_epoch,
+                    exp_last,
+                    exp_root,
+                ) = match n {
+                    3 => (
+                        true,
+                        true,
+                        1,
+                        0,
+                        params.bytes(2),
+                        Vec::new(),
+                        Vec::new(),
+                        0,
+                        0,
+                        0,
+                    ),
+                    6 => (
+                        true,
+                        true,
+                        1,
+                        0,
+                        params.bytes(2),
+                        Vec::new(),
+                        Vec::new(),
+                        0,
+                        0,
+                        0,
+                    ),
+                    7 => (
+                        false,
+                        true,
+                        params.int(2),
+                        0,
+                        params.bytes(3),
+                        Vec::new(),
+                        Vec::new(),
+                        params.int(4),
+                        params.int(5),
+                        params.int(6),
+                    ),
+                    11 => (
+                        true,
+                        false,
+                        params.int(2),
+                        params.int(3),
+                        params.bytes(4),
+                        params.bytes_array(5),
+                        params.bytes_array(6),
+                        0,
+                        0,
+                        0,
+                    ),
+                    14 => (
+                        false,
+                        false,
+                        params.int(2),
+                        params.int(3),
+                        params.bytes(4),
+                        params.bytes_array(5),
+                        params.bytes_array(6),
+                        params.int(11),
+                        params.int(12),
+                        params.int(13),
+                    ),
+                    _ => {
+                        return Err(StoreError::Backend(format!(
+                            "unexpected mws_log_claim_gate params {n}"
+                        )));
+                    }
+                };
                 let cur = store.head().map_err(|Crashed| self.crashed())?;
                 let ok_claim = if fresh {
                     cur.is_none()
                 } else {
-                    cur.is_some_and(|h| h.epoch == exp_epoch && h.last == exp_last && h.root == exp_root)
+                    cur.is_some_and(|h| {
+                        h.epoch == exp_epoch && h.last == exp_last && h.root == exp_root
+                    })
                 };
                 if !ok_claim {
                     return Ok(vec![if single_col {
@@ -394,7 +480,11 @@ impl SimPg {
                     .gate(store, gate)?
                     .into_iter()
                     .map(|[gates, chunks]| {
-                        let bases = if gates == 1 && deferred_base > 0 { 1 } else { 0 };
+                        let bases = if gates == 1 && deferred_base > 0 {
+                            1
+                        } else {
+                            0
+                        };
                         if bases == 1 && retires {
                             store.retire_below(deferred_base);
                         }

@@ -15,7 +15,9 @@ use nanocode::{
 };
 use nanocode_agent::GateLog;
 use nanocode_gatelog::{AtRisk, Codec, GateStore, MemoryGates, Reads, Session, ThinkingRetention};
-use nanocode_gates::{GateConfig, GateFacts, GateStateStore, Policy, Resumable, SharedGates, Window};
+use nanocode_gates::{
+    GateConfig, GateFacts, GateStateStore, Policy, Resumable, SharedGates, Window,
+};
 use nanocode_sync::Atom;
 use nanocode_turnlog::EffectClass;
 use serde_json::json;
@@ -184,7 +186,10 @@ pub(super) struct Meters {
 fn settled(gates: &MemoryGates, meters: &Atom<Meters>) -> u64 {
     let now = gates.reads();
     meters.update(|meters| {
-        let read = meters.recovered_from.take().map_or(0, |from| rows(from, now));
+        let read = meters
+            .recovered_from
+            .take()
+            .map_or(0, |from| rows(from, now));
         meters.life_reads += read;
         read
     })

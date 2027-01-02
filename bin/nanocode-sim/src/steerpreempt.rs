@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use crate::{
     executor::{Clock, Ended},
     rng::Rng,
-    steercarry::{epoch, event_stream},
     sqlstore::SimSql,
+    steercarry::{epoch, event_stream},
 };
 
 const SESSION: &str = "0190f5a2-7c1e-7000-8000-0000005ee7c0";
@@ -153,8 +153,8 @@ fn runtime(wire: &Arc<Wire>, kv: SimSql) -> Result<Nanocode, String> {
         .model(nanocode::codex::Model::Luna)
         .build()
         .map_err(|error| format!("openai client: {error}"))?;
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
     Nanocode::builder()
         .tools(tools)
         .runner_management(false)

@@ -3,8 +3,7 @@ use super::{
     disk::{self, Disk, Key},
     meter,
     record::HASH_BYTES,
-    resume,
-    scale,
+    resume, scale,
     store::{Appended, Audit, Chunk, Crashed, Fault, Head, Ops, Request, Store, StoreMeter},
 };
 

@@ -807,7 +807,9 @@ pub(super) async fn recorded(
     let shown = listed.iter().any(|brief| brief.session_id == child);
     match (fork, shown) {
         (true, false) => Err(format!("fork {child} is missing from the user's sessions")),
-        (false, true) => Err(format!("subagent {child} is listed among the user's sessions")),
+        (false, true) => Err(format!(
+            "subagent {child} is listed among the user's sessions"
+        )),
         _ => Ok(()),
     }
 }
@@ -903,7 +905,8 @@ fn judge_cold_fork(run: &mut Run, plan: &Plan) -> Result<(), String> {
                     let mut history = messages
                         .iter()
                         .map(|message| (message["role"].as_str(), text_of(&message["content"])));
-                    history.any(|(role, text)| role == Some("user") && text.contains(&parent_prompt))
+                    history
+                        .any(|(role, text)| role == Some("user") && text.contains(&parent_prompt))
                         && history
                             .any(|(role, text)| role == Some("assistant") && text == done(u64::MAX))
                 })
@@ -994,7 +997,10 @@ fn scenario(run: &mut Run) -> Result<(), String> {
             live.spawned.read(Clone::clone),
             (plan.arm == Arm::Fork, false),
         );
-        match finished("the restarted session store", epoch(seed, &clock, RESTARTED, work)) {
+        match finished(
+            "the restarted session store",
+            epoch(seed, &clock, RESTARTED, work),
+        ) {
             Ok(()) => run.cover("claude_children_recorded"),
             Err(error) => run.fail(Invariant::D1, error),
         }

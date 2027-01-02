@@ -5,7 +5,7 @@ use std::{
 };
 
 use nanocode::{
-        codex::transport::host::{
+    codex::transport::host::{
         ConnectedHost, HostConnectRequest, HostError, HostFuture, HostHttpResponse, HostTransport,
         send_http,
     },
@@ -16,9 +16,7 @@ use nanocode::{
 use nanocode_sync::Atom;
 use serde_json::{Value, json};
 
-use super::{
-    Backend, Reply, TOOL, claude_events, codex_events, gemini_events,
-};
+use super::{Backend, Reply, TOOL, claude_events, codex_events, gemini_events};
 use crate::{
     rng::{FNV_OFFSET, Rng, fnv},
     steercarry::event_stream,
@@ -257,7 +255,9 @@ impl Sender for Wire {
             {
                 Served::Claimed(events) | Served::Provided(events) => {
                     if self.0.slow_reply.is_some_and(|at| {
-                        self.0.ledger.read(|ledger| ledger.provided.len() as u64 == at)
+                        self.0
+                            .ledger
+                            .read(|ledger| ledger.provided.len() as u64 == at)
                     }) {
                         nanocode_platform::sleep(Duration::from_secs(5 * 60 + 1)).await;
                     }

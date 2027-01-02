@@ -338,7 +338,9 @@ pub(super) struct TerminalPayload<'a> {
     cost_status: CostStatus,
 }
 
-pub(super) use nanocode_agent_core::backend_common::elapsed_ns;
+pub(super) fn elapsed_ns(started_at: std::time::Instant) -> u64 {
+    duration_ns(started_at.elapsed())
+}
 
 fn duration_ns(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)

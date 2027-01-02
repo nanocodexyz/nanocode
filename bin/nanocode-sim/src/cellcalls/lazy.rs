@@ -151,7 +151,9 @@ fn run(
     let mut exec = std::pin::pin!(exec);
     let execution = spin(&mut exec, &mut spawned, clock)
         .ok_or_else(|| format!("lazy_gate: the cell {call} never finished"))?;
-    let mut settled = std::pin::pin!(nanocode_platform::sleep(std::time::Duration::from_millis(5)));
+    let mut settled = std::pin::pin!(nanocode_platform::sleep(std::time::Duration::from_millis(
+        5
+    )));
     spin(&mut settled, &mut spawned, clock)
         .ok_or_else(|| "lazy_gate: the saves never settled".to_owned())?;
     Ok((execution, opened.saves.load(Ordering::SeqCst)))
@@ -194,7 +196,10 @@ fn crashed_read(seed: u64, clock: &Clock) -> Result<(), String> {
         }
     }
     spawned.clear();
-    let (gates, saves) = (gate.gates.load(Ordering::SeqCst), first.saves.load(Ordering::SeqCst));
+    let (gates, saves) = (
+        gate.gates.load(Ordering::SeqCst),
+        first.saves.load(Ordering::SeqCst),
+    );
     drop(first);
     if gates != 0 || saves != 0 {
         return Err(format!(
@@ -203,7 +208,9 @@ fn crashed_read(seed: u64, clock: &Clock) -> Result<(), String> {
     }
     let kept = stored_cells(&store, &session, &mut spawned, clock)?;
     if !kept.is_empty() {
-        return Err(format!("lazy_gate: a crashed read-only cell left {kept:?} to replay"));
+        return Err(format!(
+            "lazy_gate: a crashed read-only cell left {kept:?} to replay"
+        ));
     }
     let second = opened(&store, false);
     let mut observer = super::NullObserver;
@@ -220,7 +227,13 @@ fn crashed_read(seed: u64, clock: &Clock) -> Result<(), String> {
                 .to_owned(),
         );
     }
-    let (rerun, _) = run(&second, source, &calls, (&session, &format!("{exec_id}-again")), clock)?;
+    let (rerun, _) = run(
+        &second,
+        source,
+        &calls,
+        (&session, &format!("{exec_id}-again")),
+        clock,
+    )?;
     let output = format!("{:?}", rerun.output);
     if !rerun.success || output.matches("read result").count() != 1 {
         return Err(format!(
@@ -235,7 +248,12 @@ fn crashed_read(seed: u64, clock: &Clock) -> Result<(), String> {
     Ok(())
 }
 
-fn rows(seed: u64, clock: &Clock, source: &str, (rows_today, reads_first): (u64, u64)) -> Result<(), String> {
+fn rows(
+    seed: u64,
+    clock: &Clock,
+    source: &str,
+    (rows_today, reads_first): (u64, u64),
+) -> Result<(), String> {
     let session = format!("lazy-rows-{seed}-{reads_first}");
     let today = Arc::new(Calls::default());
     let before = opened(&Arc::new(nanocode_gatelog::MemoryGates::new()), false);
@@ -294,7 +312,9 @@ fn refused(seed: u64, clock: &Clock, gate_fails: bool) -> Result<(), String> {
     let mut spawned = Vec::new();
     let kept = stored_cells(&store, &session, &mut spawned, clock)?;
     if !kept.is_empty() {
-        return Err(format!("lazy_gate: a refused cell left {kept:?} in the store"));
+        return Err(format!(
+            "lazy_gate: a refused cell left {kept:?} in the store"
+        ));
     }
     let healthy = Arc::new(Gate::default());
     let again = Arc::new(Calls {
@@ -302,8 +322,17 @@ fn refused(seed: u64, clock: &Clock, gate_fails: bool) -> Result<(), String> {
         ..Calls::default()
     });
     let reopened = opened(&store, false);
-    let (next, _) = run(&reopened, "await tools.x({}); text('next')", &again, (&session, "exec-next"), clock)?;
-    if !next.success || again.externals.load(Ordering::SeqCst) != 1 || healthy.gates.load(Ordering::SeqCst) != 1 {
+    let (next, _) = run(
+        &reopened,
+        "await tools.x({}); text('next')",
+        &again,
+        (&session, "exec-next"),
+        clock,
+    )?;
+    if !next.success
+        || again.externals.load(Ordering::SeqCst) != 1
+        || healthy.gates.load(Ordering::SeqCst) != 1
+    {
         return Err(format!(
             "lazy_gate: the reopened session's next external cell answered {:?} (success {})",
             next.output, next.success
@@ -390,8 +419,9 @@ fn hosted(seed: u64, clock: &Clock, (wrapped, routed): (bool, bool)) -> Result<(
         (true, true) => "native routed",
         (false, true) => "embedded routed",
     };
-    let tools = tools
-        .with_default_effect_gate(Arc::clone(&effects) as Arc<dyn nanocode_tool_runtime::effects::EffectGate>);
+    let tools = tools.with_default_effect_gate(
+        Arc::clone(&effects) as Arc<dyn nanocode_tool_runtime::effects::EffectGate>
+    );
     let builtin = [READ, EXTERNAL]
         .map(|name| {
             Arc::new(nanocode_tool_runtime::FunctionTool::new(
@@ -430,16 +460,24 @@ fn hosted(seed: u64, clock: &Clock, (wrapped, routed): (bool, bool)) -> Result<(
             .map_err(|error| format!("lazy_gate: the hosted cell {call} failed: {error:?}"))
     };
     let read = cell("await tools.r({}); text('read')", "exec-hosted-read")?;
-    let (execs, ended) = (effects.execs.load(Ordering::SeqCst), effects.ended.load(Ordering::SeqCst));
+    let (execs, ended) = (
+        effects.execs.load(Ordering::SeqCst),
+        effects.ended.load(Ordering::SeqCst),
+    );
     if !read.success || execs != 0 || ended != 0 {
         return Err(format!(
             "lazy_gate: a read-only cell on the {} runtime gated exec {execs} times and ended {ended} gates (success {})",
-            label,
-            read.success
+            label, read.success
         ));
     }
-    let external = cell("await tools.r({}); await tools.x({}); text('external')", "exec-hosted-external")?;
-    let (execs, ended) = (effects.execs.load(Ordering::SeqCst), effects.ended.load(Ordering::SeqCst));
+    let external = cell(
+        "await tools.r({}); await tools.x({}); text('external')",
+        "exec-hosted-external",
+    )?;
+    let (execs, ended) = (
+        effects.execs.load(Ordering::SeqCst),
+        effects.ended.load(Ordering::SeqCst),
+    );
     let (externals, ungated) = (
         effects.externals.load(Ordering::SeqCst),
         effects.ungated.load(Ordering::SeqCst),
@@ -447,8 +485,7 @@ fn hosted(seed: u64, clock: &Clock, (wrapped, routed): (bool, bool)) -> Result<(
     if !external.success || execs != 1 || ended != 1 || externals != 1 || ungated != 0 {
         return Err(format!(
             "lazy_gate: an external cell on the {} runtime gated exec {execs} times, ended {ended} gates and ran {externals} external calls, {ungated} before its gate (success {})",
-            label,
-            external.success
+            label, external.success
         ));
     }
     Ok(())
@@ -466,8 +503,18 @@ pub(super) fn lazy_gate(seed: u64, clock: &Clock, ungated: bool) -> Result<(), S
     nanocode_tool_runtime::sim::mutate(nanocode_tool_runtime::sim::Mutation::None);
     hosts?;
     crashed_read(seed, clock)?;
-    rows(seed, clock, "await tools.x({}); await tools.r({}); await tools.x({}); text('done')", (4, 0))?;
-    rows(seed, clock, "await tools.r({}); await tools.r({}); await tools.x({}); text('done')", (4, 2))?;
+    rows(
+        seed,
+        clock,
+        "await tools.x({}); await tools.r({}); await tools.x({}); text('done')",
+        (4, 0),
+    )?;
+    rows(
+        seed,
+        clock,
+        "await tools.r({}); await tools.r({}); await tools.x({}); text('done')",
+        (4, 2),
+    )?;
     refused(seed, clock, true)?;
     refused(seed, clock, false)
 }

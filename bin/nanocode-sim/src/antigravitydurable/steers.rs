@@ -110,9 +110,7 @@ impl nanocode::ToolRecovery for Unknown {
     }
 }
 
-fn steer_tools(
-    wire: &Arc<SteerWire>,
-) -> Result<Tools, String> {
+fn steer_tools(wire: &Arc<SteerWire>) -> Result<Tools, String> {
     Tools::builder()
         .without_defaults()
         .tool(nanocode::FunctionTool::new(
@@ -344,8 +342,8 @@ async fn run_tool_preempt(wire: Arc<PreemptWire>, kv: SimSql) -> Result<(), Stri
         ))
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
     let runtime = runtime(
         Arc::new(ToolPreemptSender(Arc::clone(&wire))),
         store,
@@ -395,8 +393,8 @@ async fn run_model_preempt(wire: Arc<PreemptWire>, kv: SimSql) -> Result<(), Str
         ))
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
     let runtime = Nanocode::builder()
         .tools(tools)
         .runner_management(false)
@@ -587,8 +585,8 @@ async fn run_boundary_race(wire: Arc<RaceSender>, kv: SimSql) -> Result<(), Stri
         .without_defaults()
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
     let runtime = runtime(wire, store, None, tools, true)?;
     let (agent, mut events) = runtime
         .spawn()
@@ -888,9 +886,15 @@ async fn run_concurrent_steers(wire: Arc<ConcurrentWire>, kv: SimSql) -> Result<
         .without_defaults()
         .build()
         .map_err(|error| format!("tools: {error}"))?;
-    let store = nanocode::session_store(kv.store())
-        .map_err(|error| format!("session store: {error}"))?;
-    let runtime = runtime(Arc::new(ConcurrentSender(Arc::clone(&wire))), store, None, tools, true)?;
+    let store =
+        nanocode::session_store(kv.store()).map_err(|error| format!("session store: {error}"))?;
+    let runtime = runtime(
+        Arc::new(ConcurrentSender(Arc::clone(&wire))),
+        store,
+        None,
+        tools,
+        true,
+    )?;
     let (agent, _events) = runtime
         .spawn()
         .session_id(SESSION)

@@ -417,7 +417,6 @@ async fn durable_gatelog(wire: &Wire, backend: Backend) -> Result<Vec<String>, S
     Ok(accepted)
 }
 
-
 async fn spawned(backend: Backend, durability: Durability, wire: &Wire) -> Result<(), String> {
     let accepted = match durability {
         Durability::Bare => bare(wire, backend).await?,
@@ -443,7 +442,11 @@ async fn spawned(backend: Backend, durability: Durability, wire: &Wire) -> Resul
     Ok(())
 }
 
-pub(super) fn simulate_case(seed: u64, backend: Backend, durability: Durability) -> (Vec<String>, u64) {
+pub(super) fn simulate_case(
+    seed: u64,
+    backend: Backend,
+    durability: Durability,
+) -> (Vec<String>, u64) {
     let clock = Clock::new();
     crate::host::enter(seed, &clock);
     let wire = Wire(Arc::new(Model {

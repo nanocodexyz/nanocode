@@ -155,7 +155,12 @@ impl GateStore for GateMeter {
         Box::pin(async move {
             self.call();
             let records = self.inner.records().await?;
-            self.read(records.iter().map(|(key, body)| key.len() + body.len()).sum());
+            self.read(
+                records
+                    .iter()
+                    .map(|(key, body)| key.len() + body.len())
+                    .sum(),
+            );
             Ok(records)
         })
     }

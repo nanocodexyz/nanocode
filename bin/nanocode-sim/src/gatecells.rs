@@ -125,8 +125,7 @@ impl Wire {
     }
 
     fn ran(&self) -> bool {
-        self.round.load(Ordering::Acquire) >= 2
-            && self.calls.load(Ordering::Acquire) == CELL_CALLS
+        self.round.load(Ordering::Acquire) >= 2 && self.calls.load(Ordering::Acquire) == CELL_CALLS
     }
 }
 

@@ -108,7 +108,9 @@ pub fn check(root: &Path) -> std::io::Result<Vec<String>> {
                 switch.constant
             ));
         }
-        if !flips.is_empty() && (switch.scenario != SCENARIO || !driven.contains(&format!("\"{}\"", switch.name))) {
+        if !flips.is_empty()
+            && (switch.scenario != SCENARIO || !driven.contains(&format!("\"{}\"", switch.name)))
+        {
             problems.push(format!(
                 "{REGISTRY}: on-disk switch \"{}\" is not driven by --scenario {SCENARIO}: prove it with Flipped::by(\"{SCENARIO}\") and flip it from DRIVEN in {FLIPS}",
                 switch.name

@@ -10,9 +10,7 @@ use nanocode::{
         Auth as AgyAuth, Client as AgyClient, Endpoint as AgyEndpoint, Profile as AgyProfile,
         Route as AgyRoute,
     },
-    claude_tools::web::{
-        ApprovedWebProvider, ClaudeWeb, WebFetchRequest, WebSearchRequest,
-    },
+    claude_tools::web::{ApprovedWebProvider, ClaudeWeb, WebFetchRequest, WebSearchRequest},
     pi::{
         PiBuilder, PiContent, PiHarness, PiMessage, PiToolSpec, ProviderKind, anthropic,
         openai::{self, OpenAiEndpoint, OpenAiRequestOptions},
@@ -1229,8 +1227,7 @@ fn check_responses_usage_cost_and_invalid_payload(
                     "malformed streaming error leaked sensitive payload sentinel: {err_text}"
                 ));
             }
-            if !err_text.contains("response.completed")
-                || !err_text.contains("data error at line ")
+            if !err_text.contains("response.completed") || !err_text.contains("data error at line ")
             {
                 return Err(format!(
                     "malformed streaming error missing recognized event/category: {err_text}"
@@ -1249,10 +1246,9 @@ fn check_responses_usage_cost_and_invalid_payload(
         .into_inner()
         .ok_or_else(|| format!("responses cost async task did not finish (ended={ended:?})"))??;
 
-    let absent: ResponsesUsage = serde_json::from_str(
-        r#"{"input_tokens":5586,"output_tokens":19,"total_tokens":5605}"#,
-    )
-    .map_err(|err| format!("absent cost rejected: {err}"))?;
+    let absent: ResponsesUsage =
+        serde_json::from_str(r#"{"input_tokens":5586,"output_tokens":19,"total_tokens":5605}"#)
+            .map_err(|err| format!("absent cost rejected: {err}"))?;
     if absent.cost.is_some() || absent.input_tokens != 5586 || absent.output_tokens != 19 {
         return Err(format!("unexpected absent cost usage: {absent:?}"));
     }
@@ -1262,7 +1258,10 @@ fn check_responses_usage_cost_and_invalid_payload(
     )
     .map_err(|err| format!("null cost rejected: {err}"))?;
     if null_cost.cost.is_some() {
-        return Err(format!("expected None for null cost, got {:?}", null_cost.cost));
+        return Err(format!(
+            "expected None for null cost, got {:?}",
+            null_cost.cost
+        ));
     }
 
     let empty_obj: ResponsesUsage = serde_json::from_str(
@@ -1278,7 +1277,10 @@ fn check_responses_usage_cost_and_invalid_payload(
     )
     .map_err(|err| format!("zero int cost rejected: {err}"))?;
     if zero_int.cost != Some(UsdAmount::from_nano_usd(0)) {
-        return Err(format!("expected Some(0) for cost 0, got {:?}", zero_int.cost));
+        return Err(format!(
+            "expected Some(0) for cost 0, got {:?}",
+            zero_int.cost
+        ));
     }
 
     let zero_float: ResponsesUsage = serde_json::from_str(
@@ -1286,7 +1288,10 @@ fn check_responses_usage_cost_and_invalid_payload(
     )
     .map_err(|err| format!("zero float cost rejected: {err}"))?;
     if zero_float.cost != Some(UsdAmount::from_nano_usd(0)) {
-        return Err(format!("expected Some(0) for cost 0.0, got {:?}", zero_float.cost));
+        return Err(format!(
+            "expected Some(0) for cost 0.0, got {:?}",
+            zero_float.cost
+        ));
     }
 
     let positive: ResponsesUsage = serde_json::from_str(

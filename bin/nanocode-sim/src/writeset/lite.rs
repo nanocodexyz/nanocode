@@ -34,7 +34,11 @@ impl Lite {
         Ok(Arc::new(Self(Slot::new(Some(connection)))))
     }
 
-    fn batch(&self, statements: &[(&str, Vec<Value>)], each: &mut Each<'_>) -> Result<(), StoreError> {
+    fn batch(
+        &self,
+        statements: &[(&str, Vec<Value>)],
+        each: &mut Each<'_>,
+    ) -> Result<(), StoreError> {
         let mut connection = self
             .0
             .take()
@@ -132,19 +136,21 @@ impl Sql for Lite {
             .collect();
         let mut results: Vec<Vec<SqlRow>> = vec![Vec::new(); statements.len()];
         let mut collect = |at: usize, cells: &[Option<&[u8]>]| {
-                let row = cells
-                    .iter()
-                    .map(|cell| {
-                        cell.map(|bytes| {
-                            std::str::from_utf8(bytes).map(str::to_owned).map_err(|error| {
+            let row = cells
+                .iter()
+                .map(|cell| {
+                    cell.map(|bytes| {
+                        std::str::from_utf8(bytes)
+                            .map(str::to_owned)
+                            .map_err(|error| {
                                 StoreError::Backend(format!(
                                     "a SQLite column is not UTF-8 text: {error}"
                                 ))
                             })
-                        })
-                        .transpose()
                     })
-                    .collect::<Result<SqlRow, _>>()?;
+                    .transpose()
+                })
+                .collect::<Result<SqlRow, _>>()?;
             results[at].push(row);
             Ok(())
         };

@@ -351,7 +351,10 @@ fn tools(lane: &Arc<Lane>) -> Result<Tools, nanocode_tool_host::ToolsBuildError>
         .build()
 }
 
-fn runtime(lane: &Arc<Lane>, gates: &Arc<nanocode_gatelog::MemoryGates>) -> Result<Nanocode, String> {
+fn runtime(
+    lane: &Arc<Lane>,
+    gates: &Arc<nanocode_gatelog::MemoryGates>,
+) -> Result<Nanocode, String> {
     let claude = ClaudeClient::messages_api(
         BASE_URL,
         "sk-sim",
@@ -434,7 +437,9 @@ async fn verify_cancelled_gate(
         .iter()
         .any(|entry| matches!(entry.entry, Entry::Close(Outcome::Cancelled)));
     if !has_close {
-        return Err(format!("{label}: missing Close(Cancelled) entry in gate log"));
+        return Err(format!(
+            "{label}: missing Close(Cancelled) entry in gate log"
+        ));
     }
     let mut unknown_results = 0_u64;
     let mut saw_cancelled_text = false;

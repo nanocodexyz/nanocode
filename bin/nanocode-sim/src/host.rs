@@ -1,9 +1,6 @@
 use std::{
     cell::RefCell,
-    sync::{
-        Arc,
-        atomic::AtomicU64,
-    },
+    sync::{Arc, atomic::AtomicU64},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -14,7 +11,6 @@ use crate::{executor::Clock, rng::Rng};
 
 pub const SIMULATED_START_UNIX_SECS: u64 = 1_794_441_600;
 pub const SIMULATED_BUILD: &str = "nanocode-sim";
-
 
 struct Simulation {
     clock: Arc<Clock>,

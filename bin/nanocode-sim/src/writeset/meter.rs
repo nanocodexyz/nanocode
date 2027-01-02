@@ -4,10 +4,7 @@ use super::{
     Invariant, Run, WriteSetMutation,
     disk::{Disk, Key},
     record,
-    record::{
-        Block, CHUNK_ENVELOPE, Content, Entry, GATE_ENVELOPE_MAX, Gate,
-        HASH_BYTES, Kind,
-    },
+    record::{Block, CHUNK_ENVELOPE, Content, Entry, GATE_ENVELOPE_MAX, Gate, HASH_BYTES, Kind},
     resume::Live,
     store::{Chunk, Head, StoreMeter},
 };

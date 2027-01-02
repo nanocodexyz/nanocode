@@ -414,7 +414,13 @@ fn gates(store: &dyn Store) -> Option<(Head, Vec<(u64, Vec<u8>)>)> {
     Some((head, gates))
 }
 
-pub fn takeover(run: &mut Run, store: &mut dyn Store, epoch: &mut u64, head: &mut Head, appends: u64) {
+pub fn takeover(
+    run: &mut Run,
+    store: &mut dyn Store,
+    epoch: &mut u64,
+    head: &mut Head,
+    appends: u64,
+) {
     let stale = *epoch;
     store.arm(None);
     let Some(before) = gates(store) else {
@@ -493,9 +499,17 @@ fn reachable(run: &mut Run, store: &dyn Store, claims: &[Head]) {
                 gate.epoch, claim.epoch, claim.last
             ))
         } else if gate.epoch > head.epoch {
-            Some(format!("gate {seq} carries epoch {} above the head's {}", gate.epoch, head.epoch))
-        } else if let Some((at, epoch)) = prev.filter(|(at, epoch)| at + 1 != seq || gate.epoch < *epoch) {
-            Some(format!("gate {seq} epoch {} follows gate {at} epoch {epoch}", gate.epoch))
+            Some(format!(
+                "gate {seq} carries epoch {} above the head's {}",
+                gate.epoch, head.epoch
+            ))
+        } else if let Some((at, epoch)) =
+            prev.filter(|(at, epoch)| at + 1 != seq || gate.epoch < *epoch)
+        {
+            Some(format!(
+                "gate {seq} epoch {} follows gate {at} epoch {epoch}",
+                gate.epoch
+            ))
         } else {
             None
         };
@@ -531,7 +545,13 @@ fn twin(run: &mut Run, store: &dyn Store, landed: &[Request]) {
         return;
     };
     for request in landed {
-        match twin.append(head.epoch, request.seq, request.root, &request.gate, &request.chunks) {
+        match twin.append(
+            head.epoch,
+            request.seq,
+            request.root,
+            &request.gate,
+            &request.chunks,
+        ) {
             Ok(Appended::Durable) => {}
             other => {
                 run.fail(

@@ -1722,7 +1722,7 @@ fn claims(disp: &Dispatcher, pool: &SubagentPool, d: &Dispatching, now: u64) -> 
             }) if *worker == disp.worker_of(&agent) => {
                 let claim = claim.clone();
                 match pool.ended(&agent) {
-                    e @ (Some(Ended::Completed(_) | Ended::Failed(_))) => {
+                    e @ Some(Ended::Completed(_) | Ended::Failed(_)) => {
                         let outcome = match e.unwrap() {
                             Ended::Completed(o) => Outcome::Done(o),
                             Ended::Failed(e) => Outcome::Failed(e),

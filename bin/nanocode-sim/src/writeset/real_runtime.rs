@@ -323,7 +323,9 @@ impl Mutation {
             Self::GeminiResultStamped => {
                 nanocode_backend_antigravity::sim::Mutation::FactsResultStamped
             }
-            Self::GeminiRoundSpliced => nanocode_backend_antigravity::sim::Mutation::FactsRoundSpliced,
+            Self::GeminiRoundSpliced => {
+                nanocode_backend_antigravity::sim::Mutation::FactsRoundSpliced
+            }
             _ => nanocode_backend_antigravity::sim::Mutation::None,
         }
     }
@@ -398,7 +400,11 @@ fn answered(body: &Value, turn: u64) -> u64 {
         .filter_map(|message| message["content"].as_array())
         .flatten()
         .filter(|block| block["type"] == "tool_result")
-        .filter(|block| block["tool_use_id"].as_str().is_some_and(|id| id.starts_with(&own)))
+        .filter(|block| {
+            block["tool_use_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with(&own))
+        })
         .count() as u64
 }
 
@@ -1321,9 +1327,9 @@ fn ends_in_calls(request: &[u8]) -> bool {
             .and_then(|messages| messages.last())
             .is_some_and(|last| {
                 last["role"] == "assistant"
-                    && last["content"]
-                        .as_array()
-                        .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_use"))
+                    && last["content"].as_array().is_some_and(|blocks| {
+                        blocks.iter().any(|block| block["type"] == "tool_use")
+                    })
             })
     })
 }
@@ -1465,7 +1471,10 @@ fn stored_bytes(
         nanocode_gatelog::Content::Chunks { chunks, .. } => {
             let keys = chunks
                 .iter()
-                .map(|chunk| live.chunk(&chunk.hash).ok_or("a chunk is outside the live context"))
+                .map(|chunk| {
+                    live.chunk(&chunk.hash)
+                        .ok_or("a chunk is outside the live context")
+                })
                 .collect::<Result<Vec<_>, _>>()?;
             let mut plain = Plain::default();
             nanocode_sync::block_on(gates.chunks(&Session::new(SESSION), &keys, &mut plain))
@@ -1518,7 +1527,11 @@ fn aged(run: &mut Run) -> Result<(), String> {
             bytes.extend_from_slice(&filler);
         }
         session
-            .input(nanocode_gatelog::InputClass::Prompt, client_id(turn), &bytes)
+            .input(
+                nanocode_gatelog::InputClass::Prompt,
+                client_id(turn),
+                &bytes,
+            )
             .map_err(|error| format!("input {turn}: {error}"))?;
         if (turn + 1) % every == 0 {
             let carried = session
@@ -1528,8 +1541,12 @@ fn aged(run: &mut Run) -> Result<(), String> {
             if !carried.is_empty() {
                 run.cover("runtime_carried_chunks");
             }
-            nanocode_sync::block_on(session.compact(template, summary(turn).as_bytes(), Vec::new()))
-                .map_err(|error| format!("compact at turn {turn}: {error}"))?;
+            nanocode_sync::block_on(session.compact(
+                template,
+                summary(turn).as_bytes(),
+                Vec::new(),
+            ))
+            .map_err(|error| format!("compact at turn {turn}: {error}"))?;
             let live = session.live().map_err(|error| error.to_string())?;
             let seen: Vec<(u64, nanocode_gatelog::ClientId)> = live
                 .entries()
@@ -1539,10 +1556,10 @@ fn aged(run: &mut Run) -> Result<(), String> {
                     _ => None,
                 })
                 .ok_or("a compaction gate holds no Seen entry")?;
-            let expected: BTreeSet<(u64, nanocode_gatelog::ClientId)> = (turn
-                .saturating_sub(window - 1)..turn)
-                .map(|known| (known, client_id(known)))
-                .collect();
+            let expected: BTreeSet<(u64, nanocode_gatelog::ClientId)> =
+                (turn.saturating_sub(window - 1)..turn)
+                    .map(|known| (known, client_id(known)))
+                    .collect();
             let held: BTreeSet<_> = seen.iter().copied().collect();
             if turn >= window {
                 run.cover("runtime_seen_aged");
@@ -1710,7 +1727,9 @@ fn scenario(run: &mut Run, ungated: bool, backend: Backend) -> Result<(), String
     let turns = run.rng.range(TURNS.0, TURNS.1);
     let rounds: Vec<u64> = (0..turns).map(|_| run.rng.below(ROUNDS)).collect();
     let external = run.rng.below(LEANS) != 0;
-    let open: Vec<u64> = (0..turns).filter(|turn| rounds[*turn as usize] > 0).collect();
+    let open: Vec<u64> = (0..turns)
+        .filter(|turn| rounds[*turn as usize] > 0)
+        .collect();
     let compact = if !open.is_empty() && run.rng.below(LEANS) != 0 {
         let at = open[run.rng.below(open.len() as u64) as usize];
         Some((at, run.rng.below(rounds[at as usize])))
@@ -1857,9 +1876,10 @@ fn trial(
     let resumed = &bodies[sent..];
     judge_replies(run, plan.backend, &published, &existing, resumed);
     let last = &bodies.last().ok_or("no model request")?.2;
-    let compacted = plan
-        .compact
-        .filter(|_| plan.compacting().is_some_and(|turn| last.contains(&summary(turn))));
+    let compacted = plan.compact.filter(|_| {
+        plan.compacting()
+            .is_some_and(|turn| last.contains(&summary(turn)))
+    });
     if compacted.is_some() {
         run.cover("runtime_compacted_mid_turn");
     }

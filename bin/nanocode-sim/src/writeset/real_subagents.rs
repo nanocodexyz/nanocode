@@ -10,14 +10,6 @@ use std::{
     time::Duration,
 };
 
-use nanocode_durability_core::{
-    BlockRef, Decision, EffectResult, Fact, FactLog, Input, InputKind, Intent, IntentTarget,
-    Marker, ModelOut, Outcome, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
-};
-use nanocode_gatelog::{
-    AtRisk, Block, ChunkKey, ChunkSink, Codec, Content, Encoded, Entry, GateError, GateStore, Hash,
-    Head, InputClass, LiveSink, MemoryGates, Session, ThinkingRetention, Tip,
-};
 use nanocode::{
     Claude, ClaudeClient, DurableAgentExt,
     claude::{
@@ -27,6 +19,14 @@ use nanocode::{
     },
 };
 use nanocode_backend_codex::durability::CodexExtract;
+use nanocode_durability_core::{
+    BlockRef, Decision, EffectResult, Fact, FactLog, Input, InputKind, Intent, IntentTarget,
+    Marker, ModelOut, Outcome, StoreError, StoreFuture, StoredFact, TurnStatus, Value,
+};
+use nanocode_gatelog::{
+    AtRisk, Block, ChunkKey, ChunkSink, Codec, Content, Encoded, Entry, GateError, GateStore, Hash,
+    Head, InputClass, LiveSink, MemoryGates, Session, ThinkingRetention, Tip,
+};
 use nanocode_gates::{Decided, Extract, GateConfig, GateFacts, Messages, Policy, Tools, Window};
 use nanocode_subagents::facts::{self, Calls, ChildOf, Recovered, SEND, SPAWN, Tree, Use};
 use nanocode_subagents::sim::Mutation as Crate;
@@ -240,7 +240,9 @@ impl Mutation {
 
     const fn gates(self) -> nanocode_agent::gate_log_sim::Mutation {
         match self {
-            Self::UnlistedUsesDropped => nanocode_agent::gate_log_sim::Mutation::UnlistedUsesDropped,
+            Self::UnlistedUsesDropped => {
+                nanocode_agent::gate_log_sim::Mutation::UnlistedUsesDropped
+            }
             Self::ChildrenExtractDefault => {
                 nanocode_agent::gate_log_sim::Mutation::ChildrenExtractDefault
             }
@@ -1780,9 +1782,10 @@ pub fn drive(run: &mut Run, _workload: &Workload) {
         }
         _ => nanocode_gates::sim::Mutation::None,
     });
-    nanocode_agent::gate_log_sim::mutate(
-        mutation.map_or(nanocode_agent::gate_log_sim::Mutation::None, Mutation::gates),
-    );
+    nanocode_agent::gate_log_sim::mutate(mutation.map_or(
+        nanocode_agent::gate_log_sim::Mutation::None,
+        Mutation::gates,
+    ));
     nanocode::claude::sim::mutate(
         mutation.map_or(nanocode::claude::sim::Mutation::None, Mutation::claude),
     );
@@ -2079,11 +2082,9 @@ fn task_of(messages: &[serde_json::Value]) -> Option<u64> {
 fn answered(messages: &[serde_json::Value]) -> bool {
     messages.last().is_some_and(|message| {
         message["role"] == "user"
-            && message["content"].as_array().is_some_and(|blocks| {
-                blocks
-                    .iter()
-                    .any(|block| block["type"] == "tool_result")
-            })
+            && message["content"]
+                .as_array()
+                .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "tool_result"))
     })
 }
 
@@ -2494,12 +2495,9 @@ async fn open_live(
             (host.agent, host.handle, Some(host.runtime))
         }
     };
-    let root = nanocode_agent_core::AgentHandle::new(
-        ROOT,
-        handle.harness_model(),
-        Arc::new(Via(handle)),
-    )
-    .with_child_journal(Some(session.child_journal()));
+    let root =
+        nanocode_agent_core::AgentHandle::new(ROOT, handle.harness_model(), Arc::new(Via(handle)))
+            .with_child_journal(Some(session.child_journal()));
     Ok(Live {
         facts,
         root,
@@ -2946,7 +2944,12 @@ async fn settle_live(live: &Live, memory: &MemoryGates, plan: &Plan) -> Result<(
     let mut seen = Vec::new();
     for &at in &plan.roots {
         let durable = durable(memory, &plan.agents[at].state).await?;
-        seen.push((durable.prompts, durable.open, durable.messages.len(), durable.empty));
+        seen.push((
+            durable.prompts,
+            durable.open,
+            durable.messages.len(),
+            durable.empty,
+        ));
     }
     Err(format!(
         "the live children's turns never all closed in their gate logs: {seen:?} for {} sends",
@@ -3320,9 +3323,11 @@ async fn live_reopened(
         .filter(|child| {
             plan.sends.iter().all(|send| {
                 plan.agents[send.to].state != child.state
-                    || reopened
-                        .delivered
-                        .contains(&(child.state.clone(), ROOT.to_owned(), send.call.clone()))
+                    || reopened.delivered.contains(&(
+                        child.state.clone(),
+                        ROOT.to_owned(),
+                        send.call.clone(),
+                    ))
             })
         })
         .map(|child| child.of.call.clone())
@@ -3811,7 +3816,8 @@ fn live_scenario(run: &mut Run, plan: &Plan, family: Family) -> Result<(), Strin
     if !selected {
         run.fail(
             Invariant::D3,
-            "subagents live: a handoff changed a settled child or reopened the wrong session".into(),
+            "subagents live: a handoff changed a settled child or reopened the wrong session"
+                .into(),
         );
     }
     let counted = &reference_run.gates;
@@ -4648,9 +4654,7 @@ async fn run_compacted_in_reply_to_reopen(
     let live2 = open_live(&memory, reopened_facts, &resumed, family, LIVE_MODEL).await?;
     nanocode_subagents::reopen_facts(&live2.root, &live2.registry, ROOT)
         .await
-        .map_err(|error| {
-            format!("reopen compacted-ancestor in_reply_to ({family:?}): {error}")
-        })?;
+        .map_err(|error| format!("reopen compacted-ancestor in_reply_to ({family:?}): {error}"))?;
     wait_child_settled(&memory, &child_state, 3).await?;
     let receipt4 = live2
         .registry

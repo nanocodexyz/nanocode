@@ -179,7 +179,7 @@ impl Matcher {
         let collect = |t: &[u32]| {
             t.iter()
                 .enumerate()
-                .filter_map(|(s, &v)| (v >= base).then_some((s as u16, (v - base) as u16)))
+                .filter_map(|(s, &v)| (v >= base).then(|| (s as u16, (v - base) as u16)))
                 .collect()
         };
         (collect(&self.long), collect(&self.short))

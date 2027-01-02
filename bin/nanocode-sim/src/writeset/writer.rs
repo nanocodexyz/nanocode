@@ -943,9 +943,7 @@ fn arm(run: &mut Run, store: &mut dyn Store, world: &mut World, turn: &Turn, com
 }
 
 fn gates(turn: &Turn, compacts: bool) -> u64 {
-    turn.calls.iter().filter(|call| external(call)).count() as u64
-        + REPLY_OPS
-        + u64::from(compacts)
+    turn.calls.iter().filter(|call| external(call)).count() as u64 + REPLY_OPS + u64::from(compacts)
 }
 
 fn restart(

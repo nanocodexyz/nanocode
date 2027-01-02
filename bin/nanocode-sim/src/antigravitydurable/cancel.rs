@@ -57,9 +57,7 @@ async fn run(wire: Arc<CancelWire>, media: &Media, store: Store) -> Result<(), S
             json!({"type": "object", "properties": {}}),
             Arc::new(Hang(Arc::clone(&wire))),
         ));
-    let tools = builder
-        .build()
-        .map_err(|error| error.to_string())?;
+    let tools = builder.build().map_err(|error| error.to_string())?;
     let runtime = runtime(
         Arc::new(CancelSender(Arc::clone(&wire))),
         session,

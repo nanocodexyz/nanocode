@@ -1144,7 +1144,6 @@ fn check_clearing_media_estimate_diverges(
     Ok(())
 }
 
-
 fn expected_agy_session_hash(id: &str) -> String {
     let hash = id.bytes().fold(0xcbf29ce484222325_u64, |hash, byte| {
         (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
@@ -1199,11 +1198,7 @@ fn check_upstream_thought_fuzz_and_append_only(
     let mut step_shapes: Vec<u64> = Vec::new();
     let steps = 8usize;
     for i in 0..steps {
-        let shape = if i < 6 {
-            i as u64
-        } else {
-            rng.draw() % 6
-        };
+        let shape = if i < 6 { i as u64 } else { rng.draw() % 6 };
         step_shapes.push(shape);
         let parts = match shape {
             0 => {
@@ -1267,7 +1262,12 @@ fn check_upstream_thought_fuzz_and_append_only(
 
     let sender1 = Arc::new(ScriptedGeminiSender::new(replies));
     let turn1_bodies = run_sim(seed ^ 0xa610_0006, &clock, "agy_fuzz_t1", async {
-        let harness = agy_harness(Arc::clone(&sender1) as Arc<dyn Sender>, workspace.clone(), true, None);
+        let harness = agy_harness(
+            Arc::clone(&sender1) as Arc<dyn Sender>,
+            workspace.clone(),
+            true,
+            None,
+        );
         let tools = Tools::builder()
             .without_defaults()
             .tool(FunctionTool::new(
@@ -1304,7 +1304,10 @@ fn check_upstream_thought_fuzz_and_append_only(
             .map_err(|e| e.to_string())?;
         agent.shutdown().await.map_err(|e| e.to_string())?;
         if res.final_message != DONE {
-            return Err(format!("agy fuzz t1 unexpected reply: {:?}", res.final_message));
+            return Err(format!(
+                "agy fuzz t1 unexpected reply: {:?}",
+                res.final_message
+            ));
         }
         Ok(sender1.captured())
     })?;
@@ -1312,7 +1315,12 @@ fn check_upstream_thought_fuzz_and_append_only(
     // Cold GateLog resume -> Turn 2!
     let sender2 = Arc::new(ScriptedGeminiSender::new(vec![vec![json!({"text": DONE})]]));
     let turn2_bodies = run_sim(seed ^ 0xa610_0007, &clock, "agy_fuzz_t2", async {
-        let harness = agy_harness(Arc::clone(&sender2) as Arc<dyn Sender>, workspace.clone(), true, None);
+        let harness = agy_harness(
+            Arc::clone(&sender2) as Arc<dyn Sender>,
+            workspace.clone(),
+            true,
+            None,
+        );
         let tools = Tools::builder()
             .without_defaults()
             .tool(FunctionTool::new(
@@ -1349,7 +1357,10 @@ fn check_upstream_thought_fuzz_and_append_only(
             .map_err(|e| e.to_string())?;
         agent.shutdown().await.map_err(|e| e.to_string())?;
         if res.final_message != DONE {
-            return Err(format!("agy fuzz t2 unexpected reply: {:?}", res.final_message));
+            return Err(format!(
+                "agy fuzz t2 unexpected reply: {:?}",
+                res.final_message
+            ));
         }
         Ok(sender2.captured())
     })?;
@@ -1426,7 +1437,9 @@ fn check_upstream_thought_fuzz_and_append_only(
 
     *digest = fnv(
         *digest,
-        serde_json::to_string(final_contents).map_err(|e| e.to_string())?.as_bytes(),
+        serde_json::to_string(final_contents)
+            .map_err(|e| e.to_string())?
+            .as_bytes(),
     );
     stats.antigravity_checks += 1;
     stats.cold_resumes += 1;
@@ -1555,7 +1568,9 @@ fn check_all_routes_upstream_session_and_labels(
             agent.shutdown().await.map_err(|e| e.to_string())?;
             Ok(sender.captured())
         })?;
-        let body = captured.first().ok_or_else(|| format!("{label}: no request"))?;
+        let body = captured
+            .first()
+            .ok_or_else(|| format!("{label}: no request"))?;
         match label {
             "gemini_api_default" => {
                 if body.get("sessionId").and_then(Value::as_str) != Some(expected_hash.as_str()) {
@@ -1580,7 +1595,9 @@ fn check_all_routes_upstream_session_and_labels(
                         body.get("sessionId")
                     ));
                 }
-                let conv = body.pointer("/labels/conversation_id").and_then(Value::as_str);
+                let conv = body
+                    .pointer("/labels/conversation_id")
+                    .and_then(Value::as_str);
                 if conv != Some(expected_vertex_label.as_str()) {
                     return Err(format!(
                         "agy_vertex_conversation_label_omitted: Vertex expected labels.conversation_id={expected_vertex_label:?}, got {:?}",
@@ -1602,7 +1619,9 @@ fn check_all_routes_upstream_session_and_labels(
                 }
             }
             "gateway" => {
-                if body.pointer("/labels/trajectory_source").and_then(Value::as_str)
+                if body
+                    .pointer("/labels/trajectory_source")
+                    .and_then(Value::as_str)
                     != Some("CORTEX_TRAJECTORY_SOURCE_CLI")
                 {
                     return Err(format!(
@@ -1620,28 +1639,33 @@ fn check_all_routes_upstream_session_and_labels(
     let gen_sender = Arc::new(ScriptedGeminiSender::new(vec![vec![json!({"text": "ok"})]]));
     let clock = Clock::new();
     host::enter(seed ^ 0xa610_0009, &clock);
-    let gen_captured = run_sim(seed ^ 0xa610_0009, &clock, "gemini_api_generate_sid", async {
-        let client = Client::new(
-            Endpoint {
-                route: Route::GeminiApi,
-                base_url: "https://generativelanguage.googleapis.com".to_owned(),
-                auth: Auth::ApiKey("sim-key".to_owned()),
-                user_agent: "sim".to_owned(),
-                notice: None,
-            },
-            Arc::clone(&gen_sender) as Arc<dyn Sender>,
-        );
-        let req = json!({
-            "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
-            "labels": {"cascade_id": raw_session}
-        })
-        .to_string();
-        let _ = client
-            .generate(MODEL, &req)
-            .await
-            .map_err(|e| format!("generate failed: {e}"))?;
-        Ok(gen_sender.captured())
-    })?;
+    let gen_captured = run_sim(
+        seed ^ 0xa610_0009,
+        &clock,
+        "gemini_api_generate_sid",
+        async {
+            let client = Client::new(
+                Endpoint {
+                    route: Route::GeminiApi,
+                    base_url: "https://generativelanguage.googleapis.com".to_owned(),
+                    auth: Auth::ApiKey("sim-key".to_owned()),
+                    user_agent: "sim".to_owned(),
+                    notice: None,
+                },
+                Arc::clone(&gen_sender) as Arc<dyn Sender>,
+            );
+            let req = json!({
+                "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                "labels": {"cascade_id": raw_session}
+            })
+            .to_string();
+            let _ = client
+                .generate(MODEL, &req)
+                .await
+                .map_err(|e| format!("generate failed: {e}"))?;
+            Ok(gen_sender.captured())
+        },
+    )?;
     if gen_captured
         .first()
         .and_then(|body| body.get("sessionId"))
