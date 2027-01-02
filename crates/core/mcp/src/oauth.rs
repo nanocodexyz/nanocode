@@ -451,7 +451,9 @@ pub fn expected_issuer(discovery_url: &Url) -> Option<String> {
     } else {
         issuer.set_path(&format!("/{issuer_path}"));
     }
-    Some(issuer.to_string())
+    authorization_server_metadata_urls(&issuer)
+        .contains(discovery_url)
+        .then(|| issuer.into_string())
 }
 
 #[must_use]
@@ -476,7 +478,7 @@ pub fn validate_metadata_issuer(
     metadata: &AuthorizationMetadata,
 ) -> Result<(), String> {
     let Some(expected) = expected_issuer(discovery_url) else {
-        return Ok(());
+        return Err("Unrecognized authorization server metadata URL".to_owned());
     };
     let Some(received) = metadata.issuer.as_deref() else {
         return Err(format!(
