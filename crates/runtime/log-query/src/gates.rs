@@ -895,6 +895,10 @@ impl RowSink for TrackSink<'_> {
         self.sink.reach()
     }
 
+    fn matched(&self) -> usize {
+        self.sink.matched()
+    }
+
     fn row(&mut self, cells: &[Option<&str>]) -> bool {
         self.emitted += 1;
         self.sink.row(cells)
